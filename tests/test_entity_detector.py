@@ -543,6 +543,13 @@ def test_detect_entities_respects_max_files(tmp_path):
 # ── scan_for_detection ──────────────────────────────────────────────────
 
 
+def test_scan_for_detection_treats_org_as_prose(tmp_path):
+    notes = tmp_path / "notes.org"
+    notes.write_text("* Notes\n", encoding="utf-8")
+    assert ".org" in PROSE_EXTENSIONS
+    assert notes in scan_for_detection(str(tmp_path))
+
+
 def test_scan_for_detection_finds_prose(tmp_path):
     (tmp_path / "notes.md").write_text("hello")
     (tmp_path / "data.txt").write_text("world")

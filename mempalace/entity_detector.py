@@ -269,6 +269,7 @@ STOPWORDS = set(_EN["stopwords"])
 PROSE_EXTENSIONS = {
     ".txt",
     ".md",
+    ".org",
     ".rst",
     ".csv",
     ".tex",
@@ -278,6 +279,7 @@ PROSE_EXTENSIONS = {
 READABLE_EXTENSIONS = {
     ".txt",
     ".md",
+    ".org",
     ".py",
     ".js",
     ".ts",
@@ -938,7 +940,7 @@ def confirm_entities(detected: dict, yes: bool = False) -> dict:
 def scan_for_detection(project_dir: str, max_files: int = 10) -> list:
     """
     Collect prose file paths for entity detection.
-    Prose only (.txt, .md, .rst, .csv) — code files produce too many false positives.
+    Prose only (.txt, .md, .org, .rst, .csv) — code files produce too many false positives.
     Falls back to all readable files if no prose found. MemPalace's own
     project files are never sampled, so a re-run of ``mempalace init`` does
     not read back the rooms and entities the first run wrote.

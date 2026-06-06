@@ -39,6 +39,11 @@ def scanned_files(project_root: Path, **kwargs):
     return sorted(path.relative_to(project_root).as_posix() for path in files)
 
 
+def test_scan_project_includes_org_files(tmp_path):
+    write_file(tmp_path / "notes.org", "* Notes\n")
+    assert scanned_files(tmp_path) == ["notes.org"]
+
+
 def test_php_ecosystem_extensions_are_readable():
     assert PHP_EXTENSIONS <= READABLE_EXTENSIONS
 
