@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Stale hub serverinfo records are reaped on startup.** A hub that was killed or crashed left its `serverinfo.json` behind even though its PID was dead. `reap_stale_serverinfo()` now removes only records whose recorded PID is provably dead, under the per-record `mine_lock` (shared with `write_serverinfo`) so a live hub's record cannot be unlinked by a concurrent reap, and is invoked during hub startup next to `write_serverinfo()`.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

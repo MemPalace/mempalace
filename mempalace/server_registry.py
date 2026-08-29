@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from pathlib import Path
 
 from mempalace import paths
@@ -222,6 +223,8 @@ def write_serverinfo(
     process answering on the recorded port is this hub before they send it a
     credential, so the record is as private as the token itself.
     """
+    from .palace import mine_lock
+
     path = serverinfo_path(palace_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -240,7 +243,8 @@ def write_serverinfo(
     }
     if listener_key:
         payload["listener_key"] = listener_key
-    atomic_write_text(path, json.dumps(payload) + "\n")
+    with mine_lock(str(path)):
+        atomic_write_text(path, json.dumps(payload) + "\n")
     return path
 
 
@@ -344,6 +348,69 @@ def read_live_serverinfo(palace_path: str):
     if not isinstance(info.get("port"), int) or not info.get("host"):
         return None
     return info
+
+def reap_stale_serverinfo(palace_path=None, min_age_seconds: int = 0) -> int:
+    """Remove serverinfo records whose recorded hub PID is provably dead.
+
+    ``mempalace serve`` writes a record per palace under
+    ``~/.mempalace/server/<key>/serverinfo.json`` and deletes it via
+    :func:`clear_serverinfo` on clean exit (atexit). A hub that is killed,
+    crashes, or loses its machine never runs that cleanup, so stale records
+    with a dead PID accumulate; every reader already ignores them via
+    :func:`read_live_serverinfo`, but the files remain.
+
+    Sweeps all palace state directories by default, or just the one for
+    ``palace_path`` when given. Only records whose ``pid`` is a positive
+    int that :func:`_pid_alive` reports as dead are removed — a live hub's
+    record is never touched, no matter how old, and records with a
+    missing/non-int/<=0 pid or unparseable JSON are conservatively left in
+    place (mirroring the reader's own tolerance).
+
+    The read/check/unlink runs under the same per-palace ``mine_lock`` as
+    :func:`write_serverinfo` so a hub that starts between the liveness check
+    and the unlink cannot lose its freshly written record. ``min_age_seconds``
+    is an optional courtesy throttle for callers that want one; the liveness
+    check, not age, is the safety gate, so the default of 0 is always safe.
+
+    Returns the number of records removed.
+    """
+    from .palace import mine_lock
+
+    server_root = paths.state_path("server")
+    if palace_path is not None:
+        candidates = [server_state_dir(palace_path)]
+    else:
+        try:
+            candidates = [server_root / entry for entry in os.listdir(str(server_root))]
+        except OSError:
+            return 0
+    removed = 0
+    for state_dir in candidates:
+        path = state_dir / "serverinfo.json"
+        with mine_lock(str(path)):
+            try:
+                info = json.loads(read_published_bytes(path).decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(info, dict):
+                continue
+            pid = info.get("pid")
+            if not isinstance(pid, int) or pid <= 0:
+                continue
+            if min_age_seconds:
+                try:
+                    if time.time() - path.stat().st_mtime < min_age_seconds:
+                        continue
+                except OSError:
+                    continue
+            if _pid_alive(pid):
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                logger.debug("serverinfo reap failed for %s", path, exc_info=True)
+    return removed
 
 
 def client_base_url(info: dict) -> str:
