@@ -248,6 +248,22 @@ class TestSelectivePageIndexes:
     @pytest.mark.parametrize(
         ("filters", "index_name", "statement_count"),
         [
+            ({"stream": "project/mempalace"}, "events_stream_rowid_idx", 1),
+            (
+                {"stream": "project/mempalace", "room": "delegation"},
+                "events_stream_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "correlation_id": "task_123"},
+                "events_correlation_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "to_agent": "windows-codex"},
+                "events_to_agent_rowid_idx",
+                2,
+            ),
             ({"type": "task.request"}, "events_type_rowid_idx", 1),
             ({"topic": "coordination"}, "events_topic_rowid_idx", 1),
             ({"correlation_id": "task_123"}, "events_correlation_rowid_idx", 1),
@@ -325,6 +341,14 @@ class TestSelectivePageIndexes:
                 "limit": 7,
             },
             {"order": "desc", "limit": 7},
+            {"stream": "project/mempalace", "since_event_id": all_events[9]["id"], "limit": 6},
+            {
+                "stream": "project/mempalace",
+                "room": "delegation",
+                "before_event_id": all_events[48]["id"],
+                "order": "desc",
+                "limit": 5,
+            },
             {"stream": "project/mempalace", "room": "delegation", "limit": 7},
         ]
 
@@ -361,6 +385,7 @@ class TestSelectivePageIndexes:
 
         conn = logstream._conn()
         for index_name in (
+            "events_stream_rowid_idx",
             "events_correlation_rowid_idx",
             "events_to_agent_rowid_idx",
             "events_topic_rowid_idx",
@@ -379,6 +404,7 @@ class TestSelectivePageIndexes:
         logstream.close()
         with sqlite3.connect(db_path) as conn:
             conn.executescript("""
+                DROP INDEX events_stream_rowid_idx;
                 DROP INDEX events_correlation_rowid_idx;
                 DROP INDEX events_to_agent_rowid_idx;
                 DROP INDEX events_topic_rowid_idx;
@@ -397,6 +423,8 @@ class TestSelectivePageIndexes:
                     "SELECT * FROM sqlite_master WHERE type = 'index'"
                 )
             }
+            assert "events_stream_rowid_idx" in indexes
+            assert "events_stream_created_idx" in indexes
             assert "events_correlation_idx" not in indexes
             assert "events_to_agent_idx" not in indexes
             assert "events_topic_created_idx" not in indexes
