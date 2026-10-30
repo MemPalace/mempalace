@@ -15,14 +15,13 @@ import os
 import stat
 import sys
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from ._source_state import source_fingerprint
 from .backends import PalaceNotFoundError
 from .entities import entities_metadata
-from .fsio import encoding_metadata, open_source_file
+from .fsio import open_source_file
 from .ids import (
     ID_RECIPE,
     make_convo_drawer_id,
@@ -1020,7 +1019,7 @@ def _file_chunks_locked(
 
     Combines the per-file serialization that prevents concurrent agents
     from duplicating work (via mine_lock). Transcripts are not assumed
-    immutable: a Claude Code session keeps appending to its own file
+    immutable: an interactive coding session keeps appending to its own file
     while active, and /compact or /clear can rewrite one in place — which
     is exactly what the incremental path absorbs and what a schema bump
     escalates to the full rebuild.
@@ -1107,25 +1106,7 @@ def _file_chunks_locked(
             source_metadata=source_metadata,
         )
 
-        # A full (delete-then-upsert) rebuild must leave no mtime-stamped
-        # partials behind: an incomplete set would otherwise be trusted
-        # by file_already_mined / prefetch_mined_set and the missing
-        # exchanges would never be re-mined (#2183 / #2122). The
-        # incremental path does not apply this — its untouched stored
-        # rows are exactly what a crash should preserve — so the helper
-        # accepts a flag.
-        def _cleanup_partial() -> None:
-            try:
-                delete_ids = _source_file_delete_ids(collection, source_file, extract_mode)
-                if delete_ids:
-                    collection.delete(ids=delete_ids)
-            except Exception:
-                logger.warning(
-                    "Failed to clean partial convo drawers after upsert error for %s",
-                    source_file,
-                    exc_info=True,
-                )
-
+        drawers_added = 0
         try:
             # Decide the write path. The incremental path is safe only when
             # every stored row for this file was filed at the current
@@ -1171,54 +1152,31 @@ def _file_chunks_locked(
                 )
                 return drawers_added, room_counts_delta, False
 
-            # Legacy full rebuild
-            try:
-                delete_ids = _source_file_delete_ids(collection, source_file, extract_mode)
-                if delete_ids:
-                    collection.delete(ids=delete_ids)
-            except Exception as exc:
-                print(
-                    f"  ! [error] stale-drawer purge failed for {source_file!r} "
-                    f"({exc!r}); leaving existing drawers untouched, will retry "
-                    f"on the next mine",
-                    file=sys.stderr,
-                )
-                logger.debug("Stale-drawer purge failed for %s", source_file, exc_info=True)
-                return 0, room_counts_delta, PURGE_FAILED
-
-            # Batch the full pass into bounded upserts so large transcripts
-            # keep most of the embedding speedup without one huge
-            # Chroma/SQLite request.
-            drawers_added = 0
-            for batch_start in range(0, len(ids), DRAWER_UPSERT_BATCH_SIZE):
-                slice_end = min(batch_start + DRAWER_UPSERT_BATCH_SIZE, len(ids))
-                assert_no_collisions(
-                    list(zip(ids[batch_start:slice_end], metas[batch_start:slice_end])),
-                    collection,
-                )
-                try:
-                    collection.upsert(
-                        documents=docs[batch_start:slice_end],
-                        ids=ids[batch_start:slice_end],
-                        metadatas=metas[batch_start:slice_end],
-                    )
-                    drawers_added += slice_end - batch_start
-                except Exception as e:
-                    if "already exists" not in str(e).lower():
-                        raise
-        except Exception as exc:
-            # A successful earlier batch has the source's current mtime and
-            # chunk_total. Leaving those drawers behind would make the next
-            # run treat the incomplete set as fully filed (#2183 / #2122).
-            #
-            # Skip if the incremental pass already rolled back its own
-            # upserts (PR #2439 P1): ``_apply_incremental_pass`` ran a
-            # targeted delete of only the partially-upserted new chunks and
-            # left the unchanged byte-identical drawers in place — running
-            # ``_cleanup_partial()`` here would delete those survivors too,
-            # exactly the data loss this fix prevents.
-            if not getattr(exc, _INCREMENTAL_ROLLED_BACK, False):
-                _cleanup_partial()
+            # Legacy full rebuild: delegate to the canonical contract so
+            # the purge order, bounded batching (read from palace globals),
+            # the one-high chunk_total marker, and the
+            # StaleDrawerPurgeFailed / partial-keep semantics all match
+            # what the rest of the palace does and what the unit tests pin.
+            # ``owner="convo"`` scopes the stale prune to convo's rows and
+            # journals the prior text it overwrites or removes; ``prune_wing``
+            # keeps a re-mine into another wing from taking the original
+            # wing's active drawers with it.
+            drawers_added = write_file_drawers(
+                collection,
+                source_file,
+                list(zip(ids, docs, metas)),
+                extract_mode=extract_mode,
+                aaak_col=aaak_col,
+                owner="convo",
+                palace_path=palace_path,
+                prune_wing=wing,
+            )
+            return drawers_added, room_counts_delta, False
+        except Exception:
+            # Self-managing write paths: write_file_drawers keeps the new
+            # drawers marked unfinished on a purge or batch failure, and
+            # the incremental pass rolls back its own partial upserts, so a
+            # plain re-raise is all that is left to do here.
             raise
     return drawers_added, room_counts_delta, False
 
