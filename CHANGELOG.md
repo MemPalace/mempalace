@@ -199,6 +199,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Now:** all three files come from commit `5090578d`, which has been
     `main` since 2025-09-04, so existing caches keep working. A cached load
     makes no network request.
+- HNSW staleness is baselined against each segment's own last write: embeddings rows are keyed to the collection's METADATA segment (never the HNSW dir's VECTOR segment id), so the staleness scan resolves the collection two-hop instead of silently falling back to the shared sqlite mtime for every production segment (#2891)
+- A flush newer than a segment's own-write baseline (the delete/update signature — those mutations do not advance `MAX(embeddings.created_at)`) no longer suppresses the HNSW integrity gate: the segment's pickle gets one sniff per flush version, bounded so flushed-idle wings do not log on every scan (#2891, review P2)
 - **A quarantined HNSW segment no longer leaves a short vector index
   reported as healthy.** Chroma rebuilds a renamed segment by replaying its
   write-ahead queue, but purges that queue up to the flushed watermark, so
