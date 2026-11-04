@@ -418,6 +418,10 @@ TOOLS = {
                     "type": "string",
                     "description": "Alias for 'added_by' (event tools' spelling). 'added_by' wins if both are given.",
                 },
+                "supersedes": {
+                    "type": "string",
+                    "description": "Drawer ID (or IDs, comma-separated) this drawer replaces — the target is stamped superseded_by (optional)",
+                },
             },
             "required": ["wing", "room", "content"],
         },
@@ -442,6 +446,10 @@ TOOLS = {
                             "content": {
                                 "type": "string",
                                 "description": "Verbatim content to store",
+                            },
+                            "supersedes": {
+                                "type": "string",
+                                "description": "Drawer ID (or IDs, comma-separated) this item replaces — stamps the old handoff superseded_by (optional)",
                             },
                         },
                         "required": ["wing", "room", "content"],

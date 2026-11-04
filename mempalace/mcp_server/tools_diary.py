@@ -630,6 +630,15 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
                 {"item": item, "error": "wing, room, content must be non-empty strings"}
             )
             continue
+        supersedes = item.get("supersedes")
+        if supersedes is not None and not (
+            isinstance(supersedes, str)
+            or (isinstance(supersedes, list) and all(isinstance(s, str) for s in supersedes))
+        ):
+            out["errors"].append(
+                {"item": item, "error": "supersedes must be a drawer id string or a list of them"}
+            )
+            continue
         dup = tool_check_duplicate(content, threshold=dedup_threshold)
         if dup.get("is_duplicate"):
             out["duplicates"].append({"room": room, "matches": dup.get("matches", [])})
@@ -642,7 +651,13 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
         # above can yield before that decision, and the diary below can yield
         # independently after the item has committed.
         with suspend_embedding_section_hook():
-            res = tool_add_drawer(wing=wing, room=room, content=content, added_by=resolved_added_by)
+            res = tool_add_drawer(
+                wing=wing,
+                room=room,
+                content=content,
+                added_by=resolved_added_by,
+                supersedes=supersedes,
+            )
         if res.get("success"):
             out["added"].append(res)
         else:
