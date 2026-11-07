@@ -88,6 +88,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `mempalace_status` now reports `storage_structure` on the Chroma backend:
+  logical drawers vs physical embedding rows vs parentless chunk groups.
+  Chunked drawers are stored as `<drawer_id>_chunk_NNNNNN` rows only — no
+  parent embedding row is ever written — so a nonzero
+  `parentless_chunk_groups` is expected storage structure, not a lost write.
+  Audit chunked drawers through the `parent_drawer_id` / `parent_entry_id`
+  join, never by assuming `embedding_id == drawer_id`. See #2752; the
+  logical-counting units match unmerged PR #2545.
+
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
