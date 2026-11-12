@@ -174,6 +174,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   about 340 ms to 180 ms on a busy machine, which every hook run pays.
   ([#3038](https://github.com/MemPalace/mempalace/pull/3038))
 
+- **MiniLM no longer pads every text to 256 tokens.** ChromaDB's bundled
+  tokenizer pads each document to a fixed 256 tokens, so a five-word search
+  query cost as much to embed as a full drawer. Each sub-batch now runs only
+  as wide as its longest document; padded positions were already masked out
+  of attention and pooling, so the vectors match the padded run. Embedding
+  one search query drops from 32.8 ms to 2.4 ms and `search_memories` from
+  56.7 ms to 26.3 ms (medians, 2 embedding threads, 7,105-drawer palace).
+  Mining is unchanged: its chunks nearly fill 256 tokens anyway.
+  ([#2997](https://github.com/MemPalace/mempalace/pull/2997))
+
 ### Bug Fixes
 
 - Explicit `mine --mode convos --wing` names now use the same validated,
