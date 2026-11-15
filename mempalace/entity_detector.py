@@ -295,6 +295,9 @@ READABLE_EXTENSIONS = {
     # PowerShell, so an AL-only repo still has files to sample.
     ".al",
     ".ps1",
+    # Prisma schema files (ORM database models) are plain text and a good
+    # entity-detection source; this set does not mirror miner's in full.
+    ".prisma",
 }
 
 SKIP_DIRS = {
