@@ -121,6 +121,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A conversation file the miner cannot open is reported, not dropped or
+  counted as filed.** `stat` needs no read permission, so a transcript the
+  miner may not read (mode `000`, or another user's `0600` file) passed the
+  scanner's checks and failed only at `open`, which was swallowed:
+  `scan_convos` dropped it with no `SKIP:` line, and a file that became
+  unreadable after the scan was counted under "Files skipped (already
+  filed)". The scanner now prints
+  `SKIP: <name> (open error: Permission denied)`, and the mine loop warns
+  and leaves the file eligible for retry, the same as a failed read.
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
