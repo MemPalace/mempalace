@@ -2056,6 +2056,8 @@ def test_bind_does_not_resolve_the_address_back_to_a_name(monkeypatch):
         assert httpd.server_port != 0
     finally:
         httpd.server_close()
+
+
 def test_bearer_token_read_from_token_file(monkeypatch, tmp_path):
     """MEMPALACE_MCP_HTTP_TOKEN_FILE supplies the bearer token (#2626)."""
     token_file = tmp_path / "token"
