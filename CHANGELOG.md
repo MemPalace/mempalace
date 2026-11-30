@@ -130,6 +130,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   filed)". The scanner now prints
   `SKIP: <name> (open error: Permission denied)`, and the mine loop warns
   and leaves the file eligible for retry, the same as a failed read.
+  ([#3083](https://github.com/MemPalace/mempalace/pull/3083),
+  [#3082](https://github.com/MemPalace/mempalace/issues/3082))
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
