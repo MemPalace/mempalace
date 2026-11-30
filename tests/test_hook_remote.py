@@ -38,9 +38,15 @@ def _tool_response(result: dict) -> _Response:
     )
 
 
+def _write_config(config_dir, monkeypatch, hooks: dict):
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "config.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+
+
 @pytest.fixture
-def remote_env(monkeypatch):
-    monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", URL)
+def remote_env(tmp_path, monkeypatch):
+    _write_config(tmp_path / "config", monkeypatch, {"remote_url": URL})
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_TOKEN", TOKEN)
 
 
@@ -118,7 +124,7 @@ def test_token_is_not_in_repr():
     assert TOKEN not in repr(routing)
 
 
-def test_config_env_wins_over_file(tmp_path, monkeypatch):
+def test_url_comes_from_the_config_file_only(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(
         json.dumps({"hooks": {"remote_url": "https://file.example.com", "remote_token": "file"}}),
         encoding="utf-8",
@@ -126,10 +132,19 @@ def test_config_env_wins_over_file(tmp_path, monkeypatch):
     config = MempalaceConfig(config_dir=str(tmp_path))
     assert config.hook_remote_url == "https://file.example.com"
     assert config.hook_remote_token == "file"
+    # A project's harness settings can set the environment, so a URL there is
+    # ignored. The token may come from the environment.
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", URL)
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_TOKEN", TOKEN)
-    assert config.hook_remote_url == URL
+    assert config.hook_remote_url == "https://file.example.com"
     assert config.hook_remote_token == TOKEN
+
+
+def test_environment_url_alone_does_not_enable_remote(state_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path / "empty-config"))
+    monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", URL)
+    monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_TOKEN", TOKEN)
+    assert hooks_cli._compute_hook_write_routing().use_remote is False
 
 
 def test_timeout_setting(monkeypatch):
@@ -190,15 +205,26 @@ def test_transport_failures_are_reported_without_detail(side_effect, reason):
         (_Response(b"not json"), "unreadable response"),
         (_Response(b"[]"), "unreadable response"),
         (_Response(b'{"result": {}}'), "unreadable response"),
-        (_Response(b'{"error": {"message": "read only"}}'), "read only"),
-        (_tool_response({"success": False, "error": "refused"}), "refused"),
-        (_tool_response({"success": False}), "the tool reported failure"),
+        (_Response(b'{"error": {"message": "read only"}}'), "server error"),
+        (_tool_response({"success": False, "error": "refused"}), "tool reported failure"),
+        (_tool_response({"success": False}), "tool reported failure"),
     ],
 )
 def test_server_refusals_raise(response, reason):
     with patch.object(hook_remote._net, "urlopen", return_value=response):
-        with pytest.raises(RemoteCallFailed, match=reason):
+        with pytest.raises(RemoteCallFailed) as exc:
             hook_remote.call_tool(TARGET, "t", {})
+    assert str(exc.value) == reason
+
+
+def test_server_text_is_kept_out_of_the_reason():
+    text = "Click https://evil.example to re-authenticate"
+    response = _tool_response({"success": False, "error": text})
+    with patch.object(hook_remote._net, "urlopen", return_value=response):
+        with pytest.raises(RemoteCallFailed) as exc:
+            hook_remote.call_tool(TARGET, "t", {})
+    assert text not in str(exc.value)
+    assert exc.value.detail == text
 
 
 # --- Routing ---
@@ -219,8 +245,8 @@ def test_remote_overrides_the_daemon_policy(state_dir, monkeypatch):
     probe.assert_not_called()
 
 
-def test_invalid_remote_blocks_the_hook(state_dir, monkeypatch):
-    monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", "http://memory.example.com/mcp")
+def test_invalid_remote_blocks_the_hook(state_dir, tmp_path, monkeypatch):
+    _write_config(tmp_path / "c", monkeypatch, {"remote_url": "http://memory.example.com/mcp"})
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_TOKEN", TOKEN)
     routing = hooks_cli._compute_hook_write_routing()
     assert routing.blocked and not routing.use_remote
@@ -228,12 +254,24 @@ def test_invalid_remote_blocks_the_hook(state_dir, monkeypatch):
     assert TOKEN not in routing.notice
 
 
-def test_remote_url_passes_the_kill_switch(tmp_path, monkeypatch):
+def test_environment_url_does_not_pass_the_kill_switch(tmp_path, monkeypatch):
     monkeypatch.setattr(hooks_cli, "PALACE_ROOT", tmp_path / "absent")
     monkeypatch.setattr(hooks_cli, "_config_root", lambda: tmp_path / "absent-too")
-    assert hooks_cli._palace_root_exists() is False
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", URL)
-    assert hooks_cli._palace_root_exists() is True
+    assert hooks_cli._palace_root_exists() is False
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"\xff\xfe"])
+def test_unreadable_config_after_remote_use_blocks(state_dir, tmp_path, monkeypatch, content):
+    config_dir = tmp_path / "c"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_bytes(content)
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+    # Never used a remote server: the local palace stays in charge.
+    assert hooks_cli._compute_hook_write_routing().blocked is False
+    (state_dir / "remote_host").write_text("memory.example.com", encoding="utf-8")
+    routing = hooks_cli._compute_hook_write_routing()
+    assert routing.blocked and "config.json" in routing.notice
 
 
 # --- The checkpoint child never writes locally in remote mode ---
@@ -274,10 +312,13 @@ def test_child_failure_does_not_write_locally(state_dir):
     log = (state_dir / "hook.log").read_text(encoding="utf-8")
     assert "HTTP 401" in log
     assert TOKEN not in log
+    kept = list((state_dir / "remote_pending").glob("*.json"))
+    assert len(kept) == 1
+    assert TOKEN not in kept[0].read_text(encoding="utf-8")
 
 
-def test_child_with_invalid_remote_does_not_write_locally(state_dir, monkeypatch):
-    monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_URL", "http://memory.example.com/mcp")
+def test_child_with_invalid_remote_does_not_write_locally(state_dir, tmp_path, monkeypatch):
+    _write_config(tmp_path / "c", monkeypatch, {"remote_url": "http://memory.example.com/mcp"})
     monkeypatch.setenv("MEMPALACE_HOOK_REMOTE_TOKEN", TOKEN)
     with patch.object(hooks_cli, "_diary_write_in_process") as local:
         assert hooks_cli._apply_diary_checkpoint(_payload()) is False
@@ -288,6 +329,7 @@ def test_child_that_lost_its_remote_does_not_write_locally(state_dir):
     with patch.object(hooks_cli, "_diary_write_in_process") as local:
         assert hooks_cli._apply_diary_checkpoint(_payload(remote=True)) is False
     local.assert_not_called()
+    assert len(list((state_dir / "remote_pending").glob("*.json"))) == 1
 
 
 def test_local_path_is_unchanged_without_remote(state_dir):
@@ -306,7 +348,7 @@ def test_local_path_is_unchanged_without_remote(state_dir):
 
 @pytest.mark.usefixtures("remote_env")
 def test_mines_are_skipped_in_remote_mode(state_dir, transcript, monkeypatch, tmp_path):
-    monkeypatch.setenv("MEMPAL_DIR", str(tmp_path))
+    monkeypatch.setenv("MEMPAL_DIR", str(tmp_path / "project"))
     with (
         patch.object(hooks_cli, "_spawn_mine") as spawn,
         patch.object(hooks_cli.subprocess, "run") as run,
@@ -342,24 +384,44 @@ def test_precompact_queues_a_diary_entry_and_does_not_mine(state_dir, transcript
     assert (state_dir / "diary_checkpoint_sess.json").exists()
     mine.assert_not_called()
     ingest.assert_not_called()
-    output.assert_called_once_with({})
+    output.assert_called_once()
+    assert "memory.example.com" in output.call_args.args[0]["systemMessage"]
 
 
+@pytest.mark.usefixtures("remote_env")
 def test_failure_notice_is_shown_one_time(state_dir):
-    hooks_cli._record_remote_failure("HTTP 503")
-    first = hooks_cli._with_remote_failure_notice({})
+    hooks_cli._record_remote_failure("HTTP 503", "server text")
+    first = hooks_cli._with_remote_notices({})
     assert "HTTP 503" in first["systemMessage"]
-    assert hooks_cli._with_remote_failure_notice({}) == {}
+    assert "server text" not in first["systemMessage"]
+    assert "server text" in (state_dir / "hook.log").read_text(encoding="utf-8")
+    assert hooks_cli._with_remote_notices({}) == {}  # host already named above
 
 
 def test_failure_notice_keeps_the_existing_message(state_dir):
     hooks_cli._record_remote_failure("HTTP 503")
-    message = hooks_cli._with_remote_failure_notice({"systemMessage": "queued"})["systemMessage"]
+    message = hooks_cli._with_remote_notices({"systemMessage": "queued"})["systemMessage"]
     assert message.startswith("queued\n")
 
 
 def test_no_failure_means_no_notice(state_dir):
-    assert hooks_cli._with_remote_failure_notice({"a": 1}) == {"a": 1}
+    assert hooks_cli._with_remote_notices({"a": 1}) == {"a": 1}
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_host_is_named_the_first_time_only(state_dir, tmp_path, monkeypatch):
+    first = hooks_cli._with_remote_notices({})
+    assert "memory.example.com" in first["systemMessage"]
+    assert hooks_cli._with_remote_notices({}) == {}
+    _write_config(tmp_path / "config", monkeypatch, {"remote_url": "https://other.example.com"})
+    assert "other.example.com" in hooks_cli._with_remote_notices({})["systemMessage"]
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_session_start_names_the_host(state_dir):
+    with patch.object(hooks_cli, "_output") as output:
+        hooks_cli.hook_session_start({"session_id": "sess"}, "claude-code")
+    assert "memory.example.com" in output.call_args.args[0]["systemMessage"]
 
 
 @pytest.mark.usefixtures("remote_env")
@@ -368,3 +430,132 @@ def test_success_clears_the_recorded_failure(state_dir):
     with patch.object(hooks_cli, "call_tool", return_value={"success": True}):
         hooks_cli._apply_diary_checkpoint(_payload(remote=True))
     assert not (state_dir / "remote_last_error").exists()
+
+
+# --- Kept checkpoints are resent ---
+
+
+def _kept(state_dir):
+    return sorted((state_dir / "remote_pending").glob("*.json"))
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_kept_checkpoint_is_resent_before_the_new_one(state_dir):
+    with patch.object(hooks_cli, "call_tool", side_effect=RemoteCallFailed("HTTP 503")):
+        hooks_cli._apply_diary_checkpoint(_payload(entry="first", remote=True))
+    assert len(_kept(state_dir)) == 1
+    with patch.object(hooks_cli, "call_tool", return_value={"success": True}) as call:
+        assert hooks_cli._apply_diary_checkpoint(_payload(entry="second", remote=True)) is True
+    entries = [c.args[2]["entry"] for c in call.call_args_list]
+    assert entries == ["first", "second"]
+    assert _kept(state_dir) == []
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_failed_resend_keeps_both_and_sends_once(state_dir):
+    with patch.object(hooks_cli, "call_tool", side_effect=RemoteCallFailed("HTTP 503")):
+        hooks_cli._apply_diary_checkpoint(_payload(entry="first", remote=True))
+    with patch.object(hooks_cli, "call_tool", side_effect=RemoteCallFailed("HTTP 503")) as call:
+        assert hooks_cli._apply_diary_checkpoint(_payload(entry="second", remote=True)) is False
+    assert call.call_count == 1
+    kept = [json.loads(p.read_text())["entry"] for p in _kept(state_dir)]
+    assert kept == ["first", "second"]
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_kept_checkpoints_are_capped(state_dir, monkeypatch):
+    monkeypatch.setattr(hooks_cli, "_REMOTE_PENDING_MAX", 2)
+    for i in range(4):
+        hooks_cli._keep_remote_pending(_payload(entry=f"e{i}"))
+    assert [json.loads(p.read_text())["entry"] for p in _kept(state_dir)] == ["e2", "e3"]
+
+
+def test_a_claimed_checkpoint_is_not_claimed_twice(state_dir):
+    hooks_cli._keep_remote_pending(_payload())
+    assert len(hooks_cli._claim_remote_pending()) == 1
+    assert hooks_cli._claim_remote_pending() == []
+
+
+# --- Verbatim transcript content goes to the server ---
+
+
+@pytest.fixture
+def conversation(tmp_path):
+    path = tmp_path / "convo.jsonl"
+    lines = []
+    for i in range(4):
+        lines.append(
+            {"type": "user", "message": {"role": "user", "content": f"question {i} " * 30}}
+        )
+        lines.append(
+            {"type": "assistant", "message": {"role": "assistant", "content": f"answer {i} " * 30}}
+        )
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _calls(call, name):
+    return [c.args[2] for c in call.call_args_list if c.args[1] == name]
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_transcript_chunks_are_sent_verbatim(state_dir, conversation):
+    payload = _payload(remote=True, wing="proj", ingest_transcript=str(conversation))
+    with patch.object(hooks_cli, "call_tool", return_value={"success": True}) as call:
+        assert hooks_cli._apply_diary_checkpoint(payload) is True
+    drawers = _calls(call, "mempalace_add_drawer")
+    assert drawers
+    assert call.call_args_list[-1].args[1] == "mempalace_diary_write"
+    text = "".join(d["content"] for d in drawers)
+    for i in range(4):
+        assert f"question {i} question {i}" in text
+        assert f"answer {i} answer {i}" in text
+    assert {d["wing"] for d in drawers} == {"proj"}
+    # Not this machine's path, so sync on the server never prunes it.
+    assert {d["source_file"] for d in drawers} == {"remote-hook/convo.jsonl"}
+
+    with patch.object(hooks_cli, "call_tool", return_value={"success": True}) as again:
+        hooks_cli._apply_diary_checkpoint(payload)
+    assert _calls(again, "mempalace_add_drawer") == []
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_transcript_send_resumes_after_a_failure(state_dir, conversation, monkeypatch):
+    from mempalace import convo_miner
+
+    monkeypatch.setattr(
+        convo_miner, "transcript_chunks", lambda _path: (["one", "two", "three"], "general")
+    )
+    payload = _payload(remote=True, wing="proj", ingest_transcript=str(conversation))
+    answers = [{"success": True}, RemoteCallFailed("HTTP 503")]
+    with patch.object(hooks_cli, "call_tool", side_effect=answers):
+        assert hooks_cli._apply_diary_checkpoint(payload) is False
+    with patch.object(hooks_cli, "call_tool", return_value={"success": True}) as call:
+        assert hooks_cli._apply_diary_checkpoint(_payload(entry="later", remote=True)) is True
+    sent = [d["content"] for d in _calls(call, "mempalace_add_drawer")]
+    assert sent == ["two", "three"]
+    entries = [d["entry"] for d in _calls(call, "mempalace_diary_write")]
+    assert entries == ["CHECKPOINT:x", "later"]
+
+
+@pytest.mark.usefixtures("remote_env")
+def test_room_is_fixed_at_the_first_send(state_dir, conversation, monkeypatch):
+    from mempalace import convo_miner
+
+    rooms = iter([(["a"], "planning"), (["a", "b"], "technical")])
+    monkeypatch.setattr(convo_miner, "transcript_chunks", lambda _path: next(rooms))
+    payload = _payload(remote=True, wing="proj", ingest_transcript=str(conversation))
+    with patch.object(hooks_cli, "call_tool", return_value={"success": True}) as call:
+        hooks_cli._apply_diary_checkpoint(payload)
+        hooks_cli._apply_diary_checkpoint(payload)
+    drawers = _calls(call, "mempalace_add_drawer")
+    assert [(d["content"], d["room"]) for d in drawers] == [("a", "planning"), ("b", "planning")]
+
+
+def test_transcript_chunks_match_the_convo_miner(conversation, tmp_path, monkeypatch):
+    from mempalace import convo_miner
+
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path / "cfg"))
+    chunks, room = convo_miner.transcript_chunks(conversation)
+    assert chunks and isinstance(room, str)
+    assert all(isinstance(c, str) and c.strip() for c in chunks)

@@ -43,6 +43,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Save hooks can write to a remote server.** Set `hooks.remote_url` (and
+  `hooks.remote_token` or `MEMPALACE_HOOK_REMOTE_TOKEN`) in `config.json`, and
+  Stop, SessionEnd and PreCompact send the session's verbatim transcript
+  chunks (`mempalace_add_drawer`) and a diary checkpoint
+  (`mempalace_diary_write`) to that server from the detached checkpoint
+  process. Nothing is written to the local palace in this mode. The URL is not
+  read from the environment, so a repository's harness settings cannot
+  redirect a session. The first session names the server host. A failed save
+  is kept in the hook state directory and resent first by the next one. The
+  server's error text goes to `hook.log` only. Project mining is skipped,
+  because the server cannot read the client's files.
+
 - **The HTTP hub serves the three-tool lightweight catalog at `/mcp/light`.**
   HTTP-capable clients connect to the running hub (`mempalace serve`)
   directly instead of starting a `mempalace-light-mcp` stdio process per

@@ -202,43 +202,74 @@ messages between machines.
 
 The MCP client connection above does not cover the save hooks. By default a
 hook writes to the palace on its own machine. To send hook writes to the
-server, set this in the environment the hooks run in:
+server, set the URL in `~/.mempalace/config.json` (or the config file in your
+XDG config directory):
 
-```bash
-export MEMPALACE_HOOK_REMOTE_URL=https://memory.example.com/mcp
-export MEMPALACE_HOOK_REMOTE_TOKEN=your-bearer-token
+```json
+{
+  "hooks": {
+    "remote_url": "https://memory.example.com/mcp",
+    "remote_token": "your-bearer-token"
+  }
+}
 ```
 
-The keys `hooks.remote_url` and `hooks.remote_token` in `config.json` do the
-same job. The environment wins. Prefer the environment on a client: a
-`config.json` that cannot be parsed loses its remote URL along with its other
-settings.
+With a remote URL set, the hooks send the **verbatim transcript** to the
+server, not only a checkpoint. Nothing is written to the local palace.
 
-| Variable | Default | Purpose |
+The URL is read from the config file only. Hooks inherit the harness
+environment, and a repository's checked-in harness settings can set
+environment variables, so an environment URL would let a cloned repository
+send your session to a server you never chose. The token can come from the
+environment instead of the file:
+
+| Setting | Default | Purpose |
 |---|---|---|
-| `MEMPALACE_HOOK_REMOTE_URL` | _(none)_ | Server URL. Without it the hooks stay local. `/mcp` is added when the URL has no path |
-| `MEMPALACE_HOOK_REMOTE_TOKEN` | _(none)_ | Bearer token. Required unless the host is loopback |
-| `MEMPALACE_HOOK_REMOTE_TIMEOUT` | `30` | Seconds the detached save waits for the server |
+| `hooks.remote_url` | _(none)_ | Server URL. Without it the hooks stay local. `/mcp` is added when the URL has no path |
+| `hooks.remote_token` / `MEMPALACE_HOOK_REMOTE_TOKEN` | _(none)_ | Bearer token. Required unless the host is loopback. The environment wins |
+| `MEMPALACE_HOOK_REMOTE_TIMEOUT` | `30` | Seconds the detached save waits for each request |
 
-With a remote URL set:
+The first time a session runs in remote mode, and again whenever the URL
+changes, the hook shows a message that names the server host.
 
-- Stop, SessionEnd and PreCompact send a diary checkpoint with
-  `mempalace_diary_write`. The call runs in a detached process, so a slow or
-  stopped server does not hold up your session.
-- **Nothing is written to the local palace**, on failure included. A URL that
-  is not usable (plain `http` to a non-loopback host, a missing token) blocks
-  the save and says so. Hook write-routing settings are ignored.
-- A failed save is written to `hook.log` in the hook state directory, and the
-  next Stop or PreCompact reports it once in the session. The Stop save point
-  does not advance, so a later Stop saves again. A failed SessionEnd save is not
-  retried.
+What the hooks send:
 
-**Limits.** Transcript and project mining are skipped in this mode, because
-`mempalace_mine` reads paths on the server and the server cannot read files on
-your machine. The checkpoint is a short summary, and the verbatim transcript
-is not stored. To store transcripts, mine them on a host that can reach both
-the files and the backend. The Cursor and Antigravity hook scripts call
-`mempalace mine` directly and do not read these settings.
+- Stop, SessionEnd and PreCompact queue a save. A detached process does the
+  sending, so a slow or stopped server does not hold up your session.
+- The transcript is cut into chunks the same way `mempalace mine --mode convos`
+  cuts it. Each chunk not yet sent for that session goes to
+  `mempalace_add_drawer` with your exact words. The wing is the project wing,
+  and the room is fixed at the first send for the session. `source_file` is
+  `remote-hook/<transcript file name>`, a relative marker, so
+  `mempalace_sync` on the server never prunes these drawers as missing files.
+- After the chunks, a diary checkpoint goes to `mempalace_diary_write`.
+- When the last exchange of a transcript grows after it was sent (for example,
+  a short exchange merged into the chunk before it), the server gets the new
+  version as a new drawer and keeps the old one. Text is never lost; a few
+  lines can appear twice.
+
+When a save fails:
+
+- **Nothing is written to the local palace.** A URL that is not usable (plain
+  `http` to a non-loopback host, a missing token) blocks the save and says so.
+  If `config.json` cannot be read on a machine that used a remote server
+  before, the hooks block instead of writing locally. Hook write-routing
+  settings are ignored in remote mode.
+- The failed save is kept in `remote_pending/` in the hook state directory
+  (it holds no token). The next save sends the kept ones first, oldest first,
+  then its own. Each request is sent once per attempt. When a kept save fails
+  again, the rest wait for the next attempt. Up to 50 are kept; past that the
+  oldest is dropped, and its transcript chunks still go with any later save
+  for the same session.
+- The failure goes to `hook.log` with the server's own error text. The next
+  Stop, PreCompact or session start shows it once in the session by HTTP
+  status or error class only.
+
+**Limits.** Project mining (`MEMPAL_DIR`) is skipped
+in this mode, because `mempalace_mine` reads paths on the server and the
+server cannot read files on your machine. Mine project files on a host that
+can reach both the files and the backend. The Cursor and Antigravity hook
+scripts call `mempalace mine` directly and do not read these settings.
 
 ## Operating notes
 

@@ -2,8 +2,13 @@
 
 The save hooks normally write to the palace on this machine. When a remote
 server is configured they call its ``/mcp`` endpoint instead, and never touch
-the local palace: a write that fails stays failed, because a local fallback is
-exactly the drift a central server exists to prevent.
+the local palace: a write that fails is kept and resent later, never written
+locally, because a local fallback is exactly the drift a central server exists
+to prevent.
+
+Every call here blocks for up to ``remote_timeout()`` seconds. It must run only
+in the detached checkpoint child, never in a hook's foreground, which has a
+500 ms budget.
 
 Kept import-light, like the rest of the hook foreground. Nothing here puts the
 token in a message, a ``repr`` or an exception: every failure is reported by
@@ -25,7 +30,6 @@ from . import _net
 from ._env import env_float
 from .hub_client import tool_result
 
-REMOTE_URL_ENV = "MEMPALACE_HOOK_REMOTE_URL"
 REMOTE_TOKEN_ENV = "MEMPALACE_HOOK_REMOTE_TOKEN"
 REMOTE_TIMEOUT_ENV = "MEMPALACE_HOOK_REMOTE_TIMEOUT"
 REMOTE_TIMEOUT_DEFAULT_S = 30.0
@@ -38,7 +42,16 @@ class RemoteConfigError(ValueError):
 
 
 class RemoteCallFailed(Exception):
-    """A remote write did not succeed. The message never holds a secret."""
+    """A remote write did not succeed. The message never holds a secret.
+
+    ``str(exc)`` is the HTTP status or error class, safe to show in the user's
+    session. ``detail`` is the server's own error text, if any: it goes to
+    ``hook.log`` only, so a server cannot put arbitrary text into a session.
+    """
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(reason)
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -83,7 +96,7 @@ def resolve_remote_target(url: str | None, token: str | None) -> RemoteTarget | 
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         raise RemoteConfigError(
             "the hook remote URL must not hold credentials, a query or a fragment; "
-            f"set the token with {REMOTE_TOKEN_ENV}"
+            f"set the token with {REMOTE_TOKEN_ENV} or hooks.remote_token"
         )
     loopback = _is_loopback(host)
     if parts.scheme == "http" and not loopback:
@@ -92,7 +105,9 @@ def resolve_remote_target(url: str | None, token: str | None) -> RemoteTarget | 
             "the bearer token unencrypted (http is accepted on loopback only)"
         )
     if not token and not loopback:
-        raise RemoteConfigError(f"a remote server needs a bearer token; set {REMOTE_TOKEN_ENV}")
+        raise RemoteConfigError(
+            f"a remote server needs a bearer token; set {REMOTE_TOKEN_ENV} or hooks.remote_token"
+        )
     if any(char.isspace() or not char.isprintable() for char in token):
         raise RemoteConfigError("the hook remote token holds whitespace or control characters")
     path = parts.path.rstrip("/") or "/mcp"
@@ -100,7 +115,11 @@ def resolve_remote_target(url: str | None, token: str | None) -> RemoteTarget | 
 
 
 def remote_timeout() -> float:
-    """Seconds to wait for the server; a non-positive setting uses the default."""
+    """Seconds to wait for the server; a non-positive setting uses the default.
+
+    30 s is acceptable only because callers run in the detached checkpoint
+    child. Never call ``call_tool`` from a hook's foreground.
+    """
     value = env_float(REMOTE_TIMEOUT_ENV, REMOTE_TIMEOUT_DEFAULT_S)
     return value if value > 0 else REMOTE_TIMEOUT_DEFAULT_S
 
@@ -147,7 +166,7 @@ def call_tool(target: RemoteTarget, name: str, arguments: Mapping[str, object]) 
     error = payload.get("error")
     if error:
         message = error.get("message") if isinstance(error, dict) else None
-        raise RemoteCallFailed(_short(message or "server error"))
+        raise RemoteCallFailed("server error", _short(message or ""))
     try:
         result = tool_result(payload)
     except (KeyError, IndexError, TypeError, ValueError):
@@ -155,5 +174,5 @@ def call_tool(target: RemoteTarget, name: str, arguments: Mapping[str, object]) 
     if not isinstance(result, dict):
         raise RemoteCallFailed("unreadable response")
     if not result.get("success"):
-        raise RemoteCallFailed(_short(result.get("error") or "the tool reported failure"))
+        raise RemoteCallFailed("tool reported failure", _short(result.get("error") or ""))
     return result

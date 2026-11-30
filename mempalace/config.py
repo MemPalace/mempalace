@@ -1636,10 +1636,13 @@ class MempalaceConfig:
 
     @property
     def hook_remote_url(self):
-        """The remote server the save hooks write to, or "" for the local palace."""
-        env_val = os.environ.get("MEMPALACE_HOOK_REMOTE_URL", "").strip()
-        if env_val:
-            return env_val
+        """The remote server the save hooks write to, or "" for the local palace.
+
+        Read from ``config.json`` only, never from the environment. Hooks
+        inherit the harness environment, and a project's checked-in harness
+        settings can set it, so an environment URL would let a cloned
+        repository send the user's checkpoints to a host the user never chose.
+        """
         value = self._file_config.get("hooks", {}).get("remote_url")
         return value.strip() if isinstance(value, str) else ""
 
