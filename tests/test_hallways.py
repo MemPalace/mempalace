@@ -207,6 +207,28 @@ class TestComputeHallways:
         assert f_id == s_id
         assert f_id.startswith("hallway_")
 
+    def test_batched_store_only_run_writes_the_same_store(self, tmp_path, monkeypatch):
+        """Batches of 2 with return_records=False store what one full run stores."""
+        drawers = [{"wing": "w", "room": r, "entities": "Aya;Lumi;Kai;Rho"} for r in "xy"]
+        grown = drawers + [{"wing": "w", "room": "z", "entities": "Aya;Lumi"}]
+        stores = []
+        for sub, batch, keep in (("full", 500, True), ("batched", 2, False)):
+            (tmp_path / sub).mkdir()
+            _use_tmp_hallway_file(monkeypatch, tmp_path / sub)
+            monkeypatch.setattr(hallways_mod, "_MATERIALIZE_BATCH", batch)
+            for ds in (drawers, grown):  # second run: one pair changes, five stay
+                out = hallways_mod.compute_hallways_for_wing(
+                    "w", col=_fake_collection(ds), min_count=2, return_records=keep
+                )
+                assert len(out) == (6 if keep else 0)
+            stores.append(
+                [
+                    {k: v for k, v in h.items() if k not in ("created_at", "last_activated")}
+                    for h in hallways_mod._load_hallways()
+                ]
+            )
+        assert len(stores[0]) == 6 and stores[0] == stores[1]
+
     def test_entity_pair_is_symmetric(self, tmp_path, monkeypatch):
         """Drawer says 'Aya;Lumi'; another says 'Lumi;Aya' — same hallway."""
         _use_tmp_hallway_file(monkeypatch, tmp_path)
