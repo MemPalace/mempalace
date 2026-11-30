@@ -40,6 +40,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   remain intact. Resolving a transient read failure allows the next pass to
   recover without a source edit. Oversized files are retried until they fit
   the reader's size limit.
+- **Behavior change: `mempalace_kg_invalidate` returns `success: false` when
+  no active fact matches.** It used to answer `success: true` with an `ended`
+  date even when the subject, predicate and object matched nothing (a typo,
+  or a fact that was already ended) and the graph was unchanged. The failure
+  response carries `matched: 0` and an `error`, and has no `ended`; a
+  successful one adds `matched`, the number of active facts ended. MCP
+  clients that treated every invalidate as successful now see the failure.
+  `KnowledgeGraph.invalidate()` returns that count instead of `None`. The
+  write-ahead log still records the intent before the lookup, and now
+  follows it with an outcome entry, so an invalidate that matched nothing is
+  recorded as `success: false`.
+  ([#3011](https://github.com/MemPalace/mempalace/pull/3011))
+- **Behavior change: the Hermes provider's `mempalace_kg_invalidate` returns
+  `success: false` when no active fact matches**, with `matched: 0` and an
+  `error`, and adds `matched` to a successful response. It had the same
+  always-successful answer as the MCP tool above.
+
+### Added
+  the reader's size limit.
 
 ### Added
 
@@ -151,6 +170,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   In an 80,000-drawer palace on a busy machine, `mempalace wake-up --wing`
   for a 50,000-drawer wing went from 2.1–2.3 s, usually without its
   memories, to about 0.55 s with them; the text it prints is unchanged.
+- The hooks now file a session run from any linked git worktree under the
+  main checkout's project wing, wherever the worktree lives (for example
+  `~/.t3/worktrees/<project>/<wt>`, `~/.herdr/worktrees/<repo>/<branch>` or
+  a sibling `../<repo>-<branch>`). Before, only `<project>/.claude/worktrees/`
+  and `<project>/.worktrees/` collapsed, and every other worktree spawned its
+  own wing. The main checkout is found by reading the worktree's `.git` and
+  `commondir` pointer files, with no `git` subprocess; a bare main repo is
+  named without its `.git` suffix. Normal checkouts, non-git folders and
+  worktrees that no longer exist keep the wing they got before. Refs #2939.
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
