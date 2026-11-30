@@ -121,6 +121,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **`embedding_device=cuda` (and `auto` on NVIDIA) uses the GPU with the
+  pip-installed CUDA runtime on Windows.** `onnxruntime-gpu[cuda,cudnn]`
+  installs CUDA and cuDNN as `nvidia-*` wheels, which are not on the Windows
+  DLL search path. `CUDAExecutionProvider` was still reported as available, so
+  `status` said `cuda`, but the session could not load `cublasLt64_*.dll` and
+  every embedding ran on CPU. MemPalace now calls `onnxruntime.preload_dlls()`
+  (onnxruntime >= 1.21) once per process before the first CUDA session. CPU,
+  DirectML and CoreML sessions do not pay it, and a failed preload logs one
+  warning and keeps the CPU fallback. Based on
+  [#1989](https://github.com/MemPalace/mempalace/pull/1989) by
+  [KeilerHirsch](https://github.com/KeilerHirsch).
+  ([#2981](https://github.com/MemPalace/mempalace/issues/2981))
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
