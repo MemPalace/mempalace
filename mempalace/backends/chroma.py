@@ -1,33 +1,45 @@
 """ChromaDB-backed MemPalace storage backend (RFC 001 reference implementation)."""
 
+import collections
 import contextlib
-import datetime as _dt
+import hashlib
 import json
 import logging
-import math
 import os
 import pickle
-import re
 import shlex
 import sqlite3
 import struct
+import threading
 import time
-from collections import defaultdict
+import warnings
+import weakref
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Iterator, Optional
 
-import chromadb
-from chromadb.config import Settings as _ChromaSettings
-from chromadb.errors import NotFoundError as _ChromaNotFoundError
-
-from ..config import connect_sqlite_read
+from ..lexical import bm25_scores
+from ..stored_text import (
+    document_filter_candidate,
+    encode_filter,
+    encode_where,
+    prepare_stored_write,
+    restore_rows,
+)
+from ..timeutil import filename_stamp
+from ._filters import matches_where_document, validate_where
+from ._inproc_sqlite import (
+    open_reader as open_palace_reader,
+    open_writer as open_palace_writer,
+    palace_db_lock,
+)
 from ._magic import has_sqlite_magic
 from ._sidecar import EMBEDDER_SIDECAR_FILENAME, read_embedder_sidecar, write_embedder_sidecar
 from .base import (
     BaseBackend,
     BaseCollection,
     CollectionNotInitializedError,
+    EmbeddingFunctionMismatchError,
     GetResult,
     HealthStatus,
     LexicalHit,
@@ -35,12 +47,60 @@ from .base import (
     PalaceNotFoundError,
     PalaceRef,
     QueryResult,
-    UnsupportedFilterError,
     _IncludeSpec,
     initialize_last_modified_metadata,
+    validate_write_batch,
+)
+from .chroma_sqlite import (
+    _SEARCHABLE_COVERAGE_MAX_IDS,
+    CandidateRows as CandidateRows,
+    MetadataRecoveryPending as MetadataRecoveryPending,
+    RecentReadUnavailable as RecentReadUnavailable,
+    _sqlite_embedding_count,
+    _sqlite_embedding_ids,
+    _sqlite_has_collection,
+    _sqlite_recent_records,
+    _string_equalities,
+    _wal_pending_ids,
+    not_bookkeeping_sql as not_bookkeeping_sql,
+    sqlite_diary_rows as sqlite_diary_rows,
+    sqlite_documents_for_ids as sqlite_documents_for_ids,
+    sqlite_drawer_rows as sqlite_drawer_rows,
+    sqlite_iter_metadata,
+    sqlite_lexical_rows,
+    sqlite_list_id_metadata as sqlite_list_id_metadata,
+    sqlite_metadata_snapshot as sqlite_metadata_snapshot,
+    sqlite_records_for_ids,
+    sqlite_room_wing_hall_counts as sqlite_room_wing_hall_counts,
+    sqlite_wing_names as sqlite_wing_names,
+    sqlite_wing_source_counts as sqlite_wing_source_counts,
 )
 
 logger = logging.getLogger(__name__)
+
+_DRIFT_SUFFIX = ".drift-"
+_CORRUPT_SUFFIX = ".corrupt-"
+
+
+# chromadb persists EmbeddingGemma 2's EF config on the collection and, on
+# every later open, tries to rebuild it from its own registry, which does not
+# know "embeddinggemma2": it warns "Could not reconstruct embedding function
+# embeddinggemma2 ... Setting to None" and drops the rebuilt function. That
+# is harmless here (MemPalace always passes its own function or caller
+# vectors and checks the recorded identity), so silence exactly that warning.
+# Registering the class instead would let chromadb build and embed with a
+# function from the persisted config whenever none is passed, which is the
+# kind of silent fallback the backend refuses.
+def _ignore_embeddinggemma2_reconstruct_warning() -> None:
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Could not reconstruct embedding function embeddinggemma2: ",
+        category=UserWarning,
+        module=r"chromadb(\.|$)",
+    )
+
+
+_ignore_embeddinggemma2_reconstruct_warning()
 
 
 # ChromaDB's own default is ``anonymized_telemetry=True``. In the 1.x line we
@@ -49,20 +109,34 @@ logger = logging.getLogger(__name__)
 # and MemPalace promises the data never leaves the machine. Every client this
 # backend opens says no explicitly, so a future ChromaDB release cannot turn
 # collection back on underneath us. (GHSA-8h77)
-_CLIENT_SETTINGS = _ChromaSettings(anonymized_telemetry=False)
+def _client_settings():
+    from chromadb.config import Settings
+
+    return Settings(anonymized_telemetry=False)
 
 
-_REQUIRED_OPERATORS = frozenset({"$eq", "$ne", "$in", "$nin", "$and", "$or", "$contains"})
-_OPTIONAL_OPERATORS = frozenset({"$gt", "$gte", "$lt", "$lte"})
-_SUPPORTED_OPERATORS = _REQUIRED_OPERATORS | _OPTIONAL_OPERATORS
-_TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
+def __getattr__(name: str):
+    """``chromadb`` and ``_CLIENT_SETTINGS``, resolved on first use.
+
+    Importing chromadb takes about a second, and the readers that answer from
+    ``chroma.sqlite3`` (wake-up among them) never call it. Nothing here imports
+    it at module load; the code below imports it where it opens a client.
+    """
+    if name == "chromadb":
+        import chromadb
+
+        return chromadb
+    if name == "_CLIENT_SETTINGS":
+        return _client_settings()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # A healthy HNSW payload should keep link_lists.bin proportional to
 # data_level0.bin. When link_lists.bin grows orders of magnitude larger than
 # data_level0.bin, Chroma/HNSW can segfault while opening the segment even if
 # index_metadata.pickle is structurally valid.
 #
-# The report in #1218 showed ratios above 300x, while healthy snapshots were far below 1x.
+# Corrupted palaces have shown ratios above 300x, while healthy snapshots were far below 1x.
 # Treat only >10x as corruption so normal flush lag or small segments do not get
 # quarantined.
 _HNSW_LINK_TO_DATA_MAX_RATIO = 10.0
@@ -180,7 +254,7 @@ def _hnsw_link_lists_is_usable_for_payload(seg_dir: str) -> bool:
     stores the entire layer-0 graph inside ``data_level0.bin`` and only writes
     ``link_lists.bin`` for elements promoted to level > 0. A small or
     low-fanout index where every element stays on layer 0 therefore
-    serializes an empty ``link_lists.bin`` and loads/searches fine (#1716).
+    serializes an empty ``link_lists.bin`` and loads/searches fine.
     Treating that shape as corruption produced a self-perpetuating quarantine
     loop: repair rebuilt the byte-identical all-layer-0 segment, which the next
     cold start quarantined again, accumulating drift dirs without bound.
@@ -230,8 +304,8 @@ def _hnsw_payload_appears_sane(seg_dir: str) -> bool:
 # chromadb/segment/impl/vector/hnsw_params.py:79-80, and
 # https://docs.trychroma.com/docs/collections/configure).
 #
-# Both ran at 2 to answer #1579 (a sub-threshold mine left index_metadata.pickle
-# absent, and quarantine_stale_hnsw renamed the segment away). Three findings on
+# Both ran at 2 because a sub-threshold mine left index_metadata.pickle
+# absent, and quarantine_stale_hnsw renamed the segment away. Three findings on
 # chromadb 1.5.9 (PersistentClient / Rust bindings, single writer) retire that:
 #
 #   * 2 SITS OUTSIDE CHROMA'S OWN DECLARED VALID RANGE. hnsw_params.py:21-22
@@ -254,7 +328,7 @@ def _hnsw_payload_appears_sane(seg_dir: str) -> bool:
 #   * IT BUYS NOTHING. A 5-record collection at 100/1000 — far below the
 #     threshold, so no persist ever fires — reads back whole from a FRESH
 #     PROCESS (count and vector query both answer). On that artifact
-#     link_lists.bin is 0 bytes with no index_metadata.pickle, which is #1579's
+#     link_lists.bin is 0 bytes with no index_metadata.pickle, which is the
 #     trigger shape exactly, and quarantine_stale_hnsw() creates no drift dir:
 #     _segment_appears_healthy reads it as never-persisted rather than as a torn
 #     persist.
@@ -262,7 +336,7 @@ def _hnsw_payload_appears_sane(seg_dir: str) -> bool:
 # NOT claimed here: that a small sync_threshold is a known chroma failure mode.
 # No such report was found in chroma's issues or docs, and chroma's own guidance
 # runs the other way (raise sync_threshold for bulk inserts). The Python
-# persist path that #1579 and chroma#6975 describe does not execute under the
+# persist path that chroma#6975 describes does not execute under the
 # Rust bindings at all — hnswlib is not a dependency of this line.
 #
 # A palace keeps whatever thresholds it was created under;
@@ -351,6 +425,8 @@ def _caller_vector_schema(options: Optional[dict]):
     ):
         if opts.get(option) is not None:
             hnsw_options[option] = int(opts[option])
+
+    import chromadb
 
     return chromadb.Schema().create_index(
         config=chromadb.VectorIndexConfig(
@@ -534,148 +610,6 @@ def _hnsw_capacity_ceiling_from_payload(palace_path: str, segment_id: str) -> Op
         return None
 
 
-def _validate_where(where: Optional[dict]) -> None:
-    """Scan a where-clause for unknown operators and raise ``UnsupportedFilterError``.
-
-    Spec (RFC 001 §1.4): silent dropping of unknown operators is forbidden.
-    """
-    if not where:
-        return
-    stack = [where]
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, dict):
-            continue
-        for k, v in node.items():
-            if k.startswith("$") and k not in _SUPPORTED_OPERATORS:
-                raise UnsupportedFilterError(f"operator {k!r} not supported by chroma backend")
-            if isinstance(v, dict):
-                stack.append(v)
-            elif isinstance(v, list):
-                stack.extend(x for x in v if isinstance(x, dict))
-
-
-def _tokenize(text: str) -> list[str]:
-    if not text:
-        return []
-    return _TOKEN_RE.findall(text.lower())
-
-
-def _bm25_scores(
-    query: str,
-    documents: list[str],
-    k1: float = 1.5,
-    b: float = 0.75,
-) -> list[float]:
-    query_terms = set(_tokenize(query))
-    n_docs = len(documents)
-    if not query_terms or n_docs == 0:
-        return [0.0] * n_docs
-
-    tokenized = [_tokenize(doc) for doc in documents]
-    doc_lens = [len(toks) for toks in tokenized]
-    if not any(doc_lens):
-        return [0.0] * n_docs
-    avgdl = sum(doc_lens) / n_docs or 1.0
-
-    df = {term: 0 for term in query_terms}
-    for toks in tokenized:
-        for term in set(toks) & query_terms:
-            df[term] += 1
-
-    idf = {
-        term: math.log((n_docs - df[term] + 0.5) / (df[term] + 0.5) + 1.0) for term in query_terms
-    }
-
-    scores = []
-    for toks, dl in zip(tokenized, doc_lens):
-        if dl == 0:
-            scores.append(0.0)
-            continue
-        tf: dict[str, int] = {}
-        for token in toks:
-            if token in query_terms:
-                tf[token] = tf.get(token, 0) + 1
-        score = 0.0
-        for term, freq in tf.items():
-            num = freq * (k1 + 1)
-            den = freq + k1 * (1 - b + b * dl / avgdl)
-            score += idf[term] * num / den
-        scores.append(score)
-    return scores
-
-
-def _coerce_metadata_value(value: Any) -> Any:
-    if isinstance(value, bool):
-        return int(value)
-    return value
-
-
-def _compare_metadata(actual: Any, op: str, expected: Any) -> bool:
-    actual = _coerce_metadata_value(actual)
-    expected = _coerce_metadata_value(expected)
-    if op == "$eq":
-        return actual == expected
-    if op == "$ne":
-        return actual != expected
-    if op == "$in":
-        return actual in (expected or [])
-    if op == "$nin":
-        return actual not in (expected or [])
-    if op == "$contains":
-        return str(expected) in str(actual or "")
-    try:
-        if op == "$gt":
-            return actual > expected
-        if op == "$gte":
-            return actual >= expected
-        if op == "$lt":
-            return actual < expected
-        if op == "$lte":
-            return actual <= expected
-    except TypeError:
-        return False
-    raise UnsupportedFilterError(f"operator {op!r} not supported by chroma backend")
-
-
-def _matches_where(meta: dict, where: Optional[dict]) -> bool:
-    if not where:
-        return True
-    if not isinstance(where, dict):
-        return False
-    for key, expected in where.items():
-        if key == "$and":
-            if not all(_matches_where(meta, clause) for clause in expected or []):
-                return False
-            continue
-        if key == "$or":
-            if not any(_matches_where(meta, clause) for clause in expected or []):
-                return False
-            continue
-        if key.startswith("$"):
-            raise UnsupportedFilterError(f"operator {key!r} not supported by chroma backend")
-        actual = meta.get(key)
-        if isinstance(expected, dict):
-            for op, operand in expected.items():
-                if not _compare_metadata(actual, op, operand):
-                    return False
-        elif actual != expected:
-            return False
-    return True
-
-
-def _metadata_cell_value(sval, ival, fval, bval):
-    if sval is not None:
-        return sval
-    if ival is not None:
-        return ival
-    if fval is not None:
-        return fval
-    if bval is not None:
-        return bool(bval)
-    return None
-
-
 def _segment_appears_healthy(seg_dir: str) -> bool:
     """Return True if a chromadb HNSW segment dir looks intact.
 
@@ -728,6 +662,77 @@ def _segment_appears_healthy(seg_dir: str) -> bool:
     return _hnsw_metadata_marker_intact(seg_dir)
 
 
+def _is_segment_dir_name(name: str) -> bool:
+    return "-" in name and not name.startswith(".")
+
+
+def _is_quarantined_name(name: str) -> bool:
+    return _DRIFT_SUFFIX in name or _CORRUPT_SUFFIX in name
+
+
+def _process_has_open_segment_file(proc_dir: str, segment_prefix: str) -> bool:
+    fd_dir = os.path.join(proc_dir, "fd")
+    try:
+        descriptors = os.listdir(fd_dir)
+    except OSError:
+        return False
+
+    for descriptor in descriptors:
+        descriptor_path = os.path.join(fd_dir, descriptor)
+        try:
+            open_file = os.readlink(descriptor_path)
+        except OSError:
+            continue
+
+        if open_file.startswith(segment_prefix):
+            return True
+    return False
+
+
+def _process_has_mapped_segment_file(proc_dir: str, segment_prefix: str) -> bool:
+    maps_path = os.path.join(proc_dir, "maps")
+    try:
+        with open(maps_path, encoding="utf-8", errors="replace") as memory_maps:
+            return any(segment_prefix in mapped_region for mapped_region in memory_maps)
+    except OSError:
+        return False
+
+
+def _segment_holder_pid(seg_dir: str) -> Optional[int]:
+    """Return a holder PID from /proc, or None if no holder is visible."""
+    resolved_seg_dir = os.path.realpath(seg_dir)
+    segment_prefix = f"{resolved_seg_dir}{os.sep}"
+    try:
+        process_names = os.listdir("/proc")
+    except OSError:
+        return None
+
+    for process_name in process_names:
+        if not process_name.isdigit():
+            continue
+
+        proc_dir = os.path.join("/proc", process_name)
+        if _process_has_open_segment_file(proc_dir, segment_prefix):
+            return int(process_name)
+        if _process_has_mapped_segment_file(proc_dir, segment_prefix):
+            return int(process_name)
+    return None
+
+
+def _segment_is_held(seg_dir: str) -> bool:
+    # A process with open or mapped files can keep writing into the renamed directory.
+    holder_pid = _segment_holder_pid(seg_dir)
+    if holder_pid is None:
+        return False
+
+    logger.warning(
+        "Skipped HNSW quarantine for %s: process %d holds its files.",
+        seg_dir,
+        holder_pid,
+    )
+    return True
+
+
 def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> list[str]:
     """Rename HNSW segment dirs that look unsafe to open.
 
@@ -764,7 +769,10 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
         return []
 
     for name in entries:
-        if "-" not in name or name.startswith(".") or ".drift-" in name:
+        if not _is_segment_dir_name(name):
+            continue
+
+        if _is_quarantined_name(name):
             continue
 
         seg_dir = os.path.join(palace_path, name)
@@ -803,8 +811,11 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
             )
             continue
 
-        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        target = f"{seg_dir}.drift-{stamp}"
+        if _segment_is_held(seg_dir):
+            continue
+
+        stamp = filename_stamp()
+        target = f"{seg_dir}{_DRIFT_SUFFIX}{stamp}"
 
         if header_corrupt:
             reason = (
@@ -842,13 +853,13 @@ def _vector_segment_id(palace_path: str, collection_name: str) -> Optional[str]:
     """Return the VECTOR segment UUID for ``collection_name`` or ``None``.
 
     Reads ``chroma.sqlite3`` directly so we never have to load a segment
-    that may segfault on open (#1222 is exactly this case).
+    that may segfault on open (the HNSW divergence crash).
     """
     db_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.isfile(db_path):
         return None
     try:
-        conn = connect_sqlite_read(db_path)
+        conn = open_palace_reader(db_path)
         try:
             row = conn.execute(
                 """
@@ -936,7 +947,7 @@ def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
     counts ``id_to_label`` entries. This is the count chromadb consults
     when sizing/loading the HNSW index on next open — distinct from
     hnswlib's internal ``cur_element_count`` in the binary files. For
-    #1222's divergence check this is the number that matters, because it
+    the divergence check this is the number that matters, because it
     is what gets compared against ``count() * resize_factor`` when
     chromadb decides whether to resize HNSW on load.
 
@@ -955,6 +966,18 @@ def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
     pickle_path = os.path.join(palace_path, segment_id, "index_metadata.pickle")
     if not os.path.isfile(pickle_path):
         return None
+    id_to_label = _hnsw_id_to_label(pickle_path)
+    return None if id_to_label is None else len(id_to_label)
+
+
+def _hnsw_id_to_label(pickle_path: str) -> Optional[dict]:
+    """Return the ``id_to_label`` mapping inside a segment metadata pickle.
+
+    ``None`` when the file cannot be unpickled or does not carry the
+    mapping. Shared by :func:`_hnsw_element_count`, which needs only its
+    size, and :func:`_hnsw_indexed_ids`, which needs the drawer ids
+    themselves, so both read the pickle the same guarded way.
+    """
     try:
         pd = _SafePersistentDataUnpickler.load(pickle_path)
         # ChromaDB serializes PersistentData differently across versions:
@@ -965,12 +988,31 @@ def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
             id_to_label = pd.get("id_to_label")
         else:
             id_to_label = getattr(pd, "id_to_label", None)
-        if isinstance(id_to_label, dict):
-            return len(id_to_label)
-        return None
+        return id_to_label if isinstance(id_to_label, dict) else None
     except Exception:
-        logger.debug("_hnsw_element_count failed for %s", pickle_path, exc_info=True)
+        logger.debug("_hnsw_id_to_label failed for %s", pickle_path, exc_info=True)
         return None
+
+
+def _hnsw_indexed_ids(palace_path: str, segment_id: str) -> Optional[set]:
+    """Drawer ids the flushed HNSW metadata holds, for coverage accounting.
+
+    An absent pickle returns the **empty set**, not ``None``: a segment
+    that has never flushed holds zero indexed ids, and that is a measured
+    zero rather than an unknown. :func:`searchable_coverage` needs the two
+    apart, because "nothing flushed yet" is the ordinary state of every
+    palace below its ``hnsw:sync_threshold`` and must not stop the
+    measurement.
+
+    ``None`` is reserved for a pickle that is there but unreadable, where
+    counting zero flushed ids would understate coverage and raise a false
+    alarm on a palace that is fine.
+    """
+    pickle_path = os.path.join(palace_path, segment_id, "index_metadata.pickle")
+    if not os.path.isfile(pickle_path):
+        return set()
+    id_to_label = _hnsw_id_to_label(pickle_path)
+    return None if id_to_label is None else set(id_to_label)
 
 
 # Divergence threshold: chromadb's HNSW flushes asynchronously, so HNSW
@@ -989,12 +1031,12 @@ def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
 # Why dynamic: a palace carries whatever ``sync_threshold`` it was created
 # under, and flush-lag grows to that threshold before a persist fires — up
 # to 50K on a palace created under an old large guard, and 2 on one created
-# under the small guard that #1308 traces back to.
+# under the small guard behind the hnsw segment-writer failures.
 # A fixed 2000 floor would flag actively-written legacy palaces as
 # DIVERGED the moment their queue exceeded 10% of sqlite_count, even
 # though chromadb is behaving correctly. The floor must scale with the
-# per-collection sync_threshold to distinguish real corruption (#1222 was
-# 176 613 missing of 192 997, orders of magnitude past any reasonable
+# per-collection sync_threshold to distinguish real corruption (one
+# palace had 176 613 missing of 192 997, orders of magnitude past any reasonable
 # sync_threshold) from expected steady-state lag.
 _HNSW_DIVERGENCE_FALLBACK_FLOOR = 2000
 _HNSW_DIVERGENCE_FRACTION = 0.10
@@ -1015,7 +1057,7 @@ def _read_sync_threshold(
         return 1000
 
     try:
-        connection = connect_sqlite_read(db_path)
+        connection = open_palace_reader(db_path)
         try:
             try:
                 row = connection.execute(
@@ -1070,7 +1112,7 @@ def _collection_has_sync_threshold_metadata(
         return False
 
     try:
-        connection = connect_sqlite_read(db_path)
+        connection = open_palace_reader(db_path)
         try:
             try:
                 row = connection.execute(
@@ -1222,7 +1264,7 @@ def _capacity_fingerprint(palace_path: str, segment_id: Optional[str]) -> tuple:
     ``index_metadata.pickle`` is caught. The probe reads that pickle partway
     through, then makes two more sqlite calls, so a signature taken only after
     the probe returned would record a mid-probe pickle rewrite as "unchanged"
-    while the verdict still reflected the pre-write file (#1471 review).
+    while the verdict still reflected the pre-write file.
     """
     return (
         _db_family_signature(palace_path),
@@ -1248,7 +1290,7 @@ def reset_hnsw_capacity_cache() -> None:
 def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_drawers") -> dict:
     """Compare sqlite embedding count against HNSW element count.
 
-    The #1222 failure mode: ``max_elements`` froze at 16 384 while sqlite
+    The divergence failure mode: ``max_elements`` froze at 16 384 while sqlite
     accumulated 192 997 embeddings. Every subsequent tool call segfaulted
     when chromadb tried to load the undersized HNSW. This probe runs
     *before* anything touches the segment so we can warn (or fall back to
@@ -1267,7 +1309,7 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
     Never raises — a probe that throws would defeat the point.
 
     A fully-measured verdict is cached per ``(palace_path, collection_name)``
-    and reused while every file the probe reads is unchanged on disk (#1471).
+    and reused while every file the probe reads is unchanged on disk.
     Each call otherwise costs a ``COUNT(*)`` over the embeddings table and a
     full unpickle of the segment metadata — the two dominant costs — plus a few
     small sqlite reads, on a path every search, duplicate check and status call
@@ -1278,7 +1320,7 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
     Freshness comes from an ``(inode, mtime_ns, size)`` signature rather than a
     wall-clock TTL, so an external writer — ``mempalace repair``, a peer mine,
     another process — invalidates the verdict as soon as it touches the files,
-    instead of leaving the #1222 guard blind for a fixed window.
+    instead of leaving the divergence guard blind for a fixed window.
     ``_CAPACITY_CACHE_MAX_AGE_SECONDS`` caps how long one verdict may be
     reused, but only as a backstop for filesystems with coarse timestamps; the
     signature is what makes the verdict fresh.
@@ -1418,7 +1460,7 @@ def _hnsw_capacity_status_uncached(
             # Cause 2: payload size caps how many elements the segment can
             # hold. After a quarantine Chroma creates a replacement sized for
             # ~100 elements; that stub has no pickle either, so treating "no
-            # pickle" as unconditionally inconclusive leaves the #1222
+            # pickle" as unconditionally inconclusive leaves the divergence
             # fallback disarmed against an index holding 100 slots while
             # sqlite holds six figures.
             ceiling = _hnsw_capacity_ceiling_from_payload(palace_path, seg_id)
@@ -1453,7 +1495,7 @@ def _hnsw_capacity_status_uncached(
         # (currently 2), so a gap of dozens of rows is far beyond ordinary
         # flush lag. Older palaces may lack the metadata row; keep the
         # historical floor for fresh lag there, but do not let a stale pickle
-        # sit below the floor forever (#1816).
+        # sit below the floor forever.
         if has_explicit_sync_threshold:
             threshold = max(0, 2 * sync_threshold)
         else:
@@ -1501,395 +1543,116 @@ def _hnsw_capacity_status_uncached(
     return out
 
 
-def _sqlite_embedding_count(palace_path: str, collection_name: str) -> Optional[int]:
-    """Count rows in chroma.sqlite3.embeddings for ``collection_name``.
+#: Coverage at or above this reads as "every drawer accounted for". The
+#: remaining margin absorbs a drawer written or deleted while the three
+#: reads below run, which is a one-row discrepancy, not a lost corpus.
+_SEARCHABLE_COVERAGE_ALERT = 0.99
 
-    Mirrors :func:`mempalace.repair.sqlite_drawer_count` but kept in this
-    module so the backend probe doesn't pull in the repair CLI module.
+
+def searchable_coverage(
+    palace_path: str, collection_name: str = "mempalace_drawers"
+) -> dict[str, Any]:
+    """Share of live drawers that vector search can actually reach.
+
+    :func:`hnsw_capacity_status` measures the flushed index against sqlite,
+    which leaves it with nothing to say whenever ``index_metadata.pickle``
+    is absent — the ordinary state of every palace holding fewer records
+    than its ``hnsw:sync_threshold``, since chroma writes that pickle only
+    when a compaction fires. A healthy sub-threshold palace and one that
+    lost its index therefore report the identical ``status: unknown``.
+
+    This measures the thing the pickle was standing in for. A drawer is
+    searchable when its vector is **either** flushed into HNSW **or** still
+    pending in the write-ahead log, so::
+
+        coverage = |live ids ∩ (flushed ids ∪ pending ids)| / |live ids|
+
+    The union matters: chroma purges the queue as it compacts, so after a
+    flush the vectors are split across the two sets and neither alone
+    describes a healthy palace. So does the *set* union rather than the sum
+    of the two counts — a re-upserted drawer sits in both sets, and a sum
+    lets that overlap paper over a genuine gap, which would leave the
+    meter unable to go red.
+
+    Returns a dict with ``coverage`` (``None`` when it could not be
+    measured), ``live_count``, ``covered_count``, ``flushed_count``,
+    ``pending_count``, ``unsearchable_count``, ``degraded`` and
+    ``message``. Never raises. ``flushed_count`` and ``pending_count``
+    partition ``covered_count``: a drawer in both sets counts as flushed,
+    so the two always add up to the drawers search can reach.
+
+    Not called from :func:`hnsw_capacity_status`: that probe runs ahead of
+    every search, duplicate check and status call, and reading three id
+    sets is far past its budget. This is for ``repair-status``, where an
+    operator has asked a question and the answer is worth the read.
+
+    Reads live ids first, then the queue, then the pickle. A drawer written
+    during the measurement lands outside the live set and is ignored; one
+    flushed and purged mid-run was in the pickle before its queue row went,
+    so the later read still sees it. Only a drawer *deleted* mid-run can
+    show as uncovered, by one row, which is what the
+    :data:`_SEARCHABLE_COVERAGE_ALERT` margin is for.
     """
-    db_path = os.path.join(palace_path, "chroma.sqlite3")
-    if not os.path.isfile(db_path):
-        return None
+    out: dict[str, Any] = {
+        "coverage": None,
+        "live_count": None,
+        "covered_count": None,
+        "flushed_count": None,
+        "pending_count": None,
+        "unsearchable_count": None,
+        "degraded": False,
+        "message": "",
+    }
     try:
-        conn = connect_sqlite_read(db_path)
-        try:
-            row = conn.execute(
-                """
-                SELECT COUNT(*)
-                FROM embeddings e
-                JOIN segments s ON e.segment_id = s.id
-                JOIN collections c ON s.collection = c.id
-                WHERE c.name = ?
-                """,
-                (collection_name,),
-            ).fetchone()
-            return int(row[0]) if row and row[0] is not None else None
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
-
-
-def _sqlite_wing_room_counts(
-    palace_path: str, collection_name: str
-) -> Optional[tuple[int, dict[str, dict[str, int]]]]:
-    """Tally drawers by wing/room straight from ``chroma.sqlite3``.
-
-    Returns ``(total, {wing: {room: count}})`` or ``None`` when the read
-    cannot be trusted — missing DB file, the collection has not been
-    bootstrapped, or any sqlite error (including a sustained writer lock).
-    ``None`` signals the caller to fall back to the ChromaDB client path
-    (which also emits the right state-specific guidance for absent/empty
-    palaces).
-
-    The point of reading sqlite directly is to count drawers **without opening
-    the collection**, because opening it cold-loads the HNSW vector index. On
-    large palaces that load costs tens of seconds of CPU per call — a steep,
-    pointless tax for an inspection command that only needs metadata the
-    relational tables already hold (#1681). Wings/rooms live in plain
-    ``embedding_metadata`` rows, joined to ``embeddings`` on the
-    ``(id, key)`` primary key, so the tally is a bounded scan of the metadata
-    segment: sub-second warm, a few seconds cold on a multi-GB DB — versus the
-    ~60s the vector-index load costs.
-
-    Sibling readers that count the same way: :func:`_sqlite_embedding_count`
-    (total only) and ``mcp_server._tool_status_via_sqlite`` (independent
-    wing/room histograms for the #1222 fallback). This one cross-tabulates
-    wing→room to match the ChromaDB ``status()`` output shape.
-
-    Notes:
-    - ``busy_timeout`` lets a transient checkpoint lock resolve instead of
-      instantly demoting to the slow HNSW path; a *sustained* lock still
-      raises and falls back (slow but correct).
-    - ``s.scope = 'METADATA'`` makes the single-segment join explicit so a
-      future ChromaDB that also stored per-vector-segment rows could not
-      silently double every count.
-    - ``COALESCE`` over ``string_value``/``int_value``/``float_value`` matches
-      the ChromaDB path, which surfaces a numeric wing/room natively rather
-      than dropping it to ``"?"``.
-    """
-    db_path = os.path.join(palace_path, "chroma.sqlite3")
-    if not os.path.isfile(db_path):
-        return None
-    try:
-        conn = connect_sqlite_read(db_path)
-        try:
-            # Wait out a transient writer/checkpoint lock rather than falling
-            # straight back to the expensive vector-index path (#1681).
-            conn.execute("PRAGMA busy_timeout = 3000")
-            # Distinguish "collection never bootstrapped" (-> None, so the
-            # caller can show the 'initialized but empty' message) from
-            # "collection exists with zero drawers" (-> a real 0 tally).
-            if (
-                conn.execute(
-                    "SELECT 1 FROM collections WHERE name = ?", (collection_name,)
-                ).fetchone()
-                is None
-            ):
-                return None
-            rows = conn.execute(
-                """
-                SELECT COALESCE(wm.string_value, CAST(wm.int_value AS TEXT),
-                                CAST(wm.float_value AS TEXT), '?') AS wing,
-                       COALESCE(rm.string_value, CAST(rm.int_value AS TEXT),
-                                CAST(rm.float_value AS TEXT), '?') AS room,
-                       COUNT(*) AS n
-                FROM embeddings e
-                JOIN segments s ON e.segment_id = s.id AND s.scope = 'METADATA'
-                JOIN collections c ON s.collection = c.id
-                LEFT JOIN embedding_metadata wm ON wm.id = e.id AND wm.key = 'wing'
-                LEFT JOIN embedding_metadata rm ON rm.id = e.id AND rm.key = 'room'
-                WHERE c.name = ?
-                GROUP BY wing, room
-                """,
-                (collection_name,),
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
-
-    total = 0
-    wing_rooms: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for wing, room, n in rows:
-        wing_rooms[wing][room] += int(n)
-        total += int(n)
-    return total, wing_rooms
-
-
-def sqlite_room_wing_hall_counts(palace_path: str, collection_name: str) -> Optional[list[tuple]]:
-    """Grouped ``(room, wing, hall, n, last_date)`` from ``chroma.sqlite3``.
-
-    ``last_date`` is the newest ``date`` metadata value in the group, so
-    ``find_tunnels`` can still report ``recent`` without paging every drawer
-    (``build_graph`` only ever uses the maximum). Returns ``None`` when sqlite
-    cannot be trusted, so the caller falls back to the client path.
-    """
-    db_path = os.path.join(palace_path, "chroma.sqlite3")
-    if not os.path.isfile(db_path):
-        return None
-    try:
-        conn = connect_sqlite_read(db_path)
-        try:
-            conn.execute("PRAGMA busy_timeout = 3000")
-            if (
-                conn.execute(
-                    "SELECT 1 FROM collections WHERE name = ?", (collection_name,)
-                ).fetchone()
-                is None
-            ):
-                return None
-            return conn.execute(
-                """
-                SELECT
-                    COALESCE(rm.string_value, CAST(rm.int_value AS TEXT),
-                             CAST(rm.float_value AS TEXT), '') AS room,
-                    COALESCE(wm.string_value, CAST(wm.int_value AS TEXT),
-                             CAST(wm.float_value AS TEXT), '') AS wing,
-                    COALESCE(hm.string_value, CAST(hm.int_value AS TEXT),
-                             CAST(hm.float_value AS TEXT), '') AS hall,
-                    COUNT(*) AS n,
-                    COALESCE(MAX(dm.string_value), '') AS last_date
-                FROM embeddings e
-                JOIN segments s ON e.segment_id = s.id AND s.scope = 'METADATA'
-                JOIN collections c ON s.collection = c.id
-                LEFT JOIN embedding_metadata rm ON rm.id = e.id AND rm.key = 'room'
-                LEFT JOIN embedding_metadata wm ON wm.id = e.id AND wm.key = 'wing'
-                LEFT JOIN embedding_metadata hm ON hm.id = e.id AND hm.key = 'hall'
-                LEFT JOIN embedding_metadata dm ON dm.id = e.id AND dm.key = 'date'
-                WHERE c.name = ?
-                GROUP BY room, wing, hall
-                """,
-                (collection_name,),
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
-
-
-def _metadata_value_columns(conn) -> list[str]:
-    """Value columns actually present on ``embedding_metadata``.
-
-    Older chromadb builds predate ``bool_value``; probing keeps one reader
-    working across schema versions (same approach as the lexical path).
-    """
-    present = {row[1] for row in conn.execute("PRAGMA table_info(embedding_metadata)")}
-    return [c for c in ("string_value", "int_value", "float_value", "bool_value") if c in present]
-
-
-def _equality_filters(where: Optional[dict]) -> Optional[dict]:
-    """Flatten ``tool_list_drawers``-shaped ``where`` into ``{key: value}``.
-
-    Supports equality on ``wing``/``room`` and an ``$and`` of those. Returns
-    ``None`` for anything else so the caller falls back to ``col.get`` paging
-    rather than silently answering a filter it did not apply.
-    """
-    if not where:
-        return {}
-    if not isinstance(where, dict):
-        return None
-    clauses = []
-    if list(where.keys()) == ["$and"]:
-        for child in where["$and"] or []:
-            if not isinstance(child, dict) or len(child) != 1:
-                return None
-            clauses.append(next(iter(child.items())))
-    elif len(where) == 1 and not next(iter(where.keys())).startswith("$"):
-        clauses.append(next(iter(where.items())))
-    else:
-        return None
-    filters = {}
-    for key, val in clauses:
-        if key not in ("wing", "room"):
-            return None
-        filters[key] = val
-    return filters
-
-
-def sqlite_list_id_metadata(
-    palace_path: str,
-    collection_name: str,
-    where: Optional[dict] = None,
-) -> Optional[tuple[list[str], list[dict]]]:
-    """All matching drawer ids + metadata from sqlite, without opening HNSW.
-
-    Documents are deliberately excluded: ``chroma:document`` lives in the same
-    ``embedding_metadata`` table, and joining it in would materialize the whole
-    palace's verbatim text (hundreds of MB on a six-figure palace) just to
-    render one page of previews. Callers hydrate the page they display via
-    :func:`sqlite_documents_for_ids`.
-
-    ``where`` supports equality on ``wing``/``room`` and ``$and`` of those,
-    matching ``tool_list_drawers``; it is applied in SQL. Returns ``None`` when
-    sqlite cannot be trusted so the caller can fall back to ``col.get`` paging.
-    """
-    db_path = os.path.join(palace_path, "chroma.sqlite3")
-    if not os.path.isfile(db_path):
-        return None
-    filters = _equality_filters(where)
-    if filters is None:
-        return None
-    try:
-        conn = connect_sqlite_read(db_path)
-        try:
-            conn.execute("PRAGMA busy_timeout = 3000")
-            if (
-                conn.execute(
-                    "SELECT 1 FROM collections WHERE name = ?", (collection_name,)
-                ).fetchone()
-                is None
-            ):
-                return None
-            value_columns = _metadata_value_columns(conn)
-            if not value_columns:
-                return None
-            # Push the filter down as an inner join per key. Non-string operands
-            # cannot be matched against ``string_value``, so those stay in the
-            # Python pass below rather than silently matching nothing.
-            joins = []
-            params: list = []
-            for idx, (key, val) in enumerate(sorted(filters.items())):
-                if not isinstance(val, str):
-                    continue
-                alias = f"f{idx}"
-                joins.append(
-                    f"JOIN embedding_metadata {alias} ON {alias}.id = e.id "
-                    f"AND {alias}.key = ? AND {alias}.string_value = ?"
+        live_ids = _sqlite_embedding_ids(palace_path, collection_name)
+        if live_ids is None:
+            # Only now worth a second query: the caller needs to know whether
+            # the read failed or the palace is simply past the id ceiling.
+            live_count = _sqlite_embedding_count(palace_path, collection_name)
+            if live_count is not None and live_count > _SEARCHABLE_COVERAGE_MAX_IDS:
+                out["live_count"] = live_count
+                out["message"] = (
+                    f"searchable coverage not measured: {live_count:,} drawers is past the "
+                    f"{_SEARCHABLE_COVERAGE_MAX_IDS:,}-id ceiling this check holds in memory"
                 )
-                params.extend([key, val])
-            params.append(collection_name)
-            rows = conn.execute(
-                f"""
-                SELECT e.embedding_id, m.key, {", ".join("m." + c for c in value_columns)}
-                FROM embeddings e
-                JOIN segments s ON e.segment_id = s.id AND s.scope = 'METADATA'
-                JOIN collections c ON s.collection = c.id
-                {" ".join(joins)}
-                LEFT JOIN embedding_metadata m
-                    ON m.id = e.id AND m.key != 'chroma:document'
-                WHERE c.name = ?
-                ORDER BY e.id
-                """,
-                params,
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
+            else:
+                out["message"] = "searchable coverage unavailable: could not read the drawer ids"
+            return out
+        out["live_count"] = len(live_ids)
+        if not live_ids:
+            return out
 
-    # Column positions are resolved once: this loop runs per metadata row —
-    # millions of them on a large palace — so per-row dict building there is
-    # the difference between one second and several.
-    def _cell(name):
-        return value_columns.index(name) + 2 if name in value_columns else None
+        pending_ids = _wal_pending_ids(palace_path, collection_name)
+        if pending_ids is None:
+            out["message"] = "searchable coverage unavailable: could not read the write log"
+            return out
 
-    s_at, i_at, f_at, b_at = (
-        _cell(c) for c in ("string_value", "int_value", "float_value", "bool_value")
-    )
-    by_id: dict[str, dict] = {}
-    order: list[str] = []
-    for row in rows:
-        doc_id = row[0]
-        meta = by_id.get(doc_id)
-        if meta is None:
-            meta = by_id[doc_id] = {}
-            order.append(doc_id)
-        key = row[1]
-        if not key:
-            continue
-        value = _metadata_cell_value(
-            row[s_at] if s_at is not None else None,
-            row[i_at] if i_at is not None else None,
-            row[f_at] if f_at is not None else None,
-            row[b_at] if b_at is not None else None,
-        )
-        if value is None:
-            continue
-        meta[key] = value
+        segment_id = _vector_segment_id(palace_path, collection_name)
+        flushed_ids = None if segment_id is None else _hnsw_indexed_ids(palace_path, segment_id)
+        if flushed_ids is None:
+            out["message"] = "searchable coverage unavailable: could not read the flushed index"
+            return out
 
-    ids: list[str] = []
-    metas: list[dict] = []
-    for doc_id in order:
-        meta = by_id[doc_id]
-        if any(meta.get(key) != val for key, val in filters.items()):
-            continue
-        ids.append(doc_id)
-        metas.append(meta)
-    return ids, metas
-
-
-def sqlite_documents_for_ids(
-    palace_path: str,
-    collection_name: str,
-    ids: list,
-) -> Optional[dict]:
-    """``{drawer_id: document}`` for ``ids`` only, straight from sqlite.
-
-    Hydrates previews for the page being displayed without opening HNSW and
-    without reading the rest of the palace's text.
-
-    Resolved in two indexed steps rather than one join: ``embedding_id`` is
-    only indexed as part of ``UNIQUE (segment_id, embedding_id)``, so a join
-    that filters on it alone degenerates into a full scan of
-    ``embedding_metadata`` — 5.7s for a 20-row page on a 165k-drawer palace.
-    Seeking the segment first, then ``embedding_metadata``'s ``(id, key)``
-    primary key, keeps both steps on an index.
-    """
-    if not ids:
-        return {}
-    db_path = os.path.join(palace_path, "chroma.sqlite3")
-    if not os.path.isfile(db_path):
-        return None
-    wanted = [str(i) for i in ids]
-    docs: dict[str, str] = {}
-    try:
-        conn = connect_sqlite_read(db_path)
-        try:
-            conn.execute("PRAGMA busy_timeout = 3000")
-            segments = [
-                row[0]
-                for row in conn.execute(
-                    """
-                    SELECT s.id FROM segments s
-                    JOIN collections c ON s.collection = c.id
-                    WHERE c.name = ? AND s.scope = 'METADATA'
-                    """,
-                    (collection_name,),
-                )
-            ]
-            if not segments:
-                return None
-            seg_placeholders = ",".join("?" for _ in segments)
-            for start in range(0, len(wanted), 900):
-                chunk = wanted[start : start + 900]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = conn.execute(
-                    f"""
-                    SELECT id, embedding_id FROM embeddings
-                    WHERE segment_id IN ({seg_placeholders})
-                      AND embedding_id IN ({placeholders})
-                    """,
-                    [*segments, *chunk],
-                ).fetchall()
-                if not rows:
-                    continue
-                public_by_internal = {int(row[0]): str(row[1]) for row in rows}
-                internal = list(public_by_internal)
-                internal_placeholders = ",".join("?" for _ in internal)
-                for internal_id, value in conn.execute(
-                    f"""
-                    SELECT id, string_value FROM embedding_metadata
-                    WHERE key = 'chroma:document' AND id IN ({internal_placeholders})
-                    """,
-                    internal,
-                ):
-                    docs[public_by_internal[int(internal_id)]] = str(value or "")
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
-    return docs
+        flushed_live = live_ids & flushed_ids
+        searchable = flushed_live | (live_ids & pending_ids)
+        # A re-upserted drawer sits in both sets; counting it under flushed
+        # only keeps the two buckets a partition of ``covered_count``.
+        out["flushed_count"] = len(flushed_live)
+        out["pending_count"] = len(searchable) - len(flushed_live)
+        out["covered_count"] = len(searchable)
+        out["unsearchable_count"] = len(live_ids) - len(searchable)
+        out["coverage"] = len(searchable) / len(live_ids)
+        if out["coverage"] < _SEARCHABLE_COVERAGE_ALERT:
+            out["degraded"] = True
+            out["message"] = (
+                f"{out['unsearchable_count']:,} of {out['live_count']:,} drawers are in "
+                "neither the flushed HNSW index nor the pending write log, so vector "
+                "search cannot return them"
+            )
+    except Exception:
+        logger.debug("searchable_coverage failed", exc_info=True)
+        out["message"] = "searchable coverage probe raised; skipping"
+    return out
 
 
 def _pin_hnsw_threads(collection) -> None:
@@ -1897,7 +1660,7 @@ def _pin_hnsw_threads(collection) -> None:
 
     Fresh collections set this via ``metadata=`` at creation. Legacy palaces
     built before that change keep the default (parallel insert) and can hit
-    the HNSW race described in #974/#965. ChromaDB's
+    the multi-threaded HNSW insert race. ChromaDB's
     ``collection.modify(configuration=...)`` lets us re-apply ``num_threads=1``
     in memory at load time so every new process is protected.
 
@@ -1969,7 +1732,7 @@ def _missing_dimensionality_appears_recoverable(
     # total_elements_added is monotonic across every add, while id_to_label and
     # label_to_id hold only live elements, so a segment that has had deletions
     # carries total_elements_added > label_count. Require >= (not ==), otherwise
-    # every post-deletion dim-None segment is wrongly quarantined (#1710); the
+    # every post-deletion dim-None segment is wrongly quarantined; the
     # label-map size and bijection checks still reject inconsistent label maps.
     if int(total) < label_count or len(label_to_id) != label_count:
         return False
@@ -1977,6 +1740,110 @@ def _missing_dimensionality_appears_recoverable(
         return all(label_to_id.get(label) == item_id for item_id, label in id_to_label.items())
     except TypeError:
         return False
+
+
+# Stability gate for the invalid-metadata quarantine. A torn read of
+# ``index_metadata.pickle`` fails with whatever the half-written opcodes
+# happen to produce (``AttributeError`` in the reported reproduction, a
+# different class at the next torn offset), so no exception allowlist can
+# tell "corrupt file" from "file being rewritten right now". Only a file
+# that stays byte-identical across every check below may be quarantined
+# for a load failure; a file that moves is left alone for the next open
+# to re-check once it has settled.
+_HNSW_METADATA_STABILITY_ATTEMPTS = 6
+_HNSW_METADATA_STABILITY_DELAY_SECONDS = 0.05
+
+
+def _is_transient_hnsw_metadata_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is a known-transient metadata-read failure.
+
+    ``EOFError``/``OSError`` and truncated-pickle ``UnpicklingError``s mean
+    the read itself was cut short, not that the settled bytes are bad, so
+    they skip quarantine immediately with no stability delay.
+    """
+    if isinstance(exc, (EOFError, OSError)):
+        return True
+    return isinstance(exc, pickle.UnpicklingError) and (
+        "truncated" in str(exc).lower() or "ran out of input" in str(exc).lower()
+    )
+
+
+def _hnsw_metadata_snapshot(meta_path: str) -> tuple[tuple[int, int, int], str]:
+    """Return ``(_stat_signature, sha256 hexdigest)`` for ``meta_path``.
+
+    The hash is the stronger half of the snapshot: a rewrite can land with
+    the same size and a coarse mtime, but the bytes still differ. A file
+    that vanished mid-read yields the "absent" signature with an empty
+    digest, which never equals a snapshot of present bytes.
+    """
+    try:
+        with open(meta_path, "rb") as handle:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return _stat_signature(meta_path), ""
+    return _stat_signature(meta_path), digest.hexdigest()
+
+
+def _load_hnsw_metadata_stable(meta_path: str, *, sleep=time.sleep) -> tuple[str, object]:
+    """Load ``index_metadata.pickle`` once it has proved stable, or explain why not.
+
+    Returns ``(outcome, value)`` where ``outcome`` is one of:
+
+    ``"loaded"`` — value is the unpickled payload. The caller still
+        validates its shape; a settled file that loads is not evidence of
+        corruption either way.
+    ``"transient"`` — the read failed with a known-transient error; value
+        is None and the caller must skip quarantine, with no delay spent.
+    ``"uncertain"`` — the file changed during the stability checks, so a
+        rewrite is in progress; value is None and the caller must NOT
+        quarantine this pass. This is an explicit result, never an
+        exception the guard could misread as corruption.
+    ``"corrupt"`` — value is the quarantine reason: the file stayed
+        byte-identical across every stability check and still failed to
+        load. Identical bytes load deterministically, so the repeated
+        failure is the same failure, not a fresh torn read.
+
+    The ``sleep`` parameter exists so tests can drive the retry loop
+    without waiting out the real delay; production callers leave it alone.
+    """
+    try:
+        return "loaded", _SafePersistentDataUnpickler.load(meta_path)
+    except Exception as exc:
+        if _is_transient_hnsw_metadata_error(exc):
+            logger.debug(
+                "Skipping invalid-HNSW quarantine for transient metadata read in %s",
+                meta_path,
+                exc_info=True,
+            )
+            return "transient", None
+        failure = exc
+
+    snapshot = _hnsw_metadata_snapshot(meta_path)
+    for _ in range(_HNSW_METADATA_STABILITY_ATTEMPTS):
+        sleep(_HNSW_METADATA_STABILITY_DELAY_SECONDS)
+        next_snapshot = _hnsw_metadata_snapshot(meta_path)
+        if next_snapshot != snapshot:
+            logger.debug(
+                "Skipping invalid-HNSW quarantine for changing metadata in %s: "
+                "index_metadata.pickle changed during the stability checks",
+                meta_path,
+            )
+            return "uncertain", None
+        try:
+            return "loaded", _SafePersistentDataUnpickler.load(meta_path)
+        except Exception as exc:
+            if _is_transient_hnsw_metadata_error(exc):
+                logger.debug(
+                    "Skipping invalid-HNSW quarantine for transient metadata read in %s",
+                    meta_path,
+                    exc_info=True,
+                )
+                return "transient", None
+            failure = exc
+            snapshot = next_snapshot
+    return "corrupt", f"invalid index_metadata.pickle: {failure}"
 
 
 def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
@@ -1995,7 +1862,10 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
 
     moved: list[str] = []
     for name in entries:
-        if "-" not in name or name.startswith(".") or ".drift-" in name or ".corrupt-" in name:
+        if not _is_segment_dir_name(name):
+            continue
+
+        if _is_quarantined_name(name):
             continue
         seg_dir = os.path.join(palace_path, name)
         if not os.path.isdir(seg_dir):
@@ -2006,27 +1876,13 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
             continue
 
         reason = None
-        try:
-            persisted = _SafePersistentDataUnpickler.load(meta_path)
-        except (EOFError, OSError):
-            logger.debug(
-                "Skipping invalid-HNSW quarantine for transient metadata read in %s",
-                meta_path,
-                exc_info=True,
-            )
+        outcome, value = _load_hnsw_metadata_stable(meta_path)
+        if outcome in ("transient", "uncertain"):
             continue
-        except pickle.UnpicklingError as exc:
-            if "truncated" in str(exc).lower() or "ran out of input" in str(exc).lower():
-                logger.debug(
-                    "Skipping invalid-HNSW quarantine for transient metadata read in %s",
-                    meta_path,
-                    exc_info=True,
-                )
-                continue
-            reason = f"invalid index_metadata.pickle: {exc}"
-        except Exception as exc:
-            reason = f"invalid index_metadata.pickle: {exc}"
+        if outcome == "corrupt":
+            reason = value
         else:
+            persisted = value
             if not isinstance(persisted, dict) and not (
                 hasattr(persisted, "dimensionality") or hasattr(persisted, "id_to_label")
             ):
@@ -2063,8 +1919,11 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
         if reason is None:
             continue
 
-        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        target = f"{seg_dir}.corrupt-{stamp}"
+        if _segment_is_held(seg_dir):
+            continue
+
+        stamp = filename_stamp()
+        target = f"{seg_dir}{_CORRUPT_SUFFIX}{stamp}"
         try:
             os.rename(seg_dir, target)
             moved.append(target)
@@ -2073,6 +1932,29 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
             logger.exception("Failed to quarantine invalid HNSW metadata in %s", seg_dir)
 
     return moved
+
+
+def _quarantine_hnsw_under_palace_lock(palace_path: str) -> bool:
+    # Avoid the palace -> backends import cycle.
+    from ..palace import MineAlreadyRunning, mine_palace_lock
+
+    try:
+        with mine_palace_lock(palace_path):
+            quarantine_invalid_hnsw_metadata(palace_path)
+            quarantine_stale_hnsw(palace_path)
+    except MineAlreadyRunning:
+        logger.info("Deferred HNSW quarantine for %s: its palace lock is held.", palace_path)
+        # Leave it out of _quarantined_paths so a later open retries.
+        return False
+    except OSError as exc:
+        logger.warning(
+            "Skipped pre-open HNSW quarantine for %s: palace lock unavailable (%s).",
+            palace_path,
+            exc,
+        )
+        return False
+
+    return True
 
 
 def _fix_blob_seq_ids(palace_path: str) -> None:
@@ -2113,7 +1995,7 @@ def _fix_blob_seq_ids(palace_path: str) -> None:
     if os.path.isfile(marker):
         return
     try:
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        with contextlib.closing(open_palace_writer(db_path)) as conn:
             try:
                 rows = conn.execute(
                     "SELECT rowid, seq_id FROM embeddings WHERE typeof(seq_id) = 'blob'"
@@ -2169,7 +2051,7 @@ def _fix_missing_collection_type(palace_path: str) -> None:
     marker = os.path.join(palace_path, _COLLECTION_TYPE_MARKER)
     if os.path.isfile(marker):
         return
-    conn = sqlite3.connect(db_path)
+    conn = open_palace_writer(db_path)
     try:
         try:
             rows = conn.execute("SELECT id, config_json_str FROM collections").fetchall()
@@ -2237,35 +2119,177 @@ def _close_client(client) -> None:
         logger.debug("client.close() unavailable or failed", exc_info=True)
 
 
-def _clear_chroma_system_cache() -> None:
+# The ``chroma.sqlite3`` stat that this process's own client opens and writes
+# last left each palace at, keyed by the exact path string the client was built
+# with, plus the :data:`_SYSTEM_GENERATION` that client was opened on.
+# ChromaBackend and the MCP server's session client both record here.
+# Chroma keys its System (and the live HNSW segment) by that same string, so a
+# write through one of them is already in the memory the other reads. Without
+# the shared record each read the other's footprint as an external change, and
+# a server alternating search with other tools rebuilt a client, reloading the
+# whole index, on every switch.
+#
+# The generation is what keeps that shortcut from hiding a stale client. A peer
+# write resets the shared System and then records the fresh stat. The client
+# that was not the one to notice still holds the segment the reset discarded;
+# the new stat would otherwise look like a write it can trust.
+_OWN_DB_STAMPS: dict[str, tuple[tuple[int, float], int]] = {}
+_SYSTEM_GENERATION = 0
+_BEFORE_SYSTEM_CACHE_RESET: list = []
+_clearing_system_cache = False
+
+
+def chroma_system_generation() -> int:
+    """Generation of the process-wide Chroma System cache.
+
+    Increments each time :func:`_clear_chroma_system_cache` drops the cache.
+    A client opened at an older generation is reading a discarded segment.
+    """
+    return _SYSTEM_GENERATION
+
+
+def register_before_system_cache_reset(callback) -> None:
+    """Run ``callback`` before the shared Chroma System cache is dropped.
+
+    ``clear_system_cache`` forgets Chroma's maps without stopping Systems.
+    Every client this module does not itself own has to be closed while those
+    maps still resolve. The callback must not call
+    :func:`_clear_chroma_system_cache`.
+    """
+    if callback not in _BEFORE_SYSTEM_CACHE_RESET:
+        _BEFORE_SYSTEM_CACHE_RESET.append(callback)
+
+
+def _note_own_db_stamp(palace_path: str, stamp: tuple) -> None:
+    if stamp != (0, 0.0):
+        _OWN_DB_STAMPS[palace_path] = (stamp, _SYSTEM_GENERATION)
+
+
+def _is_own_db_stamp(palace_path: str, stamp: tuple, *, generation: int) -> bool:
+    """True when ``stamp`` is a write this process made on ``generation``'s System."""
+    return stamp != (0, 0.0) and _OWN_DB_STAMPS.get(palace_path) == (stamp, generation)
+
+
+def _clear_chroma_system_cache() -> bool:
     """Drop Chroma's process-global ``SharedSystemClient`` cache.
 
-    ``clear_system_cache()`` replaces Chroma's system and refcount maps without
-    calling ``System.stop()``. Callers must close every client they own before
-    invoking this helper, while Chroma can still resolve those maps.
+    Closes clients registered with :func:`register_before_system_cache_reset`
+    first. ``clear_system_cache()`` replaces Chroma's system and refcount maps
+    without calling ``System.stop()``, so a client still open keeps the segment
+    the reset discarded and a later write can persist that stale index over
+    the peer's.
 
-    Chroma caches its ``System`` (and the live HNSW segment) keyed by path. A
-    bare ``chromadb.PersistentClient(path=...)`` reopen reuses that cached
-    System, so after a peer or rebuild changes ``chroma.sqlite3`` on disk we
-    would rebuild against stale in-memory state and could persist an outdated
-    index over the on-disk changes -- the same data-loss class as #2002,
-    reached through :meth:`ChromaBackend._client` instead of
-    ``mcp_server._get_client``.
+    Returns whether Chroma's clear ran. The generation advances either way: a
+    caller that already closed its client must not treat the following reopen
+    as the same System.
 
     The clear is process-global because Chroma exposes no public per-path
-    eviction primitive. It runs only on the external inode/mtime-change branch,
-    never on the steady-state hot path.
+    eviction primitive. It runs only when a peer or rebuild changed the palace
+    on disk, never on the steady-state hot path.
     """
+    global _SYSTEM_GENERATION, _clearing_system_cache
+    if _clearing_system_cache:
+        return False
+    _clearing_system_cache = True
     try:
-        from chromadb.api.client import SharedSystemClient
+        for callback in list(_BEFORE_SYSTEM_CACHE_RESET):
+            try:
+                callback()
+            except Exception:
+                logger.debug("Chroma system-reset hook failed", exc_info=True)
+        cleared = True
+        try:
+            from chromadb.api.client import SharedSystemClient
 
-        clear = getattr(SharedSystemClient, "clear_system_cache", None)
-        if callable(clear):
-            clear()
-    except Exception:
-        logger.debug(
-            "Failed to clear chromadb SharedSystemClient cache",
-            exc_info=True,
+            clear = getattr(SharedSystemClient, "clear_system_cache", None)
+            if callable(clear):
+                clear()
+        except Exception:
+            logger.debug(
+                "Failed to clear chromadb SharedSystemClient cache",
+                exc_info=True,
+            )
+            cleared = False
+        _SYSTEM_GENERATION += 1
+        return cleared
+    finally:
+        _clearing_system_cache = False
+
+
+# How many writes ChromaCollection instances in this process have started.
+# A mine compares it before and after to learn whether it wrote anything, and
+# skips its post-mine quick_check when it did not. Process-wide rather
+# than per palace: a write to another palace in between costs one extra check,
+# never a missed one.
+_write_serial = 0
+_write_serial_lock = threading.Lock()
+
+# The ids each write declared, tagged with the serial it ran under, so the
+# post-mine check can scan just the rows a mine wrote. Bounded by id
+# count: past the cap the oldest entries go and ``_written_ids_floor`` records
+# the newest serial they covered, so a caller whose baseline predates it gets
+# ``None`` (scan incomplete, run the full check) rather than a short set.
+# A write that declares no ids (``ids=None``) raises the floor the same way.
+_WRITTEN_IDS_CAP = 200_000
+_written_ids_log: "collections.deque[tuple[int, tuple[str, ...]]]" = collections.deque()
+_written_ids_total = 0
+_written_ids_floor = 0
+
+
+def chroma_write_serial() -> int:
+    """Number of Chroma writes (add, upsert, update, delete) started in this process."""
+    return _write_serial
+
+
+def chroma_written_ids_since(serial: int) -> "Optional[set[str]]":
+    """Ids written by Chroma writes in this process after ``serial``, or None.
+
+    ``None`` means the journal cannot vouch for every write since ``serial``:
+    entries were evicted past ``_WRITTEN_IDS_CAP`` or a write declared no ids.
+    Process-wide like the serial, so ids written to another palace in between
+    are included; the scan just finds nothing for them.
+    """
+    with _write_serial_lock:
+        if _written_ids_floor > serial:
+            return None
+        return {record_id for tag, ids in _written_ids_log if tag > serial for record_id in ids}
+
+
+def _count_write(ids) -> None:
+    """Count one write and journal the ids it declared.
+
+    ``ids`` is required on purpose: a write path that does not say what it
+    wrote passes ``None`` and makes the journal incomplete, which sends the
+    next post-mine check to the full quick_check instead of a scan that would
+    quietly miss its rows. A delete passes ``()``: removed rows need no scan.
+    """
+    global _write_serial, _written_ids_total, _written_ids_floor
+    with _write_serial_lock:
+        _write_serial += 1
+        if ids is None:
+            _written_ids_floor = _write_serial
+            return
+        ids = (ids,) if isinstance(ids, str) else tuple(ids)
+        if not ids:
+            return
+        _written_ids_log.append((_write_serial, ids))
+        _written_ids_total += len(ids)
+        while _written_ids_total > _WRITTEN_IDS_CAP and _written_ids_log:
+            tag, dropped = _written_ids_log.popleft()
+            _written_ids_total -= len(dropped)
+            _written_ids_floor = max(_written_ids_floor, tag)
+
+
+def _validate_list_batch(ids, documents, metadatas, embeddings) -> None:
+    # prepare_stored_write zips documents with metadata, so a longer column would be
+    # silently truncated. A bare string id is Chroma's one-record shape and is
+    # normalised later, so only list batches are checked here.
+    if not isinstance(ids, str):
+        validate_write_batch(
+            ids,
+            documents=None if isinstance(documents, str) else documents,
+            metadatas=metadatas,
+            embeddings=embeddings,
         )
 
 
@@ -2277,7 +2301,7 @@ class ChromaCollection(BaseCollection):
     duration of the underlying chromadb call. This serializes MCP and other
     direct-backend writers against ``mempalace mine`` and against each other,
     closing the race between concurrent writers that triggers ChromaDB's
-    multi-threaded HNSW corruption (#974/#965).
+    multi-threaded HNSW corruption.
 
     The lock is the same primitive used by ``miner.mine()`` so re-entrant
     acquisition from inside the mine pipeline (mine -> _mine_body ->
@@ -2289,6 +2313,8 @@ class ChromaCollection(BaseCollection):
     directly without going through ``ChromaBackend``.
     """
 
+    upsert_merges_metadata = True
+
     def __init__(self, collection, palace_path: Optional[str] = None, backend=None):
         self._collection = collection
         self._palace_path = palace_path
@@ -2298,7 +2324,7 @@ class ChromaCollection(BaseCollection):
         self._backend = backend
 
     @contextlib.contextmanager
-    def _write_lock(self):
+    def _write_lock(self, ids):
         """Acquire ``mine_palace_lock`` for the configured palace, if any.
 
         No-op (yields immediately) when ``self._palace_path`` is None.
@@ -2310,17 +2336,31 @@ class ChromaCollection(BaseCollection):
         next collection open rebuilds the client, reloading every HNSW segment
         it had already paid for. That made the file-a-drawer-then-search cycle
         reload the whole index each time.
+
+        Counts the write first, so one that fails partway still counts, and
+        journals ``ids`` (see :func:`_count_write`).
         """
+        _count_write(ids)
         if self._palace_path is None:
             yield
             return
         # Late import — palace.py imports ChromaBackend from this module.
+        from ..integrity_check import note_write_finished, note_write_started
         from ..palace import mine_palace_lock
 
-        with mine_palace_lock(self._palace_path):
+        # palace_db_lock keeps this process's Python sqlite3 readers out of the
+        # write: fcntl locks never conflict within one process.
+        with (
+            mine_palace_lock(self._palace_path),
+            palace_db_lock(os.path.join(self._palace_path, "chroma.sqlite3")),
+        ):
+            # Inside the writer lock, so a marker no write here owns can only
+            # have been left by a writer that died mid-write.
+            note_write_started(self._palace_path)
             try:
                 yield
             finally:
+                note_write_finished(self._palace_path)
                 if self._backend is not None:
                     self._backend._restamp(self._palace_path)
 
@@ -2348,52 +2388,14 @@ class ChromaCollection(BaseCollection):
             for m in metadatas
         ]
 
-    @staticmethod
-    def _sanitize_documents_for_chromadb(documents):
-        """Strip lone UTF-16 surrogates and embedded NUL characters from every
-        document before it reaches the chromadb client.
-
-        A single lone surrogate (U+D800–U+DFFF) raises ``UnicodeEncodeError``
-        inside chromadb's encode path and aborts the *entire* add/upsert batch
-        with a ``-32000`` Internal Error, silently dropping every other row in
-        the same batch (#1235).
-
-        #1235 fixed this for the MCP write tools via ``sanitize_content``, but
-        the bulk ingest paths (miner, convo_miner, sweeper, diary_ingest) build
-        documents without routing through that helper and reach this backend
-        directly. Sanitising here makes the chokepoint catch-all complete: the
-        sibling :meth:`_sanitize_metadatas_for_chromadb` already guarantees this
-        for metadata one method over; documents get the same guarantee.
-
-        A document containing an embedded NUL (U+0000) — routine in mined
-        Bash tool output — is well-formed UTF-8, unlike a lone surrogate, but
-        can corrupt the FTS5 inverted index for the whole collection rather
-        than just failing to store that one row (a ChromaDB-side bug; tracked
-        upstream). Stripping it here is the same defense-in-depth already
-        applied to surrogates: sanitize input we don't control before it
-        reaches a datastore we don't control.
-        """
-        if documents is None:
-            return None
-        from ..config import strip_lone_surrogates, strip_nul_bytes
-
-        def _sanitize(d):
-            return strip_nul_bytes(strip_lone_surrogates(d))
-
-        # chromadb accepts OneOrMany[Document]: a bare str is a single document,
-        # not an iterable of characters. Handle it explicitly so we don't split
-        # it into per-character documents — that would be exactly the kind of
-        # silent corruption this method exists to prevent.
-        if isinstance(documents, str):
-            return _sanitize(documents)
-        return [_sanitize(d) if isinstance(d, str) else d for d in documents]
-
     def add(self, *, documents, ids, metadatas=None, embeddings=None):
         if getattr(self, "_require_embeddings", False) and embeddings is None:
             raise ValueError("caller-vector collection requires explicit embeddings")
 
+        _validate_list_batch(ids, documents, metadatas, embeddings)
+        documents, ids, metadatas = prepare_stored_write(documents, ids, metadatas)
         kwargs: dict[str, Any] = {
-            "documents": self._sanitize_documents_for_chromadb(documents),
+            "documents": documents,
             "ids": ids,
         }
         sanitized = self._sanitize_metadatas_for_chromadb(metadatas)
@@ -2401,15 +2403,34 @@ class ChromaCollection(BaseCollection):
             kwargs["metadatas"] = sanitized
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
-        with self._write_lock():
+        with self._write_lock(kwargs["ids"]):
             self._collection.add(**kwargs)
 
-    def upsert(self, *, documents, ids, metadatas=None, embeddings=None):
+    def _upsert_with_metadata_guard(self, *, expected, documents, ids, metadatas, embeddings):
+        """Reject metadata drift between embedding and publication.
+
+        The embedding runs before the backend lock (HTTP may yield its request
+        lock there). Cooperating MemPalace writers cannot change metadata
+        between this comparison and publication.
+        """
+        with self._write_lock(ids):
+            result = self.get(ids=ids, include=["metadatas"])
+            current = dict(zip(result.ids, result.metadatas))
+            if current != expected:
+                raise ValueError("Metadata changed while embedding; retry the upsert")
+            kwargs = self._upsert_kwargs(
+                documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
+            )
+            return self._collection.upsert(**kwargs)
+
+    def _upsert_kwargs(self, *, documents, ids, metadatas=None, embeddings=None):
         if getattr(self, "_require_embeddings", False) and embeddings is None:
             raise ValueError("caller-vector collection requires explicit embeddings")
 
+        _validate_list_batch(ids, documents, metadatas, embeddings)
+        documents, ids, metadatas = prepare_stored_write(documents, ids, metadatas)
         kwargs: dict[str, Any] = {
-            "documents": self._sanitize_documents_for_chromadb(documents),
+            "documents": documents,
             "ids": ids,
         }
         sanitized = self._sanitize_metadatas_for_chromadb(metadatas)
@@ -2417,10 +2438,31 @@ class ChromaCollection(BaseCollection):
             kwargs["metadatas"] = sanitized
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
-        with self._write_lock():
+        return kwargs
+
+    def upsert(self, *, documents, ids, metadatas=None, embeddings=None):
+        kwargs = self._upsert_kwargs(
+            documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
+        )
+        with self._write_lock(kwargs["ids"]):
             self._collection.upsert(**kwargs)
 
-    def update(
+    def _update_with_metadata_guard(self, *, expected, ids, documents, metadatas, embeddings):
+        """Publish only if the documents and metadata used by embedding still agree."""
+        with self._write_lock(ids):
+            result = self.get(ids=ids, include=["documents", "metadatas"])
+            current = {
+                record_id: (result.documents[index], result.metadatas[index] or {})
+                for index, record_id in enumerate(result.ids)
+            }
+            if current != expected:
+                raise ValueError("Document or metadata changed while embedding; retry the update")
+            kwargs = self._update_kwargs(
+                ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
+            )
+            return self._collection.update(**kwargs)
+
+    def _update_kwargs(
         self,
         *,
         ids,
@@ -2437,19 +2479,94 @@ class ChromaCollection(BaseCollection):
 
         if documents is None and metadatas is None and embeddings is None:
             raise ValueError("update requires at least one of documents, metadatas, embeddings")
+        _validate_list_batch(ids, documents, metadatas, embeddings)
+        documents, ids, metadatas = prepare_stored_write(documents, ids, metadatas)
         kwargs: dict[str, Any] = {"ids": ids}
         if documents is not None:
-            kwargs["documents"] = self._sanitize_documents_for_chromadb(documents)
+            kwargs["documents"] = documents
         if metadatas is not None:
             kwargs["metadatas"] = metadatas
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
-        with self._write_lock():
+        return kwargs
+
+    def update(self, *, ids, documents=None, metadatas=None, embeddings=None):
+        kwargs = self._update_kwargs(
+            ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
+        )
+        with self._write_lock(kwargs["ids"]):
             self._collection.update(**kwargs)
 
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
+
+    def _get_document_filtered(self, where_document, **kwargs):
+        """Refill one native response before logical pagination and projection."""
+        from chromadb.api.types import validate_where_document
+
+        validate_where_document(where_document)
+        candidate = document_filter_candidate(where_document)
+        fields = ["ids", *kwargs["include"]]
+        offset = kwargs.pop("offset", 0) or 0
+        limit = kwargs.pop("limit", None)
+        if offset < 0 or (limit is not None and limit < 0):
+            raise ValueError("offset and limit must be nonnegative")
+        if limit == 0:
+            return {field: [] for field in fields}
+        needed = offset + limit if limit is not None else None
+        kwargs["include"] = list(dict.fromkeys([*kwargs["include"], "documents", "metadatas"]))
+        if needed is not None:
+            kwargs["limit"] = needed
+        if candidate is not None:
+            kwargs["where_document"] = candidate
+        while True:
+            raw = self._collection.get(**kwargs)
+            documents, _ = restore_rows(raw["documents"] or [], raw["metadatas"] or [])
+            matches = [
+                index
+                for index, document in enumerate(documents)
+                if matches_where_document(document or "", where_document)
+            ]
+            if needed is not None and len(matches) < needed and len(raw["ids"]) == kwargs["limit"]:
+                kwargs["limit"] *= 2
+                continue
+            matches = matches[offset:needed]
+            return {field: [raw[field][index] for index in matches] for field in fields}
+
+    def _query_document_filtered(self, where_document, **kwargs):
+        """Refill native ranking until the original-text predicate fills top-k."""
+        from chromadb.api.types import validate_where_document
+
+        validate_where_document(where_document)
+        candidate = document_filter_candidate(where_document)
+        fields = ["ids", *kwargs["include"]]
+        requested = kwargs["n_results"]
+        kwargs["include"] = list(dict.fromkeys([*kwargs["include"], "documents", "metadatas"]))
+        if candidate is not None:
+            kwargs["where_document"] = candidate
+        while True:
+            raw = self._collection.query(**kwargs)
+            selections = []
+            refill = False
+            for ids, documents, metadatas in zip(raw["ids"], raw["documents"], raw["metadatas"]):
+                documents, _ = restore_rows(documents or [], metadatas or [])
+                matches = [
+                    index
+                    for index, document in enumerate(documents)
+                    if matches_where_document(document or "", where_document)
+                ]
+                selections.append(matches[:requested])
+                if len(matches) < requested and len(ids) == kwargs["n_results"]:
+                    refill = True
+            if not refill:
+                result = {field: [] for field in fields}
+                for query_index, matches in enumerate(selections):
+                    for field in fields:
+                        values = raw[field][query_index]
+                        result[field].append([values[index] for index in matches])
+                return result
+            kwargs["n_results"] *= 2
 
     def query(
         self,
@@ -2464,8 +2581,8 @@ class ChromaCollection(BaseCollection):
         if getattr(self, "_require_embeddings", False) and query_texts is not None:
             raise ValueError("caller-vector collection requires query_embeddings")
 
-        _validate_where(where)
-        _validate_where(where_document)
+        validate_where(where)
+        validate_where(where_document)
 
         if (query_texts is None) == (query_embeddings is None):
             raise ValueError("query requires exactly one of query_texts or query_embeddings")
@@ -2477,7 +2594,7 @@ class ChromaCollection(BaseCollection):
         chroma_include: list[str] = []
         if spec.documents:
             chroma_include.append("documents")
-        if spec.metadatas:
+        if spec.metadatas or spec.documents:
             chroma_include.append("metadatas")
         if spec.distances:
             chroma_include.append("distances")
@@ -2493,11 +2610,11 @@ class ChromaCollection(BaseCollection):
         if query_embeddings is not None:
             kwargs["query_embeddings"] = query_embeddings
         if where is not None:
-            kwargs["where"] = where
+            kwargs["where"] = encode_where(where)
         if where_document is not None:
-            kwargs["where_document"] = where_document
-
-        raw = self._collection.query(**kwargs)
+            raw = self._query_document_filtered(where_document, **kwargs)
+        else:
+            raw = self._collection.query(**kwargs)
 
         num_queries = (
             len(query_texts)
@@ -2520,10 +2637,13 @@ class ChromaCollection(BaseCollection):
         def _none_list_to_empty(outer):
             return [(inner or []) for inner in outer]
 
+        documents, metadatas = restore_rows(
+            _none_list_to_empty(documents), _none_list_to_empty(metadatas)
+        )
         return QueryResult(
             ids=_none_list_to_empty(ids),
-            documents=_none_list_to_empty(documents),
-            metadatas=_none_list_to_empty(metadatas),
+            documents=documents,
+            metadatas=metadatas if spec.metadatas else [[] for _ in ids],
             distances=_none_list_to_empty(distances),
             embeddings=(
                 [list(inner) for inner in embeddings_raw]
@@ -2542,14 +2662,14 @@ class ChromaCollection(BaseCollection):
         offset=None,
         include=None,
     ) -> GetResult:
-        _validate_where(where)
-        _validate_where(where_document)
+        validate_where(where)
+        validate_where(where_document)
 
         spec = _IncludeSpec.resolve(include, default_distances=False)
         chroma_include: list[str] = []
         if spec.documents:
             chroma_include.append("documents")
-        if spec.metadatas:
+        if spec.metadatas or spec.documents:
             chroma_include.append("metadatas")
         if spec.embeddings:
             chroma_include.append("embeddings")
@@ -2558,18 +2678,22 @@ class ChromaCollection(BaseCollection):
         if ids is not None:
             kwargs["ids"] = ids
         if where is not None:
-            kwargs["where"] = where
-        if where_document is not None:
-            kwargs["where_document"] = where_document
+            kwargs["where"] = encode_where(where)
         if limit is not None:
             kwargs["limit"] = limit
         if offset is not None:
             kwargs["offset"] = offset
 
-        raw = self._collection.get(**kwargs)
+        if where_document is not None:
+            raw = self._get_document_filtered(where_document, **kwargs)
+        else:
+            raw = self._collection.get(**kwargs)
         out_ids = list(raw.get("ids") or [])
-        out_docs = list(raw.get("documents") or []) if spec.documents else []
-        out_metas = list(raw.get("metadatas") or []) if spec.metadatas else []
+        out_docs, out_metas = restore_rows(
+            list(raw.get("documents") or []), list(raw.get("metadatas") or [])
+        )
+        if not spec.metadatas:
+            out_metas = []
         out_embeds = raw.get("embeddings") if spec.embeddings else None
 
         # Pad doc/meta lists to match ids so downstream zipping is safe.
@@ -2586,17 +2710,121 @@ class ChromaCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
-        _validate_where(where)
+        validate_where(where)
         kwargs: dict[str, Any] = {}
         if ids is not None:
             kwargs["ids"] = ids
         if where is not None:
-            kwargs["where"] = where
-        with self._write_lock():
+            kwargs["where"] = encode_where(where)
+        # Removed rows need no scan.
+        with self._write_lock(()):
             self._collection.delete(**kwargs)
 
     def count(self):
         return self._collection.count()
+
+    def iter_metadata(
+        self,
+        keys: Optional[Iterable[str]] = None,
+        *,
+        require_key: Optional[str] = None,
+        equals: Optional[dict] = None,
+    ) -> Optional[Iterator[Optional[dict]]]:
+        """Stream every drawer's metadata from chroma.sqlite3 in one linear pass.
+
+        ``keys``, ``require_key`` and ``equals`` narrow the read (see
+        :func:`.chroma_sqlite._sqlite_iter_metadata`). Returns ``None`` when this collection
+        has no palace path or no database file, so the caller can page through
+        :meth:`get` instead. A read error raises from the iterator.
+        """
+        if self._palace_path is None:
+            return None
+        return sqlite_iter_metadata(
+            self._palace_path, self._collection.name, keys, require_key, equals
+        )
+
+    def get_all_metadata(self, where: Optional[dict] = None) -> list[dict]:
+        """Every drawer's metadata in one pass over chroma.sqlite3.
+
+        The base implementation pages ``get(limit, offset)``, and Chroma turns
+        ``offset`` into SQL ``OFFSET``, which steps over every skipped row, so
+        that pass is quadratic: on a 360k-drawer palace one page cost 81 ms at
+        offset 0 and 717 ms at offset 359k. A ``where`` filter still goes
+        through the base implementation.
+        """
+        if where is None:
+            rows = self.iter_metadata()
+            if rows is not None:
+                try:
+                    return list(rows)
+                except sqlite3.Error:
+                    logger.debug("sqlite metadata scan failed; paging instead", exc_info=True)
+        return super().get_all_metadata(where=where)
+
+    def _recent_from_metadata(self, *, limit, where, order_field, include, spec):
+        """Keep recency exact when the indexed SQLite ordering is unavailable."""
+        ordered = super().get_recent(
+            limit=self.count(), where=where, order_field=order_field, include=[]
+        )
+        selected_ids = ordered.ids[:limit]
+        if not (spec.documents or spec.metadatas) or not selected_ids:
+            return GetResult(ids=selected_ids, documents=[], metadatas=[], embeddings=None)
+
+        page = self.get(ids=selected_ids, where=where, include=include)
+        positions = {drawer_id: index for index, drawer_id in enumerate(page.ids)}
+        order = [positions[drawer_id] for drawer_id in selected_ids if drawer_id in positions]
+        return GetResult(
+            ids=[page.ids[index] for index in order],
+            documents=[page.documents[index] for index in order] if spec.documents else [],
+            metadatas=[page.metadatas[index] for index in order] if spec.metadatas else [],
+            embeddings=None,
+        )
+
+    def get_recent(
+        self,
+        *,
+        limit: int,
+        where: Optional[dict] = None,
+        order_field: str = "filed_at",
+        include: Optional[list[str]] = None,
+    ) -> GetResult:
+        """Newest ``limit`` records by ``order_field``, read from chroma.sqlite3.
+
+        Chroma's ``get`` loads the collection's whole HNSW segment before it
+        answers, even for a metadata-only read, so the base implementation's
+        paged ``get`` loaded every vector in the palace to pick a few recent
+        drawers: ``mempalace wake-up`` for a ten-drawer wing loaded millions.
+        This reads the ordered window from the metadata tables instead, which
+        also makes the window exact rather than whatever ``get`` paged first.
+        ``where`` made of string equalities (what Layer 1 passes) is evaluated
+        in sqlite. If that read is unavailable, the fallback orders all matching
+        metadata before hydrating the selected records. Other filters retain
+        the base implementation's bounded scan.
+
+        String equalities and an unfiltered read are the true top ``limit``
+        at any collection size, which is why :class:`ChromaBackend` advertises
+        ``supports_recency_order``. A filter this path cannot evaluate keeps
+        the base implementation's approximate window.
+        """
+        spec = _IncludeSpec.resolve(include, default_distances=False)
+        sqlite_ordering = (
+            limit > 0
+            and self._palace_path is not None
+            and _string_equalities(where) is not None
+            and not spec.embeddings
+        )
+        if sqlite_ordering:
+            result = _sqlite_recent(
+                self._palace_path, self._collection.name, limit, where, order_field, spec
+            )
+            if result is not None:
+                return result
+            return self._recent_from_metadata(
+                limit=limit, where=where, order_field=order_field, include=include, spec=spec
+            )
+        return super().get_recent(
+            limit=limit, where=where, order_field=order_field, include=include
+        )
 
     def lexical_search(
         self,
@@ -2611,7 +2839,7 @@ class ChromaCollection(BaseCollection):
         backend capability. The HNSW-disabled fallback in ``searcher.py`` still
         reads ``chroma.sqlite3`` directly and remains Chroma-only.
         """
-        _validate_where(where)
+        validate_where(where)
         sqlite_hits = self._lexical_search_via_sqlite(query=query, n_results=n_results, where=where)
         if sqlite_hits is not None:
             return LexicalResult(hits=sqlite_hits)
@@ -2642,7 +2870,7 @@ class ChromaCollection(BaseCollection):
             metas.extend(meta or {} for meta in batch.metadatas)
             offset += len(batch.ids)
 
-        scores = _bm25_scores(query, docs)
+        scores = bm25_scores(query, docs)
         hits = [
             LexicalHit(id=doc_id, document=doc, metadata=meta, score=float(score))
             for doc_id, doc, meta, score in zip(ids, docs, metas, scores)
@@ -2670,165 +2898,21 @@ class ChromaCollection(BaseCollection):
     ) -> Optional[list[LexicalHit]]:
         if not self._palace_path:
             return None
-        db_path = os.path.join(self._palace_path, "chroma.sqlite3")
-        if not os.path.isfile(db_path):
-            return []
         collection_name = self._collection_name()
         if not collection_name:
             return []
-
-        tokens = [t for t in _tokenize(query) if len(t) >= 3]
-        use_recency_fallback = not tokens
-        candidate_ids: list[int] = []
-        # Map internal embeddings.id (rowid, used to join embedding_metadata)
-        # to the public embeddings.embedding_id so returned LexicalHit.id values
-        # round-trip through get(ids=...). The two differ: id is the integer
-        # rowid, embedding_id is the user-facing drawer id.
-        public_ids: dict[int, str] = {}
-        try:
-            conn = connect_sqlite_read(db_path)
-            conn.row_factory = sqlite3.Row
-        except sqlite3.Error:
-            logger.debug("Chroma lexical sqlite open failed", exc_info=True)
-            return []
-
-        try:
-            if tokens:
-                fts_query = " OR ".join(tokens)
-                # If a metadata filter is present, do not cap before filtering:
-                # otherwise a common term can fill the window with wrong-scope
-                # rows and hide valid scoped hits later in the FTS result set.
-                limit_sql = "" if where else "LIMIT ?"
-                params = [fts_query, collection_name]
-                if not where:
-                    params.append(max(max_candidates, n_results))
-                try:
-                    rows = conn.execute(
-                        f"""
-                        SELECT e.id, e.embedding_id
-                        FROM embedding_fulltext_search
-                        JOIN embeddings e ON e.id = embedding_fulltext_search.rowid
-                        JOIN segments s ON e.segment_id = s.id
-                        JOIN collections c ON s.collection = c.id
-                        WHERE embedding_fulltext_search MATCH ?
-                          AND c.name = ?
-                        {limit_sql}
-                        """,
-                        params,
-                    ).fetchall()
-                    candidate_ids = [int(row[0]) for row in rows]
-                    public_ids.update({int(row[0]): str(row[1]) for row in rows})
-                except sqlite3.Error:
-                    logger.debug(
-                        "Chroma lexical FTS query failed; using recency fallback", exc_info=True
-                    )
-                    use_recency_fallback = True
-
-            if not candidate_ids and use_recency_fallback:
-                order_expr = "e.created_at DESC"
-                try:
-                    rows = conn.execute(
-                        f"""
-                        SELECT e.id, e.embedding_id
-                        FROM embeddings e
-                        JOIN segments s ON e.segment_id = s.id
-                        JOIN collections c ON s.collection = c.id
-                        WHERE c.name = ?
-                        ORDER BY {order_expr}
-                        LIMIT ?
-                        """,
-                        (collection_name, max(max_candidates, n_results)),
-                    ).fetchall()
-                except sqlite3.Error:
-                    logger.debug(
-                        "Chroma lexical recency fallback failed; ordering by id", exc_info=True
-                    )
-                    rows = conn.execute(
-                        """
-                        SELECT e.id, e.embedding_id
-                        FROM embeddings e
-                        JOIN segments s ON e.segment_id = s.id
-                        JOIN collections c ON s.collection = c.id
-                        WHERE c.name = ?
-                        ORDER BY e.id DESC
-                        LIMIT ?
-                        """,
-                        (collection_name, max(max_candidates, n_results)),
-                    ).fetchall()
-                candidate_ids = [int(row[0]) for row in rows]
-                public_ids.update({int(row[0]): str(row[1]) for row in rows})
-
-            if not candidate_ids:
-                return []
-
-            meta_columns = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(embedding_metadata)").fetchall()
-            }
-            value_columns = [
-                col
-                for col in ("string_value", "int_value", "float_value", "bool_value")
-                if col in meta_columns
-            ]
-            if not value_columns:
-                return []
-            meta_rows = []
-            for start in range(0, len(candidate_ids), 900):
-                chunk_ids = candidate_ids[start : start + 900]
-                placeholders = ",".join("?" for _ in chunk_ids)
-                meta_rows.extend(
-                    conn.execute(
-                        f"""
-                        SELECT id, key, {", ".join(value_columns)}
-                        FROM embedding_metadata
-                        WHERE id IN ({placeholders})
-                        """,
-                        chunk_ids,
-                    ).fetchall()
-                )
-        except sqlite3.Error:
-            logger.debug("Chroma lexical sqlite read failed", exc_info=True)
-            return []
-        finally:
-            conn.close()
-
-        drawers: dict[int, dict] = {}
-        for row in meta_rows:
-            emb_id = int(row["id"])
-            key = row["key"]
-            values = {col: row[col] if col in row.keys() else None for col in value_columns}
-            value = _metadata_cell_value(
-                values.get("string_value"),
-                values.get("int_value"),
-                values.get("float_value"),
-                values.get("bool_value"),
-            )
-            drawer = drawers.setdefault(emb_id, {"metadata": {}, "document": ""})
-            if key == "chroma:document":
-                drawer["document"] = str(value or "")
-            else:
-                drawer["metadata"][key] = value
-
-        ordered = []
-        for emb_id in candidate_ids:
-            drawer = drawers.get(emb_id)
-            if drawer is None:
-                continue
-            meta = drawer["metadata"]
-            if not _matches_where(meta, where):
-                continue
-            ordered.append((emb_id, drawer["document"], meta))
-
-        docs = [doc for _, doc, _ in ordered]
-        scores = _bm25_scores(query, docs)
+        rows = sqlite_lexical_rows(
+            self._palace_path,
+            collection_name,
+            query,
+            where=where,
+            limit=max(max_candidates, n_results),
+        )
+        docs = [doc or "" for _, doc, _ in rows]
+        scores = bm25_scores(query, docs)
         hits = [
-            LexicalHit(
-                id=public_ids.get(emb_id, str(emb_id)),
-                document=doc,
-                metadata=meta,
-                score=float(score),
-            )
-            for (emb_id, doc, meta), score in zip(ordered, scores)
+            LexicalHit(id=drawer_id, document=doc, metadata=meta or {}, score=float(score))
+            for (drawer_id, _, meta), doc, score in zip(rows, docs, scores)
             if score > 0
         ]
         hits.sort(key=lambda hit: hit.score, reverse=True)
@@ -2907,6 +2991,99 @@ class ChromaCollection(BaseCollection):
         write_embedder_sidecar(self._embedder_sidecar_path(), self._collection_name(), identity)
 
 
+def _sqlite_recent(
+    palace_path, collection_name, limit, where, order_field, spec, metadata_keys=None
+):
+    """``get_recent`` answered from ``chroma.sqlite3``, or ``None`` if it cannot be.
+
+    ``where`` must be string equalities (see :func:`_string_equalities`).
+    """
+    validate_where(where)
+    records = _sqlite_recent_records(
+        palace_path,
+        collection_name,
+        limit=limit,
+        equalities=[
+            (key, tuple(encode_filter(value) for value in values))
+            for key, values in _string_equalities(where)
+        ],
+        order_field=order_field,
+        ids_only=not (spec.documents or spec.metadatas),
+        metadata_keys=metadata_keys,
+    )
+    if records is None:
+        return None
+    return GetResult(
+        ids=[record_id for record_id, _, _ in records],
+        documents=[document for _, document, _ in records] if spec.documents else [],
+        metadatas=[metadata for _, _, metadata in records] if spec.metadatas else [],
+        embeddings=None,
+    )
+
+
+class ChromaRecentReader:
+    """The :class:`~mempalace.backends.base.RecentReader` of a Chroma palace.
+
+    :meth:`ChromaCollection.get_recent` already answers from the metadata
+    tables of ``chroma.sqlite3``, but a ``ChromaCollection`` exists only once
+    chromadb is imported and a ``PersistentClient`` is built: about a second
+    of start-up, and a write to ``chroma.sqlite3``, for a read that needs
+    neither. This is the same read without them, for a short-lived process
+    such as ``mempalace wake-up``.
+
+    It has no Chroma handle to fall back on: a read ``chroma.sqlite3`` cannot
+    answer raises :class:`RecentReadUnavailable`, and the caller opens the
+    collection instead.
+    """
+
+    def __init__(self, palace_path: str, collection_name: str):
+        self._palace_path = palace_path
+        self._name = collection_name
+
+    def get_recent(
+        self,
+        *,
+        limit: int,
+        where: Optional[dict] = None,
+        order_field: str = "filed_at",
+        include: Optional[list[str]] = None,
+        metadata_keys: Optional[Iterable[str]] = None,
+    ) -> GetResult:
+        """See :meth:`ChromaCollection.get_recent`; exact for the same filters."""
+        if limit <= 0:
+            return GetResult.empty()
+        spec = _IncludeSpec.resolve(include, default_distances=False)
+        if _string_equalities(where) is None or spec.embeddings:
+            raise RecentReadUnavailable("chroma.sqlite3 cannot answer this recent read")
+        if metadata_keys is not None:
+            if spec.documents:
+                raise ValueError("metadata_keys reads no documents; leave them out of include")
+            metadata_keys = tuple(metadata_keys)
+        result = _sqlite_recent(
+            self._palace_path, self._name, limit, where, order_field, spec, metadata_keys
+        )
+        if result is None:
+            raise RecentReadUnavailable("chroma.sqlite3 could not be read")
+        return result
+
+    def get(self, *, ids: list[str], include: Optional[list[str]] = None) -> GetResult:
+        """The drawers ``ids`` names, in storage order; unknown ids are left out."""
+        spec = _IncludeSpec.resolve(include, default_distances=False)
+        if spec.embeddings:
+            raise RecentReadUnavailable("chroma.sqlite3 holds no embeddings to read")
+        if not ids:
+            return GetResult.empty()
+        records = sqlite_records_for_ids(self._palace_path, self._name, ids)
+        if records is None:
+            raise RecentReadUnavailable("chroma.sqlite3 could not be read")
+        return GetResult(
+            ids=[record_id for record_id, _, _ in records],
+            documents=[document for _, document, _ in records] if spec.documents else [],
+            metadatas=[metadata for _, _, metadata in records] if spec.metadatas else [],
+            embeddings=None,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Backend
 # ---------------------------------------------------------------------------
@@ -2920,7 +3097,7 @@ class ChromaBackend(BaseBackend):
     * ``self._clients`` — ``palace_path -> PersistentClient`` for callers
       using the ``PalaceRef`` / :meth:`get_collection` path.
     * An inode+mtime freshness check absorbed from ``mcp_server._get_client``
-      (merged via #757) ensuring a palace rebuild on disk is detected on the
+      ensuring a palace rebuild on disk is detected on the
       next :meth:`get_collection` call.
     """
 
@@ -2934,6 +3111,7 @@ class ChromaBackend(BaseBackend):
             "supports_metadata_filters",
             "supports_contains_fast",
             "supports_lexical_search",
+            "supports_recency_order",
             "local_mode",
         }
     )
@@ -2943,24 +3121,45 @@ class ChromaBackend(BaseBackend):
         self._clients: dict[str, Any] = {}
         # palace_path -> (inode, mtime) of chroma.sqlite3 at cache time.
         self._freshness: dict[str, tuple[int, float]] = {}
+        # palace_path -> system generation the cached client was opened on.
+        self._system_generation: dict[str, int] = {}
         self._closed = False
+        _LIVE_BACKENDS.add(self)
 
     @staticmethod
-    def _resolve_embedding_function():
-        """Return the EF for the user's ``embedding_device`` setting.
+    def _resolve_embedding_function(*, read_only: bool = False):
+        """Return the EF for the user's ``embedding_model`` / ``embedding_device``.
 
         Both ``get_collection`` and ``get_or_create_collection`` must receive
         the EF explicitly — ChromaDB 1.x does not persist it with the
         collection, so a reader that omits the argument silently gets the
         library default and its queries won't match the writer's vectors.
-        """
-        try:
-            from ..embedding import get_embedding_function
 
-            return get_embedding_function()
-        except Exception:
-            logger.exception("Failed to build embedding function; using chromadb default")
-            return None
+        Never returns None, so chromadb's default function is never used. A
+        configured function that fails to build raises
+        :class:`~mempalace.embedding.EmbeddingFunctionUnavailableError` (an
+        EmbeddingGemma 2 failure keeps its original error). With
+        ``read_only=True`` it returns an
+        :class:`~mempalace.embedding.UnavailableEmbeddingFunction` instead,
+        so opens that only count, list or fetch rows keep working and any
+        embed raises that error.
+        """
+        from ..embedding import (
+            EmbeddingFunctionUnavailableError,
+            UnavailableEmbeddingFunction,
+            configured_embedding_function,
+        )
+
+        # A misspelled model (UnknownEmbeddingModelError) always stops the
+        # open, not run on chromadb's default (MiniLM) function. The caller
+        # reports a refusal (CLI: one ``mempalace:`` line; MCP: the tool
+        # error plus one rate-limited log line).
+        try:
+            return configured_embedding_function()
+        except EmbeddingFunctionUnavailableError as error:
+            if read_only:
+                return UnavailableEmbeddingFunction(error)
+            raise
 
     @staticmethod
     def _explain_ef_mismatch(error: Exception, palace_path: str) -> Optional[str]:
@@ -2983,16 +3182,22 @@ class ChromaBackend(BaseBackend):
             current_model = MempalaceConfig().embedding_model
         except Exception:
             current_model = "unknown"
-        rebuild_cmd = f"mempalace --palace {shlex.quote(palace_path)} repair rebuild-index"
+        quoted = shlex.quote(palace_path)
+        rebuild_cmd = f"mempalace --palace {quoted} repair rebuild-index"
+        separate_cmd = (
+            f"mempalace --palace <new-palace> repair --mode from-sqlite --source {quoted}"
+        )
         return (
-            f"Embedding model mismatch reading palace at {palace_path!r}.\n"
+            f"Embedding model mismatch reading palace at {palace_path}.\n"
             f"  Underlying ChromaDB error: {msg}\n"
-            f"  Current MEMPALACE_EMBEDDING_MODEL={current_model!r}.\n"
+            f"  Current embedding_model={current_model!r}.\n"
             f"  The palace was built with a different embedding model. Either:\n"
-            f"    (a) revert the model: unset MEMPALACE_EMBEDDING_MODEL (or set "
-            f"the previous value), or\n"
-            f"    (b) re-embed in place: `{rebuild_cmd}` "
-            f"(writes new vectors with the current model)."
+            f"    (a) revert the model: set embedding_model (config.json or "
+            f"MEMPALACE_EMBEDDING_MODEL) back to the value the palace was built "
+            f"with, or\n"
+            f"    (b) re-embed with the current model: `{rebuild_cmd}` (in place; "
+            f"archives the original palace first) or `{separate_cmd}` (into a "
+            f"separate palace)."
         )
 
     # ------------------------------------------------------------------
@@ -3023,15 +3228,25 @@ class ChromaBackend(BaseBackend):
         clients = list(self._clients.values())
         self._clients.clear()
         self._freshness.clear()
+        self._system_generation.clear()
         for client in clients:
             _close_client(client)
 
     def _client(self, palace_path: str):
+        """Return a cached ``PersistentClient`` (see :meth:`_client_locked`).
+
+        Opening, closing and replacing the client all write to
+        ``chroma.sqlite3``, so they run under :func:`palace_db_lock`.
+        """
+        with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
+            return self._client_locked(palace_path)
+
+    def _client_locked(self, palace_path: str):
         """Return a cached ``PersistentClient``, rebuilding on inode/mtime change.
 
         Handles the palace-rebuild case (repair/nuke/purge) by invalidating the
         cache when ``chroma.sqlite3`` changes on disk. Mirrors the semantics of
-        ``mcp_server._get_client`` (merged via #757):
+        ``mcp_server._get_client``:
 
         * DB file missing while we hold a cached client → drop the cache so we
           do not serve stale data after a rebuild that has not yet re-created
@@ -3057,6 +3272,7 @@ class ChromaBackend(BaseBackend):
         if cached is not None and not os.path.isfile(db_path):
             _close_client(self._clients.pop(palace_path, None))
             self._freshness.pop(palace_path, None)
+            self._system_generation.pop(palace_path, None)
             cached = None
             cached_inode, cached_mtime = 0, 0.0
 
@@ -3069,6 +3285,34 @@ class ChromaBackend(BaseBackend):
             and cached_mtime != 0.0
             and abs(current_mtime - cached_mtime) > 0.01
         )
+        opened_generation = self._system_generation.get(palace_path, -1)
+        if cached is not None and opened_generation != _SYSTEM_GENERATION:
+            # Another owner dropped the shared System cache after this client
+            # opened, so it reads a discarded segment. Forget it without
+            # close(): Chroma's maps now resolve this path to the replacement
+            # System, and closing through them could stop the fresh owner's.
+            # The reset already happened, so reopen without another one.
+            self._clients.pop(palace_path, None)
+            self._freshness.pop(palace_path, None)
+            self._system_generation.pop(palace_path, None)
+            cached = None
+            cached_inode, cached_mtime = 0, 0.0
+            mtime_appeared = mtime_changed = inode_changed = False
+        if (
+            cached is not None
+            and mtime_changed
+            and not inode_changed
+            and _is_own_db_stamp(
+                palace_path,
+                (current_inode, current_mtime),
+                generation=opened_generation,
+            )
+        ):
+            # Written by another client in this process on the same System:
+            # nothing to reload. A stamp recorded after that System was
+            # dropped belongs to the replacement client.
+            self._freshness[palace_path] = (current_inode, current_mtime)
+            mtime_changed = False
 
         if cached is None or inode_changed or mtime_changed or mtime_appeared:
             # Drop the per-process quarantine gate so the HNSW pre-checks
@@ -3083,7 +3327,7 @@ class ChromaBackend(BaseBackend):
             if external_change:
                 ChromaBackend._quarantined_paths.discard(palace_path)
 
-                # #2028/#2375: Chroma's cache reset is process-global and only
+                # Chroma's cache reset is process-global and only
                 # forgets its maps. Close all clients owned by this backend
                 # first, while their close() calls can still decrement the
                 # refcounts and stop the corresponding Systems.
@@ -3095,12 +3339,16 @@ class ChromaBackend(BaseBackend):
                 _close_client(self._clients.pop(palace_path, None))
 
             ChromaBackend._prepare_palace_for_open(palace_path)
-            cached = chromadb.PersistentClient(path=palace_path, settings=_CLIENT_SETTINGS)
+            import chromadb
+
+            cached = chromadb.PersistentClient(path=palace_path, settings=_client_settings())
             self._clients[palace_path] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
             # may still be (0, 0.0) on first open.
             self._freshness[palace_path] = self._db_stat(palace_path)
+            self._system_generation[palace_path] = _SYSTEM_GENERATION
+            _note_own_db_stamp(palace_path, self._freshness[palace_path])
         return cached
 
     def _restamp(self, palace_path: str) -> None:
@@ -3136,6 +3384,7 @@ class ChromaBackend(BaseBackend):
         """
         if palace_path in self._freshness:
             self._freshness[palace_path] = self._db_stat(palace_path)
+            _note_own_db_stamp(palace_path, self._freshness[palace_path])
 
     # ------------------------------------------------------------------
     # Public static helpers (legacy; prefer :meth:`get_collection`)
@@ -3168,17 +3417,17 @@ class ChromaBackend(BaseBackend):
 
         1. ``_fix_missing_collection_type`` — adds the ``_type`` marker to
            ``collections.config_json_str`` that chromadb 1.5.9+ requires
-           but <= 1.5.8 never wrote (#1611).
+           but <= 1.5.8 never wrote.
         2. ``_fix_blob_seq_ids`` — repairs the BLOB seq_id quirk that bites
            certain chromadb migrations.
         3. ``quarantine_invalid_hnsw_metadata`` — renames aside any HNSW
            ``index_metadata.pickle`` that fails to load, so chromadb opens
            against an empty index instead of crashing on the unloadable
-           pickle (#1266 / PR #1285).
+           pickle.
         4. ``quarantine_stale_hnsw`` -- gated by :attr:`_quarantined_paths`
            so it fires once per palace until the gate is re-armed by a
            disk change. This is the SIGSEGV prevention path for stale
-           HNSW segments (see #1121, #1132, #1263); wiring it through
+           HNSW segments; wiring it through
            this helper means CLI mining, search, repair, and status all
            benefit, not just the legacy ``make_client`` callers.
 
@@ -3188,9 +3437,9 @@ class ChromaBackend(BaseBackend):
         """
         _fix_missing_collection_type(palace_path)
         _fix_blob_seq_ids(palace_path)
-        if palace_path not in ChromaBackend._quarantined_paths:
-            quarantine_invalid_hnsw_metadata(palace_path)
-            quarantine_stale_hnsw(palace_path)
+
+        needs_quarantine = palace_path not in ChromaBackend._quarantined_paths
+        if needs_quarantine and _quarantine_hnsw_under_palace_lock(palace_path):
             ChromaBackend._quarantined_paths.add(palace_path)
 
     @staticmethod
@@ -3204,12 +3453,17 @@ class ChromaBackend(BaseBackend):
         Quarantines HNSW segments on first open and after any detected
         disk change. See :attr:`_quarantined_paths` for the gate logic.
         """
-        ChromaBackend._prepare_palace_for_open(palace_path)
-        return chromadb.PersistentClient(path=palace_path, settings=_CLIENT_SETTINGS)
+        with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
+            ChromaBackend._prepare_palace_for_open(palace_path)
+            import chromadb
+
+            return chromadb.PersistentClient(path=palace_path, settings=_client_settings())
 
     @staticmethod
     def backend_version() -> str:
         """Return the installed chromadb package version string."""
+        import chromadb
+
         return chromadb.__version__
 
     # ------------------------------------------------------------------
@@ -3230,9 +3484,14 @@ class ChromaBackend(BaseBackend):
         * Legacy: ``get_collection(palace_path, collection_name, create=False)``
           — still used by callers not yet migrated.
         """
+        from chromadb.errors import NotFoundError as _ChromaNotFoundError
+
         palace_ref, collection_name, create, options = _normalize_get_collection_args(args, kwargs)
         self.require_namespace_support(palace_ref)
         caller_vectors = bool(options and options.get("caller_vectors", False))
+        # A read-only open must not create chroma.sqlite3 or rewrite the
+        # collection's configuration (the HNSW thread pin below is a write).
+        read_only = bool(options and options.get("read_only", False)) and not create
 
         palace_path = palace_ref.local_path
         if palace_path is None:
@@ -3240,6 +3499,20 @@ class ChromaBackend(BaseBackend):
 
         if not create and not os.path.isdir(palace_path):
             raise PalaceNotFoundError(palace_path)
+        if read_only and not os.path.isfile(os.path.join(palace_path, "chroma.sqlite3")):
+            raise PalaceNotFoundError(palace_path)
+
+        if caller_vectors:
+            # Passing None explicitly prevents Chroma's client default EF.
+            ef_kwargs = {
+                "embedding_function": None,
+            }
+        else:
+            # Before the folder is created: a configured function that cannot
+            # be built refuses a create with nothing written.
+            ef_kwargs = {
+                "embedding_function": self._resolve_embedding_function(read_only=not create),
+            }
 
         if create:
             os.makedirs(palace_path, exist_ok=True)
@@ -3248,62 +3521,49 @@ class ChromaBackend(BaseBackend):
             except (OSError, NotImplementedError):
                 pass
 
-        client = self._client(palace_path)
+        # Collection opens and creates write to chroma.sqlite3.
+        with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
+            client = self._client(palace_path)
 
-        if caller_vectors:
-            # Passing None explicitly prevents Chroma's client default EF.
-            ef_kwargs = {
-                "embedding_function": None,
-            }
-        else:
-            ef = self._resolve_embedding_function()
-            ef_kwargs = (
-                {
-                    "embedding_function": ef,
-                }
-                if ef is not None
-                else {}
-            )
-
-        if create:
-            try:
-                collection = client.get_collection(collection_name, **ef_kwargs)
-            except _ChromaNotFoundError:
-                if caller_vectors:
-                    collection = client.create_collection(
-                        collection_name,
-                        schema=_caller_vector_schema(options),
-                        embedding_function=None,
-                    )
-                else:
-                    collection = client.create_collection(
-                        collection_name,
-                        metadata=_hnsw_creation_metadata(options),
-                        **ef_kwargs,
-                    )
-            except ValueError as e:
-                explanation = self._explain_ef_mismatch(e, palace_path)
-                if explanation:
-                    raise ValueError(explanation) from e
-                raise
-        else:
-            try:
-                collection = client.get_collection(collection_name, **ef_kwargs)
-            except _ChromaNotFoundError as e:
-                raise CollectionNotInitializedError(palace_path) from e
-            except ValueError as e:
-                explanation = self._explain_ef_mismatch(e, palace_path)
-                if explanation:
-                    raise ValueError(explanation) from e
-                raise
-        if caller_vectors:
-            _require_caller_vector_collection(collection)
-        else:
-            _pin_hnsw_threads(collection)
-        # Our own client construction and collection open just wrote to
-        # chroma.sqlite3; re-baseline so the next _client() call does not read
-        # that as an external change and rebuild the client.
-        self._restamp(palace_path)
+            if create:
+                try:
+                    collection = client.get_collection(collection_name, **ef_kwargs)
+                except _ChromaNotFoundError:
+                    if caller_vectors:
+                        collection = client.create_collection(
+                            collection_name,
+                            schema=_caller_vector_schema(options),
+                            embedding_function=None,
+                        )
+                    else:
+                        collection = client.create_collection(
+                            collection_name,
+                            metadata=_hnsw_creation_metadata(options),
+                            **ef_kwargs,
+                        )
+                except ValueError as e:
+                    explanation = self._explain_ef_mismatch(e, palace_path)
+                    if explanation:
+                        raise EmbeddingFunctionMismatchError(explanation) from e
+                    raise
+            else:
+                try:
+                    collection = client.get_collection(collection_name, **ef_kwargs)
+                except _ChromaNotFoundError as e:
+                    raise CollectionNotInitializedError(palace_path) from e
+                except ValueError as e:
+                    explanation = self._explain_ef_mismatch(e, palace_path)
+                    if explanation:
+                        raise EmbeddingFunctionMismatchError(explanation) from e
+                    raise
+            if caller_vectors:
+                _require_caller_vector_collection(collection)
+            elif not read_only:
+                _pin_hnsw_threads(collection)
+            # Our own client construction and collection open just wrote to
+            # chroma.sqlite3; re-baseline so the next _client() call does not read
+            # that as an external change and rebuild the client.
+            self._restamp(palace_path)
         wrapped = ChromaCollection(
             collection,
             palace_path=palace_path,
@@ -3311,6 +3571,23 @@ class ChromaBackend(BaseBackend):
         )
         wrapped._require_embeddings = caller_vectors
         return wrapped
+
+    def recent_reader(self, *, palace: PalaceRef, collection_name: str):
+        """A :class:`ChromaRecentReader`, or ``None`` if only an open can tell.
+
+        Raises as a read-only :meth:`get_collection` does for a palace or
+        collection that is not there. Opens no client and writes nothing.
+        """
+        self.require_namespace_support(palace)
+        palace_path = palace.local_path
+        if palace_path is None or not os.path.isfile(os.path.join(palace_path, "chroma.sqlite3")):
+            raise PalaceNotFoundError(palace_path)
+        present = _sqlite_has_collection(palace_path, collection_name)
+        if present is None:
+            return None
+        if not present:
+            raise CollectionNotInitializedError(palace_path)
+        return ChromaRecentReader(palace_path, collection_name)
 
     def close_palace(self, palace) -> None:
         """Drop cached handles for ``palace`` and release its SQLite file lock.
@@ -3323,8 +3600,10 @@ class ChromaBackend(BaseBackend):
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if path is None:
             return
-        _close_client(self._clients.pop(path, None))
-        self._freshness.pop(path, None)
+        with palace_db_lock(os.path.join(path, "chroma.sqlite3")):
+            _close_client(self._clients.pop(path, None))
+            self._freshness.pop(path, None)
+            self._system_generation.pop(path, None)
 
     def close(self) -> None:
         self._drain_clients()
@@ -3347,7 +3626,7 @@ class ChromaBackend(BaseBackend):
         16-byte ``SQLite format 3\\x00`` magic prefix is written as soon
         as chromadb's ``PersistentClient`` does any work, so this check
         accepts every real chroma palace while rejecting empty / garbage
-        files. See #1893.
+        files.
 
         Probed through :func:`mempalace.backends._magic.has_sqlite_magic`,
         which never opens a plain descriptor on the file -- see that module for
@@ -3366,22 +3645,38 @@ class ChromaBackend(BaseBackend):
 
     def delete_collection(self, palace_path: str, collection_name: str) -> None:
         """Delete ``collection_name`` from the palace at ``palace_path``."""
-        self._client(palace_path).delete_collection(collection_name)
-        self._restamp(palace_path)
+        with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
+            self._client(palace_path).delete_collection(collection_name)
+            self._restamp(palace_path)
 
     def create_collection(
         self, palace_path: str, collection_name: str, hnsw_space: str = "cosine"
     ) -> ChromaCollection:
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
-        ef = self._resolve_embedding_function()
-        ef_kwargs = {"embedding_function": ef} if ef is not None else {}
-        collection = self._client(palace_path).create_collection(
-            collection_name,
-            metadata=_hnsw_creation_metadata({"hnsw_space": hnsw_space}),
-            **ef_kwargs,
-        )
-        self._restamp(palace_path)
+        ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
+        with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
+            collection = self._client(palace_path).create_collection(
+                collection_name,
+                metadata=_hnsw_creation_metadata({"hnsw_space": hnsw_space}),
+                **ef_kwargs,
+            )
+            self._restamp(palace_path)
         return ChromaCollection(collection, palace_path=palace_path, backend=self)
+
+
+# Every live ChromaBackend, drained before any reset of the shared System cache
+# (the MCP session, repair, and the diary tool reset it too). Without this a
+# backend kept clients on the discarded System, unclosed while Chroma's maps
+# could still resolve them.
+_LIVE_BACKENDS: "weakref.WeakSet[ChromaBackend]" = weakref.WeakSet()
+
+
+def _drain_live_backends() -> None:
+    for backend in list(_LIVE_BACKENDS):
+        backend._drain_clients()
+
+
+register_before_system_cache_reset(_drain_live_backends)
 
 
 def _normalize_get_collection_args(args, kwargs):

@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 
-
 from _mcp_server_helpers import (
     _patch_mcp_server,
 )
@@ -139,13 +138,89 @@ class TestKGTools:
 
         # Caller-omitted date resolves to today's ISO date — never the
         # literal string "today" the buggy implementation used to return.
+        #
+        # This used to target ("Max", "loves", "Chess"), a fact the seeded_kg
+        # fixture never creates ("loves" is not seeded and the object is the
+        # lowercase "chess"). It passed only because invalidate reported
+        # success for an UPDATE that matched zero rows.
         implicit = tool_kg_invalidate(
             subject="Max",
-            predicate="loves",
-            object="Chess",
+            predicate="does",
+            object="chess",
         )
+        assert implicit["success"] is True, implicit
+        assert implicit["matched"] == 1
         assert implicit["ended"] != "today"
         assert implicit["ended"] == _date.today().isoformat()
+
+    def test_kg_invalidate_reports_matched_count(self, monkeypatch, config, palace_path, seeded_kg):
+        _patch_mcp_server(monkeypatch, config, seeded_kg)
+        from mempalace.mcp_server import tool_kg_invalidate
+
+        result = tool_kg_invalidate(
+            subject="Max", predicate="does", object="swimming", ended="2026-04-28"
+        )
+        assert result["success"] is True
+        assert result["matched"] == 1
+        assert result["ended"] == "2026-04-28"
+
+    def test_kg_invalidate_fails_when_no_active_fact_matches(
+        self, monkeypatch, config, palace_path, seeded_kg
+    ):
+        _patch_mcp_server(monkeypatch, config, seeded_kg)
+        from mempalace.mcp_server import tool_kg_invalidate
+
+        # Unknown fact.
+        missing = tool_kg_invalidate(subject="Max", predicate="loves", object="Chess")
+        assert missing["success"] is False
+        assert missing["matched"] == 0
+        assert "no active fact matched" in missing["error"]
+        assert "ended" not in missing
+
+        # A fact that was already ended has no active row left to end.
+        first = tool_kg_invalidate(subject="Max", predicate="does", object="swimming")
+        assert first["success"] is True
+        again = tool_kg_invalidate(subject="Max", predicate="does", object="swimming")
+        assert again["success"] is False
+        assert again["matched"] == 0
+
+    def test_kg_invalidate_wal_records_the_outcome(
+        self, monkeypatch, config, palace_path, seeded_kg, tmp_path
+    ):
+        # The intent entry is written before the graph knows whether anything
+        # matches, so the outcome entry is what tells a WAL reader that a
+        # mistyped invalidate changed nothing.
+        import json
+
+        from mempalace import wal
+
+        wal_file = tmp_path / "write_log.jsonl"
+        monkeypatch.setattr(wal, "_WAL_FILE", wal_file)
+        monkeypatch.setattr(wal, "_WAL_INITIALIZED_DIR", None)
+        _patch_mcp_server(monkeypatch, config, seeded_kg)
+        from mempalace.mcp_server import tool_kg_invalidate
+
+        def entries():
+            lines = wal_file.read_text().splitlines()
+            return [e for e in map(json.loads, lines) if e["operation"] == "kg_invalidate"]
+
+        missing = tool_kg_invalidate(subject="Max", predicate="loves", object="Chess")
+        assert missing["success"] is False
+        intent, outcome = entries()
+        assert intent["result"] is None
+        assert intent["params"]["object"] == "Chess"
+        assert outcome["result"]["success"] is False
+        assert outcome["result"]["matched"] == 0
+        assert "params" not in outcome
+
+        ended = tool_kg_invalidate(
+            subject="Max", predicate="does", object="swimming", ended="2026-04-28"
+        )
+        assert ended["success"] is True
+        outcome = entries()[-1]
+        assert outcome["result"]["success"] is True
+        assert outcome["result"]["matched"] == 1
+        assert outcome["result"]["ended"] == "2026-04-28"
 
     def test_kg_timeline(self, monkeypatch, config, palace_path, seeded_kg):
         _patch_mcp_server(monkeypatch, config, seeded_kg)
@@ -584,6 +659,102 @@ class TestKGLazyCache:
         monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(tmp_a))
         query_a = mcp_server.tool_kg_query(entity="alice_secret")
         assert query_a.get("count", 0) >= 1, f"tenant A lost its own fact: {query_a}"
+
+
+class TestKGLookupLengthCap:
+    """Tools that only look up a stored value must not cap its length.
+
+    A fact whose object is longer than MAX_NAME_LENGTH can already be in the
+    graph (written before the cap existed, or by a path that skips it). The
+    tools have to stay able to end, supersede and query it, while new names
+    are still capped.
+    """
+
+    LONG = "x" * 130
+
+    def test_invalidate_long_object(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_invalidate
+
+        kg.add_triple("Bot", "notes", self.LONG, valid_from="2026-05-01")
+        result = tool_kg_invalidate(
+            subject="Bot", predicate="notes", object=self.LONG, ended="2026-06-01"
+        )
+        assert result["success"] is True, result
+        current = [
+            f
+            for f in kg.query_entity("Bot", as_of="2026-07-01", direction="outgoing")
+            if f["predicate"] == "notes"
+        ]
+        assert current == []
+
+    def test_supersede_long_old_object(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_supersede
+
+        kg.add_triple("Bot", "notes", self.LONG, valid_from="2026-05-01")
+        result = tool_kg_supersede(
+            subject="Bot",
+            predicate="notes",
+            old_object=self.LONG,
+            new_object="short",
+            at="2026-06-02",
+        )
+        assert result["success"] is True, result
+        notes = [
+            f["object"]
+            for f in kg.query_entity("Bot", as_of="2026-06-02", direction="outgoing")
+            if f["predicate"] == "notes"
+        ]
+        assert notes == ["short"]
+        before = [
+            f["object"]
+            for f in kg.query_entity("Bot", as_of="2026-05-15", direction="outgoing")
+            if f["predicate"] == "notes"
+        ]
+        assert before == [self.LONG]
+
+    def test_query_long_entity(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_query
+
+        kg.add_triple("Bot", "notes", self.LONG, valid_from="2026-05-01")
+        result = tool_kg_query(entity=self.LONG)
+        assert "error" not in result, result
+        assert result["count"] == 1
+
+    def test_timeline_long_entity(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_timeline
+
+        kg.add_triple("Bot", "notes", self.LONG, valid_from="2026-05-01")
+        result = tool_kg_timeline(entity=self.LONG)
+        assert "error" not in result, result
+        assert len(result["timeline"]) == 1
+
+    def test_add_still_caps_object(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add
+
+        result = tool_kg_add(subject="Bot", predicate="notes", object="y" * 200)
+        assert result["success"] is False
+        assert "exceeds maximum length" in result["error"]
+
+    def test_supersede_still_caps_new_object(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_supersede
+
+        kg.add_triple("Bot", "notes", "old", valid_from="2026-05-01")
+        result = tool_kg_supersede(
+            subject="Bot", predicate="notes", old_object="old", new_object="y" * 200
+        )
+        assert result["success"] is False
+        assert "new_object exceeds maximum length" in result["error"]
+        assert [
+            f["object"]
+            for f in kg.query_entity("Bot", direction="outgoing")
+            if f["predicate"] == "notes"
+        ] == ["old"]
 
 
 # ── Structured error codes + MineAlreadyRunning (#1552) ─────────────────
