@@ -30,14 +30,16 @@ import json
 import os
 import re
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 CACHE_TTL_SECONDS = 300  # 5 minutes
-HTTP_TIMEOUT_SECONDS = 0.45  # whole-request budget; hook must stay under ~500ms
+# One deadline for the whole schema discovery (initialize, initialized,
+# tools/list); the hook must stay under ~500 ms.
+DISCOVERY_BUDGET_SECONDS = 0.45
 PROTOCOL_VERSION = "2025-03-26"
+STRICT_SCHEMA_KEY = "x-mempalace-strict"
 
 _MEMPALACE_HINT = re.compile(r"mempalace", re.IGNORECASE)
 
@@ -184,9 +186,19 @@ def _save_cached_tools(key: str, tools: list) -> None:
 
 
 def _http_request(
-    url: str, payload: dict, headers: dict, session_id: str | None, protocol: str | None
+    url: str,
+    payload: dict,
+    headers: dict,
+    session_id: str | None,
+    protocol: str | None,
+    deadline: float,
 ) -> tuple[dict, str | None, str | None]:
     """POST one JSON-RPC message. Returns (body, session_id, protocol_version)."""
+    import urllib.request  # only on a cache miss: the import alone costs ~170 ms on Windows
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("schema discovery budget exhausted")
     req_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -200,7 +212,7 @@ def _http_request(
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(), headers=req_headers, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+    with urllib.request.urlopen(req, timeout=remaining) as resp:
         body = resp.read().decode("utf-8", "replace")
         resp_session = resp.headers.get("mcp-session-id")
         content_type = resp.headers.get("Content-Type", "")
@@ -225,11 +237,13 @@ def _http_request(
     return parsed, resp_session or session_id, negotiated
 
 
-def _http_list_tools(server_config: dict) -> list:
+def _http_list_tools(server_config: dict, deadline: float | None = None) -> list:
     url = server_config.get("url") or server_config.get("serverUrl") or ""
     if not url.startswith("http"):
         raise RuntimeError("not an HTTP server config")
     headers = server_config.get("headers") or {}
+    if deadline is None:
+        deadline = time.monotonic() + DISCOVERY_BUDGET_SECONDS
 
     init = {
         "jsonrpc": "2.0",
@@ -241,7 +255,7 @@ def _http_list_tools(server_config: dict) -> list:
             "clientInfo": {"name": "devin-mempalace-validator", "version": "0.4.0"},
         },
     }
-    init_resp, session_id, protocol = _http_request(url, init, headers, None, None)
+    init_resp, session_id, protocol = _http_request(url, init, headers, None, None, deadline)
     if init_resp.get("error"):
         raise RuntimeError(f"initialize failed: {init_resp['error']}")
 
@@ -252,6 +266,7 @@ def _http_list_tools(server_config: dict) -> list:
             headers,
             session_id,
             protocol,
+            deadline,
         )
     except Exception:
         pass
@@ -262,10 +277,39 @@ def _http_list_tools(server_config: dict) -> list:
         headers,
         session_id,
         protocol,
+        deadline,
     )
     if tools_resp.get("error"):
         raise RuntimeError(f"tools/list failed: {tools_resp['error']}")
     return (tools_resp.get("result") or {}).get("tools", [])
+
+
+def _list_tools_within_budget(server_config: dict) -> list:
+    """Run discovery under one hard deadline.
+
+    Per-request socket timeouts do not bound a server that answers slowly
+    byte by byte, so discovery runs in a daemon thread and the hook gives up
+    when the budget is spent. A thread still waiting dies with the process.
+    """
+    import urllib.request  # noqa: F401  # imported before the clock starts
+
+    deadline = time.monotonic() + DISCOVERY_BUDGET_SECONDS
+    outcome: dict = {}
+
+    def run():
+        try:
+            outcome["tools"] = _http_list_tools(server_config, deadline)
+        except BaseException as exc:  # reported to the caller, never raised here
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if "tools" in outcome:
+        return outcome["tools"]
+    if "error" in outcome:
+        raise outcome["error"]
+    raise TimeoutError("schema discovery exceeded its budget")
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +338,13 @@ def validate_arguments(arguments: dict, schema: dict) -> list:
 
     for key, value in arguments.items():
         prop = properties.get(key)
-        if prop and "enum" in prop and value not in prop["enum"]:
+        if not prop or "enum" not in prop:
+            continue
+        # The server drops a null on a normal field so its default applies;
+        # only a property marked x-mempalace-strict refuses null.
+        if value is None and not prop.get(STRICT_SCHEMA_KEY):
+            continue
+        if value not in prop["enum"]:
             errors.append(f"{key} must be one of {prop['enum']}")
 
     return errors
@@ -344,9 +394,20 @@ def _block(reason: str) -> int:
 
 def main() -> int:
     try:
+        return _run()
+    except Exception as exc:
+        # Anything unexpected (a payload, config or schema of the wrong
+        # shape) approves the call: this hook must never fail closed.
+        return _approve(f"validator error: {type(exc).__name__}")
+
+
+def _run() -> int:
+    try:
         data = json.load(sys.stdin)
     except Exception:
         return _approve("unparseable hook payload")
+    if not isinstance(data, dict):
+        return _approve("unexpected hook payload")
 
     resolved = _resolve_call(data)
     if resolved is None:
@@ -371,7 +432,7 @@ def main() -> int:
     tools = _load_cached_tools(key)
     if tools is None:
         try:
-            tools = _http_list_tools(server_config)
+            tools = _list_tools_within_budget(server_config)
             _save_cached_tools(key, tools)
         except Exception as e:
             return _approve(f"could not reach {server_name}: {e}")

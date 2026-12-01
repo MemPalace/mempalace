@@ -16,8 +16,11 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+import pytest
 
 HOOK_PATH = Path(__file__).parent.parent / "hooks" / "devin" / "mcp_validate.py"
 
@@ -136,15 +139,26 @@ class TestValidation:
 
         # wait_for_previous is a transport kwarg the server pops before
         # schema validation — exempt even under additionalProperties:false.
-        assert (
-            module.validate_arguments({"query": "x", "wait_for_previous": True}, strict) == []
-        )
+        assert module.validate_arguments({"query": "x", "wait_for_previous": True}, strict) == []
 
     def test_scalar_coercion_passes(self):
         module = load_hook_module()
         schema = {"properties": {"limit": {"type": "integer"}}}
         # The server coerces "5" -> 5; the hook must not block it.
         assert module.validate_arguments({"limit": "5"}, schema) == []
+
+    def test_null_on_optional_enum_passes_unless_strict(self):
+        """The server drops a null so the default applies; only a property
+        marked x-mempalace-strict refuses it."""
+        module = load_hook_module()
+        lenient = {"properties": {"sort": {"enum": ["newest", "oldest"]}}}
+        assert module.validate_arguments({"sort": None}, lenient) == []
+        strict = {
+            "properties": {"sort": {"enum": ["newest", "oldest"], "x-mempalace-strict": True}}
+        }
+        assert module.validate_arguments({"sort": None}, strict) == [
+            "sort must be one of ['newest', 'oldest']"
+        ]
 
 
 class _McpJsonRpcHandler(BaseHTTPRequestHandler):
@@ -239,6 +253,59 @@ class TestHttpDiscovery:
 
     def _sessions(self):
         return _McpJsonRpcHandler.session_seen
+
+    def test_stalled_server_is_abandoned_within_budget(self):
+        """Per-request socket timeouts do not bound a server that answers
+        initialize and then stalls; the whole discovery has one deadline."""
+        module = load_hook_module()
+        release = threading.Event()
+
+        class Stalls(_McpJsonRpcHandler):
+            def do_POST(self):
+                if self.headers.get("mcp-session-id"):
+                    release.wait(10)
+                super().do_POST()
+
+        server = HTTPServer(("127.0.0.1", 0), Stalls)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                module._list_tools_within_budget(
+                    {"url": f"http://127.0.0.1:{server.server_address[1]}/mcp"}
+                )
+            assert time.monotonic() - started < module.DISCOVERY_BUDGET_SECONDS + 0.5
+        finally:
+            release.set()
+            server.shutdown()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            [],
+            "text",
+            {"tool_name": "mcp_call_tool", "tool_input": "not a dict"},
+            {"tool_name": "mcp_call_tool", "tool_input": {"server_name": 5, "tool_name": []}},
+        ],
+    )
+    def test_malformed_payload_approves(self, tmp_path, payload):
+        proc = run_hook(payload, isolated_env(tmp_path))
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)["decision"] == "approve"
+
+    def test_malformed_config_approves(self, tmp_path):
+        env = isolated_env(tmp_path)
+        cfg_dir = Path(env["DEVIN_PROJECT_DIR"]) / ".devin"
+        (cfg_dir / "config.json").write_text(json.dumps({"mcpServers": {"mempalace": "oops"}}))
+        proc = run_hook(
+            {
+                "tool_name": "mcp_call_tool",
+                "tool_input": {"server_name": "mempalace", "tool_name": "mempalace_search"},
+            },
+            env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)["decision"] == "approve"
 
     def test_unreachable_approves(self, tmp_path):
         env = isolated_env(tmp_path)
