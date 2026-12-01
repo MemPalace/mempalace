@@ -17,6 +17,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Preview any affected wing renames with `mempalace migrate-wings --dry-run`,
   then follow [the wing-name migration procedure](docs/recovery/wing-name-migration.md)
   to merge them when appropriate. Check the dry-run plan before applying it.
+
+- **The first mine that writes to an existing palace after upgrade runs one
+  full integrity check** (no clean result is on record yet) and creates
+  `<palace>/.mempalace/` if it is missing; later mines run the scoped check.
+  If a check finds isolated FTS5 damage, a child process rebuilds and
+  verifies the index while the miner holds the writer lease.
+
 - **The first conversation mine after upgrade re-reads every previously mined
   transcript in its selected sources.** Older rows have no verified source
   fingerprint and must be re-mined once, even when their stored mtime and size
@@ -41,6 +48,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   remain intact. Resolving a transient read failure allows the next pass to
   recover without a source edit. Oversized files are retried until they fit
   the reader's size limit.
+- **Behavior change: `mempalace_kg_invalidate` returns `success: false` when
+  no active fact matches.** It used to answer `success: true` with an `ended`
+  date even when the subject, predicate and object matched nothing (a typo,
+  or a fact that was already ended) and the graph was unchanged. The failure
+  response carries `matched: 0` and an `error`, and has no `ended`; a
+  successful one adds `matched`, the number of active facts ended. MCP
+  clients that treated every invalidate as successful now see the failure.
+  `KnowledgeGraph.invalidate()` returns that count instead of `None`. The
+  write-ahead log still records the intent before the lookup, and now
+  follows it with an outcome entry, so an invalidate that matched nothing is
+  recorded as `success: false`.
+  ([#3011](https://github.com/MemPalace/mempalace/pull/3011))
+- **Behavior change: the Hermes provider's `mempalace_kg_invalidate` returns
+  `success: false` when no active fact matches**, with `matched: 0` and an
+  `error`, and adds `matched` to a successful response. It had the same
+  always-successful answer as the MCP tool above.
+
+### Added
+  the reader's size limit.
+
+### Behaviour changes
+
+- **Diary checkpoints the daemon files get a new id shape,
+  `diary_<wing>_checkpoint_<sha>`.** The id is derived from the entry and an
+  idempotency key, so a checkpoint job replayed after a crashed worker finds
+  the drawer it already filed instead of filing it twice. Direct writes keep
+  the old id shape.
 
 ### Added
 
@@ -61,7 +95,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `palace_query` passes it through.
   ([#3021](https://github.com/MemPalace/mempalace/pull/3021))
 
+- **The bearer token and the Qdrant API key can come from a file.**
+  `MEMPALACE_MCP_HTTP_TOKEN_FILE` and `MEMPALACE_QDRANT_API_KEY_FILE` name a
+  file holding the secret, the `_FILE` convention of the postgres and mysql
+  images, so a Compose secret or a systemd `LoadCredential=` can supply it
+  without putting it in the environment, where `docker inspect`,
+  `docker compose config` and `/proc/<pid>/environ` show it. Setting both a
+  variable and its `_FILE` form is refused at startup, as is an unreadable or
+  empty file; an empty variable counts as unset. `mempalace serve` hands a token
+  file to the server by path, its own generated token included, so the value
+  stays out of the server's environment too. `deploy/docker-compose.server.yml`
+  now passes the token as a Compose secret sourced from the same
+  `MEMPALACE_MCP_HTTP_TOKEN` in `deploy/.env`, so an existing deployment needs no
+  change and its token leaves the container's metadata. (#2626)
+
 ### Performance
+
+- **The post-mine integrity check is scoped to what the mine wrote and runs
+  in a child process** (#2684). A mine that wrote anything used to end with a
+  whole-database `PRAGMA quick_check` (7-12 s on a 1.2 GB palace) in the mining
+  process, beside Chroma's own SQLite. It now scans the rows it wrote for a raw
+  NUL or invalid UTF-8 and quick_checks `embeddings` / `embedding_metadata`
+  (0.2-0.5 s on a 50k-drawer palace). The full check runs on the first mine
+  after a writer died mid-write, every 24 h
+  (`integrity_full_check_interval_hours`), with
+  `post_mine_integrity_check = "full"`, or on demand with the new
+  `mempalace integrity-check`. FTS5 inverted-index damage is now found by that
+  full check rather than by every mine.
 
 - **The Antigravity sidecar no longer loads a second copy of the palace.**
   Its Python bridge starts on first use instead of with every IDE window
@@ -99,12 +159,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   on the first writable open of an existing palace (6.4 s on that palace); a
   read-only open leaves the schema alone.
   ([#2998](https://github.com/MemPalace/mempalace/pull/2998))
+- **Every `mempalace` command starts faster.** `mempalace.cli`, `mempalace.palace`,
+  `mempalace.searcher` and `mempalace.mcp_server` execute their source files
+  into one namespace, and compiled those files from source on every start:
+  no bytecode cache applied to them. They now load through the import
+  system's cache, like any module. The HTTP opener that refuses redirects is
+  built on first use instead of at import. `mempalace --version` went from
+  about 340 ms to 180 ms on a busy machine, which every hook run pays.
+  ([#3038](https://github.com/MemPalace/mempalace/pull/3038))
 
 ### Bug Fixes
 
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
+- `mempalace wake-up` reads a Chroma palace without importing chromadb or
+  building its client, and no longer skips its recent memories ("Palace could
+  not be read right now (TimeoutError)") on a large palace. The read was
+  already plain SQLite, but the collection open in front of it imported
+  chromadb, onnxruntime and numpy and built a `PersistentClient`: about a
+  second of start-up, and a write to `chroma.sqlite3`, several times the
+  500 ms a session-start hook allows. Backends can now offer a
+  `recent_reader` that serves `get_recent` without opening the collection;
+  Chroma's reads `chroma.sqlite3` directly, and wake-up falls back to the
+  collection when that reader cannot answer. `mempalace.backends.chroma`
+  imports chromadb on first use, so other backends no longer load it at all,
+  and the backends import numpy on first use, so a command that touches no
+  vector does not load it.
+  The read itself is narrower too:
+  - Layer 1 ranks its 2,000-drawer window on six metadata keys and then
+    fetches the 15 drawers it prints, where it used to load every document
+    and every metadata cell of the window.
+  - A wing matching at least half the dated drawers is read off the
+    `filed_at` index. It used to be read whole and ordered in Python, which
+    grew with the wing.
+  - A timestamp form (UTC or naive local) is read only when a stored value
+    carries it; the read took three ordered passes whatever the palace held.
+  - Listing the palace's wings to resolve a wing's spellings scanned every
+    metadata row on its first step, because the statement did not rule out
+    NULL and so missed Chroma's partial `(key, string_value)` index. Every
+    wing-scoped search and wake-up paid for that scan.
+
+  In an 80,000-drawer palace on a busy machine, `mempalace wake-up --wing`
+  for a 50,000-drawer wing went from 2.1–2.3 s, usually without its
+  memories, to about 0.55 s with them; the text it prints is unchanged.
+- The hooks now file a session run from any linked git worktree under the
+  main checkout's project wing, wherever the worktree lives (for example
+  `~/.t3/worktrees/<project>/<wt>`, `~/.herdr/worktrees/<repo>/<branch>` or
+  a sibling `../<repo>-<branch>`). Before, only `<project>/.claude/worktrees/`
+  and `<project>/.worktrees/` collapsed, and every other worktree spawned its
+  own wing. The main checkout is found by reading the worktree's `.git` and
+  `commondir` pointer files, with no `git` subprocess; a bare main repo is
+  named without its `.git` suffix. Normal checkouts, non-git folders and
+  worktrees that no longer exist keep the wing they got before. Refs #2939.
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
