@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 
 import pytest
@@ -133,8 +134,9 @@ class _FakeServer:
         }
 
 
-class _LoadedLocal:
+class _LoadedLocal(mcp_proxy._LocalServer):
     def __init__(self, server):
+        super().__init__()
         self.server = server
         self.load_count = 0
 
@@ -143,10 +145,11 @@ class _LoadedLocal:
         return self.server
 
 
-class _UnimportableLocal:
+class _UnimportableLocal(mcp_proxy._LocalServer):
     """A local server whose import fails, as a broken install makes it."""
 
     def __init__(self, error=None):
+        super().__init__()
         self.error = error or ImportError("chromadb failed to import")
 
     def load(self):
@@ -567,6 +570,34 @@ def test_local_fallback_serves_the_palace_the_proxy_was_started_for(monkeypatch,
     assert mcp_server._resolve_kg_path() == str(palace / "knowledge_graph.sqlite3")
     assert mcp_server._READ_ONLY is True
     assert os.environ["MEMPALACE_BACKEND"] == "sqlite_exact"
+
+
+def test_forwarding_after_local_fallback_refreshes_the_idle_watchdog(monkeypatch, tmp_path):
+    from _mcp_server_helpers import _keep_server_command_line_state
+
+    from mempalace import mcp_server
+
+    _keep_server_command_line_state(monkeypatch)
+    monkeypatch.setattr(mcp_server, "_restore_stdout", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_write_stall_watchdog", lambda: None)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "argv", ["mempalace-mcp", "--palace", str(tmp_path)])
+    monkeypatch.setattr(mcp_server, "_last_request_time", time.monotonic())
+
+    local = mcp_proxy._LocalServer()
+    _set_hub(monkeypatch, None)
+    first = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    assert mcp_proxy._handle(first, tmp_path, local)["id"] == 1
+    last_local_request = mcp_server._last_request_time
+
+    # The recovered hub is now the only server handling requests, but the
+    # local watchdog still uses the shared request timestamp.
+    recovered = {"jsonrpc": "2.0", "id": 2, "result": {}}
+    _set_hub(monkeypatch, _Hub(lambda *_args: recovered))
+    second = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    assert mcp_proxy._handle(second, tmp_path, local) is recovered
+    assert mcp_server._last_request_time > last_local_request
 
 
 def test_local_fallback_restores_stdout_before_a_flag_can_be_refused(monkeypatch):
