@@ -4008,7 +4008,7 @@ def test_ingest_transcript_files_a_worktree_session_under_the_main_project(tmp_p
     path = _write_transcript_with_cwd(tmp_path, str(wt))
     Path(path).write_text(Path(path).read_text() + "x" * 200, encoding="utf-8")
     monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
-    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: None)
+    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: MagicMock(hooks_mine_transcript=True))
 
     class Routing:
         blocked = False
