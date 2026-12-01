@@ -266,28 +266,36 @@ def _try_aider_md(content: str) -> Optional[str]:
     """Aider chat history markdown (.aider.chat.history.md)."""
     lines = content.split("\n")
     messages = []
-    current_user = None
+    prompt_lines = None
     assistant_lines = []
 
+    def flush():
+        prompt = "\n".join(prompt_lines).strip()
+        if prompt:
+            messages.append(("user", prompt))
+            assistant_text = "\n".join(assistant_lines).strip()
+            if assistant_text:
+                messages.append(("assistant", assistant_text))
+
     for line in lines:
-        if line.startswith("#### "):
-            if current_user:
-                messages.append(("user", current_user))
-                assistant_text = "\n".join(assistant_lines).strip()
-                if assistant_text:
-                    messages.append(("assistant", assistant_text))
-            current_user = line[5:].strip()
+        if line.startswith("#### ") or line == "####":
+            # Aider writes each line of a multi-line prompt as its own
+            # "#### " line. Lines with no reply between them are one prompt.
+            if prompt_lines is not None and not "\n".join(assistant_lines).strip():
+                prompt_lines.append(line[5:])
+                assistant_lines = []
+                continue
+            if prompt_lines is not None:
+                flush()
+            prompt_lines = [line[5:]]
             assistant_lines = []
             continue
 
-        if current_user is not None:
+        if prompt_lines is not None:
             assistant_lines.append(line)
 
-    if current_user:
-        messages.append(("user", current_user))
-        assistant_text = "\n".join(assistant_lines).strip()
-        if assistant_text:
-            messages.append(("assistant", assistant_text))
+    if prompt_lines is not None:
+        flush()
 
     if len(messages) >= 2:
         return _messages_to_transcript(messages)

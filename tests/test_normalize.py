@@ -109,6 +109,26 @@ def test_aider_md_via_conversations(tmp_path):
     assert "Sure, here's a test file." in conversations[0]
 
 
+def test_aider_md_multiline_prompt_is_one_user_turn(tmp_path):
+    """Aider prefixes every line of a multi-line prompt with ``#### ``."""
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "#### Refactor the router.\n"
+        "#### Keep the public API.\n"
+        "####\n"
+        "#### Add tests.\n\n"
+        "Done: router split into two modules.\n\n"
+        "#### Thanks\n\n"
+        "You're welcome.\n"
+    )
+    conversations = normalize_conversations(str(f))
+    assert len(conversations) == 1
+    convo = conversations[0]
+    assert convo.startswith("> Refactor the router.\nKeep the public API.\n\nAdd tests.")
+    assert "Done: router split into two modules." in convo
+    assert convo.count("> ") == 2
+
+
 def test_aider_conversations_rejects_generic_md(tmp_path):
     """A regular .md file with #### headings passes through unparsed."""
     f = tmp_path / "CONTRIBUTING.md"
