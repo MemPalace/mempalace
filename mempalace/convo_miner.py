@@ -204,7 +204,11 @@ def _is_regular_source_file(filepath: Path, root: Path) -> bool:
         return False
     try:
         fd, st = open_source_file(filepath)
-    except OSError:
+    except OSError as exc:
+        # open_source_file's own refusals (symlink, not a regular file) carry
+        # no errno. An error from the OS is the caller's to report, not a skip.
+        if exc.errno is not None:
+            raise
         return False
     os.close(fd)
     return st.st_size <= MAX_FILE_SIZE
@@ -583,7 +587,14 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
                         file=sys.stderr,
                     )
                     continue
-                if not _is_regular_source_file(filepath, convo_path):
+                try:
+                    if not _is_regular_source_file(filepath, convo_path):
+                        continue
+                except OSError as exc:
+                    print(
+                        f"  SKIP: {filepath.name} (open error: {exc.strerror or exc})",
+                        file=sys.stderr,
+                    )
                     continue
                 files.append(filepath)
     return files
@@ -784,8 +795,8 @@ def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
 
     Precedence (first match wins):
 
-      1. Explicit ``wing`` argument from the user — always wins, even on
-         an AI-tool path. Empty string is treated as "no wing".
+      1. Explicit ``wing`` argument from the user — validated and canonicalized,
+         then wins even on an AI-tool path. Empty string is treated as "no wing".
       2. AI-tool path detection — defaults to ``wing_api`` so Claude
          Code / Codex / Gemini conversations group under a single wing
          dedicated to API-sourced content.
@@ -795,10 +806,10 @@ def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
          ``room_detector_local``, and ``miner.load_config`` so all
          wing-slug producers stay in sync.
     """
-    from .config import normalize_wing_name
+    from .config import canonical_wing, normalize_wing_name
 
     if wing:
-        return wing
+        return canonical_wing(wing, "wing")
     if _is_ai_tool_path(convo_path):
         return "wing_api"
     return normalize_wing_name(convo_path.name)
@@ -1074,8 +1085,14 @@ def _mine_convos_impl(
                 files_skipped += 1
                 continue
 
-            if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
-                files_skipped += 1
+            try:
+                if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
+                    files_skipped += 1
+                    continue
+            except OSError as exc:
+                # Unreadable since the scan. Same contract as a failed read:
+                # warn, keep it eligible for retry, never count it as filed.
+                logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
             source_metadata: dict = {}

@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- Explicit `mine --mode convos --wing` now normalizes valid names to a
+  canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
+  differently spelled wing are not moved automatically. Re-mining the same
+  transcript into the canonical destination can leave copies in the old wing.
+  Preview any affected wing renames with `mempalace migrate-wings --dry-run`,
+  then follow [the wing-name migration procedure](docs/recovery/wing-name-migration.md)
+  to merge them when appropriate. Check the dry-run plan before applying it.
+
 - **The first mine that writes to an existing palace after upgrade runs one
   full integrity check** (no clean result is on record yet) and creates
   `<palace>/.mempalace/` if it is missing; later mines run the scoped check.
@@ -162,6 +170,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- Explicit `mine --mode convos --wing` names now use the same validated,
+  canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
+  Existing drawers under noncanonical wing names are not migrated.
+- **A conversation file the miner cannot open is reported, not dropped or
+  counted as filed.** `stat` needs no read permission, so a transcript the
+  miner may not read (mode `000`, or another user's `0600` file) passed the
+  scanner's checks and failed only at `open`, which was swallowed:
+  `scan_convos` dropped it with no `SKIP:` line, and a file that became
+  unreadable after the scan was counted under "Files skipped (already
+  filed)". The scanner now prints
+  `SKIP: <name> (open error: Permission denied)`, and the mine loop warns
+  and leaves the file eligible for retry, the same as a failed read.
+  ([#3083](https://github.com/MemPalace/mempalace/pull/3083),
+  [#3082](https://github.com/MemPalace/mempalace/issues/3082))
 - **`embedding_device=cuda` (and `auto` on NVIDIA) uses the GPU with the
   pip-installed CUDA runtime on Windows.** `onnxruntime-gpu[cuda,cudnn]`
   installs CUDA and cuDNN as `nvidia-*` wheels, which are not on the Windows
@@ -223,6 +245,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   archive is left intact. Thanks to [Lautaro Antúnez](https://github.com/Staberman).
   ([#3059](https://github.com/MemPalace/mempalace/pull/3059),
   [#3053](https://github.com/MemPalace/mempalace/issues/3053))
+- `mempalace wings split` resolves a Claude Code transcript from a
+  `<project>/.worktrees/<wt>` checkout to `<project>`, as the hooks have
+  done since [#2586](https://github.com/MemPalace/mempalace/pull/2586),
+  instead of planning one wing per worktree. `mempalace audit` uses the
+  same resolution.
 - **Importing `mempalace` no longer caps the thread pools of the process.**
   The cap from [#3022](https://github.com/MemPalace/mempalace/pull/3022) was
   set at package import, so CPU embedding (EmbeddingGemma through torch) ran

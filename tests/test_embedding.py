@@ -1009,7 +1009,8 @@ def _preload_ort(calls, preload=True):
         calls.append("session")
         return SimpleNamespace(get_providers=lambda: list(providers))
 
-    ort = SimpleNamespace(InferenceSession=session)
+    # EmbeddingGemma builds its own SessionOptions (#3085); any attribute bag will do.
+    ort = SimpleNamespace(InferenceSession=session, SessionOptions=SimpleNamespace)
     if preload:
         ort.preload_dlls = lambda: calls.append("preload")
     return ort
