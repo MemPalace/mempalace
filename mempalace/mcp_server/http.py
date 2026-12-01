@@ -21,17 +21,32 @@ class _RWLock:
         self._writer_ident = None
         self._waiting_writers = 0
         self._waiting_readers = 0
+        self._waiting_reader_tokens = set()
+        self._readers_only_handoff = False
+        self._readers_only_owed = set()
         # True while a yielding writer lets queued readers in (yield_write).
         self._handoff = False
 
     def acquire_read(self) -> None:
         with self._cond:
+            # A unique ticket identifies each reader already waiting when a
+            # CPU-only writer handoff begins; later arrivals must not satisfy
+            # the promise made to the original waiters.
+            ticket = object()
+            self._waiting_reader_tokens.add(ticket)
             self._waiting_readers += 1
             try:
-                while self._writer or (self._waiting_writers and not self._handoff):
+                while (
+                    self._writer
+                    or (self._waiting_writers and not self._handoff)
+                    or (self._readers_only_handoff and ticket not in self._readers_only_owed)
+                ):
                     self._cond.wait()
             finally:
                 self._waiting_readers -= 1
+                self._waiting_reader_tokens.discard(ticket)
+                if self._handoff:
+                    self._cond.notify_all()
             self._readers += 1
             if self._handoff:
                 self._cond.notify_all()
@@ -39,9 +54,15 @@ class _RWLock:
     def try_acquire_read(self) -> bool:
         """Take the read side only if that needs no wait."""
         with self._cond:
-            if self._writer or (self._waiting_writers and not self._handoff):
+            if (
+                self._writer
+                or self._readers_only_handoff
+                or (self._waiting_writers and not self._handoff)
+            ):
                 return False
             self._readers += 1
+            if self._handoff:
+                self._cond.notify_all()
             return True
 
     def owns_write(self) -> bool:
@@ -57,7 +78,7 @@ class _RWLock:
         with self._cond:
             self._waiting_writers += 1
             try:
-                while self._writer or self._readers:
+                while self._writer or self._readers or self._readers_only_handoff:
                     self._cond.wait()
                 self._writer = True
                 self._writer_ident = threading.get_ident()
@@ -106,6 +127,47 @@ class _RWLock:
                 self._writer_ident = threading.get_ident()
             finally:
                 self._waiting_writers -= 1
+            return True
+
+    def yield_to_waiting_readers(self) -> bool:
+        """Serve readers already queued during a CPU-only writer section.
+
+        Unlike yield_write(), no other writer may enter during this handoff:
+        the source mine still owns its mutation transaction. Call only after
+        materializing the relevant backend snapshot, when the current stage
+        does not touch mutable backend handles.
+        """
+        with self._cond:
+            if not self._writer or self._writer_ident != threading.get_ident():
+                return False
+            if not self._waiting_readers:
+                return False
+
+            # Freeze the exact queued readers owed a turn. A newly arriving
+            # opportunistic reader cannot satisfy this obligation in place of
+            # a reader already blocked when the mine yielded.
+            owed = set(self._waiting_reader_tokens)
+            self._readers_only_owed = owed
+            self._readers_only_handoff = True
+            self._handoff = True
+            self._writer = False
+            self._writer_ident = None
+            self._waiting_writers += 1
+            self._cond.notify_all()
+            try:
+                while not owed.isdisjoint(self._waiting_reader_tokens):
+                    self._cond.wait()
+                self._handoff = False
+                while self._writer or self._readers:
+                    self._cond.wait()
+                self._writer = True
+                self._writer_ident = threading.get_ident()
+            finally:
+                self._handoff = False
+                self._readers_only_handoff = False
+                self._readers_only_owed = set()
+                self._waiting_writers -= 1
+                self._cond.notify_all()
             return True
 
     def read_lock(self):
@@ -158,6 +220,7 @@ _HTTP_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 _HTTP_ACTIVE_CLIENT_WINDOW_S = 120.0
 
 _HTTP_PROTOCOL_METHODS = frozenset({"initialize", "ping", "tools/list"})
+_HTTP_LIGHT_MCP_PATH = "/mcp/light"
 
 # SSE stream limits (GET /logstream/stream). Each connected client holds one
 # handler thread, so the cap is a thread-exhaustion guard, not a rate limit.
@@ -698,7 +761,10 @@ def _http_dispatch(request):
         locks = (
             _HTTP_MINE_LOCK,
             _HTTP_REQUEST_LOCK,
-            mine_yield_hook(_HTTP_REQUEST_LOCK.yield_write),
+            mine_yield_hook(
+                _HTTP_REQUEST_LOCK.yield_write,
+                readers_fn=_HTTP_REQUEST_LOCK.yield_to_waiting_readers,
+            ),
         )
         with _http_call_timing(tool_name, "write", locks):
             return handle_request(request)
@@ -730,6 +796,13 @@ def _http_dispatch(request):
         return handle_request(request)
 
 
+def _http_dispatch_light(request):
+    """Dispatch the lightweight catalog through the same locks and guards as /mcp."""
+    from ..mcp_light_server import _dispatch_light_request
+
+    return _dispatch_light_request(request, _http_dispatch, read_lock=_HTTP_REQUEST_LOCK.read_lock)
+
+
 def _http_handle_get(handler) -> None:
     """Route GET requests. Module-level (like the other _http_* helpers) to
     keep _build_http_server under the C901 complexity ceiling.
@@ -745,6 +818,16 @@ def _http_handle_get(handler) -> None:
     if path == "/statusz":
         if not handler._request_rejected(require_auth=True):
             handler._send_json(200, handler._status_payload())
+        return
+    if path == _HTTP_LIGHT_MCP_PATH:
+        # The endpoint supports JSON replies to POST requests and no MCP SSE stream.
+        if not handler._request_rejected(require_auth=True):
+            handler._record_request(405)
+            handler.send_response(405)
+            handler.send_header("Allow", "POST")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            handler.close_connection = True
         return
     if path == "/logstream/stream":
         # Events and artifacts expose work metadata and patch contents;
@@ -1299,7 +1382,10 @@ def _http_serve_logstream_stream(handler) -> None:
                 else _call_logstream(lambda ls: ls.list_events(limit=_SSE_BATCH_LIMIT, **filters))
             )
             for event in events:
-                frame = f"id: {event['id']}\nevent: logstream\ndata: {dumps_internal(event)}\n\n"
+                # One SSE field per id: a line break in an id (a remote event
+                # applied before ids were checked) must not open another field.
+                event_id = str(event["id"]).replace("\r", " ").replace("\n", " ")
+                frame = f"id: {event_id}\nevent: logstream\ndata: {dumps_internal(event)}\n\n"
                 handler.wfile.write(frame.encode("utf-8"))
                 cursor = event["id"]
                 last_write = time.monotonic()
@@ -1335,13 +1421,18 @@ def _http_resolve_token(host: str) -> str:
     from the same place, unless ``MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN``
     (``mempalace serve --allow-insecure``) says a trusted proxy guards it.
     """
-    token = env_str("MEMPALACE_MCP_HTTP_TOKEN", "")
+    from ..secret_env import read_secret_env
+
+    # MEMPALACE_MCP_HTTP_TOKEN_FILE (a Compose secret, a systemd credential)
+    # keeps the token out of the environment; a bad one raises before bind.
+    token = (read_secret_env("MEMPALACE_MCP_HTTP_TOKEN") or "").strip()
     if token or _http_local_only(host) or env_bool(_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV, False):
         return token
     if not _config.palace_path:
         raise ValueError(
-            "MCP HTTP needs a bearer token: set MEMPALACE_MCP_HTTP_TOKEN or a palace "
-            f"path, or set {_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV}=1 to serve without one."
+            "MCP HTTP needs a bearer token: set MEMPALACE_MCP_HTTP_TOKEN (or "
+            "MEMPALACE_MCP_HTTP_TOKEN_FILE) or a palace path, or set "
+            f"{_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV}=1 to serve without one."
         )
     from .. import server_registry
 
@@ -1360,6 +1451,8 @@ def _build_http_server(host: str, port: int):
     """
     import socket
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from .._net import bind_without_reverse_dns
 
     auth_token = _http_resolve_token(host)
 
@@ -1384,7 +1477,10 @@ def _build_http_server(host: str, port: int):
                 # Reserve the port before binding, so a server that binds it
                 # later fails instead of sharing it.
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            super().server_bind()
+            # Not super().server_bind(): HTTPServer's resolves the bind address
+            # back to a name, and a host without reverse DNS for it waits out
+            # the resolver before the first request is served.
+            bind_without_reverse_dns(self)
 
         # socketserver's default listen backlog is 5. The palace RWLock means
         # one slow request can hold every handler thread while new sessions
@@ -1460,14 +1556,16 @@ def _build_http_server(host: str, port: int):
             if self._request_rejected(require_auth=True):
                 return
             path = urlparse(self.path).path
-            if path != "/mcp":
+            if path not in ("/mcp", _HTTP_LIGHT_MCP_PATH):
                 self.send_error(404, "Not Found")
                 return
             # A browser can send text/plain cross-origin without a CORS preflight;
             # it cannot send application/json, so only JSON reaches the dispatcher.
             media_type = (self.headers.get("Content-Type") or "").split(";", 1)[0]
             if media_type.strip().lower() != "application/json":
-                self.send_error(415, "Unsupported Media Type", "POST /mcp needs application/json")
+                self.send_error(
+                    415, "Unsupported Media Type", f"POST {path} needs application/json"
+                )
                 return
 
             try:
@@ -1497,7 +1595,8 @@ def _build_http_server(host: str, port: int):
             # Locking policy lives in _http_dispatch: global lock for
             # Chroma-touching tools, lock-free for logstream tools.
             try:
-                response = _http_dispatch(request)
+                dispatch = _http_dispatch_light if path == _HTTP_LIGHT_MCP_PATH else _http_dispatch
+                response = dispatch(request)
             except Exception:
                 # Without this the exception escaped into BaseHTTPRequestHandler,
                 # which closes the connection with no reply at all -- the client
@@ -1598,6 +1697,8 @@ def _serve_http(host: str, port: int) -> None:
                     "mine_include_ignored",
                     "mine_include_subagents",
                     "search_cli_compatible",
+                    "search_lexical",
+                    "list_drawers_recent",
                 ],
                 search_config_fingerprint=_config.search_config_fingerprint,
             )

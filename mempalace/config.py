@@ -20,6 +20,7 @@ from pathlib import Path
 from . import fsio, paths
 from ._env import env_flag, env_float, env_int, env_str, parse_bool, parse_number
 from ._once import first_time
+from .secret_env import read_secret_env
 from .write_routing import (
     ResolvedWriteRoutingPolicy,
     RoutingPolicyCandidate,
@@ -127,8 +128,9 @@ def wing_aliases(wing: str, known=()) -> list:
         for name in sorted(known):
             if name in names or not isinstance(name, str):
                 continue
-            stored = name[len("wing_") :] if name.startswith("wing_") else name
-            if normalize_wing_name(stored) == slug:
+            # Slug first: `wing-c++` only shows its prefix once slugged.
+            stored = normalize_wing_name(name)
+            if stored.removeprefix("wing_") == slug:
                 names.append(name)
     return names
 
@@ -821,8 +823,12 @@ class MempalaceConfig:
 
     @property
     def qdrant_api_key(self):
-        """API key for the opt-in ``qdrant`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_QDRANT_API_KEY")
+        """API key for the opt-in ``qdrant`` backend, if configured.
+
+        ``MEMPALACE_QDRANT_API_KEY_FILE`` names a file holding the key, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_QDRANT_API_KEY")
         if env_val:
             return env_val
         value = self._file_config.get("qdrant_api_key")
@@ -1513,6 +1519,50 @@ class MempalaceConfig:
         except (TypeError, ValueError):
             parsed = 2
         return max(1, parsed)
+
+    @property
+    def post_mine_integrity_check(self) -> str:
+        """``"scoped"`` (default) or ``"full"``: what a writing mine checks at its end.
+
+        ``scoped`` scans the rows the mine wrote and quick_checks the two
+        tables writes touch, running the whole-database check only when it is
+        due (see :mod:`mempalace.integrity_check`). ``full`` restores the
+        whole-database ``PRAGMA quick_check`` after every writing mine. Reads
+        ``MEMPALACE_POST_MINE_INTEGRITY_CHECK`` env first, then
+        ``post_mine_integrity_check`` in ``config.json``. Anything else is
+        ``scoped``.
+        """
+        for raw in (
+            os.environ.get("MEMPALACE_POST_MINE_INTEGRITY_CHECK"),
+            self._file_config.get("post_mine_integrity_check"),
+        ):
+            if isinstance(raw, str) and raw.strip().lower() in ("scoped", "full"):
+                return raw.strip().lower()
+        return "scoped"
+
+    @property
+    def integrity_full_check_interval_hours(self) -> float:
+        """Hours a clean full check stays fresh before a writing mine runs another.
+
+        Reads ``MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS`` env first, then
+        ``integrity_full_check_interval_hours`` in ``config.json``, then 24.
+        ``0`` turns the interval trigger off (the unclean-exit trigger and
+        ``mempalace integrity-check`` still run the full check). Negative or
+        non-numeric values fall back to the default.
+        """
+        for raw in (
+            os.environ.get("MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS"),
+            self._file_config.get("integrity_full_check_interval_hours"),
+        ):
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value >= 0 and value == value and value != float("inf"):
+                return value
+        return 24.0
 
     @property
     def max_backups(self) -> int:

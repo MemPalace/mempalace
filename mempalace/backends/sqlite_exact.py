@@ -20,8 +20,6 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-import numpy as np
-
 from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     decode_record,
@@ -33,6 +31,7 @@ from ..stored_text import (
 from ..timeutil import recency_floor, recency_key, utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
 from ._magic import has_sqlite_magic, read_header_fields
+from ._numpy import np
 from .base import (
     BackendClosedError,
     BackendError,
@@ -60,6 +59,9 @@ _DB_FILENAME = "sqlite_exact.sqlite3"
 # stamp the checkpoint with the same mtime as the previous one.
 _WRITE_GENERATION_KEY = "write_generation"
 _WRITE_GENERATION_SQL = "SELECT value FROM meta WHERE key = ?"
+
+# Rows per fetchmany() block when streaming a full vector load.
+_LOAD_CHUNK_ROWS = 4096
 
 
 def _bump_write_generation(executor) -> None:
@@ -127,6 +129,9 @@ _SOURCE_FILE_INDEX = "idx_documents_coll_source_file"
 # so the ordering reads never touch the rows.
 _FILED_AT_INDEX = "idx_documents_coll_filed_at"
 _WING_FILED_AT_INDEX = "idx_documents_coll_wing_filed_at"
+# Both current drawer chunks and legacy diary chunks resolve through these
+# high-cardinality metadata keys. Indexes are additive, like source_file.
+_PARENT_ID_KEYS = ("parent_drawer_id", "parent_entry_id")
 
 
 def _json_field_sql(key: str, *, locus_columns: bool = True) -> str:
@@ -195,8 +200,14 @@ def _equality_where_sql(
     for key, expected in where.items():
         if key.startswith("$") or not _FACET_FIELD_RE.match(key):
             return None
-        expr = _json_field_sql(key, locus_columns=locus_columns)
+        # Generated locus columns have TEXT affinity. Numeric predicates
+        # must inspect the original JSON type, not coerce 1 into "1".
+        expr = _json_field_sql(
+            key, locus_columns=locus_columns and _text_equality_operand(expected)
+        )
         if not isinstance(expected, dict):
+            if not _pushable_scalar(expected):
+                return None
             clauses.append(f"{expr} = ?")
             params.append(encode_filter(expected))
             continue
@@ -227,10 +238,49 @@ def _equality_where_sql(
 _MAX_PUSHED_IN = 500
 
 
+def _text_equality_operand(value) -> bool:
+    if isinstance(value, dict):
+        if list(value) == ["$eq"]:
+            value = value["$eq"]
+        elif list(value) == ["$in"]:
+            values = value["$in"]
+            return isinstance(values, (list, tuple)) and all(isinstance(v, str) for v in values)
+    return isinstance(value, str)
+
+
 def _pushable_scalar(value) -> bool:
     return isinstance(value, (str, int, float)) and not (
         isinstance(value, float) and value != value
     )
+
+
+def _get_where_sql(where, *, collection_id, locus_columns):
+    """Push equality disjunctions as a union of collection-scoped row lookups.
+
+    A plain ``collection_id = ? AND (a = ? OR b = ?)`` can make SQLite
+    scan every row in the collection despite indexes on both fields. Each
+    arm instead seeks its own index. The arms join with UNION ALL: ``rowid
+    IN`` already counts a row matched by two arms once, and SQLite 3.53
+    plans a plain UNION as a rowid-ordered merge that scans the collection. The caller orders and paginates the combined result.
+    Unsupported predicates retain the decoded Python filter path.
+    """
+    if not isinstance(where, dict) or list(where) != ["$or"]:
+        return _equality_where_sql(where, locus_columns=locus_columns)
+    children = where["$or"] or []
+    if not isinstance(children, list) or len(children) > 100:
+        return None  # stay below SQLite's compound SELECT limit
+    arms = []
+    params = []
+    for child in children:
+        part = _equality_where_sql(child, locus_columns=locus_columns)
+        if part is None:
+            return None
+        sql, values = part
+        arms.append(f"SELECT rowid FROM documents WHERE collection_id = ? AND ({sql})")
+        params.extend([collection_id, *values])
+    if not arms:
+        return "0=1", []
+    return "rowid IN (" + " UNION ALL ".join(arms) + ")", params
 
 
 def _cosine_distances(
@@ -861,10 +911,10 @@ class SQLiteExactCollection(BaseCollection):
         validate_where(where_document)
         spec = spec or _IncludeSpec.resolve(None, default_distances=False)
         collection_id = self._collection_id(cur)
-        push = (
-            None
-            if where_document
-            else _equality_where_sql(where, locus_columns=self._handle.has_locus_columns)
+        push = _get_where_sql(
+            where,
+            collection_id=collection_id,
+            locus_columns=self._handle.has_locus_columns,
         )
         python_where = where is not None and push is None
         need_doc = spec.documents or bool(where_document)
@@ -1160,7 +1210,12 @@ class SQLiteExactCollection(BaseCollection):
     ) -> tuple[list[str], np.ndarray, np.ndarray, list[dict]]:
         wing_expr = _json_field_sql("wing", locus_columns=self._handle.has_locus_columns)
         room_expr = _json_field_sql("room", locus_columns=self._handle.has_locus_columns)
-        rows = cur.execute(
+        # Stream rows into one preallocated matrix. ``fetchall()`` plus a list of
+        # per-row arrays plus ``np.stack`` held roughly three copies of the matrix at once.
+        total = cur.execute(
+            "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+        ).fetchone()[0]
+        stream = cur.execute(
             f"""
             SELECT id, embedding, {wing_expr}, {room_expr},
                    json_extract(metadata_json, '$.source_file')
@@ -1169,36 +1224,50 @@ class SQLiteExactCollection(BaseCollection):
             ORDER BY rowid
             """,
             (collection_id,),
-        ).fetchall()
+        )
         ids: list[str] = []
-        vecs: list[np.ndarray] = []
         metas: list[dict] = []
-        for doc_id, blob, wing, room, source_file in rows:
-            vec = _decode_array(blob)
-            if vec is None:
-                continue
-            if expected is not None and vec.size != expected:
-                continue
-            ids.append(doc_id)
-            vecs.append(vec)
-            meta = {}
-            if wing is not None:
-                meta["wing"] = decode_value(wing)
-            if room is not None:
-                meta["room"] = decode_value(room)
-            if source_file is not None:
-                meta["source_file"] = decode_value(source_file)
-            metas.append(meta)
-        if not vecs:
+        buffer: Optional[np.ndarray] = None
+        norm_buffer: Optional[np.ndarray] = None
+        normed = 0
+        while chunk := stream.fetchmany(_LOAD_CHUNK_ROWS):
+            for doc_id, blob, wing, room, source_file in chunk:
+                vec = _decode_array(blob)
+                if vec is None:
+                    continue
+                if expected is not None and vec.size != expected:
+                    continue
+                n = len(ids)
+                if buffer is None:
+                    buffer = np.empty((total, vec.size), dtype=np.float32)
+                    norm_buffer = np.empty(total, dtype=np.float32)
+                elif n == len(buffer):  # rows were added after COUNT(*)
+                    buffer = np.concatenate([buffer, np.empty_like(buffer)])
+                    norm_buffer = np.concatenate([norm_buffer, np.empty_like(norm_buffer)])
+                if vec.size != buffer.shape[1]:
+                    raise ValueError("all input arrays must have same shape")
+                buffer[n] = vec
+                ids.append(doc_id)
+                meta = {}
+                if wing is not None:
+                    meta["wing"] = decode_value(wing)
+                if room is not None:
+                    meta["room"] = decode_value(room)
+                if source_file is not None:
+                    meta["source_file"] = decode_value(source_file)
+                metas.append(meta)
+            if buffer is not None and len(ids) > normed:
+                # Per chunk: one whole-matrix np.linalg.norm allocates a matrix-sized temporary.
+                norm_buffer[normed : len(ids)] = np.linalg.norm(buffer[normed : len(ids)], axis=1)
+                normed = len(ids)
+        if buffer is None:
             return (
                 ids,
                 np.zeros((0, expected or 0), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
                 metas,
             )
-        mat = np.stack(vecs)
-        norms = np.linalg.norm(mat, axis=1)
-        return ids, mat, norms, metas
+        return ids, buffer[: len(ids)], norm_buffer[: len(ids)], metas
 
     def _hydrate(self, cur, collection_id: int, ids: list[str], spec) -> tuple[dict, dict]:
         docs: dict[str, str] = {}
@@ -1257,17 +1326,19 @@ class SQLiteExactCollection(BaseCollection):
         # Unfiltered (or SQL-pushable equality) pages: LIMIT/OFFSET in SQL.
         # Negative bounds stay on the Python slice path — SQLite does not
         # honor a negative LIMIT/OFFSET the way a Python slice does.
-        python_where = bool(where_document) or (
-            where is not None
-            and _equality_where_sql(where, locus_columns=self._handle.has_locus_columns) is None
-        )
-        push_page = (
-            not python_where
-            and (limit is None or limit >= 0)
-            and (offset is None or offset >= 0)
-            and (limit is not None or offset)
-        )
         with self._cursor() as cur:
+            push = _get_where_sql(
+                where,
+                collection_id=self._collection_id(cur),
+                locus_columns=self._handle.has_locus_columns,
+            )
+            python_where = bool(where_document) or (where is not None and push is None)
+            push_page = (
+                not python_where
+                and (limit is None or limit >= 0)
+                and (offset is None or offset >= 0)
+                and (limit is not None or offset)
+            )
             if push_page:
                 rows = self._rows(
                     cur,
@@ -1954,6 +2025,11 @@ class SQLiteExactBackend(BaseBackend):
         if "dimension" not in columns:
             conn.execute("ALTER TABLE collections ADD COLUMN dimension INTEGER")
         self._ensure_locus_columns(conn)
+        for key in _PARENT_ID_KEYS:
+            conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_documents_coll_{key} "
+                f"ON documents(collection_id, json_extract(metadata_json, '$.{key}'))"
+            )
         try:
             conn.execute(
                 """

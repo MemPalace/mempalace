@@ -479,6 +479,10 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
     print(f"  Out of scope:   {report['out_of_scope']}  (kept)")
+    if report.get("preserved"):
+        print(
+            f"  Preserved:      {report['preserved']}  (kept: conversation, diary or manual memory)"
+        )
 
     by_source = report.get("by_source") or {}
     if by_source:
@@ -525,6 +529,11 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
         entry=payload.get("entry") or "",
         topic=payload.get("topic") or "general",
         wing=payload.get("wing") or "",
+        **(
+            {"idempotency_key": payload["idempotency_key"]}
+            if payload.get("idempotency_key")
+            else {}
+        ),
     )
     result.setdefault("exit_code", 0 if result.get("success") else 1)
     return result

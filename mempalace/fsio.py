@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Tuple, Union
 
+from ._source_state import SourceChangedDuringReadError, source_fingerprint
 from .timeutil import filename_stamp
 
 PathLike = Union[str, os.PathLike]
@@ -129,6 +130,23 @@ def _chmod_quiet(path: PathLike, mode: int) -> None:
         pass
 
 
+def make_private_dir(path: PathLike) -> Path:
+    """Create ``path`` (and its parents) and restrict it to its owner.
+
+    ``mkdir(mode=0o700)`` is masked by the umask, so the mode is set with an
+    unconditional ``chmod`` after the directory exists, whether this call
+    created it or not, the same as the WAL, tunnel, server-token and export
+    directories. Windows has no POSIX modes, so the ``chmod`` is skipped
+    there; a filesystem that refuses it is tolerated. Raises ``OSError`` only
+    when the directory cannot be created.
+    """
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if not _WINDOWS:
+        _chmod_quiet(path, 0o700)
+    return path
+
+
 def _open_body(target, mode: str, binary: bool):
     opener = os.fdopen if isinstance(target, int) else open
     if binary:
@@ -152,18 +170,35 @@ def write_in_place(
         _chmod_quiet(path, 0o600)
 
 
+def _existing_mode(path: Path) -> Optional[int]:
+    """The permission bits of the regular file at ``path``, or None.
+
+    ``lstat`` so a link at ``path`` reports nothing: a publish that does not
+    follow links replaces it, and one that does has already resolved it.
+    """
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return stat.S_IMODE(st.st_mode)
+
+
 def _fill_temp(
-    fd: int, tmp: str, write_body: Callable[[Any], None], binary: bool, private: bool
+    fd: int, tmp: str, write_body: Callable[[Any], None], binary: bool, mode: Optional[int]
 ) -> None:
     """Serialize into ``fd`` and fsync before anything is published.
 
-    The mode is set before the write. Under a umask that clears the owner's
-    write bit, ``O_CREAT`` leaves the file at 0400, and one left behind by a
-    killed run is then a name its owner cannot open.
+    ``mode``, when given, is set before the write: ``os.open`` applied the
+    umask to the creation mode, and this is where a file keeps the bits its
+    predecessor had. Under a umask that clears the owner's write bit,
+    ``O_CREAT`` leaves the file at 0400, and one left behind by a killed run
+    is then a name its owner cannot open.
     """
     try:
-        if private:
-            _chmod_quiet(tmp, 0o600)
+        if mode is not None:
+            _chmod_quiet(tmp, mode)
         with _open_body(fd, "w", binary) as handle:
             write_body(handle)
             handle.flush()
@@ -183,7 +218,8 @@ def _open_publish_temp(path: Path, mode: int):
     return open_new_temp_file(path.parent, prefix=f".{path.name}.", suffix=".tmp", mode=mode)
 
 
-def _replace(tmp: str, path: Path) -> None:
+def replace_with_retry(tmp: PathLike, path: PathLike) -> None:
+    """Replace a file, retrying transient Windows sharing violations."""
     for delay in _REPLACE_BACKOFF:
         try:
             os.replace(tmp, str(path))
@@ -277,8 +313,9 @@ def atomic_publish(
 
     ``write_body`` gets a UTF-8 text handle, or a bytes handle when
     ``binary`` is set (no newline translation). The file is 0600 unless
-    ``private`` is false, which leaves the mode to the umask as a plain
-    ``open()`` does. With ``follow_symlinks`` false a link at ``path`` is
+    ``private`` is false, which keeps the mode of the regular file being
+    replaced, as ``open(path, "w")`` would, and leaves a new file's mode to
+    the umask. With ``follow_symlinks`` false a link at ``path`` is
     replaced rather than written through, and there is no in-place fallback,
     since writing in place would follow it. Otherwise the write falls back to
     ``write_in_place`` only when the directory refuses a new name (``EACCES``,
@@ -286,9 +323,11 @@ def atomic_publish(
     Every other failure propagates and does not truncate ``path``.
     """
     path = write_target(path) if follow_symlinks else Path(path)
-    mode = 0o600 if private else 0o666
+    # A replacement is a new inode: without this, a 0600 file the user had
+    # locked down would come back at the umask default after every save.
+    keep = 0o600 if private else _existing_mode(path)
     try:
-        fd, tmp = _open_publish_temp(path, mode)
+        fd, tmp = _open_publish_temp(path, 0o666 if keep is None else keep)
     except OSError as exc:
         if not follow_symlinks or exc.errno not in _IN_PLACE_ERRNOS:
             raise
@@ -296,9 +335,9 @@ def atomic_publish(
         _warn_in_place(path, why="a temporary file")
         return
 
-    _fill_temp(fd, tmp, write_body, binary, private)
+    _fill_temp(fd, tmp, write_body, binary, keep)
     try:
-        _replace(tmp, path)
+        replace_with_retry(tmp, path)
     except BaseException as exc:
         _finish_failed_replace(exc, tmp, path, write_body, binary, private, follow_symlinks)
         return
@@ -399,7 +438,7 @@ def move_aside(path: PathLike, *, label: str) -> Optional[str]:
     fd, target = open_new_temp_file(path.parent, prefix=f"{path.name}.{label}-{stamp}-")
     os.close(fd)
     try:
-        _replace(str(path), Path(target))
+        replace_with_retry(str(path), Path(target))
     except FileNotFoundError:
         unlink_quietly(target)
         return None
@@ -534,18 +573,62 @@ def open_source_file(path: PathLike) -> Tuple[int, os.stat_result]:
     return fd, st
 
 
-def read_source_text(path: PathLike, *, max_bytes: int) -> Tuple[str, str, float]:
+def read_source_text(
+    path: PathLike, *, max_bytes: int, source_metadata: Optional[dict] = None
+) -> Tuple[str, str, float]:
     """Read a source file whole: ``(text, encoding, mtime)``.
 
     The mtime comes from the ``fstat`` taken before the read, so a caller
     never stamps text with the mtime of a later append. Newlines are
     read as in text mode; see ``decode_source`` for the decoding. Raises
     ``OSError`` for a symlink, a non-regular file, or more than ``max_bytes``.
+
+    When supplied, ``source_metadata`` receives the descriptor's mtime and
+    fingerprint only after its state is verified unchanged across the read.
+    An unstable read raises ``SourceChangedDuringReadError`` without updating
+    that metadata, so the caller can preserve its previous stored snapshot.
     """
     fd, st = open_source_file(path)
     with os.fdopen(fd, "rb") as handle:
         if st.st_size > max_bytes:
             raise OSError(f"file too large ({st.st_size // (1024 * 1024)} MB)")
-        raw = handle.read()
+        # A sized read may allocate its entire request even for a tiny file.
+        # Bound each allocation and the total, including growth after fstat.
+        # One extra byte distinguishes an exact-limit file from overflow.
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining:
+            chunk = handle.read(min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if not remaining:
+            raise OSError(f"file too large (exceeds {max_bytes} bytes)")
+        raw = b"".join(chunks)
+        del chunks, chunk
+        if source_metadata is not None:
+            fingerprint = source_fingerprint(st)
+            if source_fingerprint(os.fstat(handle.fileno())) != fingerprint:
+                raise SourceChangedDuringReadError(f"Source changed while reading {path}")
     text, encoding = decode_source(raw, universal_newlines=True)
+    if source_metadata is not None:
+        source_metadata.update(source_mtime=st.st_mtime, source_fingerprint=fingerprint)
     return text, encoding, st.st_mtime
+
+
+def is_regular_or_absent(path: PathLike) -> bool:
+    """Whether ``path`` is a regular file or nothing at all.
+
+    Tells a writer that opening ``path`` creates or replaces a file of its
+    own: a symbolic link (dangling or not), a directory, a FIFO or a device
+    there is not. ``exists()`` and ``is_file()`` follow links, so they cannot
+    make that distinction; this uses ``lstat``.
+    """
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)

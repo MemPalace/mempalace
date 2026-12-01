@@ -6,7 +6,7 @@ import urllib.request
 
 import pytest
 
-from mempalace import server_registry
+from mempalace import _net, server_registry
 from mempalace.hub_client import HubClient
 
 
@@ -15,6 +15,7 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", raising=False)
     return tmp_path
 
 
@@ -40,6 +41,26 @@ def test_process_token_is_fallback_without_palace_token(isolated_home, monkeypat
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "process-token")
 
     assert server_registry.load_server_tokens(palace) == ("process-token",)
+
+
+def test_process_token_can_come_from_a_token_file(isolated_home, monkeypatch):
+    palace = str(isolated_home / "palace")
+    _write_palace_token(palace, "palace-token")
+    token_file = isolated_home / "token"
+    token_file.write_text("file-token\n", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
+
+    assert server_registry.load_server_tokens(palace) == ("palace-token", "file-token")
+
+
+def test_bad_process_token_file_keeps_the_palace_token(isolated_home, monkeypatch, caplog):
+    palace = str(isolated_home / "palace")
+    _write_palace_token(palace, "palace-token")
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(isolated_home / "missing"))
+
+    with caplog.at_level("WARNING", logger="mempalace.server_registry"):
+        assert server_registry.load_server_tokens(palace) == ("palace-token",)
+    assert "MEMPALACE_MCP_HTTP_TOKEN_FILE" in caplog.text
 
 
 def test_duplicate_tokens_are_attempted_once(isolated_home, monkeypatch):
@@ -83,7 +104,7 @@ def test_hub_retries_the_second_token_only_after_401(isolated_home, monkeypatch)
             )
         return _Response(b'{"ok": true}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(_net, "urlopen", fake_urlopen)
 
     hub = HubClient(palace, {"host": "127.0.0.1", "port": 8765})
     assert hub.post({}, timeout=5) == {"ok": True}
@@ -117,7 +138,7 @@ def test_hub_does_not_retry_non_401_or_transport_failures(isolated_home, monkeyp
         attempted.append(request.get_header("Authorization"))
         raise error
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(_net, "urlopen", fake_urlopen)
 
     with pytest.raises(type(error)):
         HubClient(palace, {"host": "127.0.0.1", "port": 8765}).post({}, timeout=5)
