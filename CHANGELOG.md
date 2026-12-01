@@ -173,6 +173,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
+- **A conversation file the miner cannot open is reported, not dropped or
+  counted as filed.** `stat` needs no read permission, so a transcript the
+  miner may not read (mode `000`, or another user's `0600` file) passed the
+  scanner's checks and failed only at `open`, which was swallowed:
+  `scan_convos` dropped it with no `SKIP:` line, and a file that became
+  unreadable after the scan was counted under "Files skipped (already
+  filed)". The scanner now prints
+  `SKIP: <name> (open error: Permission denied)`, and the mine loop warns
+  and leaves the file eligible for retry, the same as a failed read.
+  ([#3083](https://github.com/MemPalace/mempalace/pull/3083),
+  [#3082](https://github.com/MemPalace/mempalace/issues/3082))
 - `mempalace wake-up` reads a Chroma palace without importing chromadb or
   building its client, and no longer skips its recent memories ("Palace could
   not be read right now (TimeoutError)") on a large palace. The read was
@@ -222,6 +233,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   archive is left intact. Thanks to [Lautaro Antúnez](https://github.com/Staberman).
   ([#3059](https://github.com/MemPalace/mempalace/pull/3059),
   [#3053](https://github.com/MemPalace/mempalace/issues/3053))
+- `mempalace wings split` resolves a Claude Code transcript from a
+  `<project>/.worktrees/<wt>` checkout to `<project>`, as the hooks have
+  done since [#2586](https://github.com/MemPalace/mempalace/pull/2586),
+  instead of planning one wing per worktree. `mempalace audit` uses the
+  same resolution.
 - **Importing `mempalace` no longer caps the thread pools of the process.**
   The cap from [#3022](https://github.com/MemPalace/mempalace/pull/3022) was
   set at package import, so CPU embedding (EmbeddingGemma through torch) ran
