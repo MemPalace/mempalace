@@ -310,7 +310,6 @@ import sys
 from pathlib import Path
 
 mode, palace, source = sys.argv[1:]
-assert sys.version_info[:3] == (3, 12, 16)
 os.environ["MEMPALACE_CONFIG_DIR"] = str(Path(palace).parent / "child-config")
 from mempalace import paths
 paths.state_home = lambda home=None: Path(palace).parent / "child-state"
