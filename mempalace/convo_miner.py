@@ -815,6 +815,27 @@ def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
     return normalize_wing_name(convo_path.name)
 
 
+def transcript_chunks(filepath, palace_config=None) -> tuple[list, str]:
+    """Chunk one transcript file the way ``mine --mode convos`` does.
+
+    Returns the verbatim chunk texts and the detected room, without opening a
+    palace. The save hooks use it to send a transcript to a remote server that
+    cannot read this machine's files. Normalize errors propagate.
+    """
+    from .config import MempalaceConfig
+
+    config = palace_config if palace_config is not None else MempalaceConfig()
+    explicit_min = config.min_chunk_size_explicit
+    min_chunk_size = explicit_min if explicit_min is not None else MIN_CHUNK_SIZE
+    with recording_transforms(spellcheck=config.convo_spellcheck):
+        conversations, _mtime = normalize_conversations_with_mtime(str(filepath))
+    content = "\n\n".join(c for c in conversations if c)
+    if not content.strip():
+        return [], "general"
+    chunks = chunk_exchanges(content, chunk_size=config.chunk_size, min_chunk_size=min_chunk_size)
+    return [chunk["content"] for chunk in chunks], detect_convo_room(content)
+
+
 def mine_convos(
     convo_dir: str,
     palace_path: str,

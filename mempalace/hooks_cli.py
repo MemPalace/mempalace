@@ -31,6 +31,13 @@ from mempalace._env import env_float, env_str, parse_bool
 from mempalace._proc import pid_alive as _pid_alive
 from mempalace.config import MempalaceConfig, normalize_wing_name
 from mempalace.fsio import decode_source
+from mempalace.hook_remote import (
+    RemoteCallFailed,
+    RemoteConfigError,
+    RemoteTarget,
+    call_tool,
+    resolve_remote_target,
+)
 from mempalace.normalize import codex_response_message
 from mempalace.timeutil import utc_now_iso
 from mempalace.write_routing import (
@@ -92,6 +99,9 @@ def _palace_root_exists() -> bool:
     either path (or a broken symlink) is treated as absent — otherwise the
     kill-switch would be bypassed and ``STATE_DIR.mkdir()`` would later crash
     on ``NotADirectoryError``.
+
+    A remote server is set in ``config.json``, so a remote-only client still
+    has its config directory and passes here.
     """
     if PALACE_ROOT.is_dir():
         return True
@@ -674,6 +684,11 @@ class HookWriteRouting:
     decision: Optional[WriteRoutingDecision]
     source: str
     error: Optional[str] = None
+    remote: Optional[RemoteTarget] = None
+
+    @property
+    def use_remote(self) -> bool:
+        return self.remote is not None
 
     @property
     def use_daemon(self) -> bool:
@@ -687,7 +702,7 @@ class HookWriteRouting:
     def notice(self) -> str:
         if self.error is not None:
             return (
-                "MemPalace hook writes were skipped because write-routing "
+                "MemPalace hook writes were skipped because hook routing "
                 f"configuration is invalid: {self.error}. No direct ChromaDB "
                 "fallback was attempted."
             )
@@ -729,8 +744,46 @@ def _resolve_configured_hook_policy() -> ResolvedWriteRoutingPolicy:
     )
 
 
+def _resolve_hook_remote() -> Optional[RemoteTarget]:
+    """The configured remote server, or None for the local palace.
+
+    Raises ``RemoteConfigError`` when one is configured but unusable, and when
+    ``config.json`` cannot be read on a machine that used a remote server
+    before: there the URL may be in the unreadable file, and writing to the
+    local palace would split the user's memory across two places.
+    """
+    try:
+        config = MempalaceConfig()
+        url, token = config.hook_remote_url, config.hook_remote_token
+        state = getattr(config, "_file_config_state", "read")
+    except Exception:
+        url, token, state = "", "", "unread"
+    # Stand-in config objects may not carry these settings at all.
+    if not isinstance(url, str) or not isinstance(token, str):
+        return None
+    if not url and state in ("unparsed", "unread") and _remote_host_path().is_file():
+        raise RemoteConfigError(
+            "config.json cannot be read, and hooks on this machine used a remote "
+            "server before, so nothing was written locally"
+        )
+    return resolve_remote_target(url, token)
+
+
 def _compute_hook_write_routing() -> HookWriteRouting:
-    """Resolve hook policy and probe daemon liveness at most once."""
+    """Resolve hook policy and probe daemon liveness at most once.
+
+    A configured remote server overrides the local policy: no daemon probe, no
+    direct write.
+    """
+
+    try:
+        remote = _resolve_hook_remote()
+    except RemoteConfigError as exc:
+        routing = HookWriteRouting(decision=None, source="remote", error=str(exc))
+        _log(routing.notice)
+        return routing
+    if remote is not None:
+        return HookWriteRouting(decision=None, source="remote", remote=remote)
 
     try:
         resolved = _resolve_configured_hook_policy()
@@ -802,6 +855,289 @@ def _log_hook_write_blocked(routing: HookWriteRouting, operation: str) -> None:
 
 def _blocked_hook_output(routing: HookWriteRouting) -> dict:
     return {"systemMessage": routing.notice}
+
+
+def _log_remote_mine_skipped(operation: str) -> None:
+    _log(f"Skipped {operation}: a remote server cannot read files on this machine.")
+
+
+def _remote_error_path() -> Path:
+    return STATE_DIR / "remote_last_error"
+
+
+def _remote_host_path() -> Path:
+    """Names the remote host the user was last told about."""
+    return STATE_DIR / "remote_host"
+
+
+def _remote_pending_dir() -> Path:
+    return STATE_DIR / "remote_pending"
+
+
+def _remote_sent_path(session_id: str) -> Path:
+    return STATE_DIR / "remote_sent" / f"{_sanitize_session_id(session_id)}.json"
+
+
+# Failed checkpoints kept for a resend. Past this the oldest is dropped; the
+# transcript chunks it covered are still sent by any later checkpoint for the
+# same session, because sent chunks are tracked per session, not per payload.
+_REMOTE_PENDING_MAX = 50
+# A claimed payload older than this belongs to a child that died mid-send.
+_REMOTE_CLAIM_STALE_S = 3600
+_REMOTE_CLAIM_SUFFIX = ".sending"
+
+
+def _record_remote_failure(reason: str, detail: str = "") -> None:
+    """Log a failed remote write and keep it for the next hook to report.
+
+    ``reason`` is shown in the session, so it is only an HTTP status, an error
+    class or a message this module wrote. ``detail`` may be the server's own
+    text and goes to ``hook.log`` only.
+    """
+    suffix = f" ({detail})" if detail else ""
+    _log(
+        f"Remote checkpoint failed: {reason}{suffix}. Kept for a resend; nothing was written locally."
+    )
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _remote_error_path().write_text(
+            json.dumps({"reason": reason, "ts": utc_now_iso()}), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _clear_remote_failure() -> None:
+    try:
+        _remote_error_path().unlink()
+    except OSError:
+        pass
+
+
+def _remote_host_notice(remote: Optional[RemoteTarget]) -> str:
+    """Name the remote host the first time hooks send to it, and on a change."""
+    if remote is None:
+        return ""
+    from urllib.parse import urlsplit
+
+    host = urlsplit(remote.url).netloc
+    path = _remote_host_path()
+    try:
+        if path.read_text(encoding="utf-8").strip() == host:
+            return ""
+    except OSError:
+        pass
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(host, encoding="utf-8")
+    except OSError:
+        pass
+    return (
+        f"MemPalace hooks send checkpoints and verbatim transcript content to {host} "
+        "(hooks.remote_url in config.json). Nothing is written to the local palace."
+    )
+
+
+def _remote_failure_notice() -> str:
+    """The last remote failure, one time per failure."""
+    path = _remote_error_path()
+    try:
+        failure = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(failure, dict) or failure.get("reported"):
+            return ""
+        path.write_text(json.dumps({**failure, "reported": True}), encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+    return (
+        f"MemPalace could not save to the remote server ({failure.get('reason', 'unknown')}, "
+        f"{failure.get('ts', 'unknown time')}). It is kept and will be resent. "
+        f"Details are in {STATE_DIR / 'hook.log'}."
+    )
+
+
+def _with_remote_notices(output: dict) -> dict:
+    """Add the remote host notice and the last remote failure to a hook's output.
+
+    Reads only the remote setting, never the full routing: outside a routing
+    context that would probe the daemon on every Stop of a local install.
+    """
+    routing = _HOOK_WRITE_ROUTING_CONTEXT.get()
+    if routing is not None:
+        remote = routing.remote
+    else:
+        try:
+            remote = _resolve_hook_remote()
+        except Exception:
+            remote = None
+    if remote is None and not _remote_error_path().is_file():
+        return output
+    notices = [n for n in (_remote_host_notice(remote), _remote_failure_notice()) if n]
+    if not notices:
+        return output
+    existing = output.get("systemMessage")
+    message = "\n".join(([existing] if existing else []) + notices)
+    return {**output, "systemMessage": message}
+
+
+def _keep_remote_pending(payload: dict) -> None:
+    """Keep a failed remote checkpoint so the next hook run resends it.
+
+    The payload never holds the token, so it is safe in the state directory.
+    """
+    from .fsio import atomic_write_json
+
+    pending = _remote_pending_dir()
+    try:
+        pending.mkdir(parents=True, exist_ok=True)
+        session = _sanitize_session_id(str(payload.get("session_id") or "unknown"))
+        kept = {k: v for k, v in payload.items() if k not in ("toast", "exchange_count")}
+        atomic_write_json(pending / f"{time.time_ns():020d}_{session}.json", kept)
+        queued = sorted(pending.glob("*.json"))
+        for old in queued[: max(0, len(queued) - _REMOTE_PENDING_MAX)]:
+            old.unlink()
+            _log(f"Dropped the oldest kept remote checkpoint: {old.name}")
+    except OSError as exc:
+        _log(f"Could not keep the failed remote checkpoint: {type(exc).__name__}")
+
+
+def _claim_remote_pending() -> list[Path]:
+    """Claim the kept checkpoints, oldest first, so no other child sends them."""
+    pending = _remote_pending_dir()
+    now = time.time()
+    try:
+        for stale in pending.glob(f"*.json{_REMOTE_CLAIM_SUFFIX}"):
+            if now - stale.stat().st_mtime > _REMOTE_CLAIM_STALE_S:
+                os.replace(stale, stale.with_name(stale.name[: -len(_REMOTE_CLAIM_SUFFIX)]))
+        names = sorted(pending.glob("*.json"))
+    except OSError:
+        return []
+    claimed = []
+    for path in names:
+        target = path.with_name(path.name + _REMOTE_CLAIM_SUFFIX)
+        try:
+            os.replace(path, target)
+            os.utime(target)
+        except OSError:
+            continue  # another child took it
+        claimed.append(target)
+    return claimed
+
+
+def _send_remote_transcript(remote: RemoteTarget, payload: dict) -> None:
+    """Send the transcript's new verbatim chunks with ``mempalace_add_drawer``.
+
+    The chunks are cut here the way ``mine --mode convos`` cuts them. Chunks
+    already sent for the session are skipped, and the room is fixed at the
+    first send, so a later room guess cannot refile the whole session. The
+    server files a chunk it already holds as a no-op, so a resend after a
+    timeout does not duplicate it. ``source_file`` is a relative marker, not
+    this machine's path: ``mempalace_sync`` on the server leaves those alone.
+
+    Raises ``RemoteCallFailed`` with the progress so far saved.
+    """
+    from .convo_miner import transcript_chunks
+    from .fsio import atomic_write_json
+
+    transcript = payload.get("ingest_transcript")
+    path = _validate_transcript_path(transcript) if isinstance(transcript, str) else None
+    if path is None or not path.is_file():
+        return
+    session_id = str(payload.get("session_id") or "unknown")
+    state_path = _remote_sent_path(session_id)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    try:
+        chunks, detected_room = transcript_chunks(path)
+    except Exception as exc:
+        _log(f"Transcript not sent to the remote server: {type(exc).__name__}")
+        return
+    wing = str(payload.get("wing") or "") or _project_wing(str(path))
+    room = state.get("room") if isinstance(state.get("room"), str) else detected_room
+    sent = set(state.get("sent") or [])
+    before = len(sent)
+    try:
+        for chunk in chunks:
+            key = hashlib.sha256(f"{wing}\0{room}\0{chunk}".encode("utf-8")).hexdigest()[:32]
+            if key in sent:
+                continue
+            call_tool(
+                remote,
+                "mempalace_add_drawer",
+                {
+                    "wing": wing,
+                    "room": room,
+                    "content": chunk,
+                    "source_file": f"remote-hook/{path.name}",
+                    "added_by": str(payload.get("agent_name") or "mempalace"),
+                },
+            )
+            sent.add(key)
+    finally:
+        if len(sent) != before or "room" not in state:
+            try:
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(state_path, {"room": room, "sent": sorted(sent)})
+            except OSError:
+                pass
+    if len(sent) != before:
+        _log(f"Sent {len(sent) - before} transcript chunks to the remote server: {path.name}")
+
+
+def _send_remote_checkpoint(remote: RemoteTarget, payload: dict, arguments: dict) -> dict:
+    """Send one checkpoint: transcript chunks first, then the diary entry.
+
+    Each request goes once per attempt. Raises ``RemoteCallFailed``.
+    """
+    _send_remote_transcript(remote, payload)
+    return call_tool(remote, "mempalace_diary_write", arguments)
+
+
+def _diary_arguments(payload: dict) -> dict:
+    return {
+        "agent_name": str(payload.get("agent_name") or "claude"),
+        "entry": str(payload.get("entry") or ""),
+        "topic": str(payload.get("topic") or "checkpoint"),
+        "wing": str(payload.get("wing") or ""),
+    }
+
+
+def _resend_remote_pending(remote: RemoteTarget) -> bool:
+    """Resend kept checkpoints, oldest first. False when one fails again.
+
+    After the first failure the rest are put back unsent: the server is not
+    answering, and one attempt per run is the rule.
+    """
+    claimed = _claim_remote_pending()
+    failed = False
+    for path in claimed:
+        released = path.with_name(path.name[: -len(_REMOTE_CLAIM_SUFFIX)])
+        if not failed:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError
+            except (OSError, ValueError):
+                _log(f"Dropped an unreadable kept remote checkpoint: {released.name}")
+                path.unlink(missing_ok=True)
+                continue
+            try:
+                _send_remote_checkpoint(remote, payload, _diary_arguments(payload))
+            except RemoteCallFailed as exc:
+                _record_remote_failure(str(exc), exc.detail)
+                failed = True
+            else:
+                path.unlink(missing_ok=True)
+                _log(f"Kept remote checkpoint resent: {released.name}")
+                continue
+        try:
+            os.replace(path, released)
+        except OSError:
+            pass
+    return not failed
 
 
 def _submit_daemon_job(
@@ -881,6 +1217,9 @@ def _maybe_auto_ingest():
     if routing.blocked:
         _log_hook_write_blocked(routing, "project auto-ingest")
         return
+    if routing.use_remote:
+        _log_remote_mine_skipped("project auto-ingest")
+        return
 
     for mine_dir, mode in targets:
         try:
@@ -920,6 +1259,9 @@ def _mine_sync():
     routing = _current_hook_write_routing()
     if routing.blocked:
         _log_hook_write_blocked(routing, "synchronous project mine")
+        return
+    if routing.use_remote:
+        _log_remote_mine_skipped("synchronous project mine")
         return
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1236,6 +1578,10 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
     runs. The entry therefore goes to the hub when a writable one is serving
     this palace, the same way the hook's transcript mine is forwarded, and is
     written here only when none answers. Only that fallback imports mcp_server.
+
+    A configured remote server takes the entry instead, and a failure there
+    ends the checkpoint: no path below it may run, or the entry would land in
+    the local palace.
     """
     from .hub_client import forward_tool_call
 
@@ -1248,19 +1594,45 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
         "topic": str(payload.get("topic") or "checkpoint"),
         "wing": str(payload.get("wing") or ""),
     }
-    handled, result = forward_tool_call(
-        MempalaceConfig().palace_path, "mempalace_diary_write", arguments
-    )
-    if handled and result is None:
-        # The hub took the request but gave no readable answer. The entry may
-        # already be filed, so it is not written again here; the save marker
-        # stays put and the next Stop files a fresh checkpoint.
-        _log("Diary checkpoint sent to the palace hub, which did not report back")
+    try:
+        remote = _resolve_hook_remote()
+    except RemoteConfigError as exc:
+        _record_remote_failure(str(exc))
+        if payload.get("remote"):
+            _keep_remote_pending(payload)
         return False
-    if handled:
-        _log("Diary checkpoint forwarded to the palace hub")
+    if remote is None and payload.get("remote"):
+        # Queued for a remote server that this process can no longer see.
+        _record_remote_failure("remote configuration is not available")
+        _keep_remote_pending(payload)
+        return False
+    if remote is not None:
+        # Kept checkpoints go first, so the server receives them in order.
+        if not _resend_remote_pending(remote):
+            _keep_remote_pending(payload)
+            return False
+        try:
+            result = _send_remote_checkpoint(remote, payload, arguments)
+        except RemoteCallFailed as exc:
+            _record_remote_failure(str(exc), exc.detail)
+            _keep_remote_pending(payload)
+            return False
+        _clear_remote_failure()
+        _log("Diary checkpoint sent to the remote server")
     else:
-        result = _diary_write_in_process(arguments)
+        handled, result = forward_tool_call(
+            MempalaceConfig().palace_path, "mempalace_diary_write", arguments
+        )
+        if handled and result is None:
+            # The hub took the request but gave no readable answer. The entry may
+            # already be filed, so it is not written again here; the save marker
+            # stays put and the next Stop files a fresh checkpoint.
+            _log("Diary checkpoint sent to the palace hub, which did not report back")
+            return False
+        if handled:
+            _log("Diary checkpoint forwarded to the palace hub")
+        else:
+            result = _diary_write_in_process(arguments)
     if not result.get("success"):
         # The save marker stays put, so the next Stop files a fresh checkpoint.
         _log(f"Diary checkpoint failed: {result.get('error', 'unknown')}")
@@ -1412,6 +1784,7 @@ def _save_diary_direct(
                 "exchange_count": exchange_count,
                 "ack_ts": utc_now_iso(),
                 "ingest_transcript": transcript_path,
+                "remote": routing.use_remote,
             }
         )
         if queued:
@@ -1446,6 +1819,10 @@ def _ingest_transcript(transcript_path: str):
     routing = _current_hook_write_routing()
     if routing.blocked:
         _log_hook_write_blocked(routing, "transcript ingest")
+        return
+    if routing.use_remote:
+        # The checkpoint child sends the transcript's verbatim chunks to the
+        # server itself (``_send_remote_transcript``); nothing is mined here.
         return
 
     wing = _project_wing(str(path))
@@ -1880,12 +2257,14 @@ def hook_stop(data: dict, harness: str):
                     )
                 elif queued:
                     _output(
-                        {
-                            "systemMessage": f"\u2726 checkpoint queued \u2014 {messages_folded} messages being woven into the palace{tag}",
-                        }
+                        _with_remote_notices(
+                            {
+                                "systemMessage": f"\u2726 checkpoint queued \u2014 {messages_folded} messages being woven into the palace{tag}",
+                            }
+                        )
                     )
                 else:
-                    _output({})
+                    _output(_with_remote_notices({}))
             else:
                 # Legacy: block and ask Claude to save via MCP tools.
                 # Marker advances before confirmed save — best-effort; if Claude
@@ -1900,7 +2279,7 @@ def hook_stop(data: dict, harness: str):
                 reason = STOP_BLOCK_REASON + f" Write diary entry to wing={project_wing}."
                 _output({"decision": "block", "reason": reason})
     else:
-        _output({})
+        _output(_with_remote_notices({}))
 
 
 def hook_session_start(data: dict, harness: str):
@@ -1924,8 +2303,9 @@ def hook_session_start(data: dict, harness: str):
             _output(_blocked_hook_output(routing))
             return
 
-    # Pass through — no blocking on session start
-    _output({})
+        # Pass through — no blocking on session start. In remote mode the first
+        # session names the host, so the user always sees where content goes.
+        _output(_with_remote_notices({}))
 
 
 def _clear_session_last_save(session_id: str) -> None:
@@ -2069,6 +2449,20 @@ def hook_precompact(data: dict, harness: str):
         if routing.blocked:
             _log_hook_write_blocked(routing, "precompact flush")
             _output(_blocked_hook_output(routing))
+            return
+
+        if routing.use_remote:
+            # This hook only mines, and a remote server cannot read this
+            # machine's files, so it queues a checkpoint: its child sends the
+            # transcript's verbatim chunks and the diary entry.
+            if transcript_path:
+                _save_diary_direct(
+                    transcript_path,
+                    session_id,
+                    wing=_project_wing(transcript_path),
+                    agent_name=_diary_agent_for_harness(harness),
+                )
+            _output(_with_remote_notices({}))
             return
 
         # Capture tool output via our normalize path before compaction loses it
