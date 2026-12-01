@@ -28,6 +28,14 @@ def cmd_sync(args):
             auto_start=routing.decision.auto_start_daemon,
         )
         return
+
+    # A live HTTP hub for this palace holds the MCP writer lease, so a
+    # direct sync here would be refused. Hand the job to the hub instead,
+    # the way mine and search already do. Reached only on the
+    # direct route: an explicit --daemon request keeps the daemon.
+    if _sync_args_forwardable(args) and _forward_sync_to_hub(args, palace_path):
+        return
+
     from ..backends import detect_backend_for_path
     from ..palace import MineAlreadyRunning, _backend_artifact_label, resolve_backend_name
     from ..sync import sync_palace
@@ -96,6 +104,10 @@ def cmd_sync(args):
     print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
     print(f"  Out of scope:   {report['out_of_scope']}  (kept)")
+    if report.get("preserved"):
+        print(
+            f"  Preserved:      {report['preserved']}  (kept: conversation, diary or manual memory)"
+        )
 
     by_source = report.get("by_source") or {}
     if by_source:

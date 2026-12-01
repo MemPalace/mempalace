@@ -34,11 +34,15 @@ def _meta_is_current(meta: dict, extract_mode: Optional[str]) -> bool:
     is stale too, so a chunker fix re-mines conversation files without
     touching project files.
     """
-    if meta.get("normalize_version", 1) < NORMALIZE_VERSION:
+    # An explicit null (or any non-number) is stale, never a TypeError that
+    # aborts the whole prefetch: file_already_mined treats it as stale too.
+    version = meta.get("normalize_version", 1)
+    if not _is_plain_number(version) or version < NORMALIZE_VERSION:
         return False
     if extract_mode in CHUNKER_VERSIONS:
         key, current = CHUNKER_VERSIONS[extract_mode]
-        return meta.get(key, 1) >= current
+        chunker = meta.get(key, 1)
+        return _is_plain_number(chunker) and chunker >= current
     return True
 
 
@@ -63,6 +67,7 @@ def _is_comparable(meta: dict, extract_mode: Optional[str] = None) -> bool:
 _MINED_SCAN_KEYS = (
     "source_file",
     "source_mtime",
+    "source_fingerprint",
     "chunk_total",
     "extract_mode",
     "ingest_mode",
@@ -88,17 +93,17 @@ MINE_ABORTS = (BackendError, CollisionError, MineAlreadyRunning, MinedSetUnavail
 
 
 def _fast_collection_metadata(collection, keys, require_key=None, equals=None):
-    """Chroma's one-pass sqlite metadata stream, or ``None`` for other backends.
+    """One-pass metadata stream from backends that implement ``iter_metadata``.
 
-    Paging ``get(limit, offset)`` costs a SQL ``OFFSET`` per page, which
-    re-walks every skipped row, and ``count()`` on a fresh client loads the
-    whole HNSW index first: on a 360k-drawer palace one such scan took 138 s,
-    and it grows with the square of the palace.
+    Paging ``get(limit, offset)`` costs a SQL ``OFFSET`` (or repeated scroll
+    from offset 0) per page, which re-walks every skipped row, and ``count()``
+    on a fresh Chroma client loads the whole HNSW index first: on a 360k-drawer
+    palace one such scan took 138 s, and it grows with the square of the palace.
     """
-    from ..backends.chroma import ChromaCollection
+    from ..backends.base import BaseCollection
 
     inner = collection._inner if isinstance(collection, EmbeddingCollection) else collection
-    if isinstance(inner, ChromaCollection):
+    if isinstance(inner, BaseCollection) and hasattr(inner, "iter_metadata"):
         if equals is None:
             return inner.iter_metadata(keys, require_key=require_key)
         return inner.iter_metadata(keys, require_key=require_key, equals=equals)
@@ -129,6 +134,10 @@ def _scan_collection_metadata(collection, keys, absorb, reset) -> None:
                 exc_info=True,
             )
             reset()
+        finally:
+            close = getattr(fast, "close", None)
+            if close is not None:
+                close()
     try:
         for meta in _paged_metadata(collection):
             absorb(meta)
@@ -155,8 +164,16 @@ def file_already_mined(
     source_file: str,
     check_mtime: bool = False,
     extract_mode: Optional[str] = None,
+    owner: Optional[str] = None,
+    check_source_fingerprint: bool = False,
+    *,
+    wing: Optional[str] = None,
 ) -> bool:
     """Check if a file has already been filed in the palace.
+
+    ``owner`` (see :mod:`mempalace.retention`) counts only the drawers that
+    miner filed: a conversation or format drawer stored under the same path
+    is not proof the project miner indexed the file.
 
     Returns False (so the file gets re-mined) when:
       - no drawers exist for this source_file
@@ -166,22 +183,24 @@ def file_already_mined(
         missing or older than the current revision
       - `check_mtime=True` and the file's mtime differs from the stored one
 
-    When check_mtime=True (used by the project miner, and by the convo
-    miner's in-lock recheck), also re-mines on content change. Conversation
-    transcripts are NOT assumed immutable: a Claude Code session keeps
-    appending to its own file while active, and /compact or /clear can
-    rewrite one in place. The convo miner's bulk skip-check uses
-    prefetch_mined_set()'s stored mtimes instead of calling this function
-    per file (same mtime-aware decision, without the O(n) per-file query
-    cost); this function's check_mtime=True path remains its per-file,
-    lock-held race-condition recheck. The project miner skips a file
-    without calling this only when prefetch_complete_mtimes() proves this
-    would return True.
+    With check_source_fingerprint=True, the currentness check requires an
+    exact source fingerprint instead of the legacy mtime tolerance. Rows
+    without it are re-mined once to record a verified source snapshot.
+
+    The project miner uses check_mtime=True, skipping this call only when
+    prefetch_complete_mtimes() proves it would return True for the file.
+    The conversation miner uses check_source_fingerprint=True for this
+    lock-held recheck and requests the same fingerprints from
+    prefetch_mined_set() for its bulk skip-check.
 
     When extract_mode is set (used by convo miner), idempotency is scoped to
     that extraction mode so exchange-mode and general-mode drawers can coexist
     for the same source transcript. Legacy drawers without extract_mode are
     treated as exchange-mode drawers.
+
+    When ``wing`` is supplied, only that wing's drawers establish freshness
+    and completion. Copies retained in other wings cannot complete a partial
+    destination generation or prevent its legacy upgrade.
 
     A drawer whose metadata carries ``chunk_total`` is only
     counted toward a match once its stored_mtime group has accumulated at
@@ -198,18 +217,25 @@ def file_already_mined(
     read error that answered False would re-file the source as unmined.
     """
     current_mtime = None
+    current_fingerprint = None
+    check_mtime = check_mtime or check_source_fingerprint
     if check_mtime:
         try:
-            current_mtime = os.path.getmtime(source_file)
+            if check_source_fingerprint:
+                current_fingerprint = source_fingerprint(os.stat(source_file))
+            else:
+                current_mtime = os.path.getmtime(source_file)
         except OSError:
             return False
     # A source can hold several stored groups, one per mining pass, so every
     # matching drawer is walked and the answer is decided after the walk:
-    # get() ordering is undefined. Per stored_mtime group: [drawers seen,
+    # get() ordering is undefined. Per source-state group: [drawers seen,
     # largest chunk_total, whether some drawer has no chunk_total].
     groups: dict = {}
     unprovable = False
     offset = 0
+    if owner is not None:
+        from ..retention import owns
     while True:
         try:
             results = collection.get(
@@ -226,7 +252,11 @@ def file_already_mined(
         ids = results.get("ids") or []
         for meta in results.get("metadatas") or []:
             meta = coerce_metadata_types(meta or {})
+            if wing is not None and meta.get("wing") != wing:
+                continue
             if extract_mode is not None and not _metadata_matches_extract_mode(meta, extract_mode):
+                continue
+            if owner is not None and not owns(owner, meta):
                 continue
             if not _is_comparable(meta, extract_mode):
                 unprovable = True
@@ -234,10 +264,16 @@ def file_already_mined(
             if not _meta_is_current(meta, extract_mode):
                 continue
             stored_mtime = meta.get("source_mtime")
-            if check_mtime and (stored_mtime is None or abs(stored_mtime - current_mtime) >= 0.001):
+            if check_source_fingerprint:
+                if meta.get("source_fingerprint") != current_fingerprint:
+                    continue
+            elif check_mtime and (
+                stored_mtime is None or abs(stored_mtime - current_mtime) >= 0.001
+            ):
                 continue
             chunk_total = meta.get("chunk_total")
-            entry = groups.setdefault(stored_mtime, [0, 0, False])
+            state_key = meta.get("source_fingerprint") if check_source_fingerprint else stored_mtime
+            entry = groups.setdefault(state_key, [0, 0, False])
             entry[0] += 1
             if chunk_total is None:
                 # No completion marker (legacy rows, sentinels): trusted.
@@ -258,27 +294,29 @@ _PREFETCH_SCOPE_THRESHOLD = 50
 
 
 def prefetch_mined_set(
-    collection, extract_mode: Optional[str] = None, source_files: Optional[list] = None
-) -> dict[str, Optional[float]]:
-    """Pre-fetch source_file -> stored source_mtime for files already mined
+    collection,
+    extract_mode: Optional[str] = None,
+    source_files: Optional[list] = None,
+    *,
+    source_fingerprints: bool = False,
+    wing: Optional[str] = None,
+) -> dict[str, Optional[Union[float, str]]]:
+    """Pre-fetch source_file -> stored source state for files already mined
     at the current NORMALIZE_VERSION, in one bulk pass instead of one
     ChromaDB query per file.
 
-    Return type is a dict rather than a bare set so callers get mtime
-    awareness "for free": conversation transcripts are not immutable once
-    mined (a Claude Code session keeps appending to the same file while
-    active, and /compact or /clear can rewrite one in place), so "we've
-    seen this source_file before" is not sufficient to skip it -- the caller
-    must also confirm its current on-disk mtime still matches what was
-    stored. `if src in mined_set` still means the same thing as the old
-    set-based return (dict `in` checks keys); a caller that wants staleness
-    detection reads `mined_set[src]` and compares against
-    os.path.getmtime(src) itself. `None` means either no mtime was ever
-    stored (drawers written before this field existed) or getmtime failed
-    when the drawer was written -- both should be treated as stale.
+    The default values are stored mtimes. Callers compare each value with
+    os.path.getmtime(src); membership alone does not establish freshness.
+    None means no verified state was stored and must be treated as stale.
+
+    With source_fingerprints=True, values and completion groups use exact
+    source fingerprints instead. Missing fingerprints return None so callers
+    re-mine legacy files rather than trusting a possibly stale mtime.
 
     When extract_mode is set, mirrors file_already_mined(..., extract_mode=...)
     so conversation mines skip per extraction mode rather than per source file.
+    ``wing`` additionally limits freshness and completion to that wing, like
+    the lock-held check, so preserved copies in other wings stay independent.
 
     Completeness mirrors :func:`file_already_mined`'s ``chunk_total`` rule:
     a source that only has a mid-file partial (surviving drawers
@@ -302,7 +340,7 @@ def prefetch_mined_set(
     omitted, the behaviour is unchanged: a bulk sweep still benefits more
     from one full scan than from many filtered queries.
     """
-    # Per source_file: per stored_mtime group -> [count, largest chunk_total,
+    # Per source_file: per source-state group -> [count, largest chunk_total,
     # whether some drawer has no chunk_total]. A source is only "mined" once
     # some group is complete, and never while any of its rows is unprovable.
     groups: dict[str, dict] = {}
@@ -314,6 +352,8 @@ def prefetch_mined_set(
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
+        if wing is not None and meta.get("wing") != wing:
+            return
         src = meta.get("source_file")
         if not src:
             return
@@ -324,9 +364,12 @@ def prefetch_mined_set(
             return
         if not _meta_is_current(meta, extract_mode):
             return
-        stored_mtime = meta.get("source_mtime")
-        mtime_key = float(stored_mtime) if stored_mtime is not None else None
-        entry = groups.setdefault(src, {}).setdefault(mtime_key, [0, 0, False])
+        if source_fingerprints:
+            state_key = meta.get("source_fingerprint")
+        else:
+            stored_mtime = meta.get("source_mtime")
+            state_key = float(stored_mtime) if stored_mtime is not None else None
+        entry = groups.setdefault(src, {}).setdefault(state_key, [0, 0, False])
         entry[0] += 1
         chunk_total = meta.get("chunk_total")
         if chunk_total is None:
@@ -361,20 +404,31 @@ def prefetch_mined_set(
     else:
         _scan_all()
 
-    mined: dict[str, Optional[float]] = {}
-    for src, by_mtime in groups.items():
+    mined: dict[str, Optional[Union[float, str]]] = {}
+    for src, by_state in groups.items():
         if src in unprovable:
             continue
-        for mtime_key, (count, largest, untracked) in by_mtime.items():
+        for state_key, (count, largest, untracked) in by_state.items():
             # Legacy / registry rows carry no completion marker: trusted.
             if untracked or count >= largest:
-                mined[src] = mtime_key
+                mined[src] = state_key
                 break
     return mined
 
 
-# The keys file_already_mined() reads when called without an extract_mode.
-_PROJECT_MINED_KEYS = ("source_file", "source_mtime", "chunk_total", "normalize_version")
+# The keys file_already_mined() reads for the project miner, including the
+# ones mempalace.retention needs to tell its drawers from another producer's.
+_PROJECT_MINED_KEYS = (
+    "source_file",
+    "source_mtime",
+    "chunk_total",
+    "normalize_version",
+    "ingest_mode",
+    "source_session",
+    "type",
+    "adapter_name",
+    "id_recipe",
+)
 
 
 def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tuple]]:
@@ -398,15 +452,28 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     Chroma's sqlite stream, or when the stream fails, so the caller keeps
     the per-file check for every file.
     """
-    rows = _fast_collection_metadata(collection, _PROJECT_MINED_KEYS, require_key="source_file")
+    wanted = set(source_files)
+    from ..backends.sqlite_exact import SQLiteExactCollection
+
+    inner = collection._inner if isinstance(collection, EmbeddingCollection) else collection
+    scope = (
+        {"source_file": wanted}
+        if isinstance(inner, SQLiteExactCollection)
+        and 1 <= len(wanted) <= 5000
+        and all(isinstance(x, str) for x in wanted)
+        else None
+    )
+    rows = _fast_collection_metadata(
+        collection, _PROJECT_MINED_KEYS, require_key="source_file", equals=scope
+    )
     if rows is None:
         return None
-    wanted = set(source_files)
     # Per source_file: stored mtime -> [drawer count, largest chunk_total,
     # whether some drawer has no chunk_total].
     groups: dict[str, dict] = {}
     unprovable: set = set()
     from ..backends.chroma_sqlite import MetadataRecoveryPending
+    from ..retention import owns
 
     try:
         for meta in rows:
@@ -414,7 +481,10 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
             src = meta.get("source_file")
             if src not in wanted or src in unprovable:
                 continue
-            if not _is_comparable(meta):
+            if not owns("project", meta):
+                # file_already_mined(owner="project") does not count it either.
+                continue
+            if not _is_comparable(meta) or not _is_plain_number(meta.get("normalize_version", 1)):
                 unprovable.add(src)
                 groups.pop(src, None)
                 continue
@@ -436,6 +506,10 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     except Exception:
         logger.warning("sqlite metadata scan failed; checking each file on its own", exc_info=True)
         return None
+    finally:
+        close = getattr(rows, "close", None)
+        if close is not None:
+            close()
     complete: dict[str, tuple] = {}
     for src, by_mtime in groups.items():
         mtimes = tuple(

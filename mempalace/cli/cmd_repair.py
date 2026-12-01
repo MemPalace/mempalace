@@ -67,6 +67,45 @@ def cmd_repair_status(args):
     repair_status(palace_path=palace_path)
 
 
+def cmd_integrity_check(args):
+    """Full ``PRAGMA quick_check`` of the palace, in a child process.
+
+    The maintenance half of the post-mine check: a batch runner can set
+    ``MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS=0`` for its mines and run
+    this once at the end. Reuses a clean result while the palace is
+    unchanged unless ``--force``. Reports only; ``mempalace repair`` heals.
+    """
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    if not _maintenance_requires_chroma(palace_path, "integrity-check"):
+        raise SystemExit(2)
+    import time as _time
+
+    from ..integrity_check import all_unverified, run_full_check
+
+    outcome = run_full_check(palace_path, force=getattr(args, "force", False))
+    if outcome.cached:
+        when = (
+            _time.strftime("%Y-%m-%d %H:%M", _time.localtime(outcome.checked_at))
+            if outcome.checked_at
+            else "the last check"
+        )
+        print(f"  ✓ clean: palace unchanged since the full check at {when} (--force to re-run)")
+        return
+    if not outcome.errors:
+        print("  ✓ clean: PRAGMA quick_check found no issues")
+        return
+    print(f"  ✗ integrity check failed: {len(outcome.errors)} issue(s)")
+    for message in outcome.errors[:5]:
+        print(f"    - {message}")
+    if len(outcome.errors) > 5:
+        print(f"    ... and {len(outcome.errors) - 5} more")
+    if all_unverified(outcome.errors):
+        print("  Palace not verified. Re-run the integrity check.")
+        raise SystemExit(1)
+    print("  Stop all MemPalace writers, back up the palace, then run `mempalace repair`.")
+    raise SystemExit(1)
+
+
 def _finish_legacy_repair(backend, palace_path, collection_name, col, total, args):
     """Extract, back up, and rebuild. Caller holds the mine lease."""
     import shutil
@@ -164,8 +203,15 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
     return filed, backup_path
 
 
-def _legacy_repair_after_prompt(backend, palace_path, collection_name, args):
-    """Confirm, then extract under a fresh lease. Returns None if declined."""
+def _legacy_repair_after_prompt(palace_path, collection_name, args):
+    """Confirm, then open a fresh client and extract under a fresh lease.
+
+    The caller closed its client before releasing the lease (holding a live
+    client outside the lease is the race that lock exists to close), so this
+    path must build a new backend *after* the unbounded prompt and close it
+    before releasing the lease. Returns None if declined.
+    """
+    from ..backends.chroma import ChromaBackend
     from ..migrate import confirm_destructive_action
     from ..palace import MineAlreadyRunning, mine_palace_lock
     from ..repair import index_read_recovery_guidance
@@ -174,18 +220,24 @@ def _legacy_repair_after_prompt(backend, palace_path, collection_name, args):
         return None
     try:
         with mine_palace_lock(palace_path):
+            backend = ChromaBackend()
             try:
-                col = backend.get_collection(palace_path, collection_name)
-                total = col.count()
-                print(f"  Drawers found: {total}")
-            except Exception as e:
-                print(f"  Error reading palace: {e}")
-                print(index_read_recovery_guidance())
-                return None
-            if total == 0:
-                print("  Nothing to repair.")
-                return None
-            return _finish_legacy_repair(backend, palace_path, collection_name, col, total, args)
+                try:
+                    col = backend.get_collection(palace_path, collection_name)
+                    total = col.count()
+                    print(f"  Drawers found: {total}")
+                except Exception as e:
+                    print(f"  Error reading palace: {e}")
+                    print(index_read_recovery_guidance())
+                    return None
+                if total == 0:
+                    print("  Nothing to repair.")
+                    return None
+                return _finish_legacy_repair(
+                    backend, palace_path, collection_name, col, total, args
+                )
+            finally:
+                backend.close()
     except MineAlreadyRunning as exc:
         print(f"  Another writer already holds this palace: {exc}")
         print("  Repair stopped before extracting or copying anything; nothing changed.")
@@ -429,7 +481,9 @@ def cmd_repair(args):
         raise SystemExit(2) from None
 
     if not assume_yes:
-        finished = _legacy_repair_after_prompt(backend, palace_path, collection_name, args)
+        # The interactive branch closed the client before releasing the lease;
+        # the helper opens a fresh one only after the confirmation prompt.
+        finished = _legacy_repair_after_prompt(palace_path, collection_name, args)
         if finished is None:
             return
         filed, backup_path = finished
