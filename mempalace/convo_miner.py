@@ -204,7 +204,11 @@ def _is_regular_source_file(filepath: Path, root: Path) -> bool:
         return False
     try:
         fd, st = open_source_file(filepath)
-    except OSError:
+    except OSError as exc:
+        # open_source_file's own refusals (symlink, not a regular file) carry
+        # no errno. An error from the OS is the caller's to report, not a skip.
+        if exc.errno is not None:
+            raise
         return False
     os.close(fd)
     return st.st_size <= MAX_FILE_SIZE
@@ -583,7 +587,14 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
                         file=sys.stderr,
                     )
                     continue
-                if not _is_regular_source_file(filepath, convo_path):
+                try:
+                    if not _is_regular_source_file(filepath, convo_path):
+                        continue
+                except OSError as exc:
+                    print(
+                        f"  SKIP: {filepath.name} (open error: {exc.strerror or exc})",
+                        file=sys.stderr,
+                    )
                     continue
                 files.append(filepath)
     return files
@@ -1074,8 +1085,14 @@ def _mine_convos_impl(
                 files_skipped += 1
                 continue
 
-            if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
-                files_skipped += 1
+            try:
+                if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
+                    files_skipped += 1
+                    continue
+            except OSError as exc:
+                # Unreadable since the scan. Same contract as a failed read:
+                # warn, keep it eligible for retry, never count it as filed.
+                logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
             source_metadata: dict = {}
