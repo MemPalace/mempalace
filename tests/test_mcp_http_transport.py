@@ -137,6 +137,108 @@ def test_initialize_reports_server_info(http_server):
     assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace"
 
 
+def test_light_endpoint_reuses_http_auth_and_exposes_three_tools(http_server):
+    port, hub = http_server
+    hub.auth_token = "test-light-token"
+    headers = {"Authorization": "Bearer test-light-token"}
+    path = "/mcp/light"
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+    assert _post(port, path, request)[0] == 401
+    assert _post(port, path, request, headers, host_header="wrong.example")[0] == 403
+    assert _post(port, path, request, {**headers, "Origin": "https://wrong.example"})[0] == 403
+    status, body = _post(port, path, request, headers)
+    assert status == 200
+    assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace-light"
+    list_request = {**request, "method": "tools/list"}
+    status, body = _post(port, path, list_request, headers)
+    assert status == 200
+    assert {tool["name"] for tool in json.loads(body)["result"]["tools"]} == {
+        "palace_coordinate",
+        "palace_exec",
+        "palace_query",
+    }
+    assert _get(port, path, headers)[0] == 405
+    status, body = _post(port, "/mcp", list_request, headers)
+    assert status == 200
+    full_names = {tool["name"] for tool in json.loads(body)["result"]["tools"]}
+    assert "mempalace_search" in full_names
+    assert "palace_query" not in full_names
+
+
+def _light_call(port, name, arguments):
+    status, body = _post(
+        port,
+        "/mcp/light",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert status == 200
+    return json.loads(body)
+
+
+def test_light_http_coordination_preserves_author_and_body(http_server, monkeypatch, config):
+    port, _ = http_server
+    monkeypatch.setattr(mcp, "_config", config)
+    author = "test:codex:mempalace"
+    body = "First line.\n  Second line."
+    event = {
+        "action": "event_append",
+        "type": "status",
+        "from_agent": author,
+        "stream": "project/example",
+        "room": "status",
+        "body": body,
+    }
+    status, body_bytes = _post(
+        port,
+        "/mcp/light",
+        {
+            "jsonrpc": "1.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "palace_coordinate", "arguments": event},
+        },
+    )
+    assert status == 200
+    assert json.loads(body_bytes)["error"]["code"] == -32600
+    appended = _light_call(port, "palace_coordinate", event)
+    assert json.loads(appended["result"]["content"][0]["text"])["success"]
+    response = _light_call(port, "palace_coordinate", "EVENT LIST stream:project/example")
+    (item,) = json.loads(response["result"]["content"][0]["text"])["events"]
+    assert (item["from_agent"], item["body"]) == (author, body)
+
+
+def test_light_http_read_only_hides_and_refuses_writes(http_server, monkeypatch):
+    port, _ = http_server
+    monkeypatch.setattr(mcp, "_READ_ONLY", True)
+    status, body = _post(port, "/mcp/light", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert status == 200
+    assert [tool["name"] for tool in json.loads(body)["result"]["tools"]] == ["palace_query"]
+    response = _light_call(port, "palace_exec", 'ADD IN example/test "Never saved"')
+    assert "read-only" in json.dumps(response).lower()
+    assert "error" in _light_call(port, "mempalace_add_drawer", {})
+
+
+def test_light_http_search_resolves_wings_and_enriches_core_results(http_server, monkeypatch):
+    port, _ = http_server
+    original = "keep this  spacing\nand line break"
+
+    def search(query, wing):
+        assert (query, wing) == ("example", "project_demo")
+        return {"results": [{"distance": 0.2, "content": original}]}
+
+    monkeypatch.setattr(mcp, "tool_list_wings", lambda: {"wings": ["project_demo"]})
+    monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", search)
+    result = _light_call(port, "palace_query", "FIND example IN demo")
+    payload = json.loads(result["result"]["content"][0]["text"])
+    assert payload["results"][0]["content"] == original
+    assert payload["results"][0]["recency_rank"] == 1
+
+
 class TestPalaceReadsDoNotStarveTheHub:
     """Slow palace reads must not block protocol traffic or other reads."""
 
@@ -1527,6 +1629,119 @@ def test_writable_http_releases_writer_lease_after_bind_failure(monkeypatch):
     assert mcp._MCP_WRITER_LOCK_CM is None
 
 
+def test_two_sequential_writable_mutations_over_http_both_succeed(
+    http_server, monkeypatch, tmp_path
+):
+    """Regression for #2413: two sequential mutating tools/call over HTTP.
+
+    The original bug (v3.5.0): the writer-lease re-entrance credit was
+    thread-local (``_palace_lock_holders = threading.local()``). ThreadingHTTPServer
+    serves each request on a fresh thread, so the FIRST mutating call acquired the
+    per-palace lock and held it for process lifetime; the SECOND call — landing on
+    a different handler thread — was not credited as holder, re-opened the lock
+    file, and hit the server's OWN flock → ``MineAlreadyRunning`` naming the
+    server's own PID.
+
+    The fix (PR #1859, landed in 3.9.0): the re-entrance credit is
+    PROCESS-scoped — any thread in the holding process short-circuits via a
+    PID-keyed guard rather than re-acquiring the flock. Each request gets its
+    own lease scope and releases it when done.
+
+    This test drives two real ``tools/call`` POSTs to the production
+    ``_build_http_server`` server in writable mode and asserts BOTH succeed.
+    It exercises the full dispatch path:
+        _http_dispatch → (exclusive lock) → handle_request
+          → _mcp_peer_writer_refusal → _acquire_mcp_writer_lock
+              1st call: lease acquired (mine_palace_lock → flock), PID registered
+              2nd call: same-process credit → short-circuits (no flock re-acquire)
+          → tool_diary_write → _get_collection → col.add(...)
+    """
+    port, _ = http_server
+
+    # --- writable mode, no peer conflict ---
+    monkeypatch.setattr(mcp, "_READ_ONLY", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_READ_ONLY", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_FAILED", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_ERROR", "")
+
+    # --- point config at tmp_path so mine_palace_lock has a real path ---
+    monkeypatch.setattr(
+        type(mcp._config), "palace_path", property(lambda self: str(tmp_path / "palace"))
+    )
+    (tmp_path / "palace").mkdir(parents=True, exist_ok=True)
+
+    # --- record writes via a mock collection ---
+    # Mirror ChromaCollection._write_lock (backends/chroma.py:1881-1907): every
+    # write method re-enters mine_palace_lock(palace_path) for the duration of
+    # the write. This is Site B of the re-entrance chain — the write happens on
+    # a ThreadingHTTPServer worker thread while the process-wide writer lease
+    # (Site A, held from _acquire_mcp_writer_lock) is already in hand. Under the
+    # old thread-local credit (v3.5.0) that worker thread had no re-entrant
+    # credit here, re-acquired the flock, and collided with the server's own
+    # PID -> MineAlreadyRunning. The process-scoped fix short-circuits it.
+    from mempalace.palace import mine_palace_lock
+
+    writes = []
+
+    class _RecordingCollection:
+        def add(self, **kwargs):
+            with mine_palace_lock(str(tmp_path / "palace")):  # Site B re-entrance
+                writes.append(kwargs)
+
+        def count(self):
+            return len(writes)
+
+    monkeypatch.setattr(mcp, "_get_collection", lambda create=False: _RecordingCollection())
+    monkeypatch.setattr(mcp, "_wal_log", lambda *a, **kw: None)
+
+    # --- reset the writer-lease cache so call #1 does a real acquire ---
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_CM", None)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_ATEXIT_REGISTERED", True)  # skip atexit re-register
+    monkeypatch.setattr(mcp, "_discard_mcp_storage_handles", lambda: None)
+
+    # --- two sequential real HTTP POSTs ---
+    def _diary_call(call_id, entry):
+        return {
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {
+                "name": "mempalace_diary_write",
+                "arguments": {"agent_name": "test-agent", "entry": entry, "topic": "regression"},
+            },
+        }
+
+    # First call: acquires the real writer lease (mine_palace_lock → flock).
+    status, body = _post(port, "/mcp", _diary_call(1, "first write entry"))
+    assert status == 200, f"first call: status={status} body={body[:200]}"
+    first = json.loads(body)
+    assert "error" not in first, f"first call got JSON-RPC error: {first}"
+    first_result = json.loads(first["result"]["content"][0]["text"])
+    assert first_result["success"] is True, f"first call not successful: {first_result}"
+
+    # Second call: lands on a DIFFERENT thread (ThreadingHTTPServer).
+    # With the old thread-local bug, THIS call would see no credit,
+    # re-acquire, and get MineAlreadyRunning naming the server's own PID.
+    # Process-scoped fix: same-process PID credit → short-circuits (no flock re-acquire).
+    status, body = _post(port, "/mcp", _diary_call(2, "second write entry"))
+    assert status == 200, f"second call: status={status} body={body[:200]}"
+    second = json.loads(body)
+    assert "error" not in second, f"second call got JSON-RPC error (self-conflict?): {second}"
+    second_result = json.loads(second["result"]["content"][0]["text"])
+    assert second_result["success"] is True, (
+        f"second call not successful (thread-local re-entrance bug?): {second_result}"
+    )
+
+    # --- both writes landed in the collection ---
+    assert len(writes) == 2, f"expected 2 recorded writes, got {len(writes)}"
+
+    # --- lease scope released after each request (per-request lifecycle) ---
+    # The writer lease is now scoped to individual requests and released on
+    # completion. The test above proves both calls succeeded independently
+    # via the process-wide short-circuit; no stale-state assertion needed.
+    mcp._discard_mcp_storage_handles()
+
+
 def _hook_settings_call(req_id):
     return {
         "jsonrpc": "2.0",
@@ -1841,3 +2056,42 @@ def test_bind_does_not_resolve_the_address_back_to_a_name(monkeypatch):
         assert httpd.server_port != 0
     finally:
         httpd.server_close()
+
+
+def test_bearer_token_read_from_token_file(monkeypatch, tmp_path):
+    """MEMPALACE_MCP_HTTP_TOKEN_FILE supplies the bearer token (#2626)."""
+    token_file = tmp_path / "token"
+    token_file.write_text("file-s3cret\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
+    monkeypatch.setattr(mcp, "_sqlite_integrity_payload", lambda: {"ok": True, "errors": []})
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 401
+        # The trailing newline in the file is not part of the token.
+        assert _post(port, "/mcp", ping, headers={"Authorization": "Bearer file-s3cret"})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("both_set", [True, False])
+def test_misconfigured_token_file_fails_before_bind(monkeypatch, tmp_path, both_set):
+    """Both forms set, or an unreadable file, is a startup error, never "no token"."""
+    if both_set:
+        token_file = tmp_path / "token"
+        token_file.write_text("file-s3cret", encoding="utf-8")
+        monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "env-s3cret")
+    else:
+        token_file = tmp_path / "missing"
+        monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
+    with pytest.raises(ValueError, match="MEMPALACE_MCP_HTTP_TOKEN_FILE"):
+        mcp._build_http_server("127.0.0.1", 0)

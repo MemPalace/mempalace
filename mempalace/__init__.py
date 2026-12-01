@@ -69,6 +69,11 @@ logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICA
 # so an operator who deliberately exports the variable still wins. (GHSA-8h77)
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 
+# BLAS/OpenMP thread pools are capped by the long-lived server entry points
+# (``mempalace._blas_threads``), not here: a cap at package import also capped
+# CPU embedding, ``sqlite_exact`` scans and every host application that
+# imports mempalace as a library.
+
 # Don't set ``ORT_DISABLE_COREML`` here for macOS arm64 crashes: ONNX Runtime
 # ignores that variable, and those crashes come from the chromadb 0.x hnswlib
 # binding, not from ONNX.

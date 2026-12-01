@@ -1,5 +1,6 @@
 """ChromaDB-backed MemPalace storage backend (RFC 001 reference implementation)."""
 
+import collections
 import contextlib
 import hashlib
 import json
@@ -17,14 +18,16 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-import chromadb
-from chromadb.config import Settings as _ChromaSettings
-from chromadb.errors import NotFoundError as _ChromaNotFoundError
-
 from ..lexical import bm25_scores
-from ..stored_text import encode_filter, encode_where, prepare_stored_write, restore_rows
+from ..stored_text import (
+    document_filter_candidate,
+    encode_filter,
+    encode_where,
+    prepare_stored_write,
+    restore_rows,
+)
 from ..timeutil import filename_stamp
-from ._filters import validate_where
+from ._filters import matches_where_document, validate_where
 from ._inproc_sqlite import (
     open_reader as open_palace_reader,
     open_writer as open_palace_writer,
@@ -52,8 +55,10 @@ from .chroma_sqlite import (
     _SEARCHABLE_COVERAGE_MAX_IDS,
     CandidateRows as CandidateRows,
     MetadataRecoveryPending as MetadataRecoveryPending,
+    RecentReadUnavailable as RecentReadUnavailable,
     _sqlite_embedding_count,
     _sqlite_embedding_ids,
+    _sqlite_has_collection,
     _sqlite_recent_records,
     _string_equalities,
     _wal_pending_ids,
@@ -65,6 +70,7 @@ from .chroma_sqlite import (
     sqlite_lexical_rows,
     sqlite_list_id_metadata as sqlite_list_id_metadata,
     sqlite_metadata_snapshot as sqlite_metadata_snapshot,
+    sqlite_records_for_ids,
     sqlite_room_wing_hall_counts as sqlite_room_wing_hall_counts,
     sqlite_wing_names as sqlite_wing_names,
     sqlite_wing_source_counts as sqlite_wing_source_counts,
@@ -103,7 +109,26 @@ _ignore_embeddinggemma2_reconstruct_warning()
 # and MemPalace promises the data never leaves the machine. Every client this
 # backend opens says no explicitly, so a future ChromaDB release cannot turn
 # collection back on underneath us. (GHSA-8h77)
-_CLIENT_SETTINGS = _ChromaSettings(anonymized_telemetry=False)
+def _client_settings():
+    from chromadb.config import Settings
+
+    return Settings(anonymized_telemetry=False)
+
+
+def __getattr__(name: str):
+    """``chromadb`` and ``_CLIENT_SETTINGS``, resolved on first use.
+
+    Importing chromadb takes about a second, and the readers that answer from
+    ``chroma.sqlite3`` (wake-up among them) never call it. Nothing here imports
+    it at module load; the code below imports it where it opens a client.
+    """
+    if name == "chromadb":
+        import chromadb
+
+        return chromadb
+    if name == "_CLIENT_SETTINGS":
+        return _client_settings()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # A healthy HNSW payload should keep link_lists.bin proportional to
@@ -400,6 +425,8 @@ def _caller_vector_schema(options: Optional[dict]):
     ):
         if opts.get(option) is not None:
             hnsw_options[option] = int(opts[option])
+
+    import chromadb
 
     return chromadb.Schema().create_index(
         config=chromadb.VectorIndexConfig(
@@ -2197,16 +2224,60 @@ def _clear_chroma_system_cache() -> bool:
 _write_serial = 0
 _write_serial_lock = threading.Lock()
 
+# The ids each write declared, tagged with the serial it ran under, so the
+# post-mine check can scan just the rows a mine wrote. Bounded by id
+# count: past the cap the oldest entries go and ``_written_ids_floor`` records
+# the newest serial they covered, so a caller whose baseline predates it gets
+# ``None`` (scan incomplete, run the full check) rather than a short set.
+# A write that declares no ids (``ids=None``) raises the floor the same way.
+_WRITTEN_IDS_CAP = 200_000
+_written_ids_log: "collections.deque[tuple[int, tuple[str, ...]]]" = collections.deque()
+_written_ids_total = 0
+_written_ids_floor = 0
+
 
 def chroma_write_serial() -> int:
     """Number of Chroma writes (add, upsert, update, delete) started in this process."""
     return _write_serial
 
 
-def _count_write() -> None:
-    global _write_serial
+def chroma_written_ids_since(serial: int) -> "Optional[set[str]]":
+    """Ids written by Chroma writes in this process after ``serial``, or None.
+
+    ``None`` means the journal cannot vouch for every write since ``serial``:
+    entries were evicted past ``_WRITTEN_IDS_CAP`` or a write declared no ids.
+    Process-wide like the serial, so ids written to another palace in between
+    are included; the scan just finds nothing for them.
+    """
+    with _write_serial_lock:
+        if _written_ids_floor > serial:
+            return None
+        return {record_id for tag, ids in _written_ids_log if tag > serial for record_id in ids}
+
+
+def _count_write(ids) -> None:
+    """Count one write and journal the ids it declared.
+
+    ``ids`` is required on purpose: a write path that does not say what it
+    wrote passes ``None`` and makes the journal incomplete, which sends the
+    next post-mine check to the full quick_check instead of a scan that would
+    quietly miss its rows. A delete passes ``()``: removed rows need no scan.
+    """
+    global _write_serial, _written_ids_total, _written_ids_floor
     with _write_serial_lock:
         _write_serial += 1
+        if ids is None:
+            _written_ids_floor = _write_serial
+            return
+        ids = (ids,) if isinstance(ids, str) else tuple(ids)
+        if not ids:
+            return
+        _written_ids_log.append((_write_serial, ids))
+        _written_ids_total += len(ids)
+        while _written_ids_total > _WRITTEN_IDS_CAP and _written_ids_log:
+            tag, dropped = _written_ids_log.popleft()
+            _written_ids_total -= len(dropped)
+            _written_ids_floor = max(_written_ids_floor, tag)
 
 
 def _validate_list_batch(ids, documents, metadatas, embeddings) -> None:
@@ -2253,7 +2324,7 @@ class ChromaCollection(BaseCollection):
         self._backend = backend
 
     @contextlib.contextmanager
-    def _write_lock(self):
+    def _write_lock(self, ids):
         """Acquire ``mine_palace_lock`` for the configured palace, if any.
 
         No-op (yields immediately) when ``self._palace_path`` is None.
@@ -2266,13 +2337,15 @@ class ChromaCollection(BaseCollection):
         it had already paid for. That made the file-a-drawer-then-search cycle
         reload the whole index each time.
 
-        Counts the write first, so one that fails partway still counts.
+        Counts the write first, so one that fails partway still counts, and
+        journals ``ids`` (see :func:`_count_write`).
         """
-        _count_write()
+        _count_write(ids)
         if self._palace_path is None:
             yield
             return
         # Late import — palace.py imports ChromaBackend from this module.
+        from ..integrity_check import note_write_finished, note_write_started
         from ..palace import mine_palace_lock
 
         # palace_db_lock keeps this process's Python sqlite3 readers out of the
@@ -2281,9 +2354,13 @@ class ChromaCollection(BaseCollection):
             mine_palace_lock(self._palace_path),
             palace_db_lock(os.path.join(self._palace_path, "chroma.sqlite3")),
         ):
+            # Inside the writer lock, so a marker no write here owns can only
+            # have been left by a writer that died mid-write.
+            note_write_started(self._palace_path)
             try:
                 yield
             finally:
+                note_write_finished(self._palace_path)
                 if self._backend is not None:
                     self._backend._restamp(self._palace_path)
 
@@ -2326,7 +2403,7 @@ class ChromaCollection(BaseCollection):
             kwargs["metadatas"] = sanitized
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
-        with self._write_lock():
+        with self._write_lock(kwargs["ids"]):
             self._collection.add(**kwargs)
 
     def _upsert_with_metadata_guard(self, *, expected, documents, ids, metadatas, embeddings):
@@ -2336,7 +2413,7 @@ class ChromaCollection(BaseCollection):
         lock there). Cooperating MemPalace writers cannot change metadata
         between this comparison and publication.
         """
-        with self._write_lock():
+        with self._write_lock(ids):
             result = self.get(ids=ids, include=["metadatas"])
             current = dict(zip(result.ids, result.metadatas))
             if current != expected:
@@ -2367,12 +2444,12 @@ class ChromaCollection(BaseCollection):
         kwargs = self._upsert_kwargs(
             documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
         )
-        with self._write_lock():
+        with self._write_lock(kwargs["ids"]):
             self._collection.upsert(**kwargs)
 
     def _update_with_metadata_guard(self, *, expected, ids, documents, metadatas, embeddings):
         """Publish only if the documents and metadata used by embedding still agree."""
-        with self._write_lock():
+        with self._write_lock(ids):
             result = self.get(ids=ids, include=["documents", "metadatas"])
             current = {
                 record_id: (result.documents[index], result.metadatas[index] or {})
@@ -2417,12 +2494,79 @@ class ChromaCollection(BaseCollection):
         kwargs = self._update_kwargs(
             ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
         )
-        with self._write_lock():
+        with self._write_lock(kwargs["ids"]):
             self._collection.update(**kwargs)
 
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
+
+    def _get_document_filtered(self, where_document, **kwargs):
+        """Refill one native response before logical pagination and projection."""
+        from chromadb.api.types import validate_where_document
+
+        validate_where_document(where_document)
+        candidate = document_filter_candidate(where_document)
+        fields = ["ids", *kwargs["include"]]
+        offset = kwargs.pop("offset", 0) or 0
+        limit = kwargs.pop("limit", None)
+        if offset < 0 or (limit is not None and limit < 0):
+            raise ValueError("offset and limit must be nonnegative")
+        if limit == 0:
+            return {field: [] for field in fields}
+        needed = offset + limit if limit is not None else None
+        kwargs["include"] = list(dict.fromkeys([*kwargs["include"], "documents", "metadatas"]))
+        if needed is not None:
+            kwargs["limit"] = needed
+        if candidate is not None:
+            kwargs["where_document"] = candidate
+        while True:
+            raw = self._collection.get(**kwargs)
+            documents, _ = restore_rows(raw["documents"] or [], raw["metadatas"] or [])
+            matches = [
+                index
+                for index, document in enumerate(documents)
+                if matches_where_document(document or "", where_document)
+            ]
+            if needed is not None and len(matches) < needed and len(raw["ids"]) == kwargs["limit"]:
+                kwargs["limit"] *= 2
+                continue
+            matches = matches[offset:needed]
+            return {field: [raw[field][index] for index in matches] for field in fields}
+
+    def _query_document_filtered(self, where_document, **kwargs):
+        """Refill native ranking until the original-text predicate fills top-k."""
+        from chromadb.api.types import validate_where_document
+
+        validate_where_document(where_document)
+        candidate = document_filter_candidate(where_document)
+        fields = ["ids", *kwargs["include"]]
+        requested = kwargs["n_results"]
+        kwargs["include"] = list(dict.fromkeys([*kwargs["include"], "documents", "metadatas"]))
+        if candidate is not None:
+            kwargs["where_document"] = candidate
+        while True:
+            raw = self._collection.query(**kwargs)
+            selections = []
+            refill = False
+            for ids, documents, metadatas in zip(raw["ids"], raw["documents"], raw["metadatas"]):
+                documents, _ = restore_rows(documents or [], metadatas or [])
+                matches = [
+                    index
+                    for index, document in enumerate(documents)
+                    if matches_where_document(document or "", where_document)
+                ]
+                selections.append(matches[:requested])
+                if len(matches) < requested and len(ids) == kwargs["n_results"]:
+                    refill = True
+            if not refill:
+                result = {field: [] for field in fields}
+                for query_index, matches in enumerate(selections):
+                    for field in fields:
+                        values = raw[field][query_index]
+                        result[field].append([values[index] for index in matches])
+                return result
+            kwargs["n_results"] *= 2
 
     def query(
         self,
@@ -2468,9 +2612,9 @@ class ChromaCollection(BaseCollection):
         if where is not None:
             kwargs["where"] = encode_where(where)
         if where_document is not None:
-            kwargs["where_document"] = where_document
-
-        raw = self._collection.query(**kwargs)
+            raw = self._query_document_filtered(where_document, **kwargs)
+        else:
+            raw = self._collection.query(**kwargs)
 
         num_queries = (
             len(query_texts)
@@ -2535,14 +2679,15 @@ class ChromaCollection(BaseCollection):
             kwargs["ids"] = ids
         if where is not None:
             kwargs["where"] = encode_where(where)
-        if where_document is not None:
-            kwargs["where_document"] = where_document
         if limit is not None:
             kwargs["limit"] = limit
         if offset is not None:
             kwargs["offset"] = offset
 
-        raw = self._collection.get(**kwargs)
+        if where_document is not None:
+            raw = self._get_document_filtered(where_document, **kwargs)
+        else:
+            raw = self._collection.get(**kwargs)
         out_ids = list(raw.get("ids") or [])
         out_docs, out_metas = restore_rows(
             list(raw.get("documents") or []), list(raw.get("metadatas") or [])
@@ -2571,7 +2716,8 @@ class ChromaCollection(BaseCollection):
             kwargs["ids"] = ids
         if where is not None:
             kwargs["where"] = encode_where(where)
-        with self._write_lock():
+        # Removed rows need no scan.
+        with self._write_lock(()):
             self._collection.delete(**kwargs)
 
     def count(self):
@@ -2615,6 +2761,25 @@ class ChromaCollection(BaseCollection):
                     logger.debug("sqlite metadata scan failed; paging instead", exc_info=True)
         return super().get_all_metadata(where=where)
 
+    def _recent_from_metadata(self, *, limit, where, order_field, include, spec):
+        """Keep recency exact when the indexed SQLite ordering is unavailable."""
+        ordered = super().get_recent(
+            limit=self.count(), where=where, order_field=order_field, include=[]
+        )
+        selected_ids = ordered.ids[:limit]
+        if not (spec.documents or spec.metadatas) or not selected_ids:
+            return GetResult(ids=selected_ids, documents=[], metadatas=[], embeddings=None)
+
+        page = self.get(ids=selected_ids, where=where, include=include)
+        positions = {drawer_id: index for index, drawer_id in enumerate(page.ids)}
+        order = [positions[drawer_id] for drawer_id in selected_ids if drawer_id in positions]
+        return GetResult(
+            ids=[page.ids[index] for index in order],
+            documents=[page.documents[index] for index in order] if spec.documents else [],
+            metadatas=[page.metadatas[index] for index in order] if spec.metadatas else [],
+            embeddings=None,
+        )
+
     def get_recent(
         self,
         *,
@@ -2632,43 +2797,33 @@ class ChromaCollection(BaseCollection):
         This reads the ordered window from the metadata tables instead, which
         also makes the window exact rather than whatever ``get`` paged first.
         ``where`` made of string equalities (what Layer 1 passes) is evaluated
-        in sqlite; any other filter, or a database the read cannot reach, goes
-        through the base implementation.
+        in sqlite. If that read is unavailable, the fallback orders all matching
+        metadata before hydrating the selected records. Other filters retain
+        the base implementation's bounded scan.
 
         String equalities and an unfiltered read are the true top ``limit``
         at any collection size, which is why :class:`ChromaBackend` advertises
         ``supports_recency_order``. A filter this path cannot evaluate keeps
         the base implementation's approximate window.
         """
-        equalities = _string_equalities(where)
         spec = _IncludeSpec.resolve(include, default_distances=False)
-        records = None
-        if (
+        sqlite_ordering = (
             limit > 0
             and self._palace_path is not None
-            and equalities is not None
+            and _string_equalities(where) is not None
             and not spec.embeddings
-        ):
-            validate_where(where)
-            records = _sqlite_recent_records(
-                self._palace_path,
-                self._collection.name,
-                limit=limit,
-                equalities=[
-                    (key, tuple(encode_filter(value) for value in values))
-                    for key, values in equalities
-                ],
-                order_field=order_field,
+        )
+        if sqlite_ordering:
+            result = _sqlite_recent(
+                self._palace_path, self._collection.name, limit, where, order_field, spec
             )
-        if records is None:
-            return super().get_recent(
-                limit=limit, where=where, order_field=order_field, include=include
+            if result is not None:
+                return result
+            return self._recent_from_metadata(
+                limit=limit, where=where, order_field=order_field, include=include, spec=spec
             )
-        return GetResult(
-            ids=[record_id for record_id, _, _ in records],
-            documents=[document for _, document, _ in records] if spec.documents else [],
-            metadatas=[metadata for _, _, metadata in records] if spec.metadatas else [],
-            embeddings=None,
+        return super().get_recent(
+            limit=limit, where=where, order_field=order_field, include=include
         )
 
     def lexical_search(
@@ -2834,6 +2989,99 @@ class ChromaCollection(BaseCollection):
 
     def set_embedder_identity(self, identity) -> None:
         write_embedder_sidecar(self._embedder_sidecar_path(), self._collection_name(), identity)
+
+
+def _sqlite_recent(
+    palace_path, collection_name, limit, where, order_field, spec, metadata_keys=None
+):
+    """``get_recent`` answered from ``chroma.sqlite3``, or ``None`` if it cannot be.
+
+    ``where`` must be string equalities (see :func:`_string_equalities`).
+    """
+    validate_where(where)
+    records = _sqlite_recent_records(
+        palace_path,
+        collection_name,
+        limit=limit,
+        equalities=[
+            (key, tuple(encode_filter(value) for value in values))
+            for key, values in _string_equalities(where)
+        ],
+        order_field=order_field,
+        ids_only=not (spec.documents or spec.metadatas),
+        metadata_keys=metadata_keys,
+    )
+    if records is None:
+        return None
+    return GetResult(
+        ids=[record_id for record_id, _, _ in records],
+        documents=[document for _, document, _ in records] if spec.documents else [],
+        metadatas=[metadata for _, _, metadata in records] if spec.metadatas else [],
+        embeddings=None,
+    )
+
+
+class ChromaRecentReader:
+    """The :class:`~mempalace.backends.base.RecentReader` of a Chroma palace.
+
+    :meth:`ChromaCollection.get_recent` already answers from the metadata
+    tables of ``chroma.sqlite3``, but a ``ChromaCollection`` exists only once
+    chromadb is imported and a ``PersistentClient`` is built: about a second
+    of start-up, and a write to ``chroma.sqlite3``, for a read that needs
+    neither. This is the same read without them, for a short-lived process
+    such as ``mempalace wake-up``.
+
+    It has no Chroma handle to fall back on: a read ``chroma.sqlite3`` cannot
+    answer raises :class:`RecentReadUnavailable`, and the caller opens the
+    collection instead.
+    """
+
+    def __init__(self, palace_path: str, collection_name: str):
+        self._palace_path = palace_path
+        self._name = collection_name
+
+    def get_recent(
+        self,
+        *,
+        limit: int,
+        where: Optional[dict] = None,
+        order_field: str = "filed_at",
+        include: Optional[list[str]] = None,
+        metadata_keys: Optional[Iterable[str]] = None,
+    ) -> GetResult:
+        """See :meth:`ChromaCollection.get_recent`; exact for the same filters."""
+        if limit <= 0:
+            return GetResult.empty()
+        spec = _IncludeSpec.resolve(include, default_distances=False)
+        if _string_equalities(where) is None or spec.embeddings:
+            raise RecentReadUnavailable("chroma.sqlite3 cannot answer this recent read")
+        if metadata_keys is not None:
+            if spec.documents:
+                raise ValueError("metadata_keys reads no documents; leave them out of include")
+            metadata_keys = tuple(metadata_keys)
+        result = _sqlite_recent(
+            self._palace_path, self._name, limit, where, order_field, spec, metadata_keys
+        )
+        if result is None:
+            raise RecentReadUnavailable("chroma.sqlite3 could not be read")
+        return result
+
+    def get(self, *, ids: list[str], include: Optional[list[str]] = None) -> GetResult:
+        """The drawers ``ids`` names, in storage order; unknown ids are left out."""
+        spec = _IncludeSpec.resolve(include, default_distances=False)
+        if spec.embeddings:
+            raise RecentReadUnavailable("chroma.sqlite3 holds no embeddings to read")
+        if not ids:
+            return GetResult.empty()
+        records = sqlite_records_for_ids(self._palace_path, self._name, ids)
+        if records is None:
+            raise RecentReadUnavailable("chroma.sqlite3 could not be read")
+        return GetResult(
+            ids=[record_id for record_id, _, _ in records],
+            documents=[document for _, document, _ in records] if spec.documents else [],
+            metadatas=[metadata for _, _, metadata in records] if spec.metadatas else [],
+            embeddings=None,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3091,7 +3339,9 @@ class ChromaBackend(BaseBackend):
                 _close_client(self._clients.pop(palace_path, None))
 
             ChromaBackend._prepare_palace_for_open(palace_path)
-            cached = chromadb.PersistentClient(path=palace_path, settings=_CLIENT_SETTINGS)
+            import chromadb
+
+            cached = chromadb.PersistentClient(path=palace_path, settings=_client_settings())
             self._clients[palace_path] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
@@ -3205,11 +3455,15 @@ class ChromaBackend(BaseBackend):
         """
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
             ChromaBackend._prepare_palace_for_open(palace_path)
-            return chromadb.PersistentClient(path=palace_path, settings=_CLIENT_SETTINGS)
+            import chromadb
+
+            return chromadb.PersistentClient(path=palace_path, settings=_client_settings())
 
     @staticmethod
     def backend_version() -> str:
         """Return the installed chromadb package version string."""
+        import chromadb
+
         return chromadb.__version__
 
     # ------------------------------------------------------------------
@@ -3230,6 +3484,8 @@ class ChromaBackend(BaseBackend):
         * Legacy: ``get_collection(palace_path, collection_name, create=False)``
           — still used by callers not yet migrated.
         """
+        from chromadb.errors import NotFoundError as _ChromaNotFoundError
+
         palace_ref, collection_name, create, options = _normalize_get_collection_args(args, kwargs)
         self.require_namespace_support(palace_ref)
         caller_vectors = bool(options and options.get("caller_vectors", False))
@@ -3315,6 +3571,23 @@ class ChromaBackend(BaseBackend):
         )
         wrapped._require_embeddings = caller_vectors
         return wrapped
+
+    def recent_reader(self, *, palace: PalaceRef, collection_name: str):
+        """A :class:`ChromaRecentReader`, or ``None`` if only an open can tell.
+
+        Raises as a read-only :meth:`get_collection` does for a palace or
+        collection that is not there. Opens no client and writes nothing.
+        """
+        self.require_namespace_support(palace)
+        palace_path = palace.local_path
+        if palace_path is None or not os.path.isfile(os.path.join(palace_path, "chroma.sqlite3")):
+            raise PalaceNotFoundError(palace_path)
+        present = _sqlite_has_collection(palace_path, collection_name)
+        if present is None:
+            return None
+        if not present:
+            raise CollectionNotInitializedError(palace_path)
+        return ChromaRecentReader(palace_path, collection_name)
 
     def close_palace(self, palace) -> None:
         """Drop cached handles for ``palace`` and release its SQLite file lock.

@@ -2003,8 +2003,12 @@ def test_process_file_reports_a_failed_stale_drawer_purge(tmp_path, monkeypatch)
             self.update_called = False
 
         def get(self, where=None, offset=0, **kwargs):
+            # One stale drawer the project miner filed earlier for this path.
+            old = {"source_file": str(source), "normalize_version": 1, "chunk_total": 1}
             if where and not offset:
-                return {"ids": ["old"], "metadatas": [{"source_file": where["source_file"]}]}
+                return {"ids": ["old"], "metadatas": [old]}
+            if kwargs.get("ids") == ["old"]:
+                return {"ids": ["old"], "documents": ["old text"], "metadatas": [old]}
             return {"ids": [], "metadatas": []}
 
         def delete(self, *args, **kwargs):
@@ -4006,9 +4010,13 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
 
     fast = {name for name, path in paths.items() if _prefetched_as_mined(path, mined_mtimes)}
     per_file = {
-        name for name, path in paths.items() if file_already_mined(col, path, check_mtime=True)
+        name
+        for name, path in paths.items()
+        if file_already_mined(col, path, check_mtime=True, owner="project")
     }
-    assert fast == {"complete", "legacy", "sentinel", "two_groups", "drift"}
+    # The convo miner's registry row ("sentinel") does not prove the project
+    # miner indexed the file.
+    assert fast == {"complete", "legacy", "two_groups", "drift"}
     assert per_file == fast
 
     # Sources outside this mine's file list are not tracked.
@@ -4199,3 +4207,40 @@ def test_file_already_mined_answers_the_same_in_any_row_order(totals):
     # An untracked row next to one whose total cannot be compared proves nothing.
     col = _RowsCollection(_exchange_rows("s.jsonl", *totals))
     assert file_already_mined(col, "s.jsonl", extract_mode="exchange") is False
+
+
+class _Killed(BaseException):
+    """Stands in for the process dying: nothing in the mine catches it."""
+
+
+def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, monkeypatch):
+    """A mine killed after a file's drawers are written but before its closet
+    exists must leave the file unfinished, so the next mine builds the closet
+    instead of skipping a file it thinks is done."""
+    import mempalace.miner as miner_mod
+    from mempalace.palace import get_closets_collection, get_collection
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    write_file(
+        project / "notes.md",
+        "# Field notes\n\n" + "The heron waited by the reed bed until the tide turned.\n" * 20,
+    )
+    with open(project / "mempalace.yaml", "w") as f:
+        yaml.dump({"wing": "proj", "rooms": [{"name": "general", "description": "All"}]}, f)
+    palace = str(tmp_path / "palace")
+
+    def killed(*_args):
+        raise _Killed()
+
+    monkeypatch.setattr(miner_mod, "purge_file_closets", killed)
+    with pytest.raises(_Killed):
+        mine(str(project), palace)
+    original = get_collection(palace).get(include=["documents"])
+    assert original.ids, "the drawers were written before the kill"
+    monkeypatch.undo()
+
+    mine(str(project), palace)
+    after = get_collection(palace).get(include=["documents"])
+    assert sorted(after.ids) == sorted(original.ids)
+    assert get_closets_collection(palace).count() > 0
