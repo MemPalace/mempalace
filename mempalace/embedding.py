@@ -4,7 +4,7 @@ Returns a ChromaDB-compatible embedding function — either a local ONNX model
 bound to a user-selected ONNX Runtime execution provider, or an
 OpenAI-compatible HTTP ``/v1/embeddings`` endpoint.
 
-Three embedding-model options are available, selected via
+Embedding-model options are selected via
 ``MEMPALACE_EMBEDDING_MODEL`` or ``embedding_model`` in
 ``~/.mempalace/config.json``:
 
@@ -21,6 +21,15 @@ Three embedding-model options are available, selected via
   or ``embeddinggemma_batch_size`` in ``config.json`` for palaces whose
   drawers are long enough that the default sub-batch exceeds available
   memory.
+* ``e5-small`` - ``intfloat/multilingual-e5-small`` (fp32), 384-dim,
+  multilingual, with an approximately 470 MB model download.
+  Same rebuild-index caveat when switching an existing palace.
+* ``generic-onnx`` - any HuggingFace-hosted ONNX encoder, fully
+  config-driven: repo, ONNX file, pooling, prefixes and the
+  persisted EF name come from ``embedding_onnx_*`` settings in
+  ``config.json`` (each overridable via the matching
+  ``MEMPALACE_EMBEDDING_ONNX_*`` env var). See
+  :mod:`mempalace.generic_onnx_embedding`.
 * ``openai-compat`` — embeddings served by any OpenAI-compatible
   ``/v1/embeddings`` endpoint (LM Studio, llama.cpp, vLLM, Ollama's OpenAI
   shim, or a self-hosted server) instead of a local ONNX model. Useful for
@@ -960,7 +969,7 @@ class OpenAICompatEmbeddingFunction:
 
 
 _KNOWN_EMBEDDING_MODELS = frozenset(
-    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat"}
+    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat", "e5-small", "generic-onnx"}
 )
 # Families whose near misses refuse instead of falling back to MiniLM: each
 # entry is (prefix, suggested names). A name is a near miss of a family when it
@@ -1235,7 +1244,8 @@ def _normalize_stored_model_name(name) -> str:
     here.
     """
     stored = str(name or "").strip().lower()
-    if stored.startswith("embeddinggemma2:"):
+    # Generic vector-space digests must never fall through to legacy MiniLM.
+    if stored.startswith(("embeddinggemma2:", "generic-onnx:")):
         return stored
     if stored in _KNOWN_EMBEDDING_MODELS and stored != "embeddinggemma2":
         return stored
@@ -1416,6 +1426,12 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
                 intra_op_num_threads=threads,
                 batch_size=_resolve_embeddinggemma_batch_size(),
             )
+        elif model in ("e5-small", "generic-onnx"):
+            from .generic_onnx_embedding import build_generic_onnx_ef
+
+            ef = build_generic_onnx_ef(
+                model, preferred_providers=providers, intra_op_num_threads=threads
+            )
         else:
             # minilm, and every unrecognized value (see _resolve_embedding_model).
             ef_cls = _build_ef_class()
@@ -1480,6 +1496,8 @@ def current_model_name(model: Optional[str] = None) -> str:
     This is the configured ``embedding_model`` (``"minilm"`` /
     ``"embeddinggemma"`` / ...), not the embedding function's internal
     ``name()`` (which is spoofed to ``"default"`` for ChromaDB compatibility).
+    Generic ONNX returns its cached EF snapshot identity without loading weights.
+    E5 retains the historical ``"e5-small"`` palace identity.
     Unrecognized names resolve to ``"minilm"``, the model that embeds them,
     and near misses raise :class:`UnknownEmbeddingModelError`.
     """
@@ -1489,7 +1507,8 @@ def current_model_name(model: Optional[str] = None) -> str:
         name = MempalaceConfig().embedding_model  # already resolved
     else:
         name = _resolve_embedding_model(model)
-    if name == "embeddinggemma2":
+    if name in ("embeddinggemma2", "generic-onnx"):
+        # Identity belongs to the cached EF snapshot, not freshly read config.
         return get_embedding_function(model=name).identity
     return name
 

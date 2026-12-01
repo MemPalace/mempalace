@@ -86,6 +86,8 @@ _REAL_EMBEDDING_TEST_MODULES = {
     "test_embeddinggemma2_device",
     "test_embeddinggemma2_integration",
     "test_embedding_model_fallback",
+    "test_generic_onnx",
+    "test_generic_onnx_identity",
 }
 
 

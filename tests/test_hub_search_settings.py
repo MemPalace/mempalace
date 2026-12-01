@@ -108,10 +108,39 @@ def test_every_row_names_a_config_setting(attr):
 
 
 @pytest.mark.parametrize("env_name", SEARCH_OVERRIDE_ENV_VARS)
-def test_every_search_override_env_var_keeps_the_search_local(monkeypatch, env_name):
+def test_every_search_override_env_var_keeps_the_search_local(monkeypatch, tmp_path, env_name):
+    if env_name.startswith("MEMPALACE_EMBEDDING_ONNX_"):
+        # Generic-only settings are overrides when that model is active.
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(
+            json.dumps({"embedding_model": "generic-onnx", "embedding_onnx_repo": "acme/model"})
+        )
+        monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
     assert cli._search_args_forwardable(_search_args()) is True
     monkeypatch.setenv(env_name, "1")
     assert cli._search_args_forwardable(_search_args()) is False
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    [
+        name
+        for _attr, names, scope in SEARCH_SETTINGS
+        if scope == ("embedding", "generic-onnx")
+        for name in names
+    ],
+)
+def test_inactive_generic_override_keeps_file_config_e5_forwardable(
+    monkeypatch, tmp_path, env_name
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(json.dumps({"embedding_model": "e5-small"}))
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+    assert cli._search_args_forwardable(_search_args()) is True
+    monkeypatch.setenv(env_name, "1")
+    assert cli._search_args_forwardable(_search_args()) is True
 
 
 @pytest.mark.parametrize(
