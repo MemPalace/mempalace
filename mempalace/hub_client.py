@@ -31,6 +31,23 @@ HUB_TOOL_TIMEOUT_S = 120.0
 # here reaches both checks. Scope is None (always), ("backend", name), or
 # ("embedding", model); a model prefixed with "!" means every other model.
 SEARCH_SETTINGS = (
+    *(
+        (
+            f"embedding_onnx_{field}",
+            (f"MEMPALACE_EMBEDDING_ONNX_{field.upper()}",),
+            ("embedding", "generic-onnx"),
+        )
+        for field in (
+            "repo",
+            "file",
+            "subfolder",
+            "max_len",
+            "pooling",
+            "doc_prefix",
+            "query_prefix",
+            "ef_name",
+        )
+    ),
     ("collection_name", (), None),
     ("lang_explicit", ("MEMPALACE_LANG", "MEMPAL_LANG"), None),
     ("hybrid_rank_vector_weight", ("MEMPALACE_HYBRID_VECTOR_WEIGHT",), None),
@@ -97,13 +114,30 @@ SEARCH_TOOL_NAMES = frozenset({"mempalace_search", "mempalace_check_duplicate"})
 def search_settings_overridden(backend: str | None = None) -> bool:
     """Whether this process asks for search settings a hub may not be using.
 
-    An explicit backend, or any env var in ``SEARCH_OVERRIDE_ENV_VARS``, means
-    the caller chose settings itself; the hub searches with what it resolved
-    when it started, so such a search stays local.
+    An explicit backend or active search override keeps the search local.
+    Generic ONNX overrides apply only to that model, including empty prefixes;
+    all existing selector and override rules retain their previous behavior.
     """
     if backend:
         return True
-    return any(env_str(name) for name in SEARCH_OVERRIDE_ENV_VARS)
+    if any(env_str(name) for name in SEARCH_SELECTOR_ENV_VARS):
+        return True
+    for _attr, env_names, scope in SEARCH_SETTINGS:
+        if scope == ("embedding", "generic-onnx"):
+            # Prefix overrides may deliberately be empty or whitespace-only.
+            if not any(name in os.environ for name in env_names):
+                continue
+            from .config import MempalaceConfig
+
+            try:
+                model = MempalaceConfig().embedding_model
+            except (TypeError, ValueError):
+                return True  # Invalid configuration stays on the direct path.
+            if model == "generic-onnx":
+                return True
+        elif any(env_str(name) for name in env_names):
+            return True
+    return False
 
 
 def search_fingerprint_matches(info: Mapping, palace_path: str) -> bool:
