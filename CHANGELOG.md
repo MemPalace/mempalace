@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- Explicit `mine --mode convos --wing` now normalizes valid names to a
+  canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
+  differently spelled wing are not moved automatically. Re-mining the same
+  transcript into the canonical destination can leave copies in the old wing.
+  Preview any affected wing renames with `mempalace migrate-wings --dry-run`,
+  then follow [the wing-name migration procedure](docs/recovery/wing-name-migration.md)
+  to merge them when appropriate. Check the dry-run plan before applying it.
+
 - **The first mine that writes to an existing palace after upgrade runs one
   full integrity check** (no clean result is on record yet) and creates
   `<palace>/.mempalace/` if it is missing; later mines run the scoped check.
@@ -162,6 +170,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- Explicit `mine --mode convos --wing` names now use the same validated,
+  canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
+  Existing drawers under noncanonical wing names are not migrated.
 - **A conversation file the miner cannot open is reported, not dropped or
   counted as filed.** `stat` needs no read permission, so a transcript the
   miner may not read (mode `000`, or another user's `0600` file) passed the
