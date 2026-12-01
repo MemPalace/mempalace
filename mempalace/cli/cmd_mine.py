@@ -124,6 +124,16 @@ def cmd_mine(args):
     ):
         return
 
+    # Only convos takes a single file; the other modes walk a tree, so a file
+    # would mine nothing and still report "Done". tool_mine rejects it the same way.
+    if mode != "convos" and os.path.isfile(os.path.expanduser(args.dir)):
+        print(
+            f"mempalace: {mode} mode mines directories; {args.dir!r} is a file — "
+            "pass its directory, or use --mode convos for a single conversation file",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # --redetect-origin re-runs corpus_origin on the current corpus state
     # and overwrites <palace>/.mempalace/origin.json before mining proceeds.
     # Heuristic-only by design — full LLM detection lives on `mempalace init`.
@@ -199,6 +209,11 @@ def cmd_mine(args):
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except MineValidationError as exc:
+        if exc.unverified:
+            # The check never ran; the recovery banner below would send the
+            # operator to back up and recover a palace nothing found broken.
+            print(f"\n  mempalace: {exc}", file=sys.stderr)
+            sys.exit(1)
         # PRAGMA quick_check on chroma.sqlite3 returned errors at end of mine.
         # The corruption may pre-date the mine; we surface it here so automation
         # cannot proceed against a half-broken palace. Reuse cmd_repair's
