@@ -79,8 +79,9 @@ TOOL_CAPABILITIES = {
 
 
 # Access control (docs/acl.md): ``(kind, wing_arg)`` for every tool; a missing tool is denied.
-# ``scoped`` acts on the wing in ``wing_arg``, ``kg`` uses a per-group graph, ``deny``
-# answers like a tool that does not exist.
+# ``scoped`` acts on the wing in ``wing_arg`` (none: denied, so lifting it off ACL_PENDING
+# cannot open it unchecked), ``static`` touches no palace data, ``kg`` uses a per-group
+# graph, ``deny`` answers like a tool that does not exist.
 def _classify(kind, names, wing_arg=None):
     return {f"mempalace_{n}": (kind, wing_arg) for n in names.split()}
 
@@ -95,7 +96,8 @@ ACL_POLICY = {
         "event_list event_wait event_ack artifact_put artifact_get patch_submit",
     ),
     **_classify("kg", "kg_query kg_add kg_invalidate kg_supersede kg_timeline kg_stats"),
-    **_classify("scoped", "list_wings get_aaak_spec get_drawer get_drawers"),
+    **_classify("static", "get_aaak_spec"),
+    **_classify("scoped", "list_wings get_drawer get_drawers"),
     **_classify(
         "scoped", "list_rooms search add_drawer list_drawers diary_write diary_read", "wing"
     ),

@@ -288,11 +288,13 @@ delete_drawer delete_drawers mine delete_by_source sync update_drawer hook_setti
 memories_filed_away reconnect event_append task_create event_list event_wait event_ack
 artifact_put artifact_get patch_submit""".split()
 KG = "kg_query kg_add kg_invalidate kg_supersede kg_timeline kg_stats".split()
-SCOPED_NO_WING = "list_wings get_aaak_spec get_drawer get_drawers".split()
+STATIC = ["get_aaak_spec"]
+SCOPED_NO_WING = "list_wings get_drawer get_drawers".split()
 SCOPED_WING = "list_rooms search add_drawer list_drawers diary_write diary_read".split()
 EXPECTED = {
     **{f"mempalace_{n}": ("deny", None) for n in DENY},
     **{f"mempalace_{n}": ("kg", None) for n in KG},
+    **{f"mempalace_{n}": ("static", None) for n in STATIC},
     **{f"mempalace_{n}": ("scoped", None) for n in SCOPED_NO_WING},
     **{f"mempalace_{n}": ("scoped", "wing") for n in SCOPED_WING},
 }
@@ -309,7 +311,8 @@ def test_the_policy_table_is_exactly_the_documented_one():
     assert len(EXPECTED) == len(TOOL_CAPABILITIES) == 47
     assert ACL_POLICY == EXPECTED  # every kind and wing argument, tool by tool
     assert set(ACL_PENDING) == PENDING
-    assert ALLOWED == {t for t, (k, _) in EXPECTED.items() if k == "scoped"} - PENDING
+    allowed = {t for t, (k, w) in EXPECTED.items() if k == "static" or (k == "scoped" and w)}
+    assert allowed - PENDING == ALLOWED
 
 
 @pytest.mark.parametrize("tool", sorted(TOOL_CAPABILITIES))

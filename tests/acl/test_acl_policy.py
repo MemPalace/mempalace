@@ -28,7 +28,7 @@ def call(tool, arguments=None):
 def test_policy_is_complete_and_well_formed():
     assert set(ACL_POLICY) == set(TOOL_CAPABILITIES)
     assert set(ACL_PENDING) <= set(ACL_POLICY)
-    assert all(kind in ("scoped", "kg", "deny") for kind, _ in ACL_POLICY.values())
+    assert all(kind in ("static", "scoped", "kg", "deny") for kind, _ in ACL_POLICY.values())
     assert set(TOOL_CAPABILITIES) == set(mcp.TOOLS)
 
 
@@ -38,6 +38,21 @@ def test_completeness_check_catches_a_new_tool(monkeypatch):
     # and an unclassified tool is denied rather than allowed
     with acl.request_scope(LOCKED):
         assert acl.denies_tool("mempalace_new_tool")
+
+
+def test_only_get_aaak_spec_is_static_and_allowed_for_a_locked_key():
+    assert [t for t, (k, _) in ACL_POLICY.items() if k == "static"] == ["mempalace_get_aaak_spec"]
+    with acl.request_scope(LOCKED):
+        assert not acl.denies_tool("mempalace_get_aaak_spec")
+
+
+@pytest.mark.parametrize("tool", ["mempalace_list_wings", "mempalace_get_drawer"])
+def test_scoped_with_no_wing_arg_fails_closed_once_off_pending(tool, monkeypatch):
+    monkeypatch.setattr("mempalace.tool_capabilities.ACL_PENDING", frozenset())
+    assert ACL_POLICY[tool] == ("scoped", None)
+    with acl.request_scope(LOCKED):
+        assert acl.denies_tool(tool)
+        assert not acl.denies_tool("mempalace_add_drawer")  # a wing-checked tool still opens
 
 
 def test_wing_arg_names_exist_in_the_schemas():
