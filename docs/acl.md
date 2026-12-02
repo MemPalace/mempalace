@@ -112,6 +112,11 @@ token. Setting `MEMPALACE_MCP_GRANTS_FILE` for a stdio server has no effect. The
 server's `/mcp/light` endpoint resolves wing names before the access check runs, so it is
 admin only while a grants file is loaded.
 
+The server token is stored in a file under `~/.mempalace/server/<key>/`, and hub clients
+read it from there. Any local process that can read that file is admin. Locked keys only
+mean something when their callers cannot read it: run them as another user, on another
+host, or in a container that does not mount that folder.
+
 ## Boundary
 
 Not encryption. The filter protects what the server returns, not the files: the Chroma
