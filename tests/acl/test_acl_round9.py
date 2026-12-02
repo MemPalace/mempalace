@@ -68,7 +68,13 @@ def _assert_no_token(done, *tokens):
         assert hashlib.sha256(token.encode()).hexdigest() not in out
 
 
-@pytest.mark.parametrize("case", ["missing", "loose", "blank", "reserved", "garbage"])
+# Windows skips the mode check, so "loose" would start a real server there.
+LOOSE = pytest.param(
+    "loose", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+)
+
+
+@pytest.mark.parametrize("case", ["missing", LOOSE, "blank", "reserved", "garbage"])
 def test_a_refused_start_never_prints_the_environment_token(tmp_path, case):
     bad = {
         "missing": str(tmp_path / "nope.json"),

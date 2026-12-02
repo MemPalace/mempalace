@@ -200,16 +200,35 @@ def test_a_non_utf8_file_is_refused_not_silently_repaired(tmp_path, raw):
         load_grants(str(path))
 
 
-def test_symlinks_follow_the_target_and_its_mode(tmp_path):
-    """Pinned: a symlink is accepted when the file it points to is 0600 and refused when the
-    target is looser, because the mode that counts is the real file's, not the link's."""
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+def test_a_symlink_is_refused_even_to_a_good_file(tmp_path):
     good = Path(write_grants(tmp_path, KEYS, name="real-good.json"))
-    loose = Path(write_grants(tmp_path, KEYS, name="real-loose.json", mode=0o644))
     (tmp_path / "good-link").symlink_to(good)
-    (tmp_path / "loose-link").symlink_to(loose)
-    assert load_grants(str(tmp_path / "good-link")).keys[0].name == "g1"
-    with pytest.raises(GrantsError, match="too open"):
-        load_grants(str(tmp_path / "loose-link"))
+    with pytest.raises(GrantsError, match="is a symlink"):
+        load_grants(str(tmp_path / "good-link"))
+    assert load_grants(str(good)).keys[0].name == "g1"
+
+
+def test_a_directory_is_refused(tmp_path):
+    (tmp_path / "grants.d").mkdir()
+    with pytest.raises(GrantsError):
+        load_grants(str(tmp_path / "grants.d"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+def test_a_fifo_is_refused_without_blocking(tmp_path):
+    fifo = tmp_path / "grants.fifo"
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(GrantsError, match="not a regular file"):
+        load_grants(str(fifo))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+def test_a_file_owned_by_another_uid_is_refused(tmp_path, monkeypatch):
+    path = write_grants(tmp_path, KEYS)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(path).st_uid + 1)
+    with pytest.raises(GrantsError, match="not owned"):
+        load_grants(path)
 
 
 def test_unknown_top_level_keys_such_as_admin_are_refused(tmp_path):

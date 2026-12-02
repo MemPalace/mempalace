@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -201,10 +202,32 @@ def _load_yaml(text):
 
 def load_grants(path: str, legacy_token: str = "") -> GrantStore:
     try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-        if sys.platform != "win32" and mode & 0o077:
-            raise GrantsError(f"{path}: mode {oct(mode)} is too open, use 0600")
-        with open(path, encoding="utf-8") as fh:
+        # One descriptor for the checks and the read: no symlink, no swap in between.
+        # O_NONBLOCK keeps a FIFO from blocking the open; it is refused below.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise GrantsError(
+                    f"{path} is a symlink, point --grants-file at the real file"
+                ) from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise GrantsError(f"{path} is not a regular file")
+            if sys.platform != "win32":
+                if st.st_uid != os.getuid():
+                    raise GrantsError(f"{path} is not owned by the user running the server")
+                mode = stat.S_IMODE(st.st_mode)
+                if mode & 0o077:
+                    raise GrantsError(f"{path}: mode {oct(mode)} is too open, use 0600")
+            fh = os.fdopen(fd, encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
             text = fh.read()
         try:
             data = json.loads(

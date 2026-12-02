@@ -13,7 +13,8 @@ mempalace serve --token "$MEMPALACE_MCP_HTTP_TOKEN" --grants-file /srv/mempalace
 # or: MEMPALACE_MCP_GRANTS_FILE=/srv/mempalace/grants.yaml
 ```
 
-The file must be mode 0600 (any group or other bit refuses to start; skipped on Windows).
+The file must be a regular file. On POSIX it must also not be a symlink, be owned by the
+user running the server, and have mode 0600 (any group or other bit refuses to start).
 The server also refuses to start with a grants file when:
 
 - the server token is empty, or the server would run in `local_only_tokenless` mode
