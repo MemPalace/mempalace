@@ -242,10 +242,15 @@ def test_cli_refuses_tokenless_grants(tmp_path):
     assert done.returncode == 2
 
 
-def test_cli_refuses_loose_perms_and_reserved_keys(tmp_path):
+# Windows skips the mode check, so a loose file would start a real server there.
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+def test_cli_refuses_loose_perms(tmp_path):
     loose = write_grants(tmp_path, KEYS, mode=0o644, name="loose.json")
     done = _serve_cli(tmp_path, "--grants-file", loose, "--token", "t")
     assert done.returncode == 2 and "too open" in done.stderr
+
+
+def test_cli_refuses_reserved_keys(tmp_path):
     reserved = write_grants(tmp_path, KEYS, name="res.json", default_wing_mode="open")
     done = _serve_cli(tmp_path, "--grants-file", reserved, "--token", "t")
     assert done.returncode == 2 and "not enforced yet" in done.stderr
