@@ -1,11 +1,16 @@
 """The HTTP door: identity resolution, admin-only routes, refusals, real writes."""
 
+import contextlib
+import hashlib
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
+import time
+from pathlib import Path
 
 import pytest
 from _acl_golden import FLOW, post
@@ -485,3 +490,328 @@ def test_cli_blank_grants_flag_says_so_and_exits_2(tmp_path, blank):
     assert done.returncode == 2
     assert "--grants-file is set but blank" in done.stderr
     assert "too open" not in done.stderr
+
+
+# raw requests: nothing after a 401 or 403, every admin route, odd targets --------------------
+ONE_KEY = [key("g1", G1, wings=["alpha"])]
+
+
+def _raw(port, target, token, method="GET", body=b""):
+    head = f"{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
+    if token is not None:
+        head += f"Authorization: Bearer {token}\r\n"
+    if body:
+        head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode() + b"\r\n" + body)
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+    return data
+
+
+def _status(data):
+    return int(data.split(b" ", 2)[1])
+
+
+def _single_response(data):
+    head, _, rest = data.partition(b"\r\n\r\n")
+    length = int(
+        [ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0].split(
+            b":"
+        )[1]
+    )
+    return len(rest) == length  # no byte beyond the one error response
+
+
+@pytest.mark.parametrize(
+    "method, target, token, expect, body",
+    [
+        ("POST", "/mcp", "nobody", 401, b'{"jsonrpc":"2.0","id":1,"method":"ping"}'),
+        ("POST", "/mcp", None, 401, b'{"jsonrpc":"2.0","id":1,"method":"ping"}'),
+        ("GET", "/statusz", "nobody", 401, b""),
+        ("GET", "/statusz", G1, 403, b""),
+        ("GET", "/sync/version_vector", G1, 403, b""),
+        ("GET", "/logstream/stream", G1, 403, b""),
+    ],
+)
+def test_nothing_is_served_after_a_401_or_403(
+    serve_with, monkeypatch, method, target, token, expect, body
+):
+    reached = []
+
+    def spy(name):
+        return lambda *a, **k: reached.append(name) or {}
+
+    for name in ("_http_dispatch", "_http_status_payload", "_http_serve_sync"):
+        monkeypatch.setattr(mcp, name, spy(name))
+    monkeypatch.setattr(mcp, "_http_serve_logstream_stream", spy("stream"))
+    port, httpd = serve_with(ONE_KEY)
+    errors = []
+    httpd.handle_error = lambda *a: errors.append(a)  # a handler that blew up after the reply
+    data = _raw(port, target, token, method, body)
+    assert _status(data) == expect
+    assert _single_response(data), data[-200:]
+    assert reached == [] and errors == []
+
+
+ADMIN_ROUTES = [
+    "/statusz",
+    "/sync/version_vector",
+    "/sync/ops",
+    "/sync/artifact",
+    "/sync/peers",
+    "/logstream/stream",
+]
+
+
+@pytest.mark.parametrize("route", ADMIN_ROUTES)
+def test_every_admin_route_refuses_a_locked_key_but_not_the_server_token(serve_with, route):
+    port, _ = serve_with(ONE_KEY)
+    assert _status(_raw(port, route, G1)) == 403
+    assert _status(_raw(port, route, "nobody")) == 401
+    if route != "/logstream/stream":  # the admin stream never ends
+        assert _status(_raw(port, route, LEGACY)) not in (401, 403)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://h/statusz",
+        "http://h/sync/version_vector",
+        "http://h/sync/ops?after=0",
+        "/statusz?x",
+        "/statusz?",
+        "/statusz#f",
+        "/sync/version_vector#f",
+        "/%2fstatusz",
+        "/statusz%2f",
+        "/./statusz",
+        "/x/../statusz",
+        "//statusz",
+        "///statusz",
+        "/statusz;x=1",
+        "/STATUSZ",
+    ],
+)
+def test_odd_request_targets_never_give_a_locked_key_what_only_admin_gets(serve_with, target):
+    port, _ = serve_with(ONE_KEY)
+    admin = _status(_raw(port, target, LEGACY))
+    locked = _status(_raw(port, target, G1))
+    assert locked != 200 or admin != 200
+    # a recognised admin route is 403 for a locked key whatever the admin's own answer is
+    assert locked == (404 if admin == 404 else 403)
+
+
+# tokens are case-sensitive on every route ----------------------------------------------------
+PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+
+def _cased(token):
+    return {token.swapcase(), token.upper(), token.lower(), token.title()} - {token}
+
+
+def _get_status(port, path, token):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_legacy_and_grant_tokens_are_case_sensitive_on_every_route(serve_with):
+    port, _ = serve_with(ONE_KEY)
+    assert post(port, PING, token=LEGACY)[0] == 200  # the exact token works
+    assert post(port, PING, token=G1)[0] == 200
+    for exact in (LEGACY, G1):
+        variants = _cased(exact)
+        assert variants, exact
+        for variant in variants:
+            assert post(port, PING, token=variant)[0] == 401, variant
+            for path in ("/statusz", "/sync/version_vector", "/logstream/stream"):
+                assert _get_status(port, path, variant) == 401, (path, variant)
+
+
+# the real CLI reaches the server -------------------------------------------------------------
+LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+def _clean_env(home):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MEMPALACE_", "MEMPAL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    return env
+
+
+@contextlib.contextmanager
+def running_server(tmp_path, *extra):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    log = open(tmp_path / "server.log", "w")
+    cmd = [sys.executable, "-m", "mempalace", "--palace", str(tmp_path / "palace")]
+    cmd += ["serve", "--host", "127.0.0.1", "--port", str(port), "--token", LEGACY, *extra]
+    proc = subprocess.Popen(
+        cmd,
+        env=_clean_env(tmp_path),
+        stdout=log,
+        stderr=log,
+        cwd=Path(__file__).parents[2],
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, (
+                f"server exited {proc.returncode}: "
+                + ((tmp_path / "server.log").read_text()[-800:])
+            )
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.3)
+        else:
+            raise AssertionError("server never listened")
+        yield port
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log.close()
+
+
+def _tool_names(port, token):
+    status, body = post(port, LIST, token=token)
+    assert status == 200
+    return sorted(t["name"] for t in json.loads(body)["result"]["tools"])
+
+
+def test_cli_grants_flag_reaches_the_server_which_comes_up_locked(tmp_path):
+    grants = write_grants(tmp_path, [key("g1", "tok-g1", wings=["alpha"])])
+    with running_server(tmp_path, "--grants-file", grants) as port:
+        assert _tool_names(port, "tok-g1") == [
+            "mempalace_add_drawer",
+            "mempalace_diary_write",
+            "mempalace_get_aaak_spec",
+        ]
+        assert post(port, LIST, token="nobody")[0] == 401
+        assert post(port, LIST, token=None)[0] == 401
+        assert len(_tool_names(port, LEGACY)) > 40  # the legacy token is still admin
+
+
+def test_cli_without_grants_flag_starts_open_and_serves(tmp_path):
+    with running_server(tmp_path) as port:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        assert (resp.status, resp.read()) == (200, b"ok\n")
+        assert len(_tool_names(port, LEGACY)) > 40  # ACL off: the whole catalogue
+        assert post(port, LIST, token="nobody")[0] == 401  # the legacy token check is unchanged
+
+
+# refused CLI starts never start, and never print a token -------------------------------------
+REPO = Path(__file__).parents[2]
+
+
+def _cli(tmp_path, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MEMPALACE_", "MEMPAL_"))}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    return subprocess.run(
+        [sys.executable, "-m", "mempalace", "--palace", str(tmp_path / "p"), "serve", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,  # a server that wrongly started would hit this and fail the test
+        cwd=REPO,
+    )
+
+
+def test_a_bare_grants_file_flag_is_a_usage_error_and_never_starts(tmp_path):
+    done = _cli(tmp_path, "--port", "0", "--grants-file")
+    assert done.returncode == 2 and "expected one argument" in done.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--host", "127.0.0.1"],
+        ["--host", "127.0.0.1", "--allow-insecure"],
+        ["--host", "127.0.0.1", "--no-token"],
+        ["--host", "0.0.0.0", "--allow-insecure"],
+        ["--host", "localhost", "--allow-insecure", "--no-token"],
+    ],
+)
+def test_grants_file_without_a_server_token_never_starts_in_any_combination(tmp_path, args):
+    grants = write_grants(tmp_path, ONE_KEY)
+    done = _cli(tmp_path, "--port", "0", *args, "--grants-file", grants)
+    assert done.returncode == 2, done.stderr  # refused by the parent, before any server exists
+    assert "Starting MemPalace" not in done.stdout
+
+
+SECRET = "Zq9-DistinctiveServerToken-7f3a"
+
+
+def _run_cli(tmp_path, args, env_token=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MEMPALACE_", "MEMPAL_"))}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    if env_token:
+        env["MEMPALACE_MCP_HTTP_TOKEN"] = env_token
+    return subprocess.run(
+        [sys.executable, "-m", "mempalace", "--palace", str(tmp_path / "p"), "serve", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,  # a server that wrongly started would hit this and fail the test
+        cwd=Path(__file__).parents[2],
+    )
+
+
+def _assert_no_token(done, *tokens):
+    out = done.stdout + done.stderr
+    for token in tokens:
+        assert token not in out
+        assert hashlib.sha256(token.encode()).hexdigest() not in out
+
+
+# Windows skips the mode check, so "loose" would start a real server there.
+LOOSE = pytest.param(
+    "loose", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes only")
+)
+
+
+@pytest.mark.parametrize("case", ["missing", LOOSE, "blank", "reserved", "garbage"])
+def test_a_refused_start_never_prints_the_environment_token(tmp_path, case):
+    bad = {
+        "missing": str(tmp_path / "nope.json"),
+        "loose": write_grants(tmp_path, ONE_KEY, mode=0o644, name="loose.json"),
+        "blank": "  ",
+        "reserved": write_grants(tmp_path, ONE_KEY, name="res.json", default_wing_mode="open"),
+        "garbage": str(tmp_path / "garbage.json"),
+    }[case]
+    if case == "garbage":
+        Path(bad).write_text("{{{ not: [valid")
+        os.chmod(bad, 0o600)
+    done = _run_cli(tmp_path, ["--port", "0", "--grants-file", bad], env_token=SECRET)
+    assert done.returncode == 2
+    assert "refused" in done.stderr
+    _assert_no_token(done, SECRET)
+
+
+def test_a_refused_start_never_prints_an_auto_generated_token(tmp_path):
+    bad = str(tmp_path / "nope.json")
+    done = _run_cli(tmp_path, ["--host", "0.0.0.0", "--port", "0", "--grants-file", bad])
+    assert done.returncode == 2
+    stored = [p.read_text().strip() for p in (tmp_path / ".mempalace").rglob("token")]
+    assert stored and all(len(t) >= 16 for t in stored)  # the token file really was generated
+    _assert_no_token(done, *stored)
+
+
+def test_a_tokenless_refusal_has_no_token_to_print(tmp_path):
+    done = _run_cli(tmp_path, ["--port", "0", "--grants-file", write_grants(tmp_path, ONE_KEY)])
+    assert done.returncode == 2 and "local_only_tokenless" in done.stderr
+    _assert_no_token(done, SECRET, G1)

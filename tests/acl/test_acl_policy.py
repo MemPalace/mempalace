@@ -1,6 +1,9 @@
 """Scope plumbing, the policy table, and deny ordering in call_tool."""
 
+import os
 import re
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -247,3 +250,86 @@ def test_wing_is_normalized_before_the_handler(monkeypatch):
     with acl.request_scope(scope):
         call("mempalace_add_drawer", {"wing": "Alpha-Team", "room": "r", "content": "c"})
     assert seen["wing"] == "alpha_team"
+
+
+# a fresh process starts with ACL off ---------------------------------------------------------
+def _clean_env(home):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MEMPALACE_", "MEMPAL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    return env
+
+
+def test_fresh_process_import_state_is_acl_off_and_admin(tmp_path):
+    code = (
+        "from mempalace import acl\n"
+        "assert acl._on == [False] and acl.current_scope() is acl.ADMIN\n"
+        "import mempalace.mcp_server\n"
+        "assert acl.current_scope() is acl.ADMIN and not acl.denies_tool('mempalace_status')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=_clean_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=Path(__file__).parents[2],
+    )
+    assert done.returncode == 0, done.stderr
+
+
+# the PR 1 policy table, spelled out ----------------------------------------------------------
+DENY = """status get_taxonomy traverse find_tunnels graph_stats mesh_peers create_tunnel
+list_tunnels delete_tunnel list_hallways delete_hallway follow_tunnels check_duplicate checkpoint
+delete_drawer delete_drawers mine delete_by_source sync update_drawer hook_settings
+memories_filed_away reconnect event_append task_create event_list event_wait event_ack
+artifact_put artifact_get patch_submit""".split()
+
+
+KG = "kg_query kg_add kg_invalidate kg_supersede kg_timeline kg_stats".split()
+
+
+STATIC = ["get_aaak_spec"]
+
+
+SCOPED_NO_WING = "list_wings get_drawer get_drawers".split()
+
+
+SCOPED_WING = "list_rooms search add_drawer list_drawers diary_write diary_read".split()
+
+
+EXPECTED = {
+    **{f"mempalace_{n}": ("deny", None) for n in DENY},
+    **{f"mempalace_{n}": ("kg", None) for n in KG},
+    **{f"mempalace_{n}": ("static", None) for n in STATIC},
+    **{f"mempalace_{n}": ("scoped", None) for n in SCOPED_NO_WING},
+    **{f"mempalace_{n}": ("scoped", "wing") for n in SCOPED_WING},
+}
+
+
+PENDING = {
+    f"mempalace_{n}"
+    for n in "list_wings list_rooms search get_drawer get_drawers list_drawers diary_read".split()
+    + KG
+}
+
+
+ALLOWED = {"mempalace_add_drawer", "mempalace_diary_write", "mempalace_get_aaak_spec"}
+
+
+def test_the_policy_table_is_exactly_the_documented_one():
+    assert len(EXPECTED) == len(TOOL_CAPABILITIES) == 47
+    assert ACL_POLICY == EXPECTED  # every kind and wing argument, tool by tool
+    assert set(ACL_PENDING) == PENDING
+    allowed = {t for t, (k, w) in EXPECTED.items() if k == "static" or (k == "scoped" and w)}
+    assert allowed - PENDING == ALLOWED
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_CAPABILITIES))
+def test_each_tool_is_allowed_or_denied_for_a_locked_key_as_documented(tool):
+    with acl.request_scope(LOCKED):
+        assert acl.denies_tool(tool) is (tool not in ALLOWED), tool
+    # and the other scopes: admin never denied, a scope-less request always denied
+    with acl.request_scope(acl.ADMIN):
+        assert not acl.denies_tool(tool)
+    acl.enable()
+    assert acl.denies_tool(tool)
