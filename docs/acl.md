@@ -87,7 +87,8 @@ than it is:
 Every tool is classified in `ACL_POLICY` (`mempalace/tool_capabilities.py`); a test fails
 when a tool is missing, and a missing tool is denied. Only `static` tools (today just
 `get_aaak_spec`) skip the wing check. A `scoped` tool with no wing argument is denied, so
-taking it off the pending list below cannot open it without a check.
+taking it off the pending list below cannot open it without a check. Every other kind,
+`kg` included, is denied for a locked token.
 
 ### Classified but denied until later
 

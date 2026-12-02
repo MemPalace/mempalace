@@ -58,6 +58,16 @@ def test_scoped_with_no_wing_arg_fails_closed_once_off_pending(tool, monkeypatch
         assert not acl.denies_tool("mempalace_add_drawer")  # a wing-checked tool still opens
 
 
+def test_kg_and_unknown_kinds_are_denied_for_a_locked_key_even_off_pending(monkeypatch):
+    monkeypatch.setattr("mempalace.tool_capabilities.ACL_PENDING", frozenset())
+    assert ACL_POLICY["mempalace_kg_query"] == ("kg", None)
+    monkeypatch.setitem(ACL_POLICY, "mempalace_add_drawer", ("scopd", "wing"))  # a typo
+    with acl.request_scope(LOCKED):
+        assert acl.denies_tool("mempalace_kg_query")
+        assert acl.denies_tool("mempalace_add_drawer")
+        assert not acl.denies_tool("mempalace_diary_write")
+
+
 def test_wing_arg_names_exist_in_the_schemas():
     for tool, (_, wing_arg) in ACL_POLICY.items():
         if wing_arg:

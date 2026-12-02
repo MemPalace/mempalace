@@ -80,8 +80,9 @@ TOOL_CAPABILITIES = {
 
 # Access control (docs/acl.md): ``(kind, wing_arg)`` for every tool; a missing tool is denied.
 # ``scoped`` acts on the wing in ``wing_arg`` (none: denied, so lifting it off ACL_PENDING
-# cannot open it unchecked), ``static`` touches no palace data, ``kg`` uses a per-group
-# graph, ``deny`` answers like a tool that does not exist.
+# cannot open it unchecked), ``static`` touches no palace data, ``kg`` is denied for locked
+# keys until per-group graphs land, ``deny`` answers like a tool that does not exist. Any
+# other kind is denied too.
 def _classify(kind, names, wing_arg=None):
     return {f"mempalace_{n}": (kind, wing_arg) for n in names.split()}
 

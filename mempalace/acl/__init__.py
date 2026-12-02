@@ -84,8 +84,9 @@ def denies_tool(tool: str) -> bool:
     from ..tool_capabilities import ACL_PENDING, ACL_POLICY
 
     kind, wing_arg = ACL_POLICY.get(tool, ("deny", None))
-    unchecked = kind == "scoped" and wing_arg is None  # fail closed: nothing to check against
-    return scope.kind != "locked" or kind == "deny" or unchecked or tool in ACL_PENDING
+    # Allowlist: any other kind, a scoped tool with no wing to check, or a typo is denied.
+    checked = kind == "static" or (kind == "scoped" and wing_arg is not None)
+    return scope.kind != "locked" or not checked or tool in ACL_PENDING
 
 
 def scoped_args(scope: Scope, tool: str, args: dict):
