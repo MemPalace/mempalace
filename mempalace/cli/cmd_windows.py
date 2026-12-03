@@ -6,7 +6,7 @@ def cmd_windows(args):
     from ..backends import PalaceNotFoundError
     from ..embedding import EmbeddingFunctionUnavailableError, UnknownEmbeddingModelError
     from ..palace import MineAlreadyRunning, mine_palace_lock
-    from ..subwindows import SubwindowsUnsupported, build_windows
+    from ..subwindows import SubwindowsUnsupported, build_windows, pending_windows
 
     action = getattr(args, "windows_action", None)
     if action not in ("build", "status"):
@@ -61,6 +61,15 @@ def cmd_windows(args):
     share = stats["long_drawers"] / stats["drawers"] if stats["drawers"] else 0.0
     print(f"  Over the window:  {stats['long_drawers']:,} ({share:.1%})")
     print(f"  Windows needed:   {stats['windows_needed']:,}")
+    pending = pending_windows(palace_path)
+    if pending["records"]:
+        files = len(pending["sources"])
+        print(
+            f"  Pending windows:  {pending['drawers']:,} drawers of {files:,} "
+            f"file{'' if files == 1 else 's'} (a mine failed to index them; the next mine retries)"
+        )
+    if pending["build_unfinished"]:
+        print("  Unfinished build: yes (run `mempalace windows build`; it resumes)")
     if dry_run:
         print(f"  Window rows now:  {stats['window_rows']:,}")
         print(f"  Orphans to prune: {stats['orphans_pruned']:,}")

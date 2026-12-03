@@ -856,7 +856,7 @@ def _mine_formats_impl(
 
         collection = get_collection(palace_path) if not dry_run else None
         aaak_col = open_aaak_collection(palace_path) if not dry_run else None
-        windows = open_window_index(palace_path) if not dry_run else None
+        windows = open_window_index(palace_path, drawers=collection) if not dry_run else None
 
         for i, filepath in enumerate(files, 1):
             collection = _yield_and_reopen(palace_path, collection)

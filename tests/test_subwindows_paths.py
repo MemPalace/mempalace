@@ -18,6 +18,7 @@ checks that search ignores them, and that ``windows build`` cleans them up.
 import contextlib
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -740,6 +741,7 @@ def test_flag_off_mine_write_delete_and_search_never_touch_windows(tmp_path, mon
     assert len(queries) == 1 and "query_texts" in queries[0]
     assert opened == []
     assert not Path(palace, subwindows.WINDOWS_MARKER).exists()
+    assert not [name for name in os.listdir(palace) if "windows" in name]
     if backend != "chroma":
         return
     client = chromadb.PersistentClient(path=palace)
@@ -885,7 +887,7 @@ def test_a_window_failure_never_aborts_a_mine(windows_on, tmp_path, monkeypatch)
     mine(str(root), palace)
 
     assert len(_drawers(palace)) >= 2
-    assert _windows(palace) == {}  # missing until `windows build`, never wrong
+    assert _windows(palace) == {}  # missing until the next mine retries, never wrong
 
 
 class _Killed(BaseException):
@@ -1049,3 +1051,351 @@ def test_wing_name_migration_moves_the_window_hints(mcp, monkeypatch):
 
     assert_windows_consistent(palace)
     assert _scoped_window_parents(palace, "odd_wing", "heron egret ibis spotted") == {"renamed"}
+
+
+# ── windows a failed index still owes (pending state) ────────────────────
+
+
+@contextlib.contextmanager
+def _window_store_down(monkeypatch):
+    """Every window index call fails with an ordinary error. Yields the calls."""
+    from mempalace.backends import BackendError
+
+    calls = []
+
+    def broken(self, rows):
+        calls.append([row[0] for row in rows])
+        raise BackendError("windows collection closed under the miner")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subwindows.WindowIndex, "index", broken)
+        yield calls
+
+
+@contextlib.contextmanager
+def _drawer_work(monkeypatch):
+    """Records drawer upserts and every text the embedder is given."""
+    import mempalace.palace as writes  # writes.py is a fragment of the package
+
+    seen = {"upserts": 0, "embedded": []}
+    real_upsert, real_call = writes._upsert, _TruncatingEF.__call__
+
+    def upsert(collection, rows, embeddings=None):
+        seen["upserts"] += len(rows)
+        return real_upsert(collection, rows, embeddings=embeddings)
+
+    def call(self, input):
+        seen["embedded"] += [str(t) for t in list(input or [])]
+        return real_call(self, input)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writes, "_upsert", upsert)
+        patch.setattr(_TruncatingEF, "__call__", call)
+        yield seen
+
+
+def test_a_failed_window_index_is_retried_by_the_next_mine(windows_on, tmp_path, monkeypatch):
+    # The file is complete and unchanged, so the second mine skips it; the
+    # windows it still owes must come from the pending record, not a re-file.
+    from mempalace.miner import mine
+
+    palace = str(tmp_path / "palace")
+    root = _project(
+        tmp_path,
+        {"a.md": _words("alpha", 300) + " the okapi fact", "b.md": _words("beta", 300)},
+    )
+    with _window_store_down(monkeypatch):
+        mine(str(root), palace)
+    long_ids = _long_drawer_ids(palace)
+    assert long_ids and _windows(palace) == {}
+
+    with _drawer_work(monkeypatch) as work:
+        mine(str(root), palace)
+    assert_windows_consistent(palace)
+    documents = {doc for doc, _ in _drawers(palace).values()}
+    assert work["upserts"] == 0, "the second mine re-filed drawers"
+    assert not documents & set(work["embedded"]), "the second mine re-embedded a drawer"
+    assert subwindows.pending_windows(palace)["drawers"] == 0
+
+
+def test_a_window_store_that_stays_down_never_refiles_the_drawers(
+    windows_on, tmp_path, monkeypatch, caplog
+):
+    from mempalace.miner import mine
+
+    palace = str(tmp_path / "palace")
+    root = _project(tmp_path, {"a.md": _words("alpha", 300), "b.md": _words("beta", 300)})
+    with _window_store_down(monkeypatch), caplog.at_level("WARNING", logger="mempalace"):
+        mine(str(root), palace)
+    long_ids = _long_drawer_ids(palace)
+    for name in ("a.md", "b.md"):
+        assert any(name in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+    with _window_store_down(monkeypatch) as calls, _drawer_work(monkeypatch) as work:
+        mine(str(root), palace)
+    # One cheap retry of the pending drawers' windows, and nothing else.
+    assert work == {"upserts": 0, "embedded": []}
+    assert 1 <= len(calls) <= subwindows.PENDING_RETRY_FAILURES
+    assert {i for ids in calls for i in ids} <= long_ids
+    assert subwindows.pending_windows(palace)["drawers"] == len(long_ids)
+
+    mine(str(root), palace)
+    assert_windows_consistent(palace)
+    assert subwindows.pending_windows(palace)["drawers"] == 0
+
+
+def test_a_retry_pass_stops_after_a_few_failures_and_rotates(windows_on, palace_path, monkeypatch):
+    # A dead store must not cost one failing call per pending file on every mine.
+    from mempalace.palace import get_collection
+
+    col = get_collection(palace_path, create=True)
+    ids = [f"long_{i}" for i in range(8)]
+    docs = [_long_text(f"pending fact {i}") for i in ids]
+    metas = [{"wing": "w", "room": "r", "source_file": f"/src/{i}.md"} for i in ids]
+    col.upsert(ids=ids, documents=docs, metadatas=metas)
+    with _window_store_down(monkeypatch):
+        for row in zip(ids, docs, metas):
+            subwindows.index_after_write(palace_path, [row[0]], [row[1]], [row[2]])
+    assert subwindows.pending_windows(palace_path)["drawers"] == 8
+
+    tried = []
+    for _ in range(3):
+        with _window_store_down(monkeypatch) as calls:
+            subwindows.open_window_index(palace_path, drawers=col)
+        assert len(calls) == subwindows.PENDING_RETRY_FAILURES
+        tried += [i for ids_ in calls for i in ids_]
+    # Failed entries go to the back, so one bad entry cannot starve the rest.
+    assert set(tried) == set(ids)
+    assert subwindows.pending_windows(palace_path)["drawers"] == 8
+
+    subwindows.open_window_index(palace_path, drawers=col)
+    assert_windows_consistent(palace_path)
+    assert subwindows.pending_windows(palace_path)["drawers"] == 0
+
+
+def test_a_partly_written_window_set_is_finished_by_the_next_mine(
+    windows_on, tmp_path, monkeypatch
+):
+    from mempalace.miner import mine
+
+    palace = str(tmp_path / "palace")
+    root = _project(tmp_path, {"a.md": _words("alpha", 300) + " the okapi fact"})
+    real = subwindows.WindowIndex.index
+
+    class FullAfterOneBatch:
+        def __init__(self, collection):
+            self._collection = collection
+            self._batches = 0
+
+        def __getattr__(self, name):
+            return getattr(self._collection, name)
+
+        def upsert(self, **kwargs):
+            self._batches += 1
+            if self._batches > 1:
+                raise OSError("disk full while writing windows")
+            return self._collection.upsert(**kwargs)
+
+    def index(self, rows):
+        store = self.collection
+        self.collection = FullAfterOneBatch(store)
+        try:
+            return real(self, rows)
+        finally:
+            self.collection = store
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subwindows, "BATCH_SIZE", 1)
+        patch.setattr(subwindows.WindowIndex, "index", index)
+        mine(str(root), palace)
+    assert len(_windows(palace)) == 1, "one window was written before the failure"
+
+    mine(str(root), palace)
+    assert_windows_consistent(palace)
+
+
+def test_a_windows_collection_that_cannot_be_opened_is_retried_by_the_next_mine(
+    windows_on, tmp_path, monkeypatch
+):
+    import mempalace.palace as palace_mod
+    from mempalace.miner import mine
+
+    def unopenable(*args, **kwargs):
+        raise OSError("windows collection is locked")
+
+    palace = str(tmp_path / "palace")
+    root = _project(tmp_path, {"a.md": _words("alpha", 300) + " the okapi fact"})
+    with monkeypatch.context() as patch:
+        patch.setattr(palace_mod, "get_windows_collection", unopenable)
+        mine(str(root), palace)
+    assert _long_drawer_ids(palace) and _windows(palace) == {}
+
+    mine(str(root), palace)
+    assert_windows_consistent(palace)
+
+
+def test_a_failed_convo_window_index_is_retried_by_the_next_mine(windows_on, tmp_path, monkeypatch):
+    from mempalace.convo_miner import mine_convos
+
+    palace = str(tmp_path / "palace")
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    _transcript(convos / "session.jsonl", _words("trip", 120) + " we saw a tapir")
+    with _window_store_down(monkeypatch):
+        mine_convos(str(convos), palace, wing="c")
+    assert _long_drawer_ids(palace) and _windows(palace) == {}
+
+    with _drawer_work(monkeypatch) as work:
+        mine_convos(str(convos), palace, wing="c")
+    assert_windows_consistent(palace)
+    assert work["upserts"] == 0
+
+
+def test_a_failed_diary_window_index_without_prune_is_retried_by_the_next_ingest(
+    windows_on, tmp_path, monkeypatch
+):
+    # A first, unforced ingest files through the ``prune=False`` path.
+    from mempalace.diary_ingest import ingest_diaries
+
+    palace = str(tmp_path / "palace")
+    diaries = tmp_path / "diaries"
+    diaries.mkdir()
+    (diaries / "2026-04-13.md").write_text(
+        "# 2026-04-13\n\n## 10:00 — Work\n\n" + _words("built", 120) + "\n"
+    )
+    with _window_store_down(monkeypatch):
+        ingest_diaries(str(diaries), palace)
+    assert _long_drawer_ids(palace) and _windows(palace) == {}
+
+    with _drawer_work(monkeypatch) as work:
+        ingest_diaries(str(diaries), palace)
+    assert_windows_consistent(palace)
+    assert work["upserts"] == 0
+
+
+def test_a_failed_sweep_window_index_is_retried_by_the_next_mine(windows_on, tmp_path, monkeypatch):
+    from mempalace.miner import mine
+    from mempalace.sweeper import sweep
+
+    palace = str(tmp_path / "palace")
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "sessionId": "s",
+                "uuid": "m0",
+                "message": {"role": "user", "content": _long_text("sweep fact tapir")},
+            }
+        )
+    )
+    with _window_store_down(monkeypatch):
+        assert sweep(str(transcript), palace)["drawers_added"] == 1
+    assert _windows(palace) == {}
+
+    mine(str(_project(tmp_path, {"note.md": "a short note that needs no windows at all"})), palace)
+    assert_windows_consistent(palace)
+
+
+def test_a_failed_mcp_window_index_is_recorded_and_retried(mcp, monkeypatch):
+    from mempalace.palace import get_collection
+
+    palace, server = mcp
+    with _window_store_down(monkeypatch):
+        added = server.tool_add_drawer("w", "r", _long_text("a fact about otters"))
+    assert added["success"] and _windows(palace) == {}
+    assert subwindows.pending_windows(palace)["drawers"] == 1
+
+    # What every mine does when it opens the window index.
+    subwindows.open_window_index(palace, drawers=get_collection(palace, create=False))
+    assert_windows_consistent(palace)
+    assert subwindows.pending_windows(palace)["drawers"] == 0
+
+
+def test_pending_windows_show_in_status_and_windows_status(
+    windows_on, tmp_path, monkeypatch, capsys
+):
+    import argparse
+
+    from mempalace.cli import cmd_status, cmd_windows
+    from mempalace.miner import mine
+
+    palace = str(tmp_path / "palace")
+    root = _project(
+        tmp_path,
+        {
+            "a.md": _words("alpha", 300),
+            "b.md": "this short note has only twelve words in it, which is fine",
+        },
+    )
+    with _window_store_down(monkeypatch):
+        mine(str(root), palace)
+    pending = subwindows.pending_windows(palace)
+    assert pending["drawers"] == len(_long_drawer_ids(palace))
+    assert [Path(source).name for source in pending["sources"]] == ["a.md"]
+
+    capsys.readouterr()
+    cmd_status(argparse.Namespace(palace=palace))
+    assert f"{pending['drawers']} long drawers of 1 file" in capsys.readouterr().out
+    cmd_windows(argparse.Namespace(palace=palace, windows_action="status"))
+    assert f"Pending windows:  {pending['drawers']:,} drawers of 1 file" in capsys.readouterr().out
+
+    mine(str(root), palace)
+    cmd_status(argparse.Namespace(palace=palace))
+    cmd_windows(argparse.Namespace(palace=palace, windows_action="status"))
+    out = capsys.readouterr().out
+    assert "long drawers of" not in out and "Pending windows" not in out
+
+
+def test_an_interrupted_windows_build_is_reported_until_one_finishes(
+    windows_on, palace_path, monkeypatch
+):
+    from mempalace.palace import get_collection
+
+    col = get_collection(palace_path, create=True)
+    ids = [f"long_{i}" for i in range(4)]
+    col.upsert(
+        ids=ids,
+        documents=[_long_text(f"the tail fact {i}") for i in range(4)],
+        metadatas=[{"wing": "w", "room": "r", "source_file": f"/src/{i}.md"} for i in ids],
+    )
+    real = subwindows.WindowIndex.index
+    pages = []
+
+    def killed_on_second_page(self, rows):
+        pages.append(1)
+        if len(pages) > 1:
+            raise _Killed()
+        return real(self, rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subwindows, "BATCH_SIZE", 2)
+        patch.setattr(subwindows.WindowIndex, "index", killed_on_second_page)
+        with pytest.raises(_Killed):
+            subwindows.build_windows(palace_path)
+    assert 0 < len({m["window_of"] for _, m, _ in _windows(palace_path).values()}) < 4
+    assert subwindows.pending_windows(palace_path)["build_unfinished"]
+
+    # A dry run finishing says nothing about the interrupted build.
+    subwindows.build_windows(palace_path, dry_run=True)
+    assert subwindows.pending_windows(palace_path)["build_unfinished"]
+
+    subwindows.build_windows(palace_path)
+    assert_windows_consistent(palace_path)
+    assert not subwindows.pending_windows(palace_path)["build_unfinished"]
+
+
+def test_a_full_windows_build_settles_the_pending_record(windows_on, palace_path, monkeypatch):
+    from mempalace.palace import get_collection
+
+    col = get_collection(palace_path, create=True)
+    doc, meta = _long_text("a pending fact"), {"wing": "w", "room": "r", "source_file": "/s.md"}
+    col.upsert(ids=["long"], documents=[doc], metadatas=[meta])
+    with _window_store_down(monkeypatch):
+        subwindows.index_after_write(palace_path, ["long"], [doc], [meta])
+    assert subwindows.pending_windows(palace_path)["drawers"] == 1
+
+    subwindows.build_windows(palace_path)
+    assert_windows_consistent(palace_path)
+    assert subwindows.pending_windows(palace_path)["drawers"] == 0

@@ -1142,6 +1142,10 @@ class MempalaceConfig:
         first, then ``embedding_subwindows`` in ``config.json``. See
         :mod:`mempalace.subwindows`.
 
+        A window index that fails never fails a mine. The drawers it left
+        without windows are recorded as pending in the palace, retried by
+        the next mine, and shown by ``mempalace status``.
+
         Turning it on trades some head-of-drawer recall for tail recall: a
         long drawer's windows compete with other drawers' heads for the same
         candidate slots. In the PR's benchmark, vector-only queries about a

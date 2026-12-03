@@ -2244,7 +2244,7 @@ def _mine_impl(
         collection = get_collection(palace_path)
         closets_col = get_closets_collection(palace_path)
         aaak_col = open_aaak_collection(palace_path)
-        windows = open_window_index(palace_path)
+        windows = open_window_index(palace_path, drawers=collection)
         # One sqlite pass instead of one get(where=source_file) per file,
         # which costs ~0.1 s each on a 1M-drawer palace. None on
         # other backends: every file then takes the per-file check.

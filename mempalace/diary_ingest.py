@@ -127,7 +127,7 @@ def ingest_diaries(
     drawers_col = get_collection(palace_path)
     closets_col = get_closets_collection(palace_path)
     aaak_col = open_aaak_collection(palace_path)
-    windows = open_window_index(palace_path)
+    windows = open_window_index(palace_path, drawers=drawers_col)
     chunk_size = MempalaceConfig().chunk_size
 
     days_updated = 0

@@ -230,12 +230,12 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
     return owned, kept
 
 
-def _index_windows(windows, written: list) -> None:
+def _index_windows(windows, written: list, source_file: str) -> None:
     if windows is None:
         return
     from ..subwindows import index_quietly
 
-    index_quietly(windows, written)
+    index_quietly(windows, written, source_file)
 
 
 def write_file_drawers(
@@ -294,7 +294,8 @@ def write_file_drawers(
     drawers are purged with their AAAK summaries, and the written drawers'
     windows are brought up to date before the set is marked complete, so a
     mine killed first redoes the file. A window failure is logged and never
-    fails the file (``mempalace windows build`` retries).
+    fails the file: the file is still marked complete, its long drawers are
+    recorded as pending, and the next mine indexes just their windows.
 
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
@@ -340,7 +341,7 @@ def write_file_drawers(
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     if not prune:
-        _index_windows(windows, written)
+        _index_windows(windows, written, source_file)
         return FiledDrawers(len(written))
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
@@ -386,7 +387,7 @@ def write_file_drawers(
         )
     # Windows too go in before the stamp: a mine killed after it skips the file
     # next time, and the long drawers' tails would stay unsearchable.
-    _index_windows(windows, written)
+    _index_windows(windows, written, source_file)
     # Publish completeness only after the pointers to these drawers exist.
     # The next mine must finish the index even if it reuses every vector.
     if before_complete and (unfinished or rewritten or stale or not written):

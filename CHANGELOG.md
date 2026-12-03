@@ -91,7 +91,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   status` shows how many drawers need them. Deleting or re-mining a drawer
   purges its windows, and windows built by another embedder or for older
   text are ignored. A mine writes a file's windows before it marks the file
-  complete, so a mine killed in between redoes the file. Needs `minilm` or `embeddinggemma`; `openai-compat` and
+  complete, so a mine killed in between redoes the file. A window index that
+  fails with an error never fails the mine: the drawers are filed, the file
+  is marked complete, and the long drawers left without windows are recorded
+  in the palace (`.mempalace-windows-pending/`). The next mine indexes just
+  those windows, without re-filing or re-embedding the drawers, and gives up
+  after a few failures per run while the windows store stays down. A warning
+  names the file, and `mempalace status` and `mempalace windows status` show
+  what is pending, and whether a `windows build` was interrupted. Needs `minilm` or `embeddinggemma`; `openai-compat` and
   `embeddinggemma2` are not supported yet. Needs the `chroma` or
   `sqlite_exact` backend; any other refuses with a clear error. Turning it on
   trades some head-of-drawer recall for tail recall: in the PR's benchmark,

@@ -1046,7 +1046,7 @@ def _mine_convos_impl(
         dry_run=dry_run,
     )
     aaak_col = None if dry_run else open_aaak_collection(palace_path)
-    windows = None if dry_run else open_window_index(palace_path)
+    windows = None if dry_run else open_window_index(palace_path, drawers=collection)
 
     # Bulk pre-fetch already-mined source_file -> verified fingerprint in one
     # paginated pass instead of `len(files)` separate WHERE-source_file

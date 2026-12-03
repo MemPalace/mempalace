@@ -27,6 +27,12 @@ trusts a window whose ``parent_sha`` still matches the parent text and whose
 ``window_profile`` matches the active embedder, so a window a path forgot
 to purge, or one built by another model, is ignored rather than misread.
 ``mempalace windows build`` backfills, refreshes and prunes incrementally.
+
+A window index that fails never fails the drawer write, and the file is
+still marked complete. The long drawers it left without windows are recorded
+in :data:`PENDING_DIR`; the next mine retries exactly those
+(:func:`retry_pending`) and ``mempalace status`` reports them
+(:func:`pending_windows`).
 """
 
 from __future__ import annotations
@@ -76,6 +82,17 @@ BATCH_SIZE = 500
 # holds it, the build retries this often, for at most LOCK_WAIT_SECONDS.
 LOCK_RETRY_SECONDS = 0.5
 LOCK_WAIT_SECONDS = 600.0
+# A directory in the palace, made when a window index fails after its drawers
+# were filed. One small JSON file per failed write names the drawers that still
+# need windows; the next mine indexes them and removes the file. The drawer
+# rows cannot say this: a file is stamped complete either way, so that a
+# failing windows store never makes a mine re-file it.
+PENDING_DIR = ".mempalace-windows-pending"
+# A retry pass gives up after this many failed records, so a windows store
+# that stays down costs a mine a few cheap calls, not one per pending file.
+PENDING_RETRY_FAILURES = 3
+# Written when ``windows build`` starts and removed when it finishes.
+BUILD_MARKER = ".mempalace-windows-build"
 
 
 @dataclass(frozen=True)
@@ -273,11 +290,20 @@ def _retag(collection, updates: list) -> None:
 class WindowIndex:
     """Writes and purges window rows for one palace's windows collection."""
 
-    def __init__(self, collection, embedder, tokenizer: WindowTokenizer, profile: WindowProfile):
+    def __init__(
+        self,
+        collection,
+        embedder,
+        tokenizer: WindowTokenizer,
+        profile: WindowProfile,
+        palace_path: Optional[str] = None,
+    ):
         self.collection = collection
         self.embedder = embedder
         self.tokenizer = tokenizer
         self.profile = profile
+        # Where a failed index records the drawers it still owes windows.
+        self.palace_path = palace_path
 
     def _existing(self, parent_ids: list) -> dict:
         by_parent: dict = {}
@@ -483,13 +509,32 @@ def windows_may_exist(palace_path) -> bool:
         return False
 
 
-def open_window_index(palace_path: str, *, create: bool = True):
+class _UnopenedWindowIndex(WindowIndex):
+    """The index of a windows collection that could not be opened.
+
+    Every :meth:`index` call fails with the open error, so the drawers a mine
+    files meanwhile are recorded as pending like any other window failure.
+    """
+
+    def __init__(self, error: Exception, embedder, tokenizer, profile, palace_path):
+        super().__init__(None, embedder, tokenizer, profile, palace_path)
+        self.error = error
+
+    def index(self, rows: Iterable) -> dict:
+        raise self.error
+
+
+def open_window_index(palace_path: str, *, create: bool = True, drawers=None):
     """The palace's :class:`WindowIndex` when sub-windows are on.
 
     Off, a :class:`WindowPurger` when the palace already has a windows
     collection, else None. Never raises: a mine keeps going without windows
-    (``mempalace windows build`` fills them in later) when the collection or
-    tokenizer is missing.
+    when the tokenizer is missing, and with an index that records every
+    drawer as pending when the collection cannot be opened.
+
+    ``drawers`` is the caller's drawer collection. A miner passes it so the
+    windows an earlier failed index still owes are retried first
+    (:func:`retry_pending`).
     """
     if not subwindows_enabled():
         try:
@@ -511,14 +556,239 @@ def open_window_index(palace_path: str, *, create: bool = True):
             return None
         from .palace import get_windows_collection
 
-        return WindowIndex(get_windows_collection(palace_path, create=create), *resolved)
+        try:
+            collection = get_windows_collection(palace_path, create=create)
+        except SubwindowsUnsupported:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Sub-window collection of %s could not be opened; the long drawers filed "
+                "now are recorded as pending and a later mine indexes their windows",
+                palace_path,
+                exc_info=True,
+            )
+            return _UnopenedWindowIndex(exc, *resolved, palace_path)
+        windows = WindowIndex(collection, *resolved, palace_path)
     except Exception:
         logger.warning("Sub-window index unavailable; mining without it", exc_info=True)
         return None
+    if drawers is not None:
+        retry_pending(windows, drawers)
+    return windows
 
 
-def index_quietly(windows: Optional[WindowIndex], rows: list) -> None:
-    """:meth:`WindowIndex.index` for a miner: a failure is logged, never raised."""
+# ── windows a failed index still owes ────────────────────────────────────
+
+
+def _owed_ids(windows, rows: list) -> list:
+    """Ids of the drawers in ``rows`` that need windows (all of them if unknown)."""
+    from .metadata_types import is_bookkeeping
+
+    ids = []
+    for drawer_id, document, metadata in rows:
+        if not isinstance(document, str) or is_bookkeeping(metadata or {}, drawer_id):
+            continue
+        try:
+            if not plan_windows(document, windows.tokenizer, windows.profile.overlap):
+                continue
+        except Exception:
+            pass
+        ids.append(drawer_id)
+    return ids
+
+
+def _defer(windows, rows: list, source_file: Optional[str]) -> None:
+    """Record that the long drawers of ``rows`` still need their windows.
+
+    Called with the index failure being handled. The record is what lets a
+    later mine index them although their file looks complete; it is named by
+    its drawer ids, so the same failure repeated rewrites one file.
+    """
+    import hashlib
+    import json
+    import os
+
+    palace_path = getattr(windows, "palace_path", None)
+    source_file = source_file or next(
+        (str(m["source_file"]) for _, _, m in rows if m and m.get("source_file")), None
+    )
+    what = f"{len(rows)} drawers of {source_file}" if source_file else f"{len(rows)} drawers"
+    ids = sorted(_owed_ids(windows, rows))
+    if not ids:
+        logger.warning("Sub-window indexing failed for %s; none needs windows", what, exc_info=True)
+        return
+    try:
+        if not palace_path:
+            raise OSError("the palace directory is not known")
+        folder = Path(palace_path) / PENDING_DIR
+        folder.mkdir(mode=0o700, exist_ok=True)
+        name = hashlib.sha256("\n".join(ids).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        scratch = folder / f"{name}.{os.getpid()}.tmp"
+        scratch.write_text(
+            json.dumps({"source_file": source_file, "drawer_ids": ids}), encoding="utf-8"
+        )
+        os.replace(scratch, folder / f"{name}.json")
+    except OSError:
+        logger.error(
+            "Sub-window indexing failed for %s and the pending record could not be "
+            "written; run `mempalace windows build` to index them",
+            what,
+            exc_info=True,
+        )
+        return
+    logger.warning(
+        "Sub-window indexing failed for %s; %d long drawers are recorded as pending "
+        "and the next mine retries them",
+        what,
+        len(ids),
+        exc_info=True,
+    )
+
+
+def _pending_records(palace_path) -> list:
+    """``(path, source_file, drawer_ids, mtime)`` per pending record, oldest first."""
+    import json
+    import os
+
+    if not palace_path:
+        return []
+    records = []
+    try:
+        with os.scandir(Path(palace_path) / PENDING_DIR) as entries:
+            found = sorted(
+                (entry.stat().st_mtime, entry.path)
+                for entry in entries
+                if entry.name.endswith(".json")
+            )
+    except OSError:
+        return []
+    for mtime, path in found:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                record = json.load(handle)
+            ids = [i for i in record["drawer_ids"] if isinstance(i, str)]
+            records.append((path, record.get("source_file"), ids, mtime))
+        except (OSError, ValueError, KeyError, TypeError):
+            # Unreadable: reported as pending with no ids; ``windows build`` settles it.
+            records.append((path, None, [], mtime))
+    return records
+
+
+def pending_windows(palace_path) -> dict:
+    """What the palace's sub-windows still owe, for status output.
+
+    ``drawers`` long drawers of ``sources`` (source files, sorted) wait for a
+    retry in ``records`` pending records; ``build_unfinished`` says a
+    ``windows build`` started and did not finish. Reads only the palace
+    directory, never a collection.
+    """
+    records = _pending_records(palace_path)
+    try:
+        unfinished = bool(palace_path) and (Path(palace_path) / BUILD_MARKER).is_file()
+    except OSError:
+        unfinished = False
+    return {
+        "records": len(records),
+        "drawers": len({i for _, _, ids, _ in records for i in ids}),
+        "sources": sorted({source for _, source, _, _ in records if source}),
+        "build_unfinished": unfinished,
+    }
+
+
+def pending_notice(palace_path) -> Optional[str]:
+    """One status line about :func:`pending_windows`, or None when nothing is owed."""
+    pending = pending_windows(palace_path)
+    parts = []
+    if pending["records"]:
+        files = len(pending["sources"])
+        parts.append(
+            f"sub-windows of {pending['drawers']} long drawers of {files} "
+            f"file{'' if files == 1 else 's'} failed to index and are pending; their tails "
+            "are not in vector search until the next mine retries them (or run "
+            "`mempalace windows build`)."
+        )
+    if pending["build_unfinished"]:
+        parts.append(
+            "a `mempalace windows build` did not finish; run it again, it resumes where it stopped."
+        )
+    return " ".join(part[0].upper() + part[1:] for part in parts) or None
+
+
+def retry_pending(windows, drawers, *, after_full_build: bool = False) -> dict:
+    """Index the windows that earlier failed indexes still owe. Never raises.
+
+    Reads each pending record's drawers by id and brings their windows up to
+    date; drawers are only read, and a drawer deleted or rewritten since is
+    handled like any other (:meth:`WindowIndex.index` is idempotent). A record
+    is removed once its drawers are indexed. One that fails again stays, goes
+    to the back of the queue, and the pass stops after
+    :data:`PENDING_RETRY_FAILURES` of them. With no pending record this is
+    one directory lookup.
+
+    ``after_full_build`` is for a whole-palace ``windows build`` that just
+    indexed every drawer: an unreadable record, which otherwise stays, has
+    nothing left to say and is removed.
+    """
+    import os
+
+    from .palace import MineAlreadyRunning
+
+    stats = {"indexed": 0, "failed": 0}
+    palace_path = getattr(windows, "palace_path", None)
+    if getattr(windows, "collection", None) is None:
+        return stats
+    records = _pending_records(palace_path)
+    newest = max((mtime for _, _, _, mtime in records), default=0.0)
+    for path, source_file, ids, _ in records:
+        if not ids and not after_full_build:
+            continue
+        try:
+            rows = []
+            for start in range(0, len(ids), BATCH_SIZE):
+                got = drawers.get(
+                    ids=ids[start : start + BATCH_SIZE], include=["documents", "metadatas"]
+                )
+                rows += zip(
+                    got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []
+                )
+            if rows:
+                windows.index(rows)
+        except MineAlreadyRunning:
+            raise
+        except Exception:
+            stats["failed"] += 1
+            logger.warning(
+                "Sub-windows of %d long drawers of %s are still pending; a later mine retries",
+                len(ids),
+                source_file or "the palace",
+                exc_info=True,
+            )
+            # To the back of the queue, by more than a coarse file clock's tick.
+            newest = max(time.time(), newest + 0.01)
+            with contextlib.suppress(OSError):
+                os.utime(path, (newest, newest))
+            if stats["failed"] >= PENDING_RETRY_FAILURES:
+                break
+            continue
+        stats["indexed"] += 1
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    if stats["indexed"]:
+        logger.info("Indexed the pending sub-windows of %d earlier writes", stats["indexed"])
+        with contextlib.suppress(OSError):
+            os.rmdir(Path(palace_path) / PENDING_DIR)
+    return stats
+
+
+def index_quietly(
+    windows: Optional[WindowIndex], rows: list, source_file: Optional[str] = None
+) -> None:
+    """:meth:`WindowIndex.index` for a miner: a failure is logged, never raised.
+
+    The drawers a failed index leaves without windows are recorded as pending
+    (:func:`_defer`), so the caller can mark ``source_file`` complete and a
+    later mine still indexes them.
+    """
     if windows is None or not rows:
         return
     from .palace import MineAlreadyRunning
@@ -530,27 +800,21 @@ def index_quietly(windows: Optional[WindowIndex], rows: list) -> None:
     except Exception:
         # A derived index never aborts a mine, even when its handle went bad
         # (a backend reset closes it): the drawers are already filed.
-        logger.warning(
-            "Sub-window indexing failed for %d drawers; `mempalace windows build` retries",
-            len(rows),
-            exc_info=True,
-        )
+        _defer(windows, rows, source_file)
 
 
 def index_after_write(palace_path: str, ids, documents, metadatas) -> None:
     """Index the windows of drawers just written outside a miner (MCP tools).
 
     The drawer write already succeeded, so nothing here may fail it: every
-    error is logged and ``mempalace windows build`` picks the drawers up later.
+    error is logged, and the drawers are recorded as pending for the next mine.
     """
     # Flag off, nothing is written: a re-filed drawer's old windows were
     # already purged by the caller's delete cascade.
     if not palace_path or not ids or not subwindows_enabled():
         return
     try:
-        windows = open_window_index(palace_path)
-        if windows is not None:
-            windows.index(list(zip(ids, documents, metadatas)))
+        index_quietly(open_window_index(palace_path), list(zip(ids, documents, metadatas)))
     except Exception:
         logger.warning(
             "Sub-window indexing failed for %d drawers; `mempalace windows build` retries",
@@ -1012,6 +1276,10 @@ def build_windows(
     parent's new window count are deleted. Without ``wing``, windows whose
     parent no longer exists are pruned too. Drawers are never written.
 
+    A build leaves :data:`BUILD_MARKER` in the palace until it finishes, so
+    an interrupted one shows in :func:`pending_windows`; a finished one also
+    settles the pending records of failed mine-time indexes.
+
     ``dry_run`` only counts what a build would embed. Works whether or not
     ``embedding_subwindows`` is on, so a palace can be prepared before the flag
     is flipped. Raises :class:`SubwindowsUnsupported` when the active embedder
@@ -1036,12 +1304,19 @@ def build_windows(
         )
     embedder, tokenizer, profile = resolved
     where = build_where_filter(wing, col=drawers_col) or None
+    build_marker = Path(palace_path) / BUILD_MARKER
     if dry_run:
         windows_col = open_windows_collection(palace_path, read_only=True)
     else:
         with _held(lock):
             windows_col = get_windows_collection(palace_path, create=True)
-    index = WindowIndex(windows_col, embedder, tokenizer, profile) if windows_col else None
+        # Stays behind if this build is killed or fails, so status can say
+        # the palace's windows are incomplete.
+        with contextlib.suppress(OSError):
+            build_marker.touch(mode=0o600)
+    index = (
+        WindowIndex(windows_col, embedder, tokenizer, profile, palace_path) if windows_col else None
+    )
 
     from .metadata_types import is_bookkeeping
 
@@ -1106,5 +1381,13 @@ def build_windows(
                 stats["orphans_pruned"] += len(orphans)
                 if not dry_run and orphans:
                     windows_col.delete(ids=orphans)
+    if not dry_run:
+        if index is not None:
+            # Records of drawers this build indexed are settled; a wing build
+            # retries the others like a mine does.
+            with _held(lock):
+                retry_pending(index, drawers_col, after_full_build=wing is None)
+        with contextlib.suppress(OSError):
+            build_marker.unlink()
     stats["window_rows"] = windows_col.count() if windows_col is not None else 0
     return stats
