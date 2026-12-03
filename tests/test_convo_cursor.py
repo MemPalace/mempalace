@@ -445,6 +445,41 @@ def test_a_crash_between_the_drawer_write_and_the_cursor_advance_redoes_the_work
     _assert_same_as_fresh(tmp_path, palace_path, str(source))
 
 
+def test_a_redo_after_a_crash_before_the_complete_mark_recomputes_hallways(
+    tmp_path, scans, monkeypatch
+):
+    # The redo finds every drawer the crashed pass wrote and writes nothing,
+    # but the hallway recompute the crashed pass never reached still runs.
+    source = tmp_path / "session.jsonl"
+    lines = _lines(_records(40))
+    source.write_bytes(b"".join(lines[:100]))
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(source), palace_path, wing=WING)
+    with open(source, "ab") as f:
+        f.write(b"".join(lines[100:]))
+
+    def crash(self, stream, **fields):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SourceStateStore, "mark_complete", crash)
+        with pytest.raises(BaseException):
+            mine_convos(str(source), palace_path, wing=WING)
+
+    hallways = []
+    monkeypatch.setattr(
+        convo_miner,
+        "_compute_hallways_for_wing_safe",
+        lambda wing, collection, filed, config=None: hallways.append(filed),
+    )
+    scans.clear()
+    mine_convos(str(source), palace_path, wing=WING)
+
+    assert scans and scans[-1].resumed is False
+    assert _record(palace_path, str(source)).complete
+    assert hallways and hallways[0] > 0
+
+
 # --- version bump -------------------------------------------------------------
 
 

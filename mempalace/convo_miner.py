@@ -1504,7 +1504,11 @@ def _mine_convos_impl(
                     continue
                 room_counts[room] += 1
                 total_drawers += drawers_added
-                palace_changes += drawers_added + getattr(drawers_added, "pruned", 0)
+                palace_changes += (
+                    drawers_added
+                    + getattr(drawers_added, "pruned", 0)
+                    + getattr(drawers_added, "recovered", False)
+                )
                 files_mined += 1
                 print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}")
                 if limit > 0 and files_mined >= limit:
