@@ -353,6 +353,13 @@ def write_file_drawers(
     store records the source complete with no ``chunk_total``. Without a
     store every drawer is rewritten and restamped, as before.
 
+    ``before_complete(count)``, given with ``prune``, builds what is derived
+    from the file's drawers (the project miner's closets). Both paths call
+    it before any completion stamp, when the filing rewrote or pruned a
+    drawer, left the file with none, or finishes a filing a crash left
+    unfinished; ``count`` is the file's drawer count. A re-file that changed
+    nothing keeps what it derived before.
+
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
     removed and :class:`PriorTextArchiveFailed` when prior text could not be
