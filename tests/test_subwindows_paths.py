@@ -54,6 +54,9 @@ def windows_on(monkeypatch):
 
     ef = _TruncatingEF()
     monkeypatch.setattr(embedding_mod, "get_embedding_function", lambda *_, **__: ef)
+    # The probe caches this embedder's dimension per process; a later test
+    # file in the same worker would read it as the real model's.
+    monkeypatch.setattr(embedding_mod, "_DIM_CACHE", {})
     monkeypatch.setattr(
         chroma_mod.ChromaBackend, "_resolve_embedding_function", staticmethod(lambda **_: ef)
     )
