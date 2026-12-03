@@ -52,6 +52,9 @@ class TestLightMcpProtocol:
         assert res["id"] == 1
         assert res["result"]["serverInfo"]["name"] == "mempalace-light"
         assert "tools" in res["result"]["capabilities"]
+        from mempalace.mcp_instructions import MCP_SERVER_INSTRUCTIONS
+
+        assert res["result"]["instructions"] == MCP_SERVER_INSTRUCTIONS
 
     def test_tools_list_default(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
