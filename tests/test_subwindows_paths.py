@@ -918,6 +918,32 @@ def test_a_mine_killed_while_indexing_windows_indexes_them_on_the_next_run(
     assert_windows_consistent(palace)
 
 
+def test_a_convo_mine_killed_while_indexing_windows_indexes_them_on_the_next_run(
+    windows_on, tmp_path, monkeypatch
+):
+    # The conversation miner files through the same write path.
+    from mempalace.convo_miner import mine_convos
+
+    def killed(self, rows):
+        raise _Killed()
+
+    palace = str(tmp_path / "palace")
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    _transcript(convos / "session.jsonl", _words("trip", 120) + " we saw a tapir")
+    real = subwindows.WindowIndex.index
+    monkeypatch.setattr(subwindows.WindowIndex, "index", killed)
+    with pytest.raises(_Killed):
+        mine_convos(str(convos), palace, wing="c")
+    assert _long_drawer_ids(palace), "the drawers were written before the kill"
+    assert _windows(palace) == {}
+    monkeypatch.setattr(subwindows.WindowIndex, "index", real)
+
+    mine_convos(str(convos), palace, wing="c")
+    assert _windows(palace)
+    assert_windows_consistent(palace)
+
+
 def test_a_rechunking_move_purges_windows_of_dropped_chunks(mcp, monkeypatch):
     from mempalace.config import MempalaceConfig
 
