@@ -80,11 +80,13 @@ class FiledDrawers(int):
     ``unchanged`` is true for a pruning re-file that stored every drawer
     under its old id with its old text and removed nothing, so the file's
     closets and AAAK summaries still describe it. ``pruned`` is how many
-    stale drawers it removed (record mode only; 0 otherwise).
+    stale drawers it removed (record mode only; 0 otherwise). ``recovered``
+    is true when it finished a filing a crash left pending (record mode only).
     """
 
     unchanged = False
     pruned = 0
+    recovered = False
 
 
 # Per-source stamps every drawer of a filing carries. They change on every
@@ -714,4 +716,7 @@ def _refile_changed(
     filed = FiledDrawers(len(written))
     filed.unchanged = bool(drawers) and not rewritten and not stale
     filed.pruned = len(stale)
+    # Finished a pass a crash left pending: what that pass wrote is new to
+    # anything derived after the mine (hallways), even if this one wrote nothing.
+    filed.recovered = unfinished
     return filed

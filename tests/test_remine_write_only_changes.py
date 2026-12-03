@@ -998,3 +998,34 @@ def test_an_unchanged_refile_keeps_the_closets_it_has(tmp_path, monkeypatch):
 
     assert purged == []
     assert _project_head(doc, palace).complete
+
+
+def test_a_convo_mine_finishing_a_killed_pass_recomputes_hallways(convo, monkeypatch):
+    from mempalace import convo_miner
+
+    doc, palace, mine = convo
+    doc.write_text(_convo_text(range(3)), encoding="utf-8")
+    mine()
+    doc.write_text(_convo_text(range(5)), encoding="utf-8")
+
+    def killed(self, stream, **fields):
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SourceStateStore, "mark_complete", killed)
+        with pytest.raises(_Killed):
+            mine()
+
+    hallways = []
+    monkeypatch.setattr(
+        convo_miner,
+        "_compute_hallways_for_wing_safe",
+        lambda wing, collection, filed, config=None: hallways.append(filed),
+    )
+    spy = _WriteSpy(monkeypatch, get_collection(palace))
+    mine()
+
+    # The redo writes no drawer, but the killed pass's drawers never reached
+    # the hallways.
+    assert [name for name in spy.names() if name != "update"] == []
+    assert hallways and hallways[0] > 0
