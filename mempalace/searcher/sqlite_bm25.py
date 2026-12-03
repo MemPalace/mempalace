@@ -335,11 +335,13 @@ def _merge_bm25_union_candidates(
     selection skips docs whose embeddings are far from the query even when
     BM25 signal is strong.
 
-    Dedup is chunk-precise: the key is ``(_source_file_full, _chunk_index)``
-    so two files sharing a basename in different directories don't collide,
-    and a vector hit on chunk N of a file doesn't block BM25 from
-    contributing chunk M of the same file. Falls back to ``source_file``
-    only when full-path/chunk metadata is absent.
+    Dedup is chunk-precise: the key is ``(drawer_id, _chunk_index)`` so two
+    drawers filed under one ``source_file`` (live-filed exchanges all use
+    chunk 0) don't collide, two files sharing a basename in different
+    directories don't collide, and a vector hit on chunk N of a drawer
+    doesn't block BM25 from contributing chunk M of the same drawer. Falls
+    back to ``(_source_file_full, _chunk_index)``, then ``source_file``,
+    only when the drawer id is absent.
 
     BM25-only additions carry ``distance=None`` unless a ``max_distance``
     cutoff is set. Under a cutoff, union mode loads stored embeddings for
@@ -426,6 +428,14 @@ def _merge_bm25_union_candidates(
         bm25_extra.append(entry)
 
     def _dedup_key(entry: dict):
+        drawer_id = entry.get("drawer_id")
+        if drawer_id:
+            # Drawers filed one at a time (``file_conversation_exchange``,
+            # the Hermes provider) share a ``source_file`` and all carry
+            # ``chunk_index`` 0, so the pair cannot tell them apart. The
+            # logical drawer id plus chunk index names one stored chunk:
+            # chunks of one chunked drawer share the id but not the index.
+            return ("drawer", drawer_id, entry.get("_chunk_index"))
         full = entry.get("_source_file_full")
         ci = entry.get("_chunk_index")
         if full and ci is not None:
