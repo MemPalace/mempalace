@@ -480,6 +480,27 @@ def test_a_redo_after_a_crash_before_the_complete_mark_recomputes_hallways(
     assert hallways and hallways[0] > 0
 
 
+@pytest.mark.parametrize(
+    "name, resumable", [("session.jsonl", False), ("session.txt", True), ("session.json", True)]
+)
+def test_only_a_resumable_jsonl_transcript_takes_the_cursor(tmp_path, monkeypatch, name, resumable):
+    # A dry run, another extract mode or the spellcheck keeps the full pass.
+    called = []
+    monkeypatch.setattr(convo_miner, "_mine_with_cursor", lambda *a, **k: called.append(a))
+    source = tmp_path / name
+    got = convo_miner._mine_through_cursor(source, str(source), None, resumable=resumable)
+    assert got is None and called == []
+
+
+def test_a_dry_run_never_takes_the_cursor(tmp_path, monkeypatch):
+    source = tmp_path / "session.jsonl"
+    source.write_bytes(b"".join(_lines(_records(4))))
+    monkeypatch.setattr(
+        convo_miner, "_mine_with_cursor", lambda *a, **k: pytest.fail("cursor on a dry run")
+    )
+    mine_convos(str(source), str(tmp_path / "palace"), wing=WING, dry_run=True)
+
+
 # --- version bump -------------------------------------------------------------
 
 
