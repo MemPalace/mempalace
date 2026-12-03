@@ -656,7 +656,8 @@ def _pending_records(palace_path) -> list:
     try:
         with os.scandir(Path(palace_path) / PENDING_DIR) as entries:
             found = sorted(
-                (entry.stat().st_mtime, entry.path)
+                # Not entry.stat(): on Windows that is the directory's cached copy.
+                (os.stat(entry.path).st_mtime, entry.path)
                 for entry in entries
                 if entry.name.endswith(".json")
             )
