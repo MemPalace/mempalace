@@ -856,3 +856,145 @@ def test_a_dead_backend_during_the_vector_check_stops_the_refile(palace, monkeyp
     with pytest.raises(BackendError):
         _file(palace, _drawers(["one", "two", "three"], "2:2:2"))
     assert SourceStateStore(palace).get(_stream()).state == "pending"
+
+
+# -- closets and other derived state come before the completion stamp ----------
+
+
+class _Killed(BaseException):
+    """Stands in for the process dying: nothing in the mine catches it."""
+
+
+def _project(tmp_path, paragraphs):
+    src = (tmp_path / "proj").resolve()
+    src.mkdir(exist_ok=True)
+    # A filename date, so a touch does not change ``content_date``.
+    doc = src / "2026-01-15-notes.md"
+    _write_paragraphs(doc, paragraphs)
+    return doc, str(tmp_path / "palace")
+
+
+def _write_paragraphs(doc, paragraphs):
+    doc.write_text(
+        "\n\n".join(f"paragraph {i}. " + "verbatim words " * 40 for i in paragraphs),
+        encoding="utf-8",
+    )
+
+
+def _mine_project(doc, palace):
+    from mempalace import miner
+
+    miner.mine(str(doc.parent), palace, wing_override="proj", agent="test")
+
+
+def _project_head(doc, palace):
+    stream = source_stream(str(doc), owner="project", wing="")
+    return SourceStateStore(palace).get(stream)
+
+
+def _closet_pointers(doc, palace):
+    """The drawer ids the file's closets point at, and their drawer_count."""
+    from mempalace.palace import get_closets_collection
+
+    got = get_closets_collection(palace).get(
+        where={"source_file": str(doc)}, include=["documents", "metadatas"]
+    )
+    ids = set()
+    for line in "\n".join(got["documents"]).splitlines():
+        if "→" in line:
+            ids.update(line.split("→", 1)[1].split(","))
+    return ids, {meta["drawer_count"] for meta in got["metadatas"]}
+
+
+def _drawer_ids(doc, palace):
+    return set(get_collection(palace).get(where={"source_file": str(doc)})["ids"])
+
+
+def test_a_refile_killed_at_its_closet_write_is_still_pending_and_the_next_mine_rebuilds_them(
+    tmp_path, monkeypatch
+):
+    import mempalace.miner as miner_mod
+
+    doc, palace = _project(tmp_path, range(3))
+    _mine_project(doc, palace)
+    _write_paragraphs(doc, range(5))
+
+    def killed(*_args, **_kwargs):
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(miner_mod, "upsert_closet_lines", killed)
+        with pytest.raises(_Killed):
+            _mine_project(doc, palace)
+    # Killed after the drawers and before the closets: not yet mined.
+    assert not _project_head(doc, palace).complete
+
+    _mine_project(doc, palace)
+
+    assert _project_head(doc, palace).complete
+    pointers, counts = _closet_pointers(doc, palace)
+    assert pointers and pointers <= _drawer_ids(doc, palace)
+    assert counts == {5}
+
+
+def test_a_prune_only_refile_leaves_closets_pointing_only_at_the_drawers_kept(
+    tmp_path, monkeypatch
+):
+    doc, palace = _project(tmp_path, range(4))
+    _mine_project(doc, palace)
+    before = _drawer_ids(doc, palace)
+    _write_paragraphs(doc, range(2))
+
+    spy = _WriteSpy(monkeypatch, get_collection(palace))
+    _mine_project(doc, palace)
+
+    kept = _drawer_ids(doc, palace)
+    # No drawer written, two pruned (the closet collection shares the class).
+    assert not (set(spy.ids("upsert")) | set(spy.ids("update"))) & before
+    assert len(kept) == 2 and kept < before
+    pointers, counts = _closet_pointers(doc, palace)
+    assert pointers and pointers <= kept
+    assert counts == {2}
+
+
+def test_a_prune_only_refile_killed_at_its_closet_write_rebuilds_them_on_the_next_mine(
+    tmp_path, monkeypatch
+):
+    # The redo writes and prunes nothing and its rows carry no pending
+    # marker: only the pending record says the closets may be missing.
+    import mempalace.miner as miner_mod
+
+    doc, palace = _project(tmp_path, range(4))
+    _mine_project(doc, palace)
+    _write_paragraphs(doc, range(2))
+
+    def killed(*_args, **_kwargs):
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(miner_mod, "upsert_closet_lines", killed)
+        with pytest.raises(_Killed):
+            _mine_project(doc, palace)
+    assert _closet_pointers(doc, palace)[0] == set()
+
+    _mine_project(doc, palace)
+
+    pointers, counts = _closet_pointers(doc, palace)
+    assert pointers and pointers <= _drawer_ids(doc, palace)
+    assert counts == {2}
+    assert _project_head(doc, palace).complete
+
+
+def test_an_unchanged_refile_keeps_the_closets_it_has(tmp_path, monkeypatch):
+    import mempalace.miner as miner_mod
+
+    doc, palace = _project(tmp_path, range(3))
+    _mine_project(doc, palace)
+    _bump_mtime(doc)
+
+    purged = []
+    monkeypatch.setattr(miner_mod, "purge_file_closets", lambda *a: purged.append(a))
+    _mine_project(doc, palace)
+
+    assert purged == []
+    assert _project_head(doc, palace).complete
