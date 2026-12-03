@@ -673,6 +673,26 @@ def test_a_record_that_cannot_go_pending_stops_before_any_drawer_write(palace, m
     assert {doc for doc, _ in _rows(palace).values()} == {"one", "two"}
 
 
+def test_a_record_that_cannot_be_read_stops_before_any_drawer_write(palace, monkeypatch):
+    # The re-file reads the record first, to see whether a crash left it pending.
+    import sqlite3
+
+    from mempalace.palace import SourceStateUnavailable
+
+    _file(palace, _drawers(["one", "two"]))
+    spy = _WriteSpy(monkeypatch, get_collection(palace))
+
+    def unreadable(self, stream):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    monkeypatch.setattr(SourceStateStore, "get", unreadable)
+    with pytest.raises(SourceStateUnavailable):
+        _file(palace, _drawers(["ONE", "three"], "2:2:2"))
+
+    assert spy.names() == []
+    assert {doc for doc, _ in _rows(palace).values()} == {"one", "two"}
+
+
 def test_text_that_cannot_be_journaled_is_not_replaced(palace, monkeypatch):
     import mempalace.revisions as revisions
     from mempalace.palace import PriorTextArchiveFailed
