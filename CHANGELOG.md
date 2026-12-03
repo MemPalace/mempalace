@@ -125,12 +125,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Performance
 
 - **A re-mine writes only the drawers that changed (#3055).** New drawers are
-  added. Drawers whose text changed are journaled and rewritten. Drawers whose
-  metadata changed get a metadata-only update. Unchanged drawers are not
-  written at all. Previously every drawer of a grown transcript was upserted
-  with its stored vector and then updated again for `chunk_total`. A touched
-  but unchanged source now re-mines with zero Chroma writes, so the hallway
-  recompute and post-mine `quick_check` are skipped. Unchanged drawers now
+  added. Drawers whose text changed are rewritten, a conversation
+  transcript's after its prior text is journaled. Drawers whose metadata
+  changed get a metadata-only update. Unchanged drawers are not written at
+  all. Previously every drawer of a grown transcript was upserted with its
+  stored vector and then updated again for `chunk_total`. A touched but
+  unchanged source now re-mines with zero Chroma writes, so the post-mine
+  `quick_check` and the conversation miner's hallway recompute are skipped;
+  the project miner recomputes hallways on every mine, as before. A project
+  file keeps its closets unless its drawers changed, and they are rebuilt
+  before its record says it is mined. Unchanged drawers now
   keep their original `authored_at` and `filed_at` on re-mine, which the
   ranking tie-break and Layer 1 wake-up read per drawer. A project file whose
   `content_date` falls back to its mtime still gets a metadata update when touched, because that date really changed.
