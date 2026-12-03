@@ -433,6 +433,14 @@ def _build_ef_class():
 # the model (~300 MB) downloads on first call and is cached by huggingface_hub.
 _EMBEDDINGGEMMA_REPO = "onnx-community/embeddinggemma-300m-ONNX"
 _EMBEDDINGGEMMA_ONNX = "model_quantized.onnx"
+# Pinned commit of _EMBEDDINGGEMMA_REPO (its ``main`` since 2025-09-04).
+# The palace records only the model name, so the vectors it stores have to
+# come from the same weights every time. An unpinned ``main`` would pick up
+# whatever the repo publishes next. With a full commit hash, a cached file
+# also loads without asking the Hub where ``main`` points. Unpinned, every
+# cold load makes that request, and a proxy that refuses it (403) fails the
+# load even though the model is cached.
+_EMBEDDINGGEMMA_REVISION = "5090578d9565bb06545b4552f76e6bc2c93e4a66"
 _EMBEDDINGGEMMA_PREFIX = "task: sentence similarity | query: "
 _EMBEDDINGGEMMA_DIM = 384  # Matryoshka truncation — first 384 dims of the 768
 _EMBEDDINGGEMMA_MAX_LEN = 2048
@@ -690,12 +698,20 @@ class EmbeddinggemmaONNX:
                 _EMBEDDINGGEMMA_ONNX,
             )
             model_path = hf_hub_download(
-                _EMBEDDINGGEMMA_REPO, subfolder="onnx", filename=_EMBEDDINGGEMMA_ONNX
+                _EMBEDDINGGEMMA_REPO,
+                subfolder="onnx",
+                filename=_EMBEDDINGGEMMA_ONNX,
+                revision=_EMBEDDINGGEMMA_REVISION,
             )
             hf_hub_download(
-                _EMBEDDINGGEMMA_REPO, subfolder="onnx", filename=_EMBEDDINGGEMMA_ONNX + "_data"
+                _EMBEDDINGGEMMA_REPO,
+                subfolder="onnx",
+                filename=_EMBEDDINGGEMMA_ONNX + "_data",
+                revision=_EMBEDDINGGEMMA_REVISION,
             )
-            tok_path = hf_hub_download(_EMBEDDINGGEMMA_REPO, filename="tokenizer.json")
+            tok_path = hf_hub_download(
+                _EMBEDDINGGEMMA_REPO, filename="tokenizer.json", revision=_EMBEDDINGGEMMA_REVISION
+            )
 
             patch = _embeddinggemma_gather_patch(model_path)
             session = _new_embeddinggemma_session(
