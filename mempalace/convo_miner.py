@@ -206,7 +206,11 @@ def _is_regular_source_file(filepath: Path, root: Path) -> bool:
         return False
     try:
         fd, st = open_source_file(filepath)
-    except OSError:
+    except OSError as exc:
+        # open_source_file's own refusals (symlink, not a regular file) carry
+        # no errno. An error from the OS is the caller's to report, not a skip.
+        if exc.errno is not None:
+            raise
         return False
     os.close(fd)
     return st.st_size <= MAX_FILE_SIZE
@@ -602,7 +606,14 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
                         file=sys.stderr,
                     )
                     continue
-                if not _is_regular_source_file(filepath, convo_path):
+                try:
+                    if not _is_regular_source_file(filepath, convo_path):
+                        continue
+                except OSError as exc:
+                    print(
+                        f"  SKIP: {filepath.name} (open error: {exc.strerror or exc})",
+                        file=sys.stderr,
+                    )
                     continue
                 files.append(filepath)
     return files
@@ -1014,6 +1025,18 @@ def _cursor_pass(filepath, source_file, cursor, *, wing, agent, chunk_size, min_
     return drawers, room, base + len(chunks), next_cursor, scan.resumed
 
 
+def _mine_through_cursor(filepath, source_file, collection, *, resumable, **options):
+    """:func:`_mine_with_cursor` for a Claude Code transcript, else None.
+
+    A ``.jsonl`` transcript resumes from its append cursor when ``resumable``;
+    a dry run, another extract mode or the spellcheck (it rewrites user
+    turns) keeps the full pass.
+    """
+    if not resumable or filepath.suffix != ".jsonl":
+        return None
+    return _mine_with_cursor(filepath, source_file, collection, **options)
+
+
 def _mine_with_cursor(
     filepath,
     source_file,
@@ -1146,8 +1169,8 @@ def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
 
     Precedence (first match wins):
 
-      1. Explicit ``wing`` argument from the user — always wins, even on
-         an AI-tool path. Empty string is treated as "no wing".
+      1. Explicit ``wing`` argument from the user — validated and canonicalized,
+         then wins even on an AI-tool path. Empty string is treated as "no wing".
       2. AI-tool path detection — defaults to ``wing_api`` so Claude
          Code / Codex / Gemini conversations group under a single wing
          dedicated to API-sourced content.
@@ -1157,10 +1180,10 @@ def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
          ``room_detector_local``, and ``miner.load_config`` so all
          wing-slug producers stay in sync.
     """
-    from .config import normalize_wing_name
+    from .config import canonical_wing, normalize_wing_name
 
     if wing:
-        return wing
+        return canonical_wing(wing, "wing")
     if _is_ai_tool_path(convo_path):
         return "wing_api"
     return normalize_wing_name(convo_path.name)
@@ -1450,32 +1473,30 @@ def _mine_convos_impl(
                 files_skipped += 1
                 continue
 
-            if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
-                files_skipped += 1
+            try:
+                if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
+                    files_skipped += 1
+                    continue
+            except OSError as exc:
+                # Unreadable since the scan. Same contract as a failed read:
+                # warn, keep it eligible for retry, never count it as filed.
+                logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
-            # A Claude Code transcript resumes from its append cursor. The
-            # spellcheck rewrites user turns, so it keeps the full pass.
-            filed = None
-            if (
-                not dry_run
-                and extract_mode == "exchange"
-                and filepath.suffix == ".jsonl"
-                and not spellcheck
-            ):
-                filed = _mine_with_cursor(
-                    filepath,
-                    source_file,
-                    collection,
-                    wing=wing,
-                    agent=agent,
-                    chunk_size=cfg_chunk_size,
-                    min_chunk_size=cfg_min_chunk_size,
-                    mined=mined_fingerprints,
-                    aaak_col=aaak_col,
-                    palace_path=palace_path,
-                    source_state=source_state,
-                )
+            filed = _mine_through_cursor(
+                filepath,
+                source_file,
+                collection,
+                resumable=not dry_run and extract_mode == "exchange" and not spellcheck,
+                wing=wing,
+                agent=agent,
+                chunk_size=cfg_chunk_size,
+                min_chunk_size=cfg_min_chunk_size,
+                mined=mined_fingerprints,
+                aaak_col=aaak_col,
+                palace_path=palace_path,
+                source_state=source_state,
+            )
             if filed is not None:
                 drawers_added, room, skipped = filed
                 if skipped:
@@ -1594,7 +1615,11 @@ def _mine_convos_impl(
                 room_counts[r] += n
 
             total_drawers += drawers_added
-            palace_changes += drawers_added + getattr(drawers_added, "pruned", 0)
+            palace_changes += (
+                drawers_added
+                + getattr(drawers_added, "pruned", 0)
+                + getattr(drawers_added, "recovered", False)
+            )
             files_mined += 1
             print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}")
             if limit > 0 and files_mined >= limit:
