@@ -888,6 +888,36 @@ def test_a_window_failure_never_aborts_a_mine(windows_on, tmp_path, monkeypatch)
     assert _windows(palace) == {}  # missing until `windows build`, never wrong
 
 
+class _Killed(BaseException):
+    """Stands in for the process dying: nothing in the mine catches it."""
+
+
+def test_a_mine_killed_while_indexing_windows_indexes_them_on_the_next_run(
+    windows_on, tmp_path, monkeypatch
+):
+    # Killed after the drawers are written but before their windows exist, the
+    # file must stay unfinished: a next mine that skipped it as done would
+    # leave the long drawer's tail unsearchable.
+    from mempalace.miner import mine
+
+    def killed(self, rows):
+        raise _Killed()
+
+    palace = str(tmp_path / "palace")
+    root = _project(tmp_path, {"a.md": _words("alpha", 300) + " the okapi fact"})
+    real = subwindows.WindowIndex.index
+    monkeypatch.setattr(subwindows.WindowIndex, "index", killed)
+    with pytest.raises(_Killed):
+        mine(str(root), palace)
+    assert _long_drawer_ids(palace), "the drawers were written before the kill"
+    assert _windows(palace) == {}
+    monkeypatch.setattr(subwindows.WindowIndex, "index", real)
+
+    mine(str(root), palace)
+    assert _windows(palace)
+    assert_windows_consistent(palace)
+
+
 def test_a_rechunking_move_purges_windows_of_dropped_chunks(mcp, monkeypatch):
     from mempalace.config import MempalaceConfig
 

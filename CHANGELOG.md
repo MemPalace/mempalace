@@ -90,7 +90,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   incrementally and resumably and prunes stale windows; `mempalace windows
   status` shows how many drawers need them. Deleting or re-mining a drawer
   purges its windows, and windows built by another embedder or for older
-  text are ignored. Needs `minilm` or `embeddinggemma`; `openai-compat` and
+  text are ignored. A mine writes a file's windows before it marks the file
+  complete, so a mine killed in between redoes the file. Needs `minilm` or `embeddinggemma`; `openai-compat` and
   `embeddinggemma2` are not supported yet. Needs the `chroma` or
   `sqlite_exact` backend; any other refuses with a clear error. Turning it on
   trades some head-of-drawer recall for tail recall: in the PR's benchmark,

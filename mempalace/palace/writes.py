@@ -292,7 +292,8 @@ def write_file_drawers(
     ``windows`` is the palace's :class:`mempalace.subwindows.WindowIndex`
     when ``embedding_subwindows`` is on. Windows of rewritten or removed
     drawers are purged with their AAAK summaries, and the written drawers'
-    windows are brought up to date last; a window failure is logged and never
+    windows are brought up to date before the set is marked complete, so a
+    mine killed first redoes the file. A window failure is logged and never
     fails the file (``mempalace windows build`` retries).
 
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
@@ -383,6 +384,9 @@ def write_file_drawers(
             windows_col=getattr(windows, "collection", None),
             reraise=MINE_ABORTS,
         )
+    # Windows too go in before the stamp: a mine killed after it skips the file
+    # next time, and the long drawers' tails would stay unsearchable.
+    _index_windows(windows, written)
     # Publish completeness only after the pointers to these drawers exist.
     # The next mine must finish the index even if it reuses every vector.
     if before_complete and (unfinished or rewritten or stale or not written):
@@ -393,7 +397,6 @@ def write_file_drawers(
             ids=[drawer_id for drawer_id, _, _ in batch],
             metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
         )
-    _index_windows(windows, written)
     filed = FiledDrawers(len(written))
     filed.unchanged = bool(written) and not rewritten and not stale
     return filed
