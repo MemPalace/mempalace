@@ -580,7 +580,17 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     ``handle_request``, so the read-only, sqlite-integrity, stale-library,
     diverged-index, and peer-writer gates run, and argument filtering and type
     coercion match a real tools/call.
+
+    A payload carrying ``daemon_forward.MCP_REPLY_FLAG`` comes from an MCP
+    server that handed this call over because the daemon owns the palace. Its
+    result also keeps the tool's own return value, or the JSON-RPC error the
+    call was refused with, so that server can answer its client exactly as a
+    local call would have. Such a call is not ``internal``: the client sees
+    what it would have seen locally, not the daemon's fuller error text.
     """
+    from .daemon_forward import MCP_ERROR_KEY, MCP_REPLY_FLAG, MCP_RESULT_KEY
+
+    reply_as_mcp = bool(payload.get(MCP_REPLY_FLAG))
     name = payload.get("name")
     arguments = payload.get("arguments") or {}
     if not isinstance(arguments, dict):
@@ -604,10 +614,24 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     if name not in mcp_server.TOOLS:
         return {"success": False, "error": f"unknown MCP tool: {name}", "exit_code": 2}
     refusal, result = mcp_server.call_tool(
-        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=True
+        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=not reply_as_mcp
     )
     if refusal is not None:
-        return _daemon_result_from_mcp_refusal(refusal["error"])
+        out = _daemon_result_from_mcp_refusal(refusal["error"])
+        if reply_as_mcp:
+            out[MCP_ERROR_KEY] = refusal["error"]
+        return out
+    if reply_as_mcp:
+        # Copied before the success/exit_code keys below are added to it.
+        reply = dict(result) if isinstance(result, dict) else result
+        out = _mcp_tool_job_result(result)
+        out[MCP_RESULT_KEY] = reply
+        return out
+    return _mcp_tool_job_result(result)
+
+
+def _mcp_tool_job_result(result: Any) -> dict[str, Any]:
+    """Shape a tool's raw return value as an ``mcp_tool`` job result."""
     if isinstance(result, dict):
         # Several write tools signal failure with a bare {"error": ...} and no
         # explicit success flag (e.g. tool_create_tunnel / tool_delete_tunnel
