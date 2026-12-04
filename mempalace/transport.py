@@ -44,6 +44,7 @@ from typing import Optional
 
 from . import _net
 from ._env import env_float, env_str
+from .secret_env import read_secret_file
 
 PEERS_FILENAME = "peers.json"
 
@@ -85,7 +86,22 @@ def load_peers(palace_path: str) -> list[dict]:
     for peer in peers:
         if not isinstance(peer, dict) or not peer.get("url"):
             raise ValueError(f"{path}: every peer needs at least a 'url'")
+        if str(peer.get("token") or "").strip() and str(peer.get("token_file") or "").strip():
+            raise ValueError(f"{path}: peer {peer['url']!r} sets both 'token' and 'token_file'")
     return peers
+
+
+def peer_token(peer: dict) -> str:
+    """The bearer token for ``peer``: its ``token``, or the file ``token_file`` names.
+
+    ``token_file`` keeps the secret out of peers.json, the same way
+    ``<NAME>_FILE`` keeps one out of the environment; it is read on each
+    request, so a rotated file takes effect without a restart.
+    """
+    token_file = str(peer.get("token_file") or "")
+    if token_file.strip():
+        return read_secret_file(token_file, "token_file")
+    return peer.get("token", "")
 
 
 def http_request(base_url: str, token: str, path: str, params: dict = None) -> dict:
@@ -148,7 +164,7 @@ class HttpsBearerTransport(Transport):
         return load_peers(self._palace_path)
 
     def request(self, peer: dict, path: str, params: Optional[dict] = None) -> dict:
-        return http_request(peer["url"], peer.get("token", ""), path, params)
+        return http_request(peer["url"], peer_token(peer), path, params)
 
 
 def get_transport(palace_path: str) -> Transport:

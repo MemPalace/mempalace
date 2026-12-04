@@ -35,7 +35,11 @@ SEARCH_SETTINGS = (
     ("lang_explicit", ("MEMPALACE_LANG", "MEMPAL_LANG"), None),
     ("hybrid_rank_vector_weight", ("MEMPALACE_HYBRID_VECTOR_WEIGHT",), None),
     ("hybrid_rank_bm25_weight", ("MEMPALACE_HYBRID_BM25_WEIGHT",), None),
-    ("embedding_api_key", ("MEMPALACE_EMBEDDING_API_KEY",), ("embedding", "openai-compat")),
+    (
+        "embedding_api_key",
+        ("MEMPALACE_EMBEDDING_API_KEY", "MEMPALACE_EMBEDDING_API_KEY_FILE"),
+        ("embedding", "openai-compat"),
+    ),
     ("embedding_api_model", ("MEMPALACE_EMBEDDING_API_MODEL",), ("embedding", "openai-compat")),
     ("embedding_api_url", ("MEMPALACE_EMBEDDING_API_URL",), ("embedding", "openai-compat")),
     (
@@ -66,9 +70,17 @@ SEARCH_SETTINGS = (
     ("milvus_consistency_level", ("MEMPALACE_MILVUS_CONSISTENCY_LEVEL",), ("backend", "milvus")),
     ("milvus_db_name", ("MEMPALACE_MILVUS_DB_NAME",), ("backend", "milvus")),
     ("milvus_namespace", ("MEMPALACE_MILVUS_NAMESPACE",), ("backend", "milvus")),
-    ("milvus_token", ("MEMPALACE_MILVUS_TOKEN",), ("backend", "milvus")),
+    (
+        "milvus_token",
+        ("MEMPALACE_MILVUS_TOKEN", "MEMPALACE_MILVUS_TOKEN_FILE"),
+        ("backend", "milvus"),
+    ),
     ("milvus_uri", ("MEMPALACE_MILVUS_URI",), ("backend", "milvus")),
-    ("pgvector_dsn", ("MEMPALACE_PGVECTOR_DSN",), ("backend", "pgvector")),
+    (
+        "pgvector_dsn",
+        ("MEMPALACE_PGVECTOR_DSN", "MEMPALACE_PGVECTOR_DSN_FILE"),
+        ("backend", "pgvector"),
+    ),
     ("pgvector_namespace", ("MEMPALACE_PGVECTOR_NAMESPACE",), ("backend", "pgvector")),
     (
         "pgvector_shared_namespace",
