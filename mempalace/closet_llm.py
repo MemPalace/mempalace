@@ -194,7 +194,10 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
                     if type(count) is int and count >= 0:
                         usage_totals[field] += count
 
-            parsed = parse_json_reply(payload["choices"][0]["message"]["content"], expect=dict)
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") == "length":
+                return None, usage_totals
+            parsed = parse_json_reply(choice["message"]["content"], expect=dict)
             if not isinstance(parsed.get("topics"), list):
                 # The wrong object would purge the regex closets for nothing.
                 raise ValueError("LLM reply is not a closet object")
