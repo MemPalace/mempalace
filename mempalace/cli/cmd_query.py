@@ -191,3 +191,8 @@ def cmd_status(args):
     notice = knowledge_graph_notice(palace_path, explicit=bool(args.palace))
     if notice:
         print(f"\n  Note: {notice}")
+    from ..subwindows import pending_notice
+
+    notice = pending_notice(palace_path)
+    if notice:
+        print(f"\n  Note: {notice}")
