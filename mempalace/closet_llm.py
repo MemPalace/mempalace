@@ -183,7 +183,10 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
     for attempt in range(3):
         try:
             payload = post_json(url, body, headers, timeout=HTTP_TIMEOUT_S)
-            parsed = parse_json_reply(payload["choices"][0]["message"]["content"], expect=dict)
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") == "length":
+                return None, None
+            parsed = parse_json_reply(choice["message"]["content"], expect=dict)
             if not isinstance(parsed.get("topics"), list):
                 # The wrong object would purge the regex closets for nothing.
                 raise ValueError("LLM reply is not a closet object")
