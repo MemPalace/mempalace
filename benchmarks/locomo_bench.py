@@ -524,7 +524,12 @@ def llm_rerank_locomo(
             with urllib.request.urlopen(req, timeout=120 if backend == "ollama" else 30) as resp:
                 result = json.loads(resp.read())
             if backend == "ollama":
-                msg = result["choices"][0]["message"]
+                choice = result["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    # Cut off at max_tokens: the last number in a truncated
+                    # reply or reasoning trace is not the model's pick.
+                    break
+                msg = choice["message"]
                 raw = (msg.get("content") or "").strip() or (msg.get("reasoning") or "").strip()
             else:
                 raw = result["content"][0]["text"].strip()

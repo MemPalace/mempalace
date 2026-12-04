@@ -2860,7 +2860,12 @@ def llm_rerank(
             with urllib.request.urlopen(req, timeout=120 if backend == "ollama" else 20) as resp:
                 result = json.loads(resp.read())
             if backend == "ollama":
-                msg = result["choices"][0]["message"]
+                choice = result["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    # Cut off at max_tokens: the last number in a truncated
+                    # reply or reasoning trace is not the model's pick.
+                    break
+                msg = choice["message"]
                 # Reasoning models (e.g. minimax-m2.7) may emit final answer in "content"
                 # or embed it in "reasoning". Try content first, fall back to reasoning.
                 raw = (msg.get("content") or "").strip()
