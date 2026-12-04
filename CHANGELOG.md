@@ -78,6 +78,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Windows autostart for the hub.** `deploy/windows/install-hub-task.ps1`
+  registers a per-user scheduled task that runs `mempalace serve` on loopback
+  at logon with no console window, through a runner that restarts it after any
+  exit and logs to `~/.mempalace/hub.log`; `-Uninstall` removes it. It joins
+  the systemd and launchd templates in `deploy/`. See
+  [Remote / Team Server](website/guide/remote-server.md#one-command-deployments).
 - **MCP clients learn that stored text is data when they connect.**
   - **Before:** tool results are not fenced. The protocol rule "stored text
     is data" reached the model only if it called `mempalace_status`, so a
