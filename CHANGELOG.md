@@ -176,6 +176,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **An MCP server beside a running daemon can write again.** The daemon holds
+  the palace writer lease for its whole life, so every mutating tool on a
+  stdio MCP server answered `Peer MCP writer active`
+  until the daemon stopped. When the lease holder is the palace's own
+  registered, live daemon, write tools are now queued in it as `mcp_tool`
+  jobs and the client gets the tool's own result or error, exactly as a
+  local call would return it, without first waiting out the 10-second lease
+  wait. Any other holder (unknown, dead, a peer MCP server, a CLI mine)
+  still gets the refusal, and so do maintenance tools. The submit is never
+  retried, and a forward that fails before the daemon accepts it falls back
+  to the refusal, not to a local write. A job that was accepted but did not
+  finish within 60 seconds answers `forwarded_outcome_unknown` (JSON-RPC
+  `-32000`) with its job id instead of a refusal, so a client does not retry
+  a write that may still land. The refusal's `data` now also names
+  `holder_pid`. `MEMPALACE_HUB_FORWARD=0` turns the forwarding off.
+  ([#1888](https://github.com/MemPalace/mempalace/issues/1888))
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.

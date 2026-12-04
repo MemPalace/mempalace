@@ -200,6 +200,8 @@ _MCP_WRITER_LOCK_CM = None
 _MCP_WRITER_READ_ONLY = False
 _MCP_WRITER_LOCK_FAILED = False
 _MCP_WRITER_LOCK_ERROR = ""
+# PID the lease holder recorded in the lock file at the last refused attempt.
+_MCP_WRITER_LOCK_HOLDER_PID = None
 _MCP_WRITER_ATEXIT_REGISTERED = False
 _MCP_ALLOW_PEER_WRITER_ENV = "MEMPALACE_MCP_ALLOW_PEER_WRITER"
 # How long a mutating call waits for a peer's call to drop the lease. Peers
@@ -436,7 +438,7 @@ def _acquire_mcp_writer_lock() -> tuple[bool, str]:
     """
 
     global _MCP_WRITER_LOCK_CM, _MCP_WRITER_READ_ONLY, _MCP_WRITER_LOCK_FAILED
-    global _MCP_WRITER_LOCK_ERROR, _MCP_WRITER_ATEXIT_REGISTERED
+    global _MCP_WRITER_LOCK_ERROR, _MCP_WRITER_ATEXIT_REGISTERED, _MCP_WRITER_LOCK_HOLDER_PID
 
     if _MCP_WRITER_LOCK_CM is not None:
         return True, ""
@@ -449,6 +451,7 @@ def _acquire_mcp_writer_lock() -> tuple[bool, str]:
     _MCP_WRITER_READ_ONLY = False
     _MCP_WRITER_LOCK_FAILED = False
     _MCP_WRITER_LOCK_ERROR = ""
+    _MCP_WRITER_LOCK_HOLDER_PID = None
 
     try:
         from ..palace import (
@@ -472,6 +475,7 @@ def _acquire_mcp_writer_lock() -> tuple[bool, str]:
         lock_cm.__enter__()
     except MineAlreadyRunning as exc:
         _MCP_WRITER_READ_ONLY = True
+        _MCP_WRITER_LOCK_HOLDER_PID = getattr(exc, "holder_pid", None)
         _MCP_WRITER_LOCK_ERROR = (
             "another mempalace writer already holds the palace lock for "
             f"{_config.palace_path!r}: {exc}"
@@ -535,13 +539,30 @@ def _mcp_peer_writer_refusal(req_id, tool_name: str):
 
     ok, reason = _acquire_mcp_writer_lock()
     # Only contention waits; a setup failure would not fix itself in time.
+    # Neither does a daemon's lease, which it keeps for its whole life, so
+    # that wait is skipped and call_tool may forward the call to the daemon.
+    holder_is_daemon = (
+        not ok
+        and _MCP_WRITER_READ_ONLY
+        and _mcp_lease_holder_is_daemon(_MCP_WRITER_LOCK_HOLDER_PID)
+    )
     deadline = time.monotonic() + _MCP_WRITER_CALL_WAIT_SECONDS
-    while not ok and _MCP_WRITER_READ_ONLY and time.monotonic() < deadline:
+    while not ok and not holder_is_daemon and _MCP_WRITER_READ_ONLY and time.monotonic() < deadline:
         time.sleep(0.1)
         ok, reason = _acquire_mcp_writer_lock()
     if ok:
         return None
 
+    data = {
+        "tool": tool_name,
+        "palace": _config.palace_path,
+        "reason": reason,
+        "failure_kind": ("initialization_failed" if _MCP_WRITER_LOCK_FAILED else "peer_contention"),
+    }
+    if _MCP_WRITER_READ_ONLY and _MCP_WRITER_LOCK_HOLDER_PID is not None:
+        data["holder_pid"] = _MCP_WRITER_LOCK_HOLDER_PID
+        if holder_is_daemon:
+            data["holder"] = "daemon"
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -552,16 +573,41 @@ def _mcp_peer_writer_refusal(req_id, tool_name: str):
                 if _MCP_WRITER_LOCK_FAILED
                 else "Peer MCP writer active; this server is read-only for mutating tools"
             ),
-            "data": {
-                "tool": tool_name,
-                "palace": _config.palace_path,
-                "reason": reason,
-                "failure_kind": (
-                    "initialization_failed" if _MCP_WRITER_LOCK_FAILED else "peer_contention"
-                ),
-            },
+            "data": data,
         },
     }
+
+
+def _mcp_lease_holder_is_daemon(holder_pid) -> bool:
+    """Whether the lease holder is this palace's live registered daemon."""
+    from ..daemon_forward import lease_holder_is_daemon
+
+    return lease_holder_is_daemon(_config.palace_path, holder_pid)
+
+
+def _forward_peer_refused_write(req_id, tool_name: str, tool_args: dict, refusal: dict):
+    """Run a write the peer-writer gate refused in the daemon holding the lease.
+
+    Returns ``call_tool``'s ``(error_response, result)`` pair when the call was
+    handed over, or None to keep ``refusal``. Only a peer-writer refusal whose
+    holder is this palace's daemon qualifies: the other gates' refusals, and a
+    holder that is unknown, dead, or anything but that daemon, stay refusals.
+    A forward that fails before the daemon accepted the call keeps the
+    refusal too, with the cause added to it. Nothing here writes locally.
+    """
+    error = refusal.get("error") if isinstance(refusal, dict) else None
+    data = error.get("data") if isinstance(error, dict) else None
+    if not isinstance(data, dict) or data.get("holder") != "daemon":
+        return None
+    from ..daemon_forward import NotForwarded, forward_write
+
+    try:
+        return forward_write(
+            _config.palace_path, req_id, tool_name, tool_args, data.get("holder_pid")
+        )
+    except NotForwarded as exc:
+        data["daemon_forward"] = str(exc)
+        return None
 
 
 def _startup_integrity_size_limit_bytes() -> int:
