@@ -176,6 +176,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **EmbeddingGemma loads from a pinned model commit.**
+  - **Before:** the model, its weights and the tokenizer were downloaded from
+    the repo's moving `main`. A palace, which records only the model name,
+    would silently start mixing vectors if that repo published new weights.
+    Every cold load also asked the Hub where `main` points, even with the
+    files cached. Behind a proxy that refuses huggingface.co (HTTP 403), the
+    load failed although the model was on disk.
+  - **Now:** all three files come from commit `5090578d`, which has been
+    `main` since 2025-09-04, so existing caches keep working. A cached load
+    makes no network request.
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
