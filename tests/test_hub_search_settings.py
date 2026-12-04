@@ -49,6 +49,8 @@ def _clean_env(monkeypatch):
 
 # Env vars these modules read that provably don't change what a search returns.
 _NOT_SEARCH_SETTINGS = {
+    # Server-side vector cache format; the float32 rerank keeps results exact.
+    "MEMPALACE_SQLITE_EXACT_CACHE",
     # Where writes and hook work go.
     "MEMPALACE_CLI_WRITE_ROUTING",
     "MEMPALACE_HOOK_WRITE_ROUTING",
