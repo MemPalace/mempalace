@@ -190,6 +190,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and leaves the file eligible for retry, the same as a failed read.
   ([#3083](https://github.com/MemPalace/mempalace/pull/3083),
   [#3082](https://github.com/MemPalace/mempalace/issues/3082))
+- **`embedding_device=cuda` (and `auto` on NVIDIA) uses the GPU with the
+  pip-installed CUDA runtime on Windows.** `onnxruntime-gpu[cuda,cudnn]`
+  installs CUDA and cuDNN as `nvidia-*` wheels, which are not on the Windows
+  DLL search path. `CUDAExecutionProvider` was still reported as available, so
+  `status` said `cuda`, but the session could not load `cublasLt64_*.dll` and
+  every embedding ran on CPU. MemPalace now calls `onnxruntime.preload_dlls()`
+  (onnxruntime >= 1.21) once per process before the first CUDA session. CPU,
+  DirectML and CoreML sessions do not pay it, and a failed preload logs one
+  warning and keeps the CPU fallback. Based on
+  [#1989](https://github.com/MemPalace/mempalace/pull/1989) by
+  [KeilerHirsch](https://github.com/KeilerHirsch).
+  ([#2981](https://github.com/MemPalace/mempalace/issues/2981))
 - `mempalace wake-up` reads a Chroma palace without importing chromadb or
   building its client, and no longer skips its recent memories ("Palace could
   not be read right now (TimeoutError)") on a large palace. The read was

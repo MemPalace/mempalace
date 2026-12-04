@@ -194,6 +194,49 @@ _EF_CACHE: dict = {}
 # later lazy-loads its own copy of the model.
 _EF_CACHE_LOCK = threading.Lock()
 
+# One-shot guard for _preload_cuda_dlls: the CUDA and cuDNN libraries only
+# need loading once per process, before the first CUDA InferenceSession. The
+# lock keeps two threads building sessions at once (a warmup thread and the
+# first tool call) from both paying the preload.
+_CUDA_PRELOAD_DONE = False
+_CUDA_PRELOAD_LOCK = threading.Lock()
+
+
+def _preload_cuda_dlls(ort, providers) -> None:
+    """Call ``onnxruntime.preload_dlls()`` once, before the first CUDA session.
+
+    ``mempalace[gpu]`` with ``onnxruntime-gpu[cuda,cudnn]`` installs the CUDA
+    and cuDNN runtimes as ``nvidia-*`` wheels inside site-packages, which is
+    not on the Windows DLL search path. ``CUDAExecutionProvider`` is still
+    reported as available, so ``describe_device()`` says ``cuda``, but the
+    session cannot load ``cublasLt64_*.dll`` / ``cudnn64_*.dll`` and ONNX
+    Runtime falls back to CPU. ``preload_dlls()`` (onnxruntime >= 1.21) loads
+    those wheels explicitly; it does nothing where nothing needs loading.
+
+    Only a provider list that asks for CUDA pays it: CPU, DirectML and CoreML
+    sessions never load the CUDA libraries. Called at session build time, not
+    from ``_resolve_providers``, so a status check stays cheap. Never raises:
+    a failed preload logs one warning and leaves today's CPU fallback.
+    """
+    global _CUDA_PRELOAD_DONE
+    if _CUDA_PRELOAD_DONE or "CUDAExecutionProvider" not in (providers or ()):
+        return
+    with _CUDA_PRELOAD_LOCK:
+        if _CUDA_PRELOAD_DONE:
+            return
+        _CUDA_PRELOAD_DONE = True
+        preload = getattr(ort, "preload_dlls", None)
+        if not callable(preload):  # onnxruntime < 1.21
+            return
+        try:
+            preload()
+        except Exception:
+            logger.warning(
+                "onnxruntime.preload_dlls() failed; the CUDA session may fall back to "
+                "CPU if the CUDA/cuDNN libraries are not on the search path",
+                exc_info=True,
+            )
+
 
 def _resolve_providers(device: str, model: Optional[str] = None) -> tuple[list, str]:
     """Return ``(provider_list, effective_device)`` for ``device``.
@@ -363,6 +406,7 @@ def _build_ef_class():
                 ort = self.ort
                 providers = self._preferred_providers or ort.get_available_providers()
                 providers = [p for p in providers if p != "CoreMLExecutionProvider"]
+                _preload_cuda_dlls(ort, providers)
                 so = ort.SessionOptions()
                 so.log_severity_level = 3
                 so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -466,6 +510,7 @@ def _new_embeddinggemma_session(ort, model_path, patch, intra_op_num_threads, pr
     On an ONNX Runtime too old to point an in-memory model at its external
     data, a patch that has external data is not tried at all.
     """
+    _preload_cuda_dlls(ort, providers)
     if (
         patch is not None
         and patch.external_data_dir is not None
