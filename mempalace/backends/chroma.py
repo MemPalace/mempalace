@@ -2324,7 +2324,7 @@ class ChromaCollection(BaseCollection):
         self._backend = backend
 
     @contextlib.contextmanager
-    def _write_lock(self, ids):
+    def _write_lock(self, ids, *, guard_disk: bool = True):
         """Acquire ``mine_palace_lock`` for the configured palace, if any.
 
         No-op (yields immediately) when ``self._palace_path`` is None.
@@ -2339,6 +2339,11 @@ class ChromaCollection(BaseCollection):
 
         Counts the write first, so one that fails partway still counts, and
         journals ``ids`` (see :func:`_count_write`).
+
+        With ``guard_disk`` (every write but delete), runs the disk-growth
+        guard inside the lock before the write reaches Chroma and raises
+        ``HnswDiskGuardError`` when free space or an HNSW segment's size says
+        the write is unsafe; see :mod:`mempalace.backends.chroma_disk_guard`.
         """
         _count_write(ids)
         if self._palace_path is None:
@@ -2354,6 +2359,11 @@ class ChromaCollection(BaseCollection):
             mine_palace_lock(self._palace_path),
             palace_db_lock(os.path.join(self._palace_path, "chroma.sqlite3")),
         ):
+            if guard_disk:
+                from .chroma_disk_guard import check_palace_disk_guard
+
+                # Before the write marker: a refused write never started.
+                check_palace_disk_guard(self._palace_path)
             # Inside the writer lock, so a marker no write here owns can only
             # have been left by a writer that died mid-write.
             note_write_started(self._palace_path)
@@ -2717,7 +2727,8 @@ class ChromaCollection(BaseCollection):
         if where is not None:
             kwargs["where"] = encode_where(where)
         # Removed rows need no scan.
-        with self._write_lock(()):
+        # A delete frees space, so the disk guard never blocks it.
+        with self._write_lock((), guard_disk=False):
             self._collection.delete(**kwargs)
 
     def count(self):
