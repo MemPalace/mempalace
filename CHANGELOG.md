@@ -176,6 +176,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **The HTTP hub answers `GET` and `DELETE` on `/mcp` with `405 Allow: POST`.**
+  The hub replies to POST with JSON and has no SSE stream or sessions.
+  `GET /mcp` returned 404 and `DELETE` returned 501, so streamable-HTTP
+  clients that probe for a stream or end their session could read the
+  endpoint as missing or the transport as unsupported. `/mcp/light` already
+  answered `GET` with 405; both endpoints now do the same for `DELETE`, after
+  the usual auth check. `DELETE` on any other path is 404.
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
