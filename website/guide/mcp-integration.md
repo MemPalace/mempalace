@@ -43,11 +43,13 @@ MemPalace works with any tool that supports MCP:
 - **Cursor** — native MCP support
 - **Gemini CLI** — see [Gemini CLI guide](/guide/gemini-cli)
 
-### Community example: local read-only recall for ChatGPT Work
+### Community example: local recall with SMURF
 
-[KHL MemPalace Recall](https://github.com/KeilerHirschLabs/mempalace-chatgpt-recall) is a **third-party, community-maintained** local stdio MCP plugin for source-grounded lexical searches of existing MemPalace Chroma and sqlite_exact/rust_exact SQLite indices. It exposes only status and bounded read-only FTS5 search; the user configures an explicit wing allowlist. It does **not** replace MemPalace's own MCP server, semantic search, or automatic memory ingestion.
+[SMURF – MemPalace Connector](https://github.com/KeilerHirschLabs/smurf_mempalace_connector) is an independently maintained community plugin (EUPL-1.2). It runs locally and adds read-only lexical search across the wings you allowlist. Results include drawer IDs and, when available, source files and line ranges.
 
-The predecessor was smoke-tested with synthetic data on **one** Windows 11 / ChatGPT Plus installation in Work's local and cloud execution modes (November 2026). This does not establish compatibility with ordinary ChatGPT chats or all subscriptions. Search results are returned to the invoking AI host and may leave the local machine according to that host's data controls. See the community repository for setup and privacy/security notes.
+Retrieved snippets and source metadata are returned to the invoking AI host and may be transmitted to its provider. Only allowlist wings whose contents you are willing to share with that host.
+
+[SMURF Full 0.4.6 Beta](https://github.com/KeilerHirschLabs/smurf_mempalace_connector/releases/tag/v0.4.6) was tested in native Codex on Windows. Read-only recall was also verified with 0.4.5 in ChatGPT Plus Work with a connected local executor. Full defaults to read-only. Optional capture uses MemPalace’s native writer and requires explicit configuration and a host with trusted lifecycle hooks. The separate Recall-only package omits the writer and hooks and is awaiting directory submission.
 
 ## Memory Protocol
 
