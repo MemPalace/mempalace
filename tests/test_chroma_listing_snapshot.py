@@ -64,6 +64,212 @@ def test_listing_hydrates_only_selected_logical_page(monkeypatch, config, palace
         release(str(Path(palace_path) / "chroma.sqlite3"))
 
 
+def test_storage_pages_match_full_scan_with_chunks_filters_and_bookkeeping(
+    monkeypatch, config, palace_path, kg
+):
+    from mempalace import mcp_server as mcp
+
+    client = chromadb.PersistentClient(
+        path=palace_path, settings=Settings(anonymized_telemetry=False)
+    )
+    try:
+        col = client.create_collection(config.collection_name, embedding_function=None)
+        rows = [
+            ("alpha", "alpha body", {"wing": "alpha", "room": "notes"}),
+            (
+                "bravo_chunk_1",
+                "second",
+                {"wing": "alpha", "room": "notes", "parent_drawer_id": "bravo", "chunk_index": 1},
+            ),
+            (
+                "bravo_chunk_0",
+                "first ",
+                {"wing": "alpha", "room": "notes", "parent_drawer_id": "bravo", "chunk_index": 0},
+            ),
+            (
+                "charlie_chunk_1",
+                "entry second",
+                {"wing": "alpha", "room": "notes", "parent_entry_id": "charlie", "chunk_index": 1},
+            ),
+            (
+                "charlie_chunk_0",
+                "entry first ",
+                {"wing": "alpha", "room": "notes", "parent_entry_id": "charlie", "chunk_index": 0},
+            ),
+            ("delta", "other wing", {"wing": "other", "room": "notes"}),
+            ("echo", "other room", {"wing": "alpha", "room": "ideas"}),
+            ("foxtrot", "legacy body", {"wing": "alpha", "room": "notes"}),
+            (
+                "foxtrot_chunk_1",
+                "legacy second",
+                {
+                    "wing": "alpha",
+                    "room": "notes",
+                    "parent_drawer_id": "foxtrot",
+                    "chunk_index": 1,
+                },
+            ),
+            (
+                "foxtrot_chunk_0",
+                "legacy first ",
+                {
+                    "wing": "alpha",
+                    "room": "notes",
+                    "parent_drawer_id": "foxtrot",
+                    "chunk_index": 0,
+                },
+            ),
+            (
+                "_reg_0123456789abcdef",
+                "[registry]",
+                {"wing": "alpha", "room": "notes", "ingest_mode": "registry"},
+            ),
+            (
+                "sentinel_alpha_0123456789abcdef",
+                "[empty]",
+                {"wing": "alpha", "room": "notes", "is_sentinel": True},
+            ),
+        ]
+        col.add(
+            ids=[row[0] for row in rows],
+            documents=[row[1] for row in rows],
+            metadatas=[row[2] for row in rows],
+            embeddings=[[float(i + 1), 1.0] for i in range(len(rows))],
+        )
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(mcp, "_is_chroma_backend", lambda: True)
+        monkeypatch.setattr(mcp, "_get_collection", lambda *a, **kw: col)
+        cases = [
+            {"limit": 2, "offset": 0},
+            {"limit": 2, "offset": 2},
+            {"limit": 2, "offset": 4},
+            {"limit": 2, "offset": 20},
+            {"wing": "alpha", "limit": 2, "offset": 1},
+            {"wing": "alpha", "room": "notes", "limit": 3},
+            {"wing": "other", "limit": 3},
+            {"limit": 3, "offset": 1, "include_content": True},
+        ]
+
+        paged_reader = chroma_sqlite.sqlite_list_drawer_page
+        monkeypatch.setattr(chroma_sqlite, "sqlite_list_drawer_page", lambda *a, **kw: None)
+        expected = [mcp.tool_list_drawers(**case) for case in cases]
+        monkeypatch.setattr(chroma_sqlite, "sqlite_list_drawer_page", paged_reader)
+        actual = [mcp.tool_list_drawers(**case) for case in cases]
+
+        assert actual == expected
+        assert actual[0]["total"] == 6
+        assert [d["drawer_id"] for d in actual[0]["drawers"]] == ["alpha", "bravo"]
+        assert actual[0]["drawers"][1]["content_preview"] == "first second"
+        assert actual[2]["drawers"][1]["chunk_ids"] == [
+            "foxtrot_chunk_0",
+            "foxtrot_chunk_1",
+        ]
+    finally:
+        client.close()
+        release(str(Path(palace_path) / "chroma.sqlite3"))
+
+
+def test_storage_page_decodes_only_selected_physical_rows(monkeypatch, config, palace_path, kg):
+    from mempalace import mcp_server as mcp
+
+    client = chromadb.PersistentClient(
+        path=palace_path, settings=Settings(anonymized_telemetry=False)
+    )
+    try:
+        col = client.create_collection(config.collection_name, embedding_function=None)
+        ids = []
+        documents = []
+        metadatas = []
+        for i in range(75):
+            for chunk_index in range(3):
+                ids.append(f"drawer_{i:03d}_chunk_{chunk_index}")
+                documents.append(f"drawer {i} part {chunk_index} ")
+                metadatas.append(
+                    {
+                        "wing": "alpha",
+                        "parent_drawer_id": f"drawer_{i:03d}",
+                        "chunk_index": chunk_index,
+                    }
+                )
+        col.add(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas,
+            embeddings=[[float(i + 1), 1.0] for i in range(len(ids))],
+        )
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(mcp, "_is_chroma_backend", lambda: True)
+        monkeypatch.setattr(
+            mcp, "_get_collection", lambda *a, **kw: pytest.fail("ready list opened SDK")
+        )
+        decode = chroma_sqlite._decode_id_metadata_rows
+        decoded_ids = []
+
+        def selected_rows(rows, value_columns):
+            rows = list(rows)
+            decoded_ids.append({row[0] for row in rows})
+            return decode(rows, value_columns)
+
+        monkeypatch.setattr(chroma_sqlite, "_decode_id_metadata_rows", selected_rows)
+        page = mcp.tool_list_drawers(limit=2, offset=50)
+        expected_chunks = {
+            f"drawer_{i:03d}_chunk_{chunk_index}" for i in (50, 51) for chunk_index in range(3)
+        }
+        assert page["total"] == 75
+        assert [d["drawer_id"] for d in page["drawers"]] == ["drawer_050", "drawer_051"]
+        assert decoded_ids == [expected_chunks]
+    finally:
+        client.close()
+        release(str(Path(palace_path) / "chroma.sqlite3"))
+
+
+def test_storage_page_caches_follow_metadata_watermark(monkeypatch, config, palace_path, kg):
+    from mempalace import mcp_server as mcp
+
+    client = chromadb.PersistentClient(
+        path=palace_path, settings=Settings(anonymized_telemetry=False)
+    )
+    try:
+        col = client.create_collection(config.collection_name, embedding_function=None)
+        col.add(
+            ids=["alpha"],
+            documents=["first"],
+            metadatas=[{"wing": "alpha"}],
+            embeddings=[[1.0, 0.0]],
+        )
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(mcp, "_is_chroma_backend", lambda: True)
+        monkeypatch.setattr(
+            mcp, "_get_collection", lambda *a, **kw: pytest.fail("ready list opened SDK")
+        )
+        assert mcp.tool_list_drawers()["total"] == 1
+
+        col.add(
+            ids=["bravo"],
+            documents=["second"],
+            metadatas=[{"wing": "alpha"}],
+            embeddings=[[0.0, 1.0]],
+        )
+        assert mcp.tool_list_drawers()["total"] == 2
+
+        col.add(
+            ids=["charlie_chunk_0"],
+            documents=["chunked"],
+            metadatas=[{"wing": "alpha", "parent_drawer_id": "charlie", "chunk_index": 0}],
+            embeddings=[[1.0, 1.0]],
+        )
+        listed = mcp.tool_list_drawers()
+        assert listed["total"] == 3
+        assert [drawer["drawer_id"] for drawer in listed["drawers"]] == [
+            "alpha",
+            "bravo",
+            "charlie",
+        ]
+    finally:
+        client.close()
+        release(str(Path(palace_path) / "chroma.sqlite3"))
+
+
 def test_preview_failure_retries_listing_through_collection(monkeypatch, config, palace_path, kg):
     from mempalace import mcp_server as mcp
 
@@ -160,7 +366,7 @@ def test_public_listing_does_not_mix_old_metadata_and_new_preview(
         )
         _patch_mcp_server(monkeypatch, config, kg)
         monkeypatch.setattr(mcp, "_is_chroma_backend", lambda: True)
-        original = cb.sqlite_list_id_metadata
+        original = chroma_sqlite.sqlite_list_drawer_page
 
         writer_errors = []
 
@@ -188,7 +394,7 @@ def test_public_listing_does_not_mix_old_metadata_and_new_preview(
             writer.join(timeout=0.5)
             return result
 
-        monkeypatch.setattr(chroma_sqlite, "sqlite_list_id_metadata", interleaved)
+        monkeypatch.setattr(chroma_sqlite, "sqlite_list_drawer_page", interleaved)
         page = mcp.tool_list_drawers()
         writer.join(timeout=120)
         assert not writer.is_alive(), "concurrent writer never finished"
