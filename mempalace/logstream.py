@@ -526,12 +526,12 @@ class Logstream:
 
             CREATE INDEX IF NOT EXISTS events_stream_created_idx
                 ON events(stream, created_at);
-            CREATE INDEX IF NOT EXISTS events_correlation_idx
-                ON events(correlation_id, created_at);
-            CREATE INDEX IF NOT EXISTS events_to_agent_idx
-                ON events(to_agent, created_at);
-            CREATE INDEX IF NOT EXISTS events_type_idx
-                ON events(type, created_at);
+            CREATE INDEX IF NOT EXISTS events_correlation_rowid_idx
+                ON events(correlation_id);
+            CREATE INDEX IF NOT EXISTS events_to_agent_rowid_idx
+                ON events(to_agent);
+            CREATE INDEX IF NOT EXISTS events_type_rowid_idx
+                ON events(type);
 
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
@@ -601,9 +601,22 @@ class Logstream:
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
         if "topic" not in existing:
             conn.execute("ALTER TABLE events ADD COLUMN topic TEXT")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS events_topic_created_idx ON events(topic, created_at)"
-        )
+        conn.executescript("""
+            DROP INDEX IF EXISTS events_correlation_idx;
+            DROP INDEX IF EXISTS events_to_agent_idx;
+            DROP INDEX IF EXISTS events_topic_created_idx;
+            DROP INDEX IF EXISTS events_type_idx;
+
+            -- The implicit rowid suffix keeps append-order pages in index order.
+            CREATE INDEX IF NOT EXISTS events_correlation_rowid_idx
+                ON events(correlation_id);
+            CREATE INDEX IF NOT EXISTS events_to_agent_rowid_idx
+                ON events(to_agent);
+            CREATE INDEX IF NOT EXISTS events_topic_rowid_idx
+                ON events(topic);
+            CREATE INDEX IF NOT EXISTS events_type_rowid_idx
+                ON events(type);
+        """)
         if "origin_replica" not in existing:
             conn.execute("ALTER TABLE events ADD COLUMN origin_replica TEXT")
         if "origin_seq" not in existing:
@@ -1082,9 +1095,6 @@ class Logstream:
             if value is not None:
                 where.append(f"{column} = ?")
                 params.append(value)
-        if to_agent is not None:
-            where.append("(to_agent = ? OR to_agent = '*')")
-            params.append(to_agent)
         if since_created_at is not None:
             where.append("created_at >= ?")
             params.append(since_created_at)
@@ -1109,12 +1119,31 @@ class Logstream:
                 params.append(before_anchor["rowid"])
 
             order_clause = "DESC" if order == "desc" else "ASC"
-            sql = "SELECT rowid, * FROM events"
-            if where:
-                sql += " WHERE " + " AND ".join(where)
-            sql += f" ORDER BY rowid {order_clause} LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
+
+            def fetch_rows(recipient=None):
+                branch_where = list(where)
+                branch_params = list(params)
+                if recipient is not None:
+                    branch_where.append("to_agent = ?")
+                    branch_params.append(recipient)
+                sql = "SELECT rowid, * FROM events"
+                if branch_where:
+                    sql += " WHERE " + " AND ".join(branch_where)
+                sql += f" ORDER BY rowid {order_clause} LIMIT ?"
+                branch_params.append(limit)
+                return conn.execute(sql, branch_params).fetchall()
+
+            if to_agent is None or to_agent == "*":
+                rows = fetch_rows(to_agent)
+            else:
+                direct_rows = fetch_rows(to_agent)
+                broadcast_rows = fetch_rows("*")
+                # Each arm is capped, so the merged page sorts at most 2 * limit rows.
+                rows = sorted(
+                    [*direct_rows, *broadcast_rows],
+                    key=lambda row: row["rowid"],
+                    reverse=order == "desc",
+                )[:limit]
             events = [self._event_dict(row) for row in rows]
             return self._attach_artifact_ids(conn, events)
 
