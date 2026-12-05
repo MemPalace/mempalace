@@ -632,8 +632,8 @@ with mine_palace_lock(sys.argv[1]):
         assert result["total"] == 1
         assert "keep me" in result["drawers"][0]["content_preview"]
 
-        scans = [s for s in statements if "FROM embeddings" in s and "ORDER BY e.id" in s]
-        assert scans, f"no listing scan observed in {statements}"
+        scans = [s for s in statements if "WITH page AS" in s and "FROM embeddings" in s]
+        assert scans, f"no listing page query observed in {statements}"
         # Initialization can also scan metadata without a wing filter. Locate
         # the filtered listing query, then verify that it excludes the entire
         # reserved namespace (which includes chroma:document).

@@ -1502,17 +1502,46 @@ def tool_list_drawers(
             }
 
         if _is_chroma_backend() and _config.palace_path:
-            from ..backends.chroma_sqlite import sqlite_list_id_metadata, sqlite_metadata_snapshot
+            from ..backends.chroma_sqlite import (
+                sqlite_list_drawer_page,
+                sqlite_list_id_metadata,
+                sqlite_metadata_snapshot,
+            )
 
             # Metadata selection, logical grouping and page-only text hydration
             # share a recovered SQLite snapshot. Close it before any SDK fallback.
             with sqlite_metadata_snapshot(_config.palace_path, _config.collection_name) as conn:
                 if conn is not None:
-                    listed = sqlite_list_id_metadata(
-                        _config.palace_path, _config.collection_name, where=where, _connection=conn
-                    )
-                    if listed is not None:
-                        result = make_page(*listed)
+                    result = None
+                    if sort_order == "storage" and since_dt is None and before_dt is None:
+                        paged = sqlite_list_drawer_page(
+                            _config.palace_path,
+                            _config.collection_name,
+                            where=where,
+                            limit=limit,
+                            offset=offset,
+                            _connection=conn,
+                        )
+                        if paged is not None:
+                            total, ids, metadatas = paged
+                            drawers = _collapse_drawer_rows(ids, [], metadatas)
+                            result = {
+                                "drawers": drawers,
+                                "total": total,
+                                "count": len(drawers),
+                                "offset": offset,
+                                "limit": limit,
+                            }
+                    else:
+                        listed = sqlite_list_id_metadata(
+                            _config.palace_path,
+                            _config.collection_name,
+                            where=where,
+                            _connection=conn,
+                        )
+                        if listed is not None:
+                            result = make_page(*listed)
+                    if result is not None:
                         if _fill_drawer_previews_from_sqlite(
                             result["drawers"],
                             connection=conn,
