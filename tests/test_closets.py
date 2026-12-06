@@ -939,6 +939,33 @@ class TestDiaryIngest:
         assert not list(state_file.parent.glob("*.tmp"))
         assert json.loads(state_file.read_bytes())
 
+    def test_state_file_roundtrips_non_ascii_wing_and_filename(self, tmp_path):
+        # atomic_write_json writes UTF-8 with ensure_ascii=False; the reader
+        # must also decode as UTF-8 so non-ASCII wing/file keys round-trip
+        # cleanly on Windows (where the default locale encoding is not UTF-8).
+        diary_dir = tmp_path / "diaries"
+        diary_dir.mkdir()
+        diary_name = "2026-04-13-日记-café.md"
+        (diary_dir / diary_name).write_text(
+            "# 2026-04-13\n\n## 10:00 — Café\n\nBody content here long enough to ingest.\n",
+            encoding="utf-8",
+        )
+        palace_dir = tmp_path / "palace"
+        wing = "日记_café"
+
+        from mempalace.diary_ingest import _state_file_for, ingest_diaries
+
+        first = ingest_diaries(str(diary_dir), str(palace_dir), wing=wing)
+        assert first["days_updated"] == 1
+
+        state_file = _state_file_for(str(palace_dir), diary_dir.resolve())
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        assert f"{wing}|{diary_name}" in state_data
+
+        # Second incremental run must read the UTF-8 state file and skip re-ingesting.
+        second = ingest_diaries(str(diary_dir), str(palace_dir), wing=wing)
+        assert second["days_updated"] == 0
+
     def test_wing_prefixed_drawer_id_prevents_cross_diary_collision(self, tmp_path):
         # Regression: the original implementation used
         # ``drawer_diary_{date_str}`` regardless of wing — two diaries with
