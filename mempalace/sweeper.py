@@ -47,6 +47,7 @@ from typing import Iterator, Optional
 
 from .fsio import decode_source, encoding_metadata
 from .palace import get_collection
+from .privacy import redact_private_text
 from .source_identity import source_directory_identity
 from .timeutil import utc_now_iso
 
@@ -311,7 +312,8 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
             continue
 
         drawer_id = _drawer_id_for_message(sid, rec["uuid"])
-        document = f"{rec['role'].upper()}: {rec['content']}"
+        content = redact_private_text(rec["content"])
+        document = f"{rec['role'].upper()}: {content}"
         metadata = {
             "session_id": sid,
             "timestamp": rec["timestamp"],

@@ -32,6 +32,7 @@ from mempalace._proc import pid_alive as _pid_alive
 from mempalace.config import MempalaceConfig, normalize_wing_name
 from mempalace.fsio import decode_source
 from mempalace.normalize import codex_response_message
+from mempalace.privacy import PRIVATE_MARKER, redact_private_text
 from mempalace.timeutil import utc_now_iso
 from mempalace.write_routing import (
     ResolvedWriteRoutingPolicy,
@@ -1058,7 +1059,7 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
                             continue
                         if _is_harness_boilerplate(content):
                             continue
-                        messages.append(content.strip()[:200])
+                        messages.append(redact_private_text(content).strip()[:200])
                     # Codex CLI format
                     elif entry.get("type") == "event_msg":
                         payload = entry.get("payload", {})
@@ -1066,7 +1067,7 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
                             text = payload.get("message", "")
                             if isinstance(text, str) and text.strip():
                                 if not _is_harness_boilerplate(text):
-                                    messages.append(text.strip()[:200])
+                                    messages.append(redact_private_text(text).strip()[:200])
                 except (json.JSONDecodeError, AttributeError):
                     pass
     except OSError:
@@ -1096,6 +1097,8 @@ def _extract_themes(messages: list[str], max_themes: int = 3) -> list[str]:
     words: Counter[str] = Counter()
     for msg in messages:
         for word in msg.lower().split():
+            if word.strip(".,;:!?\"'`(){}#<>/\\-_=+@$%^&*~") == PRIVATE_MARKER:
+                continue
             # Strip punctuation, keep words 4+ chars
             clean = word.strip(".,;:!?\"'`()[]{}#<>/\\-_=+@$%^&*~")
             if len(clean) >= 4 and clean not in _THEME_STOPWORDS and clean.isalpha():
