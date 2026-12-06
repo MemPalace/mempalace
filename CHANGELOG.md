@@ -78,6 +78,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
+  It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
+  embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
+  content rows that disagree with the stored drawer text are restored first,
+  then the index is rebuilt, in one transaction, under the palace writer lease.
+  Unlike the heal it also runs when only FTS5's own `integrity-check` sees the
+  fault (some SQLite builds' `quick_check` cannot). It prints quick_check and
+  FTS5 `integrity-check` status before and after, succeeds only when both are
+  clean, and refuses without writing when quick_check reports damage outside
+  the index. `--dry-run` shows the status and writes nothing. A resolution
+  comment on #1599 described this mode, but it had never landed; until now the
+  only way to reach the heal on purpose was an empty `mine --mode convos`.
+  See [CLI reference](website/reference/cli.md#rebuilding-only-the-full-text-index).
 - **Windows autostart for the hub.** `deploy/windows/install-hub-task.ps1`
   registers a per-user scheduled task that runs `mempalace serve` on loopback
   at logon with no console window, through a runner that restarts it after any
