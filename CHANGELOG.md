@@ -215,6 +215,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `0` turns either check off. The guard cannot interrupt a Chroma write that is
   already running; it stops further batches.
   ([#1091](https://github.com/MemPalace/mempalace/issues/1091))
+- **The HTTP hub answers `GET` and `DELETE` on `/mcp` with `405 Allow: POST`.**
+  The hub replies to POST with JSON and has no SSE stream or sessions.
+  `GET /mcp` returned 404 and `DELETE` returned 501, so streamable-HTTP
+  clients that probe for a stream or end their session could read the
+  endpoint as missing or the transport as unsupported. `/mcp/light` already
+  answered `GET` with 405; both endpoints now do the same for `DELETE`, after
+  the usual auth check. `DELETE` on any other path is 404.
 - **An MCP server beside a running daemon can write again.** The daemon holds
   the palace writer lease for its whole life, so every mutating tool on a
   stdio MCP server answered `Peer MCP writer active`
