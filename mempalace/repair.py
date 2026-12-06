@@ -62,7 +62,7 @@ from .backends.chroma import (
 # backends._inproc_sqlite, which opens them with connect_sqlite_read under the
 # palace's in-process lock.
 from .config import connect_sqlite_read, sqlite_read_uri  # noqa: F401
-from .fsio import atomic_write_text
+from .fsio import atomic_write_text, make_private_dir
 from .stored_text import decode_record
 from .timeutil import filename_stamp
 
@@ -1283,6 +1283,43 @@ _FTS5_REBUILD_SQL = (
     "INSERT INTO embedding_fulltext_search(embedding_fulltext_search) VALUES('rebuild')"
 )
 
+# FTS5's own consistency check, and the only one that answers for this index on
+# every SQLite build. ``PRAGMA quick_check``/``integrity_check`` walk the FTS5
+# shadow tables only where the amalgamation was built to do so: measured on
+# 3.43.2 a malformed inverted index passes both, while 3.53.1 reports it. A
+# gate that used one of them would hand back a palace the server refuses
+# whenever repair ran under the blind build, and an FTS5 autoheal that is
+# unreachable because of interpreter-SQLite differences is the same split seen
+# from the other side. This statement is FTS5's own, so its verdict does not
+# depend on the build.
+#
+# It raises on a malformed index and returns a row (``integrity-check`` is a
+# no-op SELECT-shaped command) when the index agrees with its content table.
+# Naming a table that does not exist raises ``OperationalError`` too, which is
+# why every caller checks for the table first: a palace without an FTS5 index
+# has nothing to verify and must not be failed for it.
+_FTS5_INTEGRITY_CHECK_SQL = (
+    "INSERT INTO embedding_fulltext_search(embedding_fulltext_search) VALUES('integrity-check')"
+)
+
+
+def _fts5_integrity_check_errors(conn: sqlite3.Connection) -> list[str]:
+    """Return what FTS5's own integrity check says about the inverted index.
+
+    Empty means the index is consistent with ``embedding_fulltext_search``'s
+    content table. A non-empty list carries the exception FTS5 raised.
+
+    The table's existence must be established by the caller — see
+    ``_FTS5_INTEGRITY_CHECK_SQL``. This function does not test for it, because
+    the two callers already hold the table census they need and a second probe
+    would be a second thing to keep in step.
+    """
+    try:
+        conn.execute(_FTS5_INTEGRITY_CHECK_SQL)
+    except sqlite3.DatabaseError as exc:
+        return [str(exc)]
+    return []
+
 
 def _errors_are_isolated_fts5(errors: list[str]) -> bool:
     """True when every quick_check error is a malformed FTS5 inverted index.
@@ -1355,7 +1392,9 @@ _FTS5_NOT_RECOGNIZED_AS_ISOLATED = (
 )
 
 
-def maybe_autoheal_fts5_index(palace_path: str, errors: list[str], *, progress=print) -> list[str]:
+def maybe_autoheal_fts5_index(
+    palace_path: str, errors: list[str], *, progress=print, run_locked=None
+) -> list[str]:
     """Rebuild a malformed FTS5 inverted index in place; return remaining errors.
 
     The repair preflight aborts when ``PRAGMA quick_check`` reports SQLite-layer
@@ -1404,70 +1443,11 @@ def maybe_autoheal_fts5_index(palace_path: str, errors: list[str], *, progress=p
         "\n  Isolated FTS5 inverted-index corruption detected; checking the content\n"
         "  table against embedding_metadata before rebuilding the index from it."
     )
-    declined = False
-    to_restore = checked = unverifiable = unkeyed = 0
+    if run_locked is None:
+        run_locked = _heal_fts5_index_locked
     try:
         with mine_palace_lock(palace_path):
-            with closing(open_palace_writer(sqlite_path, isolation_level=None)) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    to_restore = _fts5_content_rows_to_restore(conn)
-                    checked, unverifiable, unkeyed = _fts5_content_census(conn)
-                except sqlite3.Error as exc:
-                    # Suppressed: a failing ROLLBACK would replace the message
-                    # that says why the heal declined. Closing the connection
-                    # rolls the transaction back either way.
-                    with suppress(sqlite3.Error):
-                        conn.execute("ROLLBACK")
-                    declined = True
-                    progress(
-                        "  Skipped FTS5 rebuild: the content table cannot be checked against "
-                        f"embedding_metadata ({exc}). The index still holds the terms it was "
-                        "built from."
-                    )
-                if not declined and unverifiable and not checked and not to_restore:
-                    with suppress(sqlite3.Error):
-                        conn.execute("ROLLBACK")
-                    declined = True
-                    progress(
-                        "  Skipped FTS5 rebuild: no content row has an embedding_metadata "
-                        "document to check it against. The index still holds the terms it "
-                        "was built from."
-                    )
-                if not declined and to_restore:
-                    # Present tense on purpose: this prints before COMMIT, so it
-                    # is also what an operator sees on a run that then rolls back.
-                    progress(
-                        f"  Restoring {to_restore} content row(s) from embedding_metadata "
-                        "before rebuilding."
-                    )
-                    conn.execute(_FTS5_CONTENT_RESTORE_SQL)
-                    if _fts5_content_rows_to_restore(conn):
-                        with suppress(sqlite3.Error):
-                            conn.execute("ROLLBACK")
-                        declined = True
-                        progress(
-                            "  Skipped FTS5 rebuild: the content table still disagrees with "
-                            "embedding_metadata after restoring it. Nothing was written."
-                        )
-                    else:
-                        # Re-taken: a restore can add content rows the authority
-                        # has and the shadow table had lost, so the census from
-                        # before it would under-report what the rebuild reads.
-                        checked, unverifiable, unkeyed = _fts5_content_census(conn)
-                if not declined:
-                    if unverifiable:
-                        progress(
-                            f"  {unverifiable} content row(s) have no embedding_metadata document "
-                            "to check against; the rebuild indexes them as they stand."
-                        )
-                    if unkeyed:
-                        progress(
-                            f"  {unkeyed} content row(s) sit at an id no embeddings row uses; "
-                            "this table was not written by the current chromadb schema."
-                        )
-                    conn.execute(_FTS5_REBUILD_SQL)
-                    conn.execute("COMMIT")
+            return run_locked(palace_path, errors, progress=progress)
     except MineAlreadyRunning as exc:
         progress(
             f"  Skipped FTS5 rebuild: palace is being written by another process ({exc}). "
@@ -1481,7 +1461,11 @@ def maybe_autoheal_fts5_index(palace_path: str, errors: list[str], *, progress=p
         progress(f"  FTS5 heal failed (leaving palace untouched): {exc}")
         return errors
 
-    if declined:
+
+def _heal_fts5_index_locked(palace_path: str, errors: list[str], *, progress) -> list[str]:
+    """Restore and verify the index while the caller owns the palace writer lease."""
+    checked = _restore_and_rebuild_fts5_locked(palace_path, progress=progress)
+    if checked is None:
         return errors
 
     remaining = sqlite_integrity_errors(palace_path)
@@ -1500,6 +1484,285 @@ def maybe_autoheal_fts5_index(palace_path: str, errors: list[str], *, progress=p
     )
     progress(f"  {verdict} (SQLite {sqlite3.sqlite_version}).")
     return remaining
+
+
+def _restore_and_rebuild_fts5_locked(palace_path: str, *, progress) -> Optional[int]:
+    """Check the content table, restore it from embedding_metadata, rebuild.
+
+    The write half shared by the automatic heal and ``repair --mode
+    fts-rebuild``. The caller owns the palace writer lease. Everything runs in
+    one ``BEGIN IMMEDIATE`` transaction, so a step that raises leaves the file
+    as it was when the connection closes.
+
+    Returns the number of content rows checked against ``embedding_metadata``
+    when the rebuild was committed, or ``None`` when it declined (and printed
+    why). Verifying the result is the caller's job, because the two callers
+    verify against different checks.
+    """
+    sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
+    declined = False
+    to_restore = checked = unverifiable = unkeyed = 0
+    with closing(open_palace_writer(sqlite_path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            to_restore = _fts5_content_rows_to_restore(conn)
+            checked, unverifiable, unkeyed = _fts5_content_census(conn)
+        except sqlite3.Error as exc:
+            # Suppressed: a failing ROLLBACK would replace the message
+            # that says why the heal declined. Closing the connection
+            # rolls the transaction back either way.
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            declined = True
+            progress(
+                "  Skipped FTS5 rebuild: the content table cannot be checked against "
+                f"embedding_metadata ({exc}). The index still holds the terms it was "
+                "built from."
+            )
+        if not declined and unverifiable and not checked and not to_restore:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            declined = True
+            progress(
+                "  Skipped FTS5 rebuild: no content row has an embedding_metadata "
+                "document to check it against. The index still holds the terms it "
+                "was built from."
+            )
+        if not declined and to_restore:
+            # Present tense on purpose: this prints before COMMIT, so it
+            # is also what an operator sees on a run that then rolls back.
+            progress(
+                f"  Restoring {to_restore} content row(s) from embedding_metadata "
+                "before rebuilding."
+            )
+            conn.execute(_FTS5_CONTENT_RESTORE_SQL)
+            if _fts5_content_rows_to_restore(conn):
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                declined = True
+                progress(
+                    "  Skipped FTS5 rebuild: the content table still disagrees with "
+                    "embedding_metadata after restoring it. Nothing was written."
+                )
+            else:
+                # Re-taken: a restore can add content rows the authority
+                # has and the shadow table had lost, so the census from
+                # before it would under-report what the rebuild reads.
+                checked, unverifiable, unkeyed = _fts5_content_census(conn)
+        if not declined:
+            if unverifiable:
+                progress(
+                    f"  {unverifiable} content row(s) have no embedding_metadata document "
+                    "to check against; the rebuild indexes them as they stand."
+                )
+            if unkeyed:
+                progress(
+                    f"  {unkeyed} content row(s) sit at an id no embeddings row uses; "
+                    "this table was not written by the current chromadb schema."
+                )
+            conn.execute(_FTS5_REBUILD_SQL)
+            conn.execute("COMMIT")
+
+    return None if declined else checked
+
+
+_FTS5_TABLE = "embedding_fulltext_search"
+
+
+@dataclass(frozen=True)
+class Fts5IndexStatus:
+    """What the palace's SQLite says about its FTS5 index at one moment.
+
+    ``has_fts5``, ``fts5_errors`` and ``content_rows`` are ``None`` when the
+    FTS5 probe did not run: quick_check reported damage outside the index, and
+    opening a writable connection on a file in that state is not a read.
+    """
+
+    quick_check: tuple[str, ...]
+    has_fts5: Optional[bool]
+    fts5_errors: Optional[tuple[str, ...]]
+    content_rows: Optional[int]
+
+    @property
+    def base_is_damaged(self) -> bool:
+        """quick_check found something a rebuild of the index cannot fix."""
+        return bool(self.quick_check) and not _errors_are_isolated_fts5(list(self.quick_check))
+
+    @property
+    def clean(self) -> bool:
+        return not self.quick_check and not self.fts5_errors
+
+
+def fts5_index_status(palace_path: str) -> Fts5IndexStatus:
+    """Probe quick_check, then FTS5's own ``integrity-check``, for one palace.
+
+    Writes nothing. FTS5's ``integrity-check`` is spelled as an INSERT and
+    SQLite refuses it on a read-only connection, so it runs on a writer
+    connection inside a transaction that is rolled back.
+    """
+    sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
+    quick = tuple(_quick_check_errors(sqlite_path))
+    if quick and not _errors_are_isolated_fts5(list(quick)):
+        return Fts5IndexStatus(quick, None, None, None)
+    try:
+        with closing(open_palace_writer(sqlite_path, isolation_level=None)) as conn:
+            conn.execute("BEGIN")
+            try:
+                has_fts5 = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (_FTS5_TABLE,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_fts5:
+                    return Fts5IndexStatus(quick, False, (), None)
+                fts5_errors = tuple(_fts5_integrity_check_errors(conn))
+                rows = int(
+                    conn.execute(f"SELECT count(*) FROM {_FTS5_TABLE}_content").fetchone()[0]
+                )
+            finally:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+    except sqlite3.Error as exc:
+        return Fts5IndexStatus(quick, None, (f"FTS5 probe failed: {exc}",), None)
+    return Fts5IndexStatus(quick, True, fts5_errors, rows)
+
+
+def _print_fts5_index_status(label: str, st: Fts5IndexStatus, *, progress) -> None:
+    def _summary(errors) -> str:
+        if errors is None:
+            return "not run"
+        if not errors:
+            return "ok"
+        return f"{len(errors)} issue(s): " + "; ".join(errors[:3])
+
+    if st.has_fts5 is False:
+        fts5 = "no FTS5 index in this palace"
+    else:
+        fts5 = _summary(st.fts5_errors)
+    progress(f"\n  {label}:")
+    progress(f"    quick_check:              {_summary(st.quick_check)}")
+    progress(f"    FTS5 integrity-check:     {fts5}")
+    rows = "unknown" if st.content_rows is None else str(st.content_rows)
+    progress(f"    FTS5 content rows:        {rows}")
+
+
+def _fts5_status_dict(st: Fts5IndexStatus) -> dict:
+    return {
+        "quick_check": list(st.quick_check),
+        "has_fts5": st.has_fts5,
+        "fts5_errors": None if st.fts5_errors is None else list(st.fts5_errors),
+        "content_rows": st.content_rows,
+    }
+
+
+def _refuse_damaged_base(palace_path: str, before: Fts5IndexStatus, *, progress) -> dict:
+    progress(
+        "\n  Refusing to rebuild the FTS5 index: quick_check reports damage outside\n"
+        "  it, and regenerating the index from a damaged file would hide that\n"
+        "  damage rather than repair it. Nothing was written."
+    )
+    print_sqlite_integrity_abort(palace_path, list(before.quick_check))
+    return {"status": "refused", "before": _fts5_status_dict(before)}
+
+
+def rebuild_fts5_index(palace_path: str, *, dry_run: bool = False, progress=print) -> dict:
+    """Rebuild only the FTS5 index of ``chroma.sqlite3``; ``repair --mode fts-rebuild``.
+
+    The explicit counterpart of :func:`maybe_autoheal_fts5_index`, and it runs
+    the same write (:func:`_restore_and_rebuild_fts5_locked`): content rows
+    that disagree with ``embedding_metadata`` are restored from it, then FTS5
+    regenerates its index from the content table, in one transaction. Drawers,
+    embeddings and HNSW segment files are not touched.
+
+    Unlike the automatic heal it does not wait for quick_check to name the
+    index: on a SQLite build whose quick_check cannot see FTS5 damage, only
+    FTS5's own ``integrity-check`` does, and an operator who asks for a
+    rebuild gets one. It still refuses when quick_check reports damage
+    anywhere else in the file.
+
+    Holds the palace writer lease from the first probe to the last, so the
+    before/after statuses describe the file the rebuild saw. Success means
+    both quick_check and FTS5's ``integrity-check`` are clean afterwards.
+
+    Returns a dict whose ``status`` is one of ``rebuilt``, ``dry-run``,
+    ``no-fts5``, ``missing``, ``refused``, ``declined``, ``failed`` or
+    ``writer-active`` (which also sets ``reason`` to ``writer-active``).
+    """
+    sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
+    progress(f"\n{'=' * 55}")
+    progress(" MemPalace Repair — FTS5 index rebuild")
+    progress(f"{'=' * 55}\n")
+    progress(f"  Palace: {palace_path}")
+    progress(f"  SQLite: {sqlite3.sqlite_version}")
+    if not os.path.isfile(sqlite_path):
+        progress(f"\n  No palace database found at {sqlite_path}")
+        return {"status": "missing"}
+
+    if dry_run:
+        before = fts5_index_status(palace_path)
+        _print_fts5_index_status("Before", before, progress=progress)
+        if before.base_is_damaged:
+            return _refuse_damaged_base(palace_path, before, progress=progress)
+        if before.has_fts5 is False:
+            progress("\n  Nothing to rebuild.")
+            return {"status": "no-fts5", "before": _fts5_status_dict(before)}
+        progress(
+            "\n  DRY RUN — a real run would check the FTS5 content table against\n"
+            "  embedding_metadata, rebuild the index from it under the palace\n"
+            "  writer lease, and verify it with FTS5's integrity-check. Nothing\n"
+            "  was written."
+        )
+        return {"status": "dry-run", "before": _fts5_status_dict(before)}
+
+    from .palace import MineAlreadyRunning, mine_palace_lock
+
+    try:
+        with mine_palace_lock(palace_path):
+            return _rebuild_fts5_index_under_lease(palace_path, progress=progress)
+    except MineAlreadyRunning as exc:
+        progress(f"\n  Another writer already holds this palace: {exc}")
+        progress("  FTS5 rebuild stopped before writing anything; stop it and re-run.")
+        return {"status": "writer-active", "reason": "writer-active"}
+
+
+def _rebuild_fts5_index_under_lease(palace_path: str, *, progress) -> dict:
+    before = fts5_index_status(palace_path)
+    _print_fts5_index_status("Before", before, progress=progress)
+    if before.base_is_damaged:
+        return _refuse_damaged_base(palace_path, before, progress=progress)
+    if before.has_fts5 is False:
+        progress("\n  Nothing to rebuild.")
+        return {"status": "no-fts5", "before": _fts5_status_dict(before)}
+
+    progress("\n  Checking the content table against embedding_metadata, then rebuilding...")
+    try:
+        checked = _restore_and_rebuild_fts5_locked(palace_path, progress=progress)
+    except sqlite3.Error as exc:
+        progress(f"  FTS5 rebuild failed (rolled back, palace untouched): {exc}")
+        return {"status": "failed", "before": _fts5_status_dict(before)}
+    if checked is None:
+        return {"status": "declined", "before": _fts5_status_dict(before)}
+
+    after = fts5_index_status(palace_path)
+    _print_fts5_index_status("After", after, progress=progress)
+    result = {
+        "before": _fts5_status_dict(before),
+        "after": _fts5_status_dict(after),
+        "checked": checked,
+    }
+    if after.clean:
+        progress(
+            f"\n  FTS5 index rebuilt ({checked} row(s) checked against embedding_metadata);"
+            f"\n  quick_check and FTS5 integrity-check are clean (SQLite {sqlite3.sqlite_version})."
+        )
+        return {"status": "rebuilt", **result}
+    progress(
+        "\n  FTS5 index was rebuilt but the checks above are still not clean "
+        f"(SQLite {sqlite3.sqlite_version})."
+    )
+    return {"status": "failed", **result}
 
 
 def index_read_recovery_guidance() -> str:
@@ -1676,7 +1939,17 @@ def _vacuum_and_rebuild_fts5(
     warning and return because their primary rebuild has already succeeded.
     SQLite recovery passes ``strict=True`` because its bulk upserts can leave
     this derived index malformed; that path must not report success until the
-    rebuild, VACUUM, and a final quick_check all complete.
+    rebuild, VACUUM, and a final FTS5 integrity check all complete.
+
+    The strict gate finishes with FTS5's own ``integrity-check`` rather than
+    ``PRAGMA quick_check``. quick_check only covers the FTS5 shadow tables on
+    some SQLite builds (see ``_FTS5_INTEGRITY_CHECK_SQL``), so gating on it let
+    a malformed index pass here and reach the caller's "Rebuild complete";
+    the palace was then refused by the server's own preflight, which
+    is the one pair of outcomes that must not both be possible. quick_check is
+    still run, after the FTS5 check, because it covers the rest of the file and
+    the rebuild/VACUUM in this function are perfectly capable of leaving
+    page-level damage behind.
     """
     sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.exists(sqlite_path):
@@ -1690,7 +1963,11 @@ def _vacuum_and_rebuild_fts5(
             tables = {
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
-            if "embedding_fulltext_search" in tables:
+            # Bound once and reused: the strict gate below must not re-test for
+            # the table, or a palace could be failed for an absence the earlier
+            # census already answered.
+            has_fts5 = "embedding_fulltext_search" in tables
+            if has_fts5:
                 conn.execute(
                     "INSERT INTO embedding_fulltext_search"
                     "(embedding_fulltext_search) VALUES('rebuild')"
@@ -1699,15 +1976,6 @@ def _vacuum_and_rebuild_fts5(
                 progress("  FTS5 index rebuilt.")
             conn.execute("VACUUM")
             progress("  SQLite VACUUM complete.")
-            if strict:
-                rows = conn.execute("PRAGMA quick_check").fetchall()
-                errors = [str(row[0]) for row in rows if row and str(row[0]).lower() != "ok"]
-                if errors:
-                    raise sqlite3.DatabaseError(
-                        f"post-recovery quick_check failed (SQLite {sqlite3.sqlite_version}): "
-                        + "; ".join(errors[:3])
-                    )
-                progress(f"  quick_check is clean (SQLite {sqlite3.sqlite_version}).")
     except Exception as exc:
         if strict:
             # Preserve the concrete SQLite/filesystem exception for callers
@@ -1716,6 +1984,54 @@ def _vacuum_and_rebuild_fts5(
             # print the same failure twice.
             raise
         progress(f"  Warning: post-repair cleanup failed (non-fatal): {exc}")
+        return
+
+    if not strict:
+        return
+
+    # The verdict is taken on a connection opened AFTER the last write, on
+    # purpose. SQLite keeps a warm page cache for pages a connection has
+    # touched, so the writer that just rebuilt the index can sit on stale
+    # pages and report "clean" for damage that is already on disk -- measured
+    # directly, with the same corruption reported clean by the writer and
+    # malformed by a fresh handle. Reading cold is what makes this a statement
+    # about the bytes the caller is handed back rather than about one
+    # connection's view of them. It also covers damage that predates the call
+    # for free, since nothing here has cached the file.
+    #
+    # Nothing writes to ``chroma.sqlite3`` after this point: the caller's
+    # success message is printed only once this function returns.
+    #
+    # FTS5's ``integrity-check`` is issued as an INSERT into the virtual table,
+    # so it needs a writable connection even though it changes no row. It is
+    # opened fresh all the same: what must be fresh is the page cache, not the
+    # write permission.
+    try:
+        with closing(open_palace_writer(sqlite_path, isolation_level=None)) as conn:
+            fts5_errors = _fts5_integrity_check_errors(conn) if has_fts5 else []
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+            errors = [str(row[0]) for row in rows if row and str(row[0]).lower() != "ok"]
+    except sqlite3.Error as exc:
+        # A check that could not run is not a clean verdict, and must not read
+        # as one: a vanished file or a denied read reaches here.
+        raise sqlite3.DatabaseError(
+            f"post-recovery integrity check could not run (SQLite {sqlite3.sqlite_version}): {exc}"
+        ) from exc
+
+    if has_fts5:
+        if fts5_errors:
+            raise sqlite3.DatabaseError(
+                "post-recovery FTS5 integrity-check failed "
+                f"(SQLite {sqlite3.sqlite_version}): " + "; ".join(fts5_errors[:3])
+            )
+        progress(f"  FTS5 integrity-check is clean (SQLite {sqlite3.sqlite_version}).")
+
+    if errors:
+        raise sqlite3.DatabaseError(
+            f"post-recovery quick_check failed (SQLite {sqlite3.sqlite_version}): "
+            + "; ".join(errors[:3])
+        )
+    progress(f"  quick_check is clean (SQLite {sqlite3.sqlite_version}).")
 
 
 def _post_rebuild_cleanup(palace_path: str, backend: "ChromaBackend", progress=print) -> None:
@@ -2273,6 +2589,87 @@ def _preserve_knowledge_graph_sqlite(source_palace: str, dest_palace: str) -> li
     return [filename]
 
 
+def _preserve_logstream_and_replica(source_palace: str, dest_palace: str) -> list[str]:
+    """Copy the logstream database, replica identity and peers into a rebuilt palace.
+
+    None of these files is derived from chroma.sqlite3, so a rebuild cannot
+    reconstruct them. Left behind, the rebuilt palace starts with an empty
+    coordination log, mints a new replica id on next use and has no peers
+    to sync with.
+    """
+    from .logstream import LOGSTREAM_DB_FILENAME
+    from .replica import REPLICA_FILENAME
+    from .transport import PEERS_FILENAME
+
+    if os.path.abspath(source_palace) == os.path.abspath(dest_palace):
+        return []
+
+    copied: list[str] = []
+
+    ls_src = os.path.join(source_palace, LOGSTREAM_DB_FILENAME)
+    ls_dst = os.path.join(dest_palace, LOGSTREAM_DB_FILENAME)
+    if not os.path.islink(ls_src) and os.path.isfile(ls_src):
+        os.makedirs(dest_palace, exist_ok=True)
+        _copy_sqlite_db(ls_src, ls_dst)
+        copied.append(LOGSTREAM_DB_FILENAME)
+
+    for filename in (REPLICA_FILENAME, PEERS_FILENAME):
+        src = os.path.join(source_palace, filename)
+        if not os.path.islink(src) and os.path.isfile(src):
+            os.makedirs(dest_palace, exist_ok=True)
+            _copy_file_no_follow(src, os.path.join(dest_palace, filename), replace=True)
+            copied.append(filename)
+
+    if copied:
+        print(" Preserved logstream, replica identity and peers: " + ", ".join(copied))
+
+    return copied
+
+
+def _preserve_journal_and_state_dir(source_palace: str, dest_palace: str) -> list[str]:
+    """Copy the revision journal and the ``.mempalace/`` state dir into a rebuilt palace.
+
+    Neither is derived from chroma.sqlite3. Left behind, the rebuilt palace
+    has no drawer history (``drawer_revisions.jsonl`` journals the prior
+    verbatim text of re-mined and updated drawers) and loses ``.mempalace/``
+    (e.g. ``origin.json``). The journal is forced to 0600 and every
+    directory created here to 0700; symlinks are skipped.
+    """
+    from .revisions import _REVISION_FILENAME
+
+    if os.path.abspath(source_palace) == os.path.abspath(dest_palace):
+        return []
+
+    copied: list[str] = []
+
+    journal_src = os.path.join(source_palace, _REVISION_FILENAME)
+    journal_dst = os.path.join(dest_palace, _REVISION_FILENAME)
+    if not os.path.islink(journal_src) and os.path.isfile(journal_src):
+        make_private_dir(dest_palace)
+        _copy_file_no_follow(journal_src, journal_dst, replace=True)
+        with suppress(OSError):
+            os.chmod(journal_dst, 0o600)
+        copied.append(_REVISION_FILENAME)
+
+    state_src = os.path.join(source_palace, paths.DIRNAME)
+    if not os.path.islink(state_src) and os.path.isdir(state_src):
+        for root, dirs, files in os.walk(state_src):
+            rel = os.path.relpath(root, source_palace)
+            make_private_dir(os.path.join(dest_palace, rel))
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in files:
+                src = os.path.join(root, name)
+                if os.path.islink(src) or not os.path.isfile(src):
+                    continue
+                _copy_file_no_follow(src, os.path.join(dest_palace, rel, name), replace=True)
+        copied.append(paths.DIRNAME + "/")
+
+    if copied:
+        print(" Preserved journal and state: " + ", ".join(copied))
+
+    return copied
+
+
 def rebuild_from_sqlite(
     source_palace: str,
     dest_palace: str,
@@ -2644,6 +3041,12 @@ def _rebuild_from_sqlite_locked(
         ts = filename_stamp()
         archive_path = f"{dest_palace}.pre-rebuild-{ts}"
         print(f"  Archiving {dest_palace} -> {archive_path}")
+        # Release this process's own Chroma handles first. A mine no longer
+        # closes them on its way out, and on Windows an open
+        # chroma.sqlite3 / HNSW file makes the directory rename below fail.
+        from .palace import _DEFAULT_BACKEND
+
+        _close_chroma_handles(dest_palace, backend=_DEFAULT_BACKEND)
         # os.rename, NOT shutil.move. When any file inside the palace is
         # held open by another process (MCP server, a running mine, another
         # harness), renaming the directory fails atomically UP FRONT on
@@ -2682,8 +3085,12 @@ def _rebuild_from_sqlite_locked(
                 "in-place rebuild may fail with 'Collection already exists'."
             )
 
-    os.makedirs(dest_palace, exist_ok=True)
+    # The umask would leave a fresh palace at 755; chroma.sqlite3 holds
+    # verbatim transcripts, so create it owner-only like every other path.
+    make_private_dir(dest_palace)
     _preserve_knowledge_graph_sqlite(source_palace, dest_palace)
+    _preserve_logstream_and_replica(source_palace, dest_palace)
+    _preserve_journal_and_state_dir(source_palace, dest_palace)
 
     # Backend lifetime is wrapped in try/finally so the dest palace's
     # PersistentClient handle (opened lazily inside ``create_collection``

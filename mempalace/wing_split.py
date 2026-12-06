@@ -32,6 +32,7 @@ from typing import Iterable, Optional
 
 from .config import MempalaceConfig, normalize_wing_name, sanitize_name
 from .fsio import atomic_write_json, atomic_write_text
+from .maintenance_paths import wing_artifact_path
 from .timeutil import utc_now_iso
 
 SPLIT_SCHEMA_VERSION = 1
@@ -107,11 +108,13 @@ def resolve_target(key: str, existing_wings: Iterable[str]) -> tuple[str, str]:
     after the leading drive and user segments.
     """
     lowered = key.lower().strip("-")
-    # A Claude Code worktree (``<project>--claude-worktrees-<agent>``) belongs
-    # to the project it was branched from.
-    marker = lowered.find("-claude-worktrees-")
-    if marker > 0:
-        return resolve_target(key[:marker].rstrip("-"), existing_wings)
+    # A worktree belongs to the project it was branched from: Claude Code's
+    # ``<project>--claude-worktrees-<agent>`` and a ``<project>/.worktrees/<wt>``
+    # checkout (``<project>--worktrees-<wt>``), as the hooks file them.
+    for worktree_marker in ("-claude-worktrees-", "--worktrees-"):
+        marker = key.lower().find(worktree_marker)
+        if marker > 0:
+            return resolve_target(key[:marker].rstrip("-"), existing_wings)
     # A Codex worktree (``-Users-x--codex-worktrees-<id>-<project>``) names
     # the project after the worktree id.
     codex = re.search(r"-codex-worktrees-[0-9a-f]+-(.+)$", lowered)
@@ -197,7 +200,7 @@ def plan_split(col, wing: str, existing_wings: Iterable[str]) -> dict:
 
 
 def split_plan_path(config: MempalaceConfig, wing: str) -> str:
-    return os.path.join(config.palace_path, "wings", f"split-{sanitize_name(wing, 'wing')}.json")
+    return wing_artifact_path(config, wing, "split", ".json")
 
 
 def save_split_plan(config: MempalaceConfig, plan: dict) -> str:
@@ -280,7 +283,7 @@ def _rekey_collection(col, wing: str, targets: dict[str, str], stamp: str, progr
 
 def split_pending_path(config: MempalaceConfig, wing: str) -> str:
     """Marker that a split of ``wing`` started and has not finished every phase."""
-    return os.path.join(config.palace_path, "wings", f"split-{sanitize_name(wing, 'wing')}.pending")
+    return wing_artifact_path(config, wing, "split", ".pending")
 
 
 def split_plan_fingerprint(plan: dict) -> str:

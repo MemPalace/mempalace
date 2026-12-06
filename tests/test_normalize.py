@@ -76,6 +76,66 @@ def test_normalize_json_content_detected_by_brace(tmp_path):
     assert "Hey" in result
 
 
+def test_aider_md(tmp_path):
+    """Aider chat history markdown is normalized into > question / answer pairs."""
+    content = (
+        "#### How do I add a new route?\n\n"
+        "You can add a new route by creating a file in the `routes/` directory.\n\n"
+        "#### Can you also add tests for it?\n\n"
+        "Sure, here's a test file.\n"
+    )
+    # Must use Aider's exact filename to trigger the parser
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(content)
+    result = normalize(str(f))
+    assert "How do I add a new route?" in result
+    assert "You can add a new route" in result
+    assert "Can you also add tests for it?" in result
+    assert "Sure, here's a test file." in result
+
+
+def test_aider_md_via_conversations(tmp_path):
+    """The miner path: an Aider history normalizes to one conversation."""
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "#### How do I add a new route?\n\n"
+        "You can add a new route by creating a file in the `routes/` directory.\n\n"
+        "#### Can you also add tests for it?\n\n"
+        "Sure, here's a test file.\n"
+    )
+    conversations = normalize_conversations(str(f))
+    assert len(conversations) == 1
+    assert conversations[0].startswith("> How do I add a new route?")
+    assert "Sure, here's a test file." in conversations[0]
+
+
+def test_aider_md_multiline_prompt_is_one_user_turn(tmp_path):
+    """Aider prefixes every line of a multi-line prompt with ``#### ``."""
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "#### Refactor the router.\n"
+        "#### Keep the public API.\n"
+        "####\n"
+        "#### Add tests.\n\n"
+        "Done: router split into two modules.\n\n"
+        "#### Thanks\n\n"
+        "You're welcome.\n"
+    )
+    conversations = normalize_conversations(str(f))
+    assert len(conversations) == 1
+    convo = conversations[0]
+    assert convo.startswith("> Refactor the router.\nKeep the public API.\n\nAdd tests.")
+    assert "Done: router split into two modules." in convo
+    assert convo.count("> ") == 2
+
+
+def test_aider_conversations_rejects_generic_md(tmp_path):
+    """A regular .md file with #### headings passes through unparsed."""
+    f = tmp_path / "CONTRIBUTING.md"
+    f.write_text("#### Setup\n\nRun uv sync.\n\n#### Tests\n\nRun pytest.\n")
+    assert normalize_conversations(str(f)) == [f.read_text()]
+
+
 def test_normalize_whitespace_only(tmp_path):
     f = tmp_path / "ws.txt"
     f.write_text("   \n  \n  ")
@@ -421,6 +481,115 @@ def test_codex_jsonl_skips_non_event_msg():
     result = _try_codex_jsonl("\n".join(lines))
     assert result is not None
     assert "X" not in result.split("> Q")[0]
+
+
+def _codex_item(role, text, kind):
+    return json.dumps(
+        {
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]},
+        }
+    )
+
+
+def test_codex_jsonl_response_item_only_rollout():
+    """Codex 0.166 rollouts can carry the turns only as response_item messages."""
+    lines = [
+        json.dumps({"type": "session_meta", "payload": {}}),
+        _codex_item("developer", "sandbox rules", "input_text"),
+        _codex_item("user", "<environment_context>cwd</environment_context>", "input_text"),
+        _codex_item("user", "Q", "input_text"),
+        _codex_item("assistant", "A", "output_text"),
+    ]
+    result = _try_codex_jsonl("\n".join(lines))
+    assert result is not None
+    assert "> Q" in result
+    assert "A" in result
+    assert "sandbox rules" not in result
+    assert "environment_context" not in result
+
+
+def test_codex_jsonl_prefers_event_msg_over_response_item():
+    lines = [
+        json.dumps({"type": "session_meta", "payload": {}}),
+        _codex_item("user", "Q", "input_text"),
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Q"}}),
+        _codex_item("assistant", "A", "output_text"),
+        json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "A"}}),
+    ]
+    result = _try_codex_jsonl("\n".join(lines))
+    assert result.count("> Q") == 1
+
+
+def _codex_kinded_user(*blocks):
+    """A role=user response_item whose blocks carry Codex content kinds."""
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text} for _, text in blocks],
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": [kind for kind, _ in blocks],
+            "turn_id": "t1",
+        },
+    }
+
+
+def test_codex_kinds_skip_injected_context_without_a_known_prefix():
+    """Context kinds are skipped however the text opens, the prefix list notwithstanding."""
+    from mempalace.normalize import codex_response_message
+
+    for kind, text in (
+        ("goal.internal_context", "<codex_internal_context>goal</codex_internal_context>"),
+        ("additional_content.codex_apps_open_page", "<app_page>docs</app_page>"),
+        ("user.heartbeat", "<heartbeat>tick</heartbeat>"),
+        ("agents_md.instructions", "Project rules: always run the linter"),
+    ):
+        assert codex_response_message(_codex_kinded_user((kind, text))) is None, kind
+
+
+def test_codex_kinds_keep_user_text_and_drop_image_tags():
+    from mempalace.normalize import codex_response_message
+
+    payload = _codex_kinded_user(
+        ("user.text", "look at this"),
+        ("user.text", "<image name=[Image #1]>"),
+        ("user.image", "ignored"),
+        ("user.text", "</image>"),
+        ("environments.environment_context", "<environment_context>cwd</environment_context>"),
+    )
+    assert codex_response_message(payload) == ("user", "look at this")
+
+
+def test_codex_kinds_keep_user_text_that_opens_like_a_context_tag():
+    """With kinds present, a user's own words are kept even if they start like context."""
+    from mempalace.normalize import codex_response_message
+
+    payload = _codex_kinded_user(("user.text", "<user_instructions> is the tag I meant"))
+    assert codex_response_message(payload) == ("user", "<user_instructions> is the tag I meant")
+
+
+def test_codex_subagent_rollout_gets_no_response_item_fallback():
+    """A sub-agent's role=user messages come from another agent, not the user."""
+    meta = {"type": "session_meta", "payload": {"source": {"subagent": {"other": "guardian"}}}}
+    lines = [
+        json.dumps(meta),
+        json.dumps({"type": "response_item", "payload": _codex_kinded_user(("user.text", "Q"))}),
+        _codex_item("assistant", "A", "output_text"),
+    ]
+    assert _try_codex_jsonl("\n".join(lines)) is None
+    meta["payload"]["source"] = "vscode"
+    lines[0] = json.dumps(meta)
+    assert "> Q" in _try_codex_jsonl("\n".join(lines))
+
+
+def test_codex_kinds_that_do_not_line_up_fall_back_to_prefixes():
+    from mempalace.normalize import codex_response_message
+
+    payload = _codex_kinded_user(("user.text", "<environment_context>cwd</environment_context>"))
+    payload["internal_chat_message_metadata_passthrough"]["content_item_kinds"] = []
+    assert codex_response_message(payload) is None
+    payload["content"][0]["text"] = "plain question"
+    assert codex_response_message(payload) == ("user", "plain question")
 
 
 def test_codex_jsonl_non_string_message():

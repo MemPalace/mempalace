@@ -8,6 +8,7 @@ import pytest
 from mempalace.config import (
     MempalaceConfig,
     _default_config_dir,
+    canonical_wing,
     connect_sqlite_read,
     normalize_wing_name,
     sanitize_iso_temporal,
@@ -572,6 +573,19 @@ def test_sanitize_name_rejects_path_traversal():
 def test_sanitize_name_rejects_empty():
     with pytest.raises(ValueError):
         sanitize_name("")
+
+
+def test_canonical_wing_slugs_valid_inputs():
+    assert canonical_wing("MyProject") == "myproject"
+    assert canonical_wing("My-App") == "my_app"
+    assert canonical_wing("My App") == "my_app"
+    assert canonical_wing("Jānis Project") == "jānis_project"
+
+
+def test_canonical_wing_preserves_sanitize_name_rejections():
+    for bad in ("", "   ", "../etc/passwd", "foo/bar", "_foo", "foo\x00bar", "a" * 129):
+        with pytest.raises(ValueError):
+            canonical_wing(bad)
 
 
 # --- sanitize_kg_value ---
@@ -1563,3 +1577,40 @@ def test_a_setter_after_init_keeps_what_init_recorded(tmp_path):
     cfg.set_entity_languages(["en", "pt"])
     with open(tmp_path / "config.json") as f:
         assert json.load(f) == {"palace_path": str(palace), "entity_languages": ["en", "pt"]}
+
+
+def test_qdrant_api_key_from_file(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    assert cfg.qdrant_api_key == "file-key"
+
+
+def test_qdrant_api_key_and_key_file_together_are_refused(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY", "env-key")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    with pytest.raises(ValueError, match="MEMPALACE_QDRANT_API_KEY_FILE"):
+        cfg.qdrant_api_key
+
+
+def test_search_fingerprint_records_a_bad_qdrant_key_file(tmp_path, monkeypatch):
+    # The fingerprint must not crash the CLI before the direct-path fallback,
+    # and the bad setting must still change it (recorded as a config error).
+    monkeypatch.setenv("MEMPALACE_BACKEND", "qdrant")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY_FILE", raising=False)
+    clean = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(tmp_path / "missing"))
+    bad = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    assert bad and bad != clean

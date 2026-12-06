@@ -174,7 +174,7 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | Flag | Description |
 |------|-------------|
 | `rebuild-index` | Positional alias for `--mode from-sqlite --archive-existing` |
-| `--mode` | `legacy` (default), `max-seq-id`, or `from-sqlite` |
+| `--mode` | `legacy` (default), `max-seq-id`, `from-sqlite`, or `fts-rebuild` |
 | `--dry-run` | Print what the repair would do and exit without modifying the palace |
 | `--yes` | Skip confirmation for destructive changes |
 | `--backup` | Back up SQLite before mutation (default: on) |
@@ -183,6 +183,26 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | `--segment` | Segment UUID filter for `--mode max-seq-id` |
 | `--from-sidecar` | Pre-corruption `chroma.sqlite3` to copy clean `max_seq_id` values from |
 | `--confirm-truncation-ok` | Override the truncation safety guard. Disables the abort that protects you when the collection layer returns fewer drawers than SQLite holds |
+
+### Rebuilding only the full-text index
+
+When search or `repair` reports a malformed FTS5 index (`malformed inverted
+index for FTS5 table`, or `fts5: corruption found reading blob ...`), rebuild
+just that index:
+
+```bash
+mempalace repair --mode fts-rebuild --dry-run   # show status, write nothing
+mempalace repair --mode fts-rebuild
+```
+
+This mode touches only the FTS5 index inside `chroma.sqlite3`: drawers,
+embeddings and HNSW files are left alone, and no backup is written because the
+work runs in one SQLite transaction. It holds the palace writer lease (exit 2 if
+another writer has it), restores any FTS5 content row that disagrees with the
+stored drawer text before rebuilding from it, and prints quick_check and FTS5
+`integrity-check` status before and after. It succeeds only when both checks
+are clean afterwards. If quick_check reports damage anywhere outside the FTS5
+index, it refuses and changes nothing; use the recovery steps it prints instead.
 
 ## `mempalace mcp`
 
