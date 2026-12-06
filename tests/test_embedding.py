@@ -10,6 +10,9 @@ import mempalace.embedding as embedding
 @pytest.fixture(autouse=True)
 def isolate_embedding_state(monkeypatch):
     monkeypatch.setattr(embedding, "_EF_CACHE", {})
+    # Tests that fake CUDA must not run the real onnxruntime.preload_dlls();
+    # the preload tests below turn it back on.
+    monkeypatch.setattr(embedding, "_CUDA_PRELOAD_DONE", True)
 
 
 def test_embeddinggemma2_factory_is_lazy_cached_and_identity_tracks_settings(monkeypatch):
@@ -989,3 +992,112 @@ def test_embed_texts_short_circuits_on_empty_input(monkeypatch):
     monkeypatch.setattr(embedding, "get_embedding_function", _explode)
 
     assert ew._embed_texts([]) == []
+
+
+# ---------------------------------------------------------------------------
+# CUDA DLL preload: pip-installed CUDA/cuDNN wheels are off the Windows DLL
+# search path (#2981; first proposed in #1989).
+# ---------------------------------------------------------------------------
+
+_CUDA = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def _preload_ort(calls, preload=True):
+    """A stand-in ``onnxruntime`` that records preloads and session builds."""
+
+    def session(model, sess_options=None, providers=None):
+        calls.append("session")
+        return SimpleNamespace(get_providers=lambda: list(providers))
+
+    # EmbeddingGemma builds its own SessionOptions (#3085); any attribute bag will do.
+    ort = SimpleNamespace(InferenceSession=session, SessionOptions=SimpleNamespace)
+    if preload:
+        ort.preload_dlls = lambda: calls.append("preload")
+    return ort
+
+
+@pytest.fixture
+def preload_armed(monkeypatch):
+    monkeypatch.setattr(embedding, "_CUDA_PRELOAD_DONE", False)
+
+
+def test_cuda_preload_runs_once_per_process(preload_armed):
+    calls = []
+    ort = _preload_ort(calls)
+    embedding._preload_cuda_dlls(ort, _CUDA)
+    embedding._preload_cuda_dlls(ort, ["CUDAExecutionProvider"])
+    assert calls == ["preload"]
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        ["CPUExecutionProvider"],
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        None,
+    ],
+)
+def test_cuda_preload_skips_other_providers(preload_armed, providers):
+    calls = []
+    embedding._preload_cuda_dlls(_preload_ort(calls), providers)
+    assert calls == []
+    # A later CUDA session in the same process still gets its preload.
+    embedding._preload_cuda_dlls(_preload_ort(calls), _CUDA)
+    assert calls == ["preload"]
+
+
+def test_cuda_preload_tolerates_onnxruntime_without_preload_dlls(preload_armed):
+    """onnxruntime < 1.21 has no preload_dlls; the session still builds."""
+    calls = []
+    session = embedding._new_embeddinggemma_session(
+        _preload_ort(calls, preload=False), "model.onnx", None, 0, _CUDA
+    )
+    assert calls == ["session"]
+    assert session.get_providers() == _CUDA
+
+
+def test_cuda_preload_failure_warns_once_and_the_session_still_builds(preload_armed, caplog):
+    calls = []
+    ort = _preload_ort(calls)
+
+    def boom():
+        raise OSError("cudnn64_9.dll: the specified module could not be found")
+
+    ort.preload_dlls = boom
+    with caplog.at_level(logging.WARNING, logger=embedding.logger.name):
+        embedding._new_embeddinggemma_session(ort, "model.onnx", None, 0, _CUDA)
+        embedding._new_embeddinggemma_session(ort, "model.onnx", None, 0, _CUDA)
+    assert calls == ["session", "session"]
+    warnings = [r for r in caplog.records if "preload_dlls() failed" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_embeddinggemma_session_preloads_before_it_builds(preload_armed):
+    calls = []
+    embedding._new_embeddinggemma_session(_preload_ort(calls), "model.onnx", None, 0, _CUDA)
+    assert calls == ["preload", "session"]
+
+
+def test_minilm_session_preloads_before_it_builds(preload_armed, monkeypatch):
+    import onnxruntime as ort
+
+    calls = []
+    monkeypatch.setattr(ort, "preload_dlls", lambda: calls.append("preload"), raising=False)
+    monkeypatch.setattr(
+        ort, "InferenceSession", lambda *a, **k: calls.append("session") or object()
+    )
+
+    ef = embedding._build_ef_class()(preferred_providers=_CUDA, intra_op_num_threads=0)
+    _ = ef.model
+    assert calls == ["preload", "session"]
+
+
+def test_resolving_providers_does_not_preload(preload_armed, monkeypatch):
+    """Status and device reporting resolve providers; they must stay cheap."""
+    calls = []
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: list(_CUDA))
+    monkeypatch.setattr("onnxruntime.preload_dlls", lambda: calls.append("preload"), raising=False)
+    assert embedding._resolve_providers("auto")[1] == "cuda"
+    assert embedding._resolve_providers("cuda")[1] == "cuda"
+    assert calls == []
