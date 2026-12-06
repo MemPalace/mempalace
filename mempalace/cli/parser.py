@@ -460,8 +460,8 @@ def main():
     p_repair = sub.add_parser(
         "repair",
         help=(
-            "Rebuild palace vector index (legacy mode) or un-poison max_seq_id rows "
-            "(--mode max-seq-id)"
+            "Rebuild palace vector index (legacy mode), un-poison max_seq_id rows "
+            "(--mode max-seq-id), or rebuild only the full-text index (--mode fts-rebuild)"
         ),
     )
     p_repair.add_argument(
@@ -487,24 +487,42 @@ def main():
         ),
     )
     p_repair.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        help="Palace path, or the required fresh destination for --mode salvage-sqlite",
+    )
+    p_repair.add_argument(
         "--mode",
-        choices=["legacy", "max-seq-id", "from-sqlite"],
+        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild", "salvage-sqlite"],
         default="legacy",
         help=(
             "legacy: full-palace rebuild via the chromadb client (default). "
             "max-seq-id: un-poison max_seq_id rows corrupted by the legacy 0.6.x shim. "
             "from-sqlite: rebuild by reading rows directly from chroma.sqlite3, "
             "bypassing the chromadb client. Use when legacy mode bails because the "
-            "chromadb client cannot open the collection."
+            "chromadb client cannot open the collection. "
+            "fts-rebuild: rebuild only the full-text (FTS5) index inside chroma.sqlite3 "
+            "under the palace writer lease and verify it with FTS5's integrity-check; "
+            "drawers, embeddings and HNSW files are not touched. Refuses when quick_check "
+            "reports damage outside the index. "
+            "salvage-sqlite: recover unreadable SQLite pages into a fresh offline "
+            "directory using local sqlite3; requires explicit --source and --palace."
         ),
     )
     p_repair.add_argument(
         "--source",
         default=None,
         help=(
-            "Source palace path for --mode from-sqlite (defaults to --palace). "
+            "Source palace path for --mode from-sqlite (defaults to --palace), "
+            "or the required archived source for --mode salvage-sqlite. "
             "Use when extracting from an archived corrupt palace into a new location."
         ),
+    )
+    p_repair.add_argument(
+        "--salvage-timeout",
+        type=float,
+        default=300,
+        help="Combined sqlite3 subprocess timeout in seconds for --mode salvage-sqlite (300)",
     )
     p_repair.add_argument(
         "--archive-existing",
@@ -544,6 +562,17 @@ def main():
     sub.add_parser(
         "repair-status",
         help="Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client)",
+    )
+
+    p_integrity = sub.add_parser(
+        "integrity-check",
+        help=(
+            "Full SQLite quick_check of the palace in a child process (read-only); "
+            "reuses a clean result while the palace is unchanged"
+        ),
+    )
+    p_integrity.add_argument(
+        "--force", action="store_true", help="Re-run even if a clean result is cached"
     )
 
     # daemon
@@ -1197,6 +1226,7 @@ def main():
         "wake-up": cmd_wakeup,
         "repair": cmd_repair,
         "repair-status": cmd_repair_status,
+        "integrity-check": cmd_integrity_check,
         "migrate": cmd_migrate,
         "migrate-wings": cmd_migrate_wings,
         "hallways": cmd_hallways,

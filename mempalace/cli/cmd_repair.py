@@ -67,6 +67,45 @@ def cmd_repair_status(args):
     repair_status(palace_path=palace_path)
 
 
+def cmd_integrity_check(args):
+    """Full ``PRAGMA quick_check`` of the palace, in a child process.
+
+    The maintenance half of the post-mine check: a batch runner can set
+    ``MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS=0`` for its mines and run
+    this once at the end. Reuses a clean result while the palace is
+    unchanged unless ``--force``. Reports only; ``mempalace repair`` heals.
+    """
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    if not _maintenance_requires_chroma(palace_path, "integrity-check"):
+        raise SystemExit(2)
+    import time as _time
+
+    from ..integrity_check import all_unverified, run_full_check
+
+    outcome = run_full_check(palace_path, force=getattr(args, "force", False))
+    if outcome.cached:
+        when = (
+            _time.strftime("%Y-%m-%d %H:%M", _time.localtime(outcome.checked_at))
+            if outcome.checked_at
+            else "the last check"
+        )
+        print(f"  ✓ clean: palace unchanged since the full check at {when} (--force to re-run)")
+        return
+    if not outcome.errors:
+        print("  ✓ clean: PRAGMA quick_check found no issues")
+        return
+    print(f"  ✗ integrity check failed: {len(outcome.errors)} issue(s)")
+    for message in outcome.errors[:5]:
+        print(f"    - {message}")
+    if len(outcome.errors) > 5:
+        print(f"    ... and {len(outcome.errors) - 5} more")
+    if all_unverified(outcome.errors):
+        print("  Palace not verified. Re-run the integrity check.")
+        raise SystemExit(1)
+    print("  Stop all MemPalace writers, back up the palace, then run `mempalace repair`.")
+    raise SystemExit(1)
+
+
 def _finish_legacy_repair(backend, palace_path, collection_name, col, total, args):
     """Extract, back up, and rebuild. Caller holds the mine lease."""
     import shutil
@@ -211,7 +250,59 @@ def _exit_if_writer_active(result) -> None:
         raise SystemExit(2)
 
 
+def _repair_max_seq_id(palace_path, args) -> None:
+    """``repair --mode max-seq-id``."""
+    from ..repair import repair_max_seq_id
+
+    result = repair_max_seq_id(
+        palace_path,
+        segment=getattr(args, "segment", None),
+        from_sidecar=getattr(args, "from_sidecar", None),
+        backup=getattr(args, "backup", True),
+        dry_run=getattr(args, "dry_run", False),
+        assume_yes=getattr(args, "yes", False),
+    )
+    _exit_if_writer_active(result)
+
+
+def _repair_fts_rebuild(palace_path, args) -> None:
+    """``repair --mode fts-rebuild``: exit 2 on a held lease, 1 on any non-success."""
+    from ..repair import rebuild_fts5_index
+
+    result = rebuild_fts5_index(palace_path, dry_run=getattr(args, "dry_run", False))
+    _exit_if_writer_active(result)
+    if result["status"] not in ("rebuilt", "dry-run", "no-fts5"):
+        sys.exit(1)
+
+
+def _cmd_sqlite_salvage(args):
+    """Create an offline salvage artifact without entering normal repair paths."""
+    from ..sqlite_salvage import SQLiteSalvageError, salvage_sqlite
+
+    if getattr(args, "repair_action", None) or getattr(args, "archive_existing", False):
+        print("  Salvage cannot be combined with rebuild-index or --archive-existing.")
+        raise SystemExit(2)
+    try:
+        salvage_sqlite(
+            getattr(args, "source", None),
+            getattr(args, "palace", None),
+            dry_run=getattr(args, "dry_run", False),
+            timeout=getattr(args, "salvage_timeout", 300),
+        )
+    except SQLiteSalvageError as exc:
+        print(f"  SQLite salvage stopped: {exc}")
+        raise SystemExit(2) from exc
+
+
 def cmd_repair(args):
+    """Dispatch ordinary repair or explicitly requested offline SQLite salvage."""
+    if getattr(args, "mode", "legacy") == "salvage-sqlite":
+        _cmd_sqlite_salvage(args)
+    else:
+        _cmd_regular_repair(args)
+
+
+def _cmd_regular_repair(args):
     """Rebuild palace vector index from SQLite metadata.
 
     On success the palace SQLite file is VACUUMed and the FTS5 index is
@@ -242,18 +333,15 @@ def cmd_repair(args):
         args.mode = "from-sqlite"
         args.archive_existing = True
 
-    if getattr(args, "mode", "legacy") == "max-seq-id":
-        from ..repair import repair_max_seq_id
-
-        result = repair_max_seq_id(
-            palace_path,
-            segment=getattr(args, "segment", None),
-            from_sidecar=getattr(args, "from_sidecar", None),
-            backup=getattr(args, "backup", True),
-            dry_run=getattr(args, "dry_run", False),
-            assume_yes=getattr(args, "yes", False),
-        )
-        _exit_if_writer_active(result)
+    # Modes that never embed run before the embedding-model gate: a
+    # misconfigured model must not stand between an operator and a repair
+    # that does not use it.
+    sqlite_only_mode = {
+        "max-seq-id": _repair_max_seq_id,
+        "fts-rebuild": _repair_fts_rebuild,
+    }.get(getattr(args, "mode", "legacy"))
+    if sqlite_only_mode is not None:
+        sqlite_only_mode(palace_path, args)
         return
 
     if not getattr(args, "dry_run", False):

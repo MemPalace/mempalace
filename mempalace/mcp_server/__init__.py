@@ -73,6 +73,7 @@ if _REAL_STDOUT_FD is None:
 sys.stdout = sys.stderr
 
 import argparse  # noqa: E402  (deferred until after stdio protection above)
+import atexit  # noqa: E402
 import contextlib  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
@@ -208,9 +209,9 @@ _FRAGMENTS = (
 
 
 def _exec_fragment(filename: str) -> None:
-    path = _FRAGMENT_DIR / filename
-    source = path.read_text(encoding="utf-8")
-    exec(compile(source, str(path), "exec"), globals())
+    from .._fragments import fragment_code
+
+    exec(fragment_code(__name__, _FRAGMENT_DIR / filename), globals())
 
 
 for _fragment in _FRAGMENTS:
