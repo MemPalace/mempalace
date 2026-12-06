@@ -492,5 +492,5 @@ def test_candidate_pool_limits_widen_only_default_vector_strategy():
         20,
     ) == (
         60,
-        20,
+        60,
     )
