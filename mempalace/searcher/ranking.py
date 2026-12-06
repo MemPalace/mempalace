@@ -82,8 +82,11 @@ def _resolve_stop_words(lang: Optional[str]) -> frozenset:
     return _stopwords_for_lang(lang)
 
 
-def _resolve_hybrid_rank_weights() -> tuple:
-    """Resolve the vector/BM25 weights for the hybrid re-rank.
+_RRF_K = 60
+
+
+def _resolve_hybrid_rank_settings() -> tuple[float, float, str]:
+    """Resolve all hybrid-rank settings from one config instance.
 
     Reads ``MempalaceConfig().hybrid_rank_vector_weight`` /
     ``.hybrid_rank_bm25_weight`` — which themselves resolve env var
@@ -98,10 +101,27 @@ def _resolve_hybrid_rank_weights() -> tuple:
         cfg = MempalaceConfig()
         vector_weight = float(cfg.hybrid_rank_vector_weight)
         bm25_weight = float(cfg.hybrid_rank_bm25_weight)
-        return vector_weight, bm25_weight
+        fusion = cfg.hybrid_rank_fusion
+        return vector_weight, bm25_weight, fusion
     except Exception:
-        logger.debug("hybrid rank weight resolution failed, using defaults", exc_info=True)
-        return 0.6, 0.4
+        logger.debug("hybrid rank setting resolution failed, using defaults", exc_info=True)
+        return (
+            DEFAULT_HYBRID_VECTOR_WEIGHT,
+            DEFAULT_HYBRID_BM25_WEIGHT,
+            DEFAULT_HYBRID_RANK_FUSION,
+        )
+
+
+def _resolve_hybrid_rank_weights() -> tuple:
+    """Resolve the vector/BM25 weights for the hybrid re-rank."""
+    vector_weight, bm25_weight, _ = _resolve_hybrid_rank_settings()
+    return vector_weight, bm25_weight
+
+
+def _resolve_hybrid_rank_fusion() -> str:
+    """Resolve the hybrid fusion strategy without letting config break search."""
+    _, _, fusion = _resolve_hybrid_rank_settings()
+    return fusion
 
 
 def _vector_distance(
@@ -172,23 +192,28 @@ def _hybrid_rank(
     query: str,
     vector_weight: float = 0.6,
     bm25_weight: float = 0.4,
+    fusion: str = DEFAULT_HYBRID_RANK_FUSION,
     metric: str = "cosine",
     stop_words: frozenset = frozenset(),
 ) -> list:
-    """Re-rank ``results`` by a convex combination of vector similarity and BM25.
+    """Re-rank ``results`` with weighted-linear or reciprocal-rank fusion.
 
     * Vector similarity is derived from each candidate's backend-reported
       ``distance`` via :func:`_distance_to_similarity`, interpreted in the
       collection's declared ``metric`` (per RFC 001) rather than assuming
-      cosine. Absolute (not relative-to-max) means adding/removing a
-      candidate can't reshuffle the others.
+      cosine. For weighted-linear fusion, absolute (not relative-to-max)
+      similarity means adding/removing a candidate can't reshuffle the others.
     * BM25 is real Okapi-BM25 with corpus-relative IDF over the candidates
-      themselves. Since the absolute scale is unbounded, BM25 is min-max
-      normalized within the candidate set so weights are commensurable.
+      themselves. Weighted-linear fusion normalizes BM25 within the candidate
+      set so its configured weight is commensurable with vector similarity;
+      RRF instead uses BM25 ranks and gives equal raw scores equal rank.
 
     * A candidate with a ``closet_boost`` is scored from its boosted
       distance (cosine scale, taken back to ``metric``'s scale), the distance
       the vector pass ranked it by, so re-scoring doesn't drop the boost.
+    * ``fusion="rrf"`` uses reciprocal-rank fusion with ``k=60``. Candidates
+      without a vector distance or with a zero BM25 score omit that signal's
+      reciprocal-rank term. The vector and BM25 weights are ignored for RRF.
 
     Candidates with ``distance=None`` are treated as vector-unknown
     (no vector signal available) and scored on BM25 contribution alone.
@@ -198,6 +223,11 @@ def _hybrid_rank(
     Mutates each result dict to add ``bm25_score`` and reorders the list
     in place. Returns the same list for convenience.
     """
+    fusion = str(fusion).strip().lower()
+    if fusion not in _HYBRID_RANK_FUSIONS:
+        allowed = ", ".join(sorted(_HYBRID_RANK_FUSIONS))
+        raise ValueError(f"fusion must be one of: {allowed}")
+
     if not results:
         return results
 
@@ -206,16 +236,48 @@ def _hybrid_rank(
     max_bm25 = max(bm25_raw) if bm25_raw else 0.0
     bm25_norm = [s / max_bm25 for s in bm25_raw] if max_bm25 > 0 else [0.0] * len(bm25_raw)
 
-    scored = []
+    prepared = []
     for r, raw, norm in zip(results, bm25_raw, bm25_norm):
         distance = r.get("distance")
         boost = r.get("closet_boost") or 0.0
         if boost and distance is not None:
             boosted = _boosted_cosine_distance(distance, boost, metric)
             distance = _metric_scale_distance(boosted, metric)
-        vec_sim = _distance_to_similarity(distance, metric)
+        similarity = _distance_to_similarity(distance, metric)
         r["bm25_score"] = round(raw, 3)
-        scored.append((vector_weight * vec_sim + bm25_weight * norm, r))
+        prepared.append((r, raw, norm, similarity))
+
+    scored = []
+    if fusion == "rrf":
+        vector_order = sorted(
+            (i for i, r in enumerate(results) if r.get("distance") is not None),
+            key=lambda i: (-prepared[i][3], results[i]["distance"]),
+        )
+        bm25_order = sorted(
+            (i for i, raw in enumerate(bm25_raw) if raw > 0),
+            key=bm25_raw.__getitem__,
+            reverse=True,
+        )
+        vector_ranks = {candidate: rank for rank, candidate in enumerate(vector_order, 1)}
+        bm25_ranks = {}
+        previous_score = None
+        previous_rank = None
+        for position, candidate in enumerate(bm25_order, 1):
+            raw = bm25_raw[candidate]
+            if previous_score is None or raw != previous_score:
+                previous_rank = position
+                previous_score = raw
+            bm25_ranks[candidate] = previous_rank
+        for i, r in enumerate(results):
+            score = 0.0
+            if i in vector_ranks:
+                score += 1.0 / (_RRF_K + vector_ranks[i])
+            if i in bm25_ranks:
+                score += 1.0 / (_RRF_K + bm25_ranks[i])
+            scored.append((score, r))
+    else:
+        for r, _, norm, similarity in prepared:
+            scored.append((vector_weight * similarity + bm25_weight * norm, r))
 
     # Break exact score ties by raw vector distance first: boosted drawers closer
     # than their boost all clamp to the same score and must keep vector order.

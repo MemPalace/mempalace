@@ -122,6 +122,7 @@ def test_every_search_override_env_var_keeps_the_search_local(monkeypatch, env_n
     [
         "MEMPALACE_HYBRID_VECTOR_WEIGHT",
         "MEMPALACE_HYBRID_BM25_WEIGHT",
+        "MEMPALACE_HYBRID_FUSION",
         "MEMPALACE_PGVECTOR_SHARED_NAMESPACE",
         "MEMPALACE_EMBEDDINGGEMMA2_DIMENSION",
         "MEMPALACE_EMBEDDINGGEMMA2_MODALITIES",
@@ -135,9 +136,13 @@ def test_overrides_the_hub_would_ignore_keep_the_search_local(monkeypatch, env_n
 
 @pytest.mark.parametrize(
     "key, value",
-    [("hybrid_rank_vector_weight", 0.9), ("hybrid_rank_bm25_weight", 0.1)],
+    [
+        ("hybrid_rank_vector_weight", 0.9),
+        ("hybrid_rank_bm25_weight", 0.1),
+        ("hybrid_rank_fusion", "rrf"),
+    ],
 )
-def test_hybrid_weight_edits_change_the_fingerprint(tmp_path, key, value):
+def test_hybrid_rank_edits_change_the_fingerprint(tmp_path, key, value):
     assert _fingerprint(tmp_path, {}) != _fingerprint(tmp_path, {key: value})
 
 

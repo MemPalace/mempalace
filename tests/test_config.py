@@ -1328,11 +1328,13 @@ def test_lang_explicit_ignores_entity_languages_fallback():
 
 _HYBRID_VECTOR_ENV = "MEMPALACE_HYBRID_VECTOR_WEIGHT"
 _HYBRID_BM25_ENV = "MEMPALACE_HYBRID_BM25_WEIGHT"
+_HYBRID_FUSION_ENV = "MEMPALACE_HYBRID_FUSION"
 
 
 def _clear_hybrid_env(monkeypatch) -> None:
     monkeypatch.delenv(_HYBRID_VECTOR_ENV, raising=False)
     monkeypatch.delenv(_HYBRID_BM25_ENV, raising=False)
+    monkeypatch.delenv(_HYBRID_FUSION_ENV, raising=False)
 
 
 def test_hybrid_rank_weights_default_when_unset(tmp_path, monkeypatch):
@@ -1393,6 +1395,73 @@ def test_hybrid_rank_weights_malformed_config_falls_back_to_default(tmp_path, mo
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     assert cfg.hybrid_rank_vector_weight == 0.6
     assert cfg.hybrid_rank_bm25_weight == 0.4
+
+
+def test_hybrid_rank_fusion_default_when_unset(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
+
+
+def test_hybrid_rank_fusion_from_config_file(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_env_overrides_config_file(tmp_path, monkeypatch):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "weighted_linear"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "rrf")
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_blank_env_uses_config_file_without_warning(
+    tmp_path, monkeypatch, caplog
+):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "   ")
+
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value", ["RRF", "  rRf  ", " WEIGHTED_LINEAR "])
+def test_hybrid_rank_fusion_normalizes_case_and_whitespace(tmp_path, monkeypatch, value):
+    _clear_hybrid_env(monkeypatch)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, value)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == value.strip().lower()
+
+
+@pytest.mark.parametrize("bad", ["", "unknown", 7, None])
+def test_hybrid_rank_fusion_invalid_values_fall_back_to_default(tmp_path, monkeypatch, caplog, bad):
+    from mempalace import _once
+
+    _once.reset()
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": bad}, f)
+    with caplog.at_level("WARNING", logger="mempalace.config"):
+        assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
+    assert any(
+        "hybrid_rank_fusion" in r.getMessage() and "not a supported" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_hybrid_rank_fusion_invalid_env_warns_and_falls_back(tmp_path, monkeypatch, caplog):
+    from mempalace import _once
+
+    _once.reset()
+    _clear_hybrid_env(monkeypatch)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "borda")
+    with caplog.at_level("WARNING", logger="mempalace.config"):
+        assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
+    assert any(
+        _HYBRID_FUSION_ENV in r.getMessage() and "not a supported" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # --- XDG Base Directory ---
