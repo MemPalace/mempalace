@@ -60,11 +60,15 @@ def _post(port, path, body, headers=None, host_header=None):
 
 
 def _get(port, path, headers=None):
+    return _send(port, "GET", path, headers)[:2]
+
+
+def _send(port, method, path, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request(method, path, headers=headers or {})
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        return resp.status, resp.read(), resp.getheader("Allow")
     finally:
         conn.close()
 
@@ -84,6 +88,30 @@ def http_server():
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/light"])
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_mcp_endpoints_answer_other_methods_with_405_allow_post(http_server, method, path):
+    """No SSE stream and no sessions: streamable-HTTP clients probing with
+    GET or ending a session with DELETE get 405 Allow: POST, not 404/501."""
+    port, _ = http_server
+    status, _, allow = _send(port, method, path)
+    assert (status, allow) == (405, "POST")
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_mcp_405_still_requires_auth(http_server, method):
+    port, hub = http_server
+    hub.auth_token = "test-405-token"
+    assert _send(port, method, "/mcp")[0] == 401
+    status, _, allow = _send(port, method, "/mcp", {"Authorization": "Bearer test-405-token"})
+    assert (status, allow) == (405, "POST")
+
+
+def test_delete_elsewhere_is_not_found(http_server):
+    port, _ = http_server
+    assert _send(port, "DELETE", "/statusz")[0] == 404
 
 
 def test_listen_backlog_admits_connection_burst():
