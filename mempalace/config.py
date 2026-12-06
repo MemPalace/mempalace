@@ -985,6 +985,21 @@ class MempalaceConfig:
         return parse_bool(value) is True
 
     @property
+    def redact_private_spans(self) -> bool:
+        """Whether ``<private>…</private>`` spans are redacted to ``[private]`` on ingest.
+
+        On by default so private spans never land in drawers, diaries, or
+        knowledge-graph triples. Reads env ``MEMPALACE_REDACT_PRIVATE_SPANS``
+        first, then ``redact_private_spans`` in ``config.json``, defaulting to
+        ``True``. Unrecognized values fall back to ``True``.
+        """
+        flag = env_flag("MEMPALACE_REDACT_PRIVATE_SPANS")
+        if flag is not None:
+            return flag
+        parsed = parse_bool(self._file_config.get("redact_private_spans"))
+        return True if parsed is None else parsed
+
+    @property
     def hall_keywords(self):
         """Mapping of hall names to keyword lists."""
         return self._file_config.get("hall_keywords", DEFAULT_HALL_KEYWORDS)
