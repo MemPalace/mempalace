@@ -227,6 +227,28 @@ def test_failed_rename_leaves_no_ledger_entry(tmp_path, monkeypatch):
     assert hnsw_capacity_status(str(palace), COLLECTION_NAME)["diverged"] is False
 
 
+def test_failed_second_rename_preserves_existing_ledger_entry(tmp_path, monkeypatch):
+    palace = _make_palace(tmp_path, embedded=50, queued_from=41)
+    _write_bloated_segment(palace)
+    moved = quarantine_stale_hnsw(str(palace))
+    assert len(moved) == 1
+    original_entry = dict(_ledger(palace)[VECTOR_SEGMENT])
+
+    # A replacement segment later trips quarantine again, but rename fails.
+    _write_bloated_segment(palace)
+
+    def refuse_rename(src, dst):
+        raise PermissionError("held open")
+
+    monkeypatch.setattr(os, "rename", refuse_rename)
+
+    assert quarantine_stale_hnsw(str(palace)) == []
+    assert _ledger(palace)[VECTOR_SEGMENT] == original_entry
+    status = hnsw_capacity_status(str(palace), COLLECTION_NAME)
+    assert status["diverged"] is True
+    assert status["divergence"] == 40
+
+
 def test_invalid_metadata_quarantine_records_the_loss_too(tmp_path):
     palace = _make_palace(tmp_path, embedded=50, queued_from=41)
     seg_dir = palace / VECTOR_SEGMENT

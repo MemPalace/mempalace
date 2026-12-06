@@ -18,6 +18,7 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
+from ..fsio import atomic_write_json
 from ..lexical import bm25_scores
 from ..stored_text import (
     document_filter_candidate,
@@ -770,12 +771,7 @@ def _write_quarantine_ledger(palace_path: str, ledger: dict) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.remove(ledger_path)
         return
-    pending_path = f"{ledger_path}.tmp-{os.getpid()}"
-    with open(pending_path, "w", encoding="utf-8") as pending_file:
-        json.dump(ledger, pending_file, indent=2, sort_keys=True)
-        pending_file.flush()
-        os.fsync(pending_file.fileno())
-    os.replace(pending_path, ledger_path)
+    atomic_write_json(ledger_path, ledger)
 
 
 def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional[int]:
@@ -849,8 +845,10 @@ def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason:
     segment_id = os.path.basename(seg_dir)
     unreplayable = _unreplayable_embedding_count(palace_path, segment_id)
     recorded = unreplayable != 0
+    previous: Optional[dict] = None
     if recorded:
         ledger = _read_quarantine_ledger(palace_path)
+        previous = ledger.get(segment_id)
         ledger[segment_id] = {
             "unreplayable": unreplayable,
             "quarantined_to": os.path.basename(target),
@@ -863,7 +861,10 @@ def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason:
     except OSError:
         if recorded:
             ledger = _read_quarantine_ledger(palace_path)
-            ledger.pop(segment_id, None)
+            if previous is not None:
+                ledger[segment_id] = previous
+            else:
+                ledger.pop(segment_id, None)
             with contextlib.suppress(OSError):
                 _write_quarantine_ledger(palace_path, ledger)
         raise
@@ -882,11 +883,18 @@ def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason:
     return True
 
 
+def _ledger_unreplayable_count(entry: dict) -> Optional[int]:
+    value = entry.get("unreplayable")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def _incomplete_rebuild_message(entry: dict) -> str:
-    unreplayable = entry.get("unreplayable")
+    unreplayable = _ledger_unreplayable_count(entry)
     lost = (
         f"{unreplayable:,} embedding(s)"
-        if isinstance(unreplayable, int)
+        if unreplayable is not None
         else "an unmeasured number of embeddings"
     )
     return (
@@ -1568,7 +1576,7 @@ def _hnsw_capacity_status_uncached(
                 {
                     "status": "diverged",
                     "diverged": True,
-                    "divergence": incomplete_rebuild.get("unreplayable"),
+                    "divergence": _ledger_unreplayable_count(incomplete_rebuild),
                     "quarantined_to": incomplete_rebuild.get("quarantined_to"),
                     "message": _incomplete_rebuild_message(incomplete_rebuild),
                 }
