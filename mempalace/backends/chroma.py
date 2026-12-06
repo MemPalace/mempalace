@@ -18,6 +18,7 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
+from ..fsio import atomic_write_json
 from ..lexical import bm25_scores
 from ..stored_text import (
     document_filter_candidate,
@@ -733,6 +734,178 @@ def _segment_is_held(seg_dir: str) -> bool:
     return True
 
 
+# Ledger of quarantines that left the vector index short. Chroma rebuilds a
+# renamed segment by replaying ``embeddings_queue``, but it purges that queue up
+# to the flushed watermark, so every vector the old index had already flushed is
+# gone from the replacement while its ``embeddings`` row survives. ``count()``
+# and unfiltered search stay plausible; the capacity probe only notices a
+# shortfall above its flush-lag threshold. The ledger records the loss at the
+# one moment it is known exactly, keyed by the VECTOR segment id, so the probe
+# reports the index as diverged until a rebuild replaces that segment.
+_QUARANTINE_LEDGER_FILENAME = "hnsw_quarantine.json"
+
+
+def _quarantine_ledger_path(palace_path: str) -> str:
+    return os.path.join(palace_path, _QUARANTINE_LEDGER_FILENAME)
+
+
+def _read_quarantine_ledger(palace_path: str) -> dict:
+    """Return the ledger's ``{segment_id: entry}`` map; empty when absent or unreadable."""
+    try:
+        with open(_quarantine_ledger_path(palace_path), encoding="utf-8") as ledger_file:
+            ledger = json.load(ledger_file)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(ledger, dict):
+        return {}
+    return {
+        segment_id: entry
+        for segment_id, entry in ledger.items()
+        if isinstance(segment_id, str) and isinstance(entry, dict)
+    }
+
+
+def _write_quarantine_ledger(palace_path: str, ledger: dict) -> None:
+    ledger_path = _quarantine_ledger_path(palace_path)
+    if not ledger:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(ledger_path)
+        return
+    atomic_write_json(ledger_path, ledger)
+
+
+def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional[int]:
+    """Embeddings a rebuild of ``segment_id`` could not get back from the queue.
+
+    ``0`` means renaming the segment loses nothing: the palace has no database
+    yet, the directory is not a VECTOR segment the database knows, or every
+    embedding of its collection is still in ``embeddings_queue``. ``None``
+    means the figure could not be measured, and the caller must treat that as
+    a possible loss, never as "nothing was lost".
+    """
+    db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if not os.path.isfile(db_path):
+        return 0
+    try:
+        conn = open_palace_reader(db_path)
+        try:
+            owner = conn.execute(
+                "SELECT collection FROM segments WHERE id = ? AND scope = 'VECTOR'",
+                (segment_id,),
+            ).fetchone()
+            if not owner or owner[0] is None:
+                return 0
+            collection_id = owner[0]
+            # A 0.6.x BLOB seq_id sorts after every integer, so the comparison
+            # below would silently count it as replayable.
+            legacy_seq_ids = conn.execute(
+                """
+                SELECT 1
+                FROM embeddings e
+                JOIN segments s ON e.segment_id = s.id
+                WHERE s.collection = ? AND typeof(e.seq_id) != 'integer'
+                LIMIT 1
+                """,
+                (collection_id,),
+            ).fetchone()
+            if legacy_seq_ids:
+                return None
+            # Chroma keeps the row at the watermark itself, so the oldest
+            # queued seq_id is the first one a replay can still deliver.
+            oldest_queued = conn.execute(
+                "SELECT MIN(seq_id) FROM embeddings_queue WHERE topic LIKE '%' || ?",
+                (collection_id,),
+            ).fetchone()[0]
+            if oldest_queued is not None and not isinstance(oldest_queued, int):
+                return None
+            lost = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM embeddings e
+                JOIN segments s ON e.segment_id = s.id
+                WHERE s.collection = ? AND (? IS NULL OR e.seq_id < ?)
+                """,
+                (collection_id, oldest_queued, oldest_queued),
+            ).fetchone()[0]
+            return int(lost)
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError):
+        logger.debug("Could not measure replay coverage for %s", segment_id, exc_info=True)
+        return None
+
+
+def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason: str) -> bool:
+    """Rename ``seg_dir`` to ``target``, recording any loss the rename causes.
+
+    The ledger entry is written before the rename: a crash between the two
+    leaves a healthy index reported as diverged, which a repair clears, where
+    the opposite order would leave a short index reported as healthy.
+    """
+    segment_id = os.path.basename(seg_dir)
+    unreplayable = _unreplayable_embedding_count(palace_path, segment_id)
+    recorded = unreplayable != 0
+    previous: Optional[dict] = None
+    if recorded:
+        ledger = _read_quarantine_ledger(palace_path)
+        previous = ledger.get(segment_id)
+        ledger[segment_id] = {
+            "unreplayable": unreplayable,
+            "quarantined_to": os.path.basename(target),
+            "reason": reason,
+        }
+        _write_quarantine_ledger(palace_path, ledger)
+
+    try:
+        os.rename(seg_dir, target)
+    except OSError:
+        if recorded:
+            ledger = _read_quarantine_ledger(palace_path)
+            if previous is not None:
+                ledger[segment_id] = previous
+            else:
+                ledger.pop(segment_id, None)
+            with contextlib.suppress(OSError):
+                _write_quarantine_ledger(palace_path, ledger)
+        raise
+
+    if recorded:
+        lost = "an unmeasured number of" if unreplayable is None else f"{unreplayable:,}"
+        logger.error(
+            "Quarantine of %s leaves %s embedding(s) that Chroma's write-ahead queue "
+            "can no longer replay, so the rebuilt index will be incomplete. Vector "
+            "reads are disabled until `mempalace repair` rebuilds it; drawers stay "
+            "intact in SQLite and the old index is kept at %s.",
+            seg_dir,
+            lost,
+            target,
+        )
+    return True
+
+
+def _ledger_unreplayable_count(entry: dict) -> Optional[int]:
+    value = entry.get("unreplayable")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _incomplete_rebuild_message(entry: dict) -> str:
+    unreplayable = _ledger_unreplayable_count(entry)
+    lost = (
+        f"{unreplayable:,} embedding(s)"
+        if unreplayable is not None
+        else "an unmeasured number of embeddings"
+    )
+    return (
+        f"The HNSW segment was quarantined ({entry.get('reason', 'unsafe to open')}) and "
+        f"Chroma's write-ahead queue could not replay {lost} into its replacement, so "
+        "the vector index is incomplete. Vector reads are disabled until "
+        "`mempalace repair` rebuilds it. Drawers are intact in SQLite; the old index "
+        f"is kept at {entry.get('quarantined_to', 'the quarantined directory')}."
+    )
+
+
 def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> list[str]:
     """Rename HNSW segment dirs that look unsafe to open.
 
@@ -835,7 +1008,7 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
             )
 
         try:
-            os.rename(seg_dir, target)
+            _quarantine_segment_dir(palace_path, seg_dir, target, reason)
             moved.append(target)
             logger.warning(
                 "Quarantined corrupt HNSW segment %s (%s); renamed to %s",
@@ -1270,6 +1443,7 @@ def _capacity_fingerprint(palace_path: str, segment_id: Optional[str]) -> tuple:
         _db_family_signature(palace_path),
         _pickle_signature(palace_path, segment_id),
         _header_signature(palace_path, segment_id),
+        _stat_signature(_quarantine_ledger_path(palace_path)),
     )
 
 
@@ -1391,6 +1565,22 @@ def _hnsw_capacity_status_uncached(
 
         if seg_id is None or sqlite_count is None:
             out["message"] = "palace state unreadable; skipping HNSW capacity check"
+            return out
+
+        incomplete_rebuild = _read_quarantine_ledger(palace_path).get(seg_id)
+        if incomplete_rebuild is not None:
+            # Checked before any size heuristic: the replacement index can sit
+            # inside flush-lag tolerance and still be missing every vector the
+            # quarantined segment had flushed.
+            out.update(
+                {
+                    "status": "diverged",
+                    "diverged": True,
+                    "divergence": _ledger_unreplayable_count(incomplete_rebuild),
+                    "quarantined_to": incomplete_rebuild.get("quarantined_to"),
+                    "message": _incomplete_rebuild_message(incomplete_rebuild),
+                }
+            )
             return out
 
         binary_header = _read_hnsw_binary_header(
@@ -1925,7 +2115,7 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
         stamp = filename_stamp()
         target = f"{seg_dir}{_CORRUPT_SUFFIX}{stamp}"
         try:
-            os.rename(seg_dir, target)
+            _quarantine_segment_dir(palace_path, seg_dir, target, reason)
             moved.append(target)
             logger.warning("Quarantined invalid HNSW metadata in %s: %s", seg_dir, reason)
         except OSError:

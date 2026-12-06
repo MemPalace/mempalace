@@ -189,6 +189,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A quarantined HNSW segment no longer leaves a short vector index
+  reported as healthy.** Chroma rebuilds a renamed segment by replaying its
+  write-ahead queue, but purges that queue up to the flushed watermark, so
+  vectors the old index had already flushed never come back: on chromadb
+  1.5.9 a 2,600-drawer palace kept 601 searchable while `count()` still
+  returned 2,600, and the capacity probe stayed quiet for any loss under its
+  flush-lag threshold. Quarantine now counts the embeddings the queue cannot
+  replay and records them in `<palace>/hnsw_quarantine.json` before the
+  rename. While that record names the collection's current vector segment,
+  `hnsw_capacity_status` reports the index as diverged, which routes reads
+  to the SQLite fallback and points at `mempalace repair`. A rebuild gives
+  the collection a new segment and the record stops applying. Drawers and
+  the quarantined index directory are untouched. (#2510)
 - **A runaway HNSW index can no longer fill the disk unchecked.** Every
   ChromaDB add, upsert and update (mining, repair rebuilds, migrate, MCP
   writes) now runs a cheap guard first and refuses the write with an
