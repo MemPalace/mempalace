@@ -205,6 +205,19 @@ non-default backend is opt-in.
 Select with `--backend <name>`, `MEMPALACE_BACKEND=<name>`, or
 `"backend": "<name>"` in `config.json`. `rust_exact` uses the exact same `sqlite_exact.sqlite3` file on disk as `sqlite_exact` with zero data migration. See [native installation and vector CLI usage](crates/README.md) for the separately distributed wheel and executables.
 
+New GitHub releases include a `SHA256SUMS` file for the native wheels and executables
+published by the release workflow. To download and check those files, replace
+`vX.Y.Z` with the release tag:
+
+```bash
+gh release download vX.Y.Z --repo MemPalace/mempalace --dir mempalace-release
+cd mempalace-release
+sha256sum --check SHA256SUMS  # macOS: shasum -a 256 -c SHA256SUMS
+```
+
+Older releases may not have this file. The manifest checks file integrity; it
+does not independently authenticate the release.
+
 ### Native vector search
 
 `rust_exact` and the standalone `mempalace-native` CLI scan the same `sqlite_exact` database with a native Rust engine. The `rust_exact` adapter falls back to the Python backend for complex filters, requests for returned embeddings, and installs without the native extension; the `mempalace-native` executable is Rust-only and has no Python fallback. No benchmark figures are published for this release; `mempalace-native bench --db <sqlite_exact.sqlite3>` measures it on your own data. See [`crates/`](crates/) for the core workspace, PyO3 bindings, and native CLI.

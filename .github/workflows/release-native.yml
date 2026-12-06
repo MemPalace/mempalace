@@ -94,10 +94,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: native-assets
           merge-multiple: true
+      - name: Write and verify checksums for the staged assets
+        run: |
+          python scripts/write_release_checksums.py native-assets
+          cd native-assets
+          sha256sum --check SHA256SUMS
       - name: Attach native wheels and executables to the release
         env:
           GH_TOKEN: ${{ github.token }}
