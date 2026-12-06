@@ -3,24 +3,39 @@ if __name__ != "mempalace.searcher":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.searcher")
 
 
+# Floor for the rerank pool, independent of the requested limit.
+#
+# A pool that scales only with ``n_results`` starves at small limits: on a
+# corpus with many near-duplicate machine-text chunks, those chunks fill a
+# 15-candidate pool (``n_results=5``) before a more distinctive drawer is
+# retrieved, so the re-ranker never sees the best match and the result set
+# becomes a function of the caller's limit. Every candidate source (vector,
+# date-window, filter fallback, union lexical) is held to this floor.
+_MIN_RERANK_POOL = 50
+
+
 def _candidate_pool_size(n_results: int, date_window_active: bool) -> int:
     """Rerank-pool size for the drawer vector query.
 
     Without a date window this is the historical ``n_results * 3``
-    over-fetch. With one, the window filters the pool AFTER retrieval
+    over-fetch, floored at ``_MIN_RERANK_POOL`` so that a small ``n_results``
+    cannot shrink the pool below the depth the re-ranker needs to reach past
+    near-duplicate chunks. With a date window, the window filters the pool AFTER retrieval
     (ChromaDB rejects string operands for ``$gte``/``$lt``, so ``filed_at``
     can't be range-filtered server-side), and a narrow window over a large
     palace would starve a 3x pool even though matching drawers exist —
     recall is the design requirement. Widen to ``n_results * 15``, capped
     at 500 (the ceiling the filter-fallback path already uses) — except
     the pool never drops below ``n_results`` itself, or an oversized
-    request could return fewer rows than an unfiltered query would.
+    request could return fewer rows than an unfiltered query would, and
+    never below ``_MIN_RERANK_POOL``, or a small windowed request would
+    fetch fewer candidates than the same request without a window.
     ``date_filter_pool_truncated`` in the response flags a full pool so a
     capped result is never silent.
     """
     if not date_window_active:
-        return n_results * 3
-    return max(min(n_results * 15, 500), n_results)
+        return max(n_results * 3, _MIN_RERANK_POOL)
+    return max(min(n_results * 15, 500), n_results, _MIN_RERANK_POOL)
 
 
 _CLOSET_RESULT_POOL_MULTIPLIER = 4
@@ -32,12 +47,14 @@ def _candidate_pool_limits(
     n_results: int,
     date_window_active: bool = False,
 ) -> tuple[int, int]:
-    """Return vector-query and pre-enrichment candidate limits.
+    """Return the vector-query size and how many of those rows reach the rerank.
 
-    Date-window searches retain the wider current-develop pool because the
-    timestamp constraint is applied after retrieval. The normal vector path
-    also remains at least four times wide through closet enrichment. Union
-    mode keeps only the requested top vector candidates before lexical merge.
+    Date-window searches retain the wider pool because the timestamp
+    constraint is applied after retrieval. The normal vector path is also
+    at least four times ``n_results`` wide. Both strategies rerank every
+    row they fetched: union mode adds its lexical candidates to the whole
+    floored vector pool, so a small ``n_results`` cannot cut a vector
+    candidate before the re-ranker has scored it.
     """
     base_query_limit = _candidate_pool_size(
         n_results,
@@ -45,7 +62,7 @@ def _candidate_pool_limits(
     )
 
     if candidate_strategy == "union":
-        return base_query_limit, n_results
+        return base_query_limit, base_query_limit
 
     widened = max(
         base_query_limit,
@@ -125,12 +142,13 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
 
     ``text`` is the matched drawer, verbatim. Chunks beside that drawer's
     own chunk index go in ``context``. Closets boost ranking; they do not
-    replace the drawer they pointed at.
+    replace the drawer they pointed at. Only closet-boosted hits are
+    enriched; plain drawer hits and union-mode lexical hits are left alone.
     """
     source_cache: dict = {}
 
     for hit in hits:
-        if hit.get("matched_via") == "drawer":
+        if hit.get("matched_via") != "drawer+closet":
             continue
         full_source = hit.get("_source_file_full") or ""
         if not full_source:
@@ -348,6 +366,10 @@ def _finalize_candidate_hits(
     hits = _fold_copies_across_sources(
         _dedupe_rendered_hits(ranked), _search_hit_source, _search_hit_ref
     )[:n_results]
+
+    # Ranking, dedup and folding never read the neighbor context, so it is
+    # fetched only for the hits that are returned, not for the whole pool.
+    hits = _enrich_closet_hits(hits, drawers_col)
 
     for hit in hits:
         hit.pop("_sort_key", None)

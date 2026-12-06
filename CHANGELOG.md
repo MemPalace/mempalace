@@ -338,6 +338,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   erase; deleting a source erases its re-mine history in
   `drawer_revisions.jsonl` too. Deleting a single drawer keeps the re-mine
   history of its position until its source is deleted.
+- **Search no longer returns a different set of drawers depending on the
+  limit.** The pool of candidates handed to the re-ranker scaled with the
+  requested limit alone, so at the default limit of 5 a run of
+  near-duplicate chunks could fill it and the drawer the re-ranker would
+  have put first was never scored: it showed up at `limit=20` and was
+  missing at `limit=5`. Every candidate source now fetches at least 50 rows
+  whatever the limit: the vector query, the date-window pool, the unfiltered
+  retry after a failed filtered query, and the lexical side of
+  `candidate_strategy="union"`. Union mode also re-ranks the whole vector
+  pool instead of cutting it to the limit first, and closet boosts are
+  fetched for the same number of sources at any limit. Neighbor context for
+  closet hits is now read only for the hits that are returned.
+  ([#2175](https://github.com/MemPalace/mempalace/issues/2175))
 
 ---
 
