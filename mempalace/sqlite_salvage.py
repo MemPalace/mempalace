@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import stat
@@ -17,6 +16,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from pathlib import Path
 
 
 class SQLiteSalvageError(RuntimeError):
@@ -110,7 +110,8 @@ def _snapshot(source, target):
             opened = _signature(os.fstat(src.fileno()))
             if not _same_file_content(expected, opened):
                 raise SQLiteSalvageError(f"Source {name} changed before the snapshot")
-            out_fd = os.open(target / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            out_fd = os.open(target / name, out_flags, 0o600)
             digest = hashlib.sha256()
             with os.fdopen(out_fd, "wb") as out:
                 for chunk in iter(lambda: src.read(1024 * 1024), b""):

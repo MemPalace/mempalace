@@ -1,15 +1,15 @@
 """Offline salvage must preserve exact recoverable text and original files."""
 
 import argparse
-from contextlib import closing
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -116,6 +116,7 @@ def test_real_corrupt_header_recovers_exact_text_without_modifying_source(tmp_pa
     # Opening Chroma or resolving an embedder here would touch corrupt data or
     # make offline recovery depend on unrelated model configuration.
     import chromadb
+
     import mempalace.embedding
 
     monkeypatch.setattr(chromadb, "PersistentClient", lambda *a, **k: pytest.fail("opened Chroma"))
@@ -638,3 +639,21 @@ def test_recovery_apply_refuses_statements_outside_the_stage(tmp_path, statement
             sql, target, deadline=time.monotonic() + 30, error_file=tmp_path / "err.txt"
         )
     assert not (tmp_path / "outside.db").exists()
+
+
+def test_snapshot_preserves_binary_lf_bytes(tmp_path):
+    """_snapshot must copy binary files verbatim, including 0x0A bytes on Windows."""
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    payload = b"SQLite format 3\x00\x0a\x0d\x0a\x0a\x00\xff\x0a" * 256
+    (source / "chroma.sqlite3").write_bytes(payload)
+
+    hashes = salvage._snapshot(source, target)
+
+    copied = (target / "chroma.sqlite3").read_bytes()
+    assert copied == payload
+    assert hashes["chroma.sqlite3"]["bytes"] == len(payload)
+    assert hashes["chroma.sqlite3"]["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert hashlib.sha256(copied).hexdigest() == hashes["chroma.sqlite3"]["sha256"]
