@@ -189,6 +189,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A runaway HNSW index can no longer fill the disk unchecked.** Every
+  ChromaDB add, upsert and update (mining, repair rebuilds, migrate, MCP
+  writes) now runs a cheap guard first and refuses the write with an
+  actionable `HnswDiskGuardError` when a segment's `link_lists.bin` occupies
+  more than 10x its `data_level0.bin` (and over 64 MiB), or when the palace
+  volume has under 1 GiB free. The write is refused before it reaches Chroma,
+  so the palace stays as it was and readable; deletes are never blocked.
+  `link_lists.bin` is measured by allocated size (`st_blocks` on POSIX,
+  `GetCompressedFileSizeW` on Windows). Tune with `MEMPALACE_HNSW_MAX_LINK_RATIO`
+  / `hnsw_max_link_ratio` and `MEMPALACE_MIN_FREE_DISK_MB` / `min_free_disk_mb`;
+  `0` turns either check off. The guard cannot interrupt a Chroma write that is
+  already running; it stops further batches.
+  ([#1091](https://github.com/MemPalace/mempalace/issues/1091))
 - **The HTTP hub answers `GET` and `DELETE` on `/mcp` with `405 Allow: POST`.**
   The hub replies to POST with JSON and has no SSE stream or sessions.
   `GET /mcp` returned 404 and `DELETE` returned 501, so streamable-HTTP
