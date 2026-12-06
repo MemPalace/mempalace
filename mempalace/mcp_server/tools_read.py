@@ -983,7 +983,7 @@ def _tunnel_room_name(value: str) -> str:
     ``create_tunnel`` stores rooms verbatim (``_require_name``): entity tunnels
     use ``entity:<entity>`` with paths and URLs, and topic tunnels use
     ``topic:<name>``. ``sanitize_name`` rejects ``:``, ``/`` and ``\\``, so the
-    read path could not follow any endpoint the writer accepts (issue #3027).
+    read path could not follow any endpoint the writer accepts.
     The value is only compared with tunnel-file endpoints, never used as a
     path or metadata value.
     """
