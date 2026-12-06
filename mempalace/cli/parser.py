@@ -460,8 +460,8 @@ def main():
     p_repair = sub.add_parser(
         "repair",
         help=(
-            "Rebuild palace vector index (legacy mode) or un-poison max_seq_id rows "
-            "(--mode max-seq-id)"
+            "Rebuild palace vector index (legacy mode), un-poison max_seq_id rows "
+            "(--mode max-seq-id), or rebuild only the full-text index (--mode fts-rebuild)"
         ),
     )
     p_repair.add_argument(
@@ -488,14 +488,18 @@ def main():
     )
     p_repair.add_argument(
         "--mode",
-        choices=["legacy", "max-seq-id", "from-sqlite"],
+        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild"],
         default="legacy",
         help=(
             "legacy: full-palace rebuild via the chromadb client (default). "
             "max-seq-id: un-poison max_seq_id rows corrupted by the legacy 0.6.x shim. "
             "from-sqlite: rebuild by reading rows directly from chroma.sqlite3, "
             "bypassing the chromadb client. Use when legacy mode bails because the "
-            "chromadb client cannot open the collection."
+            "chromadb client cannot open the collection. "
+            "fts-rebuild: rebuild only the full-text (FTS5) index inside chroma.sqlite3 "
+            "under the palace writer lease and verify it with FTS5's integrity-check; "
+            "drawers, embeddings and HNSW files are not touched. Refuses when quick_check "
+            "reports damage outside the index."
         ),
     )
     p_repair.add_argument(

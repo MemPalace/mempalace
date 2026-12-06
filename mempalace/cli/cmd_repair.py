@@ -250,6 +250,31 @@ def _exit_if_writer_active(result) -> None:
         raise SystemExit(2)
 
 
+def _repair_max_seq_id(palace_path, args) -> None:
+    """``repair --mode max-seq-id``."""
+    from ..repair import repair_max_seq_id
+
+    result = repair_max_seq_id(
+        palace_path,
+        segment=getattr(args, "segment", None),
+        from_sidecar=getattr(args, "from_sidecar", None),
+        backup=getattr(args, "backup", True),
+        dry_run=getattr(args, "dry_run", False),
+        assume_yes=getattr(args, "yes", False),
+    )
+    _exit_if_writer_active(result)
+
+
+def _repair_fts_rebuild(palace_path, args) -> None:
+    """``repair --mode fts-rebuild``: exit 2 on a held lease, 1 on any non-success."""
+    from ..repair import rebuild_fts5_index
+
+    result = rebuild_fts5_index(palace_path, dry_run=getattr(args, "dry_run", False))
+    _exit_if_writer_active(result)
+    if result["status"] not in ("rebuilt", "dry-run", "no-fts5"):
+        sys.exit(1)
+
+
 def cmd_repair(args):
     """Rebuild palace vector index from SQLite metadata.
 
@@ -281,18 +306,15 @@ def cmd_repair(args):
         args.mode = "from-sqlite"
         args.archive_existing = True
 
-    if getattr(args, "mode", "legacy") == "max-seq-id":
-        from ..repair import repair_max_seq_id
-
-        result = repair_max_seq_id(
-            palace_path,
-            segment=getattr(args, "segment", None),
-            from_sidecar=getattr(args, "from_sidecar", None),
-            backup=getattr(args, "backup", True),
-            dry_run=getattr(args, "dry_run", False),
-            assume_yes=getattr(args, "yes", False),
-        )
-        _exit_if_writer_active(result)
+    # Modes that never embed run before the embedding-model gate: a
+    # misconfigured model must not stand between an operator and a repair
+    # that does not use it.
+    sqlite_only_mode = {
+        "max-seq-id": _repair_max_seq_id,
+        "fts-rebuild": _repair_fts_rebuild,
+    }.get(getattr(args, "mode", "legacy"))
+    if sqlite_only_mode is not None:
+        sqlite_only_mode(palace_path, args)
         return
 
     if not getattr(args, "dry_run", False):
