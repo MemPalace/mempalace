@@ -406,6 +406,60 @@ def connect_sqlite_read(
     return sqlite3.connect(sqlite_read_uri(db_path), uri=True, **kwargs)
 
 
+# Locations for which the split-brain warning has already been emitted in
+# this process. Resolution can run on hot paths, so the warning must stay a
+# one-shot per location pair instead of a log flood.
+_SPLIT_BRAIN_WARNED: set = set()
+
+
+def _chroma_store_has_rows(db_path: str) -> bool:
+    """Whether ``db_path`` is a ChromaDB store holding at least one row.
+
+    Presence alone does not settle the leaf question: a valid but empty
+    ``chroma.sqlite3`` at the configured path and a populated one in a child
+    is a split brain, and the store holding data is the palace. The probe
+    counts rows through a read-only connection. A file that exists but
+    cannot be read counts as holding rows, so an unverifiable store is never
+    passed over for another one — the same conservative rule the
+    knowledge-graph probe in :mod:`mempalace.paths` uses.
+    """
+    import sqlite3
+
+    if not os.path.isfile(db_path):
+        return False
+    try:
+        conn = connect_sqlite_read(db_path)
+    except sqlite3.Error:
+        # Exists but cannot be opened read-only: treat as holding rows.
+        return True
+    try:
+        row = conn.execute("SELECT EXISTS (SELECT 1 FROM embeddings)").fetchone()
+    except sqlite3.OperationalError:
+        # No embeddings table: not a ChromaDB store, nothing to preserve.
+        return False
+    except sqlite3.Error:
+        # Corrupt or otherwise unreadable: treat as holding rows (safe side).
+        return True
+    finally:
+        conn.close()
+    return bool(row and row[0])
+
+
+def _child_leaves(base, join, listdir, isdir, isfile):
+    """Immediate subdirectories of ``base`` holding a ChromaDB store file."""
+    try:
+        entries = listdir(base)
+    except OSError:
+        # Not a directory yet (first-run palace) or unreadable: nothing to
+        # re-point to; the caller falls through and creates the store.
+        return []
+    return [
+        join(base, name)
+        for name in entries
+        if isdir(join(base, name)) and isfile(join(base, name, _CHROMA_SQLITE_NAME))
+    ]
+
+
 def canonical_palace_path(palace_path: str) -> str:
     return _resolve_palace_leaf(palace_path)
 
@@ -419,19 +473,32 @@ def _resolve_palace_leaf(palace_path: str, _os=None, _pathmod=None) -> str:
     ``config.json`` entry, or the ``MEMPALACE_PALACE_PATH`` env var —
     resolving to the parent silently opens an **empty** reader database while
     the real corpus lives in one of the child leaves. That is the reader/
-    writer split-brain tracked in :issue:`2404`: ``mine`` may have written to
-    the child (via a CLI env var that landed there) while ``search`` opens the
-    parent and sees nothing.
+    writer split-brain: ``mine`` may have written to the child (via a CLI env
+    var that landed there) while ``search`` opens the parent and sees nothing.
 
     The resolution rules, checked in order:
 
-    1. ``palace_path`` itself holds ``chroma.sqlite3`` — it already **is** the
-       leaf (or is an empty leaf about to be created) — return it unchanged.
-    2. Otherwise, exactly one immediate child directory holds a store —
-       return that child, which is unambiguously the intended palace.
-    3. Otherwise (no child holds a store, or more than one does) return
-       ``palace_path`` unchanged. An ambiguous or not-yet-initialised palace
-       must never be re-pointed to a guessed sibling.
+    1. ``palace_path`` itself holds a store **with rows** — it already **is**
+       the live leaf — return it unchanged. A store holding data is never
+       second-guessed.
+    2. ``palace_path`` holds an **empty** store (valid schema, zero rows) and
+       exactly one immediate child holds a store with rows — return that
+       child, and log a one-shot warning naming both locations. That is the
+       split-brain case: the configured parent is an empty placeholder and
+       the populated child is the intended palace.
+    3. ``palace_path`` holds an empty store and zero or several children hold
+       data — return ``palace_path`` unchanged. Genuinely ambiguous; never
+       re-point to a guessed sibling. (A warning is logged when several do.)
+    4. ``palace_path`` holds no store at all: exactly one immediate child
+       holds a store — return that child, which is unambiguously the intended
+       palace. Otherwise return ``palace_path`` unchanged (not yet
+       initialised, or ambiguous).
+
+    The row probe reads through a read-only connection and is tolerant of
+    unreadable or non-Chroma files (they count as holding rows, so a store is
+    never passed over for another one). It runs at resolution time only —
+    callers that resolve on a hot path are expected to cache the result per
+    config instance.
 
     This keeps the invariant "the reader opens the same store the writer
     wrote to" in one place, so every consumer of ``palace_path`` benefits.
@@ -440,6 +507,8 @@ def _resolve_palace_leaf(palace_path: str, _os=None, _pathmod=None) -> str:
     can be exercised against a Windows path flavour (``ntpath`` + fake FS
     predicates) from a non-Windows host — see the cross-platform tests. They
     default to the native OS modules, so every runtime consumer is unchanged.
+    The row probe always uses the native OS (fake-FS test paths are not real
+    files), which is why a fake store file counts as "empty" there.
     """
     if _pathmod is None:
         import os as _native_os
@@ -455,18 +524,46 @@ def _resolve_palace_leaf(palace_path: str, _os=None, _pathmod=None) -> str:
 
     base = abspath(expanduser(palace_path))
     if isfile(join(base, _CHROMA_SQLITE_NAME)):
+        if _chroma_store_has_rows(join(base, _CHROMA_SQLITE_NAME)):
+            # The configured path itself is a live store — never second-guess it.
+            return base
+        # The configured path holds an EMPTY store: a reader opening it sees
+        # nothing while the corpus may sit in a child. Prefer the one child
+        # that actually holds data, and say so once instead of picking
+        # silently (rule 2 above).
+        leaves = _child_leaves(base, join, listdir, isdir, isfile)
+        populated = [
+            leaf for leaf in leaves if _chroma_store_has_rows(join(leaf, _CHROMA_SQLITE_NAME))
+        ]
+        if len(populated) == 1:
+            leaf = populated[0]
+            if (base, leaf) not in _SPLIT_BRAIN_WARNED:
+                _SPLIT_BRAIN_WARNED.add((base, leaf))
+                logger.warning(
+                    "palace_path points at %s, which holds an empty ChromaDB "
+                    "store, while %s holds the data; opening %s. The two "
+                    "locations are separate palaces and will not be merged.",
+                    base,
+                    leaf,
+                    leaf,
+                )
+            return leaf
+        if populated:
+            key = (base, tuple(populated))
+            if key not in _SPLIT_BRAIN_WARNED:
+                _SPLIT_BRAIN_WARNED.add(key)
+                logger.warning(
+                    "palace_path points at %s, which holds an empty ChromaDB "
+                    "store, and several children hold data (%s); using %s "
+                    "without re-pointing. Decide which palace is the real one "
+                    "to avoid split-brain.",
+                    base,
+                    ", ".join(populated),
+                    base,
+                )
+            return base
         return base
-    try:
-        entries = listdir(base)
-    except OSError:
-        # Not a directory yet (first-run palace) or unreadable: nothing to
-        # re-point to; let the caller fall through and create it.
-        return base
-    leaves = [
-        join(base, name)
-        for name in entries
-        if isdir(join(base, name)) and isfile(join(base, name, _CHROMA_SQLITE_NAME))
-    ]
+    leaves = _child_leaves(base, join, listdir, isdir, isfile)
     if len(leaves) == 1:
         return leaves[0]
     return base
@@ -834,15 +931,16 @@ class MempalaceConfig:
         - Caching / invalidation contract:
 
         - The cache is written only when the *resolved* path already
-          holds ``chroma.sqlite3``.  That state is definitive for the
-          life of the instance, so it is safe to memoize per source path.
-        - A resolution to an *uninitialised* state (no store found, or an
-          ambiguous parent) is a **transient** observation — it is not
-          memoized, so the next access re-probes on disk and picks up a
-          leaf that a separate process created between the two reads.  This
-          is the split-brain window guarded against, and the
-          re-detection cost is one ``isfile`` on the resolved path per
-          uninitialised access (no ``listdir`` once a leaf exists).
+          holds a ChromaDB store **with rows**.  That state is definitive
+          for the life of the instance, so it is safe to memoize per source
+          path.
+        - A resolution to a *transient* state (no store found, an **empty**
+          store, or an ambiguous parent) is **not** memoized, so the next
+          access re-probes on disk and picks up data a separate process
+          wrote in the meantime.  This is the split-brain window guarded
+          against, and the re-detection cost per unresolved access is one
+          store-file check plus a row-count probe when a store file exists
+          (no ``listdir`` unless the parent itself holds an empty store).
         - The cache is cleared independently by ``_persist_file_config``,
           which is the setter-driven invalidation path — kept for belt and
           braces, and because the source path itself can change on disk.
@@ -894,10 +992,18 @@ class MempalaceConfig:
             return cached[1]
 
         # --- slow path: resolve and conditionally memoise ---------------------
-        # A leaf that holds the store is definitive → memoize.
-        # A leaf that does NOT hold the store is transient (no palace yet, or
-        # an ambiguous parent) → do NOT memoize, so the next access re-probes
-        # and picks up the leaf a separate process created in between.
+        # A resolved path that actually holds a chroma.sqlite3 store is
+        # definitive → memoize it, so the 147-call-site MCP hot path returns
+        # from the dict in O(1) instead of re-statting on every access.
+        # A resolved path with no store (not yet initialised, or an ambiguous
+        # parent) is transient → do NOT memoize, so the next access re-probes
+        # and picks up a leaf a separate process created in the meantime.
+        #
+        # Split-brain note: the data-aware selection above already re-pointed
+        # an empty parent at its populated child, so ``resolved`` here is the
+        # child — which holds a store and is therefore memoized. An empty base
+        # with no populated child still resolves to the base, and its empty
+        # store marks it as initialised (definitive) rather than transient.
         resolved = canonical_palace_path(source)
         if os.path.isfile(os.path.join(resolved, _CHROMA_SQLITE_NAME)):
             self._palace_path_cache = (source, resolved)

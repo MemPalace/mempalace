@@ -1,10 +1,13 @@
 """Tests for palace_path tilde expansion in MempalaceConfig."""
 
 import json
+import logging
 import ntpath
 import os
 import tempfile
 from unittest import mock
+
+import pytest
 
 from mempalace.config import (
     MempalaceConfig,
@@ -351,3 +354,204 @@ def test_canonical_leaf_windows_missing_dir_passes_through():
     base = "D:\\palace-root"
     fs = _FakeWindowsOS(unreadable={base})
     assert _resolve_palace_leaf(base, _os=fs, _pathmod=ntpath) == "D:\\palace-root"
+
+
+# ---------------------------------------------------------------------------
+# Data-aware leaf selection (split-brain)
+#
+# Presence of chroma.sqlite3 is not ownership: an EMPTY store at the
+# configured path (valid schema, zero rows) with a populated store in a
+# child is a split brain, and the reader must open the populated child.
+# These tests build real ChromaDB-shaped SQLite stores (collections,
+# segments, embeddings tables — the layout ChromaDB writes) so the row
+# probe is exercised against actual data, not fake files.
+# ---------------------------------------------------------------------------
+
+
+def _make_store(path: str, rows: int) -> None:
+    """Create a ChromaDB-shaped store at ``path`` holding ``rows`` drawer rows.
+
+    ``rows=0`` is the empty-store state from the split-brain report: a
+    valid database (schema tables present) with no embeddings in it.
+    """
+    import sqlite3
+
+    os.makedirs(path, exist_ok=True)
+    conn = sqlite3.connect(os.path.join(path, "chroma.sqlite3"))
+    try:
+        conn.execute("CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL)")
+        conn.execute("CREATE TABLE segments (id TEXT PRIMARY KEY, collection TEXT, scope TEXT)")
+        conn.execute(
+            "CREATE TABLE embeddings (id INTEGER PRIMARY KEY, "
+            "embedding_id TEXT NOT NULL, segment_id TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO collections (id, name) VALUES ('c1', 'drawers')")
+        conn.execute("INSERT INTO segments (id, collection, scope) VALUES ('c1', 'c1', 'VECTOR')")
+        for i in range(rows):
+            conn.execute(
+                "INSERT INTO embeddings (embedding_id, segment_id) VALUES (?, 'c1')",
+                (f"drawer-{i}",),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _reset_split_brain_warnings():
+    import mempalace.config as config_mod
+
+    config_mod._SPLIT_BRAIN_WARNED.clear()
+
+
+def test_split_brain_empty_parent_populated_child_opens_child(tmp_path, caplog):
+    """The report's exact shape: parent holds an empty store, child holds data.
+
+    The reader must open the populated child — never the empty parent —
+    and the selection must be visible: a warning naming both locations.
+    """
+    import mempalace.config as config_mod
+
+    _reset_split_brain_warnings()
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    _make_store(parent, rows=0)
+    _make_store(child, rows=1)
+
+    with caplog.at_level(logging.WARNING, logger="mempalace.config"):
+        assert config_mod.canonical_palace_path(parent) == child
+
+    messages = [record.message for record in caplog.records]
+    assert any(parent in m and child in m for m in messages)
+
+
+def test_split_brain_warning_is_one_shot_per_location(tmp_path, caplog):
+    """Re-resolution must not flood the log: one warning per location pair."""
+    import mempalace.config as config_mod
+
+    _reset_split_brain_warnings()
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    _make_store(parent, rows=0)
+    _make_store(child, rows=1)
+
+    with caplog.at_level(logging.WARNING, logger="mempalace.config"):
+        assert config_mod.canonical_palace_path(parent) == child
+        assert config_mod.canonical_palace_path(parent) == child
+        assert config_mod.canonical_palace_path(parent) == child
+
+    assert len(caplog.records) == 1
+
+
+def test_split_brain_populated_parent_is_never_repointed(tmp_path, caplog):
+    """A store holding data at the configured path is the palace, full stop."""
+    import mempalace.config as config_mod
+
+    _reset_split_brain_warnings()
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    _make_store(parent, rows=3)
+    _make_store(child, rows=0)
+
+    with caplog.at_level(logging.WARNING, logger="mempalace.config"):
+        assert config_mod.canonical_palace_path(parent) == parent
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_split_brain_empty_parent_ambiguous_children_never_guess(tmp_path, caplog):
+    """Empty parent, several populated children: no re-pointing, loud warning."""
+    import mempalace.config as config_mod
+
+    _reset_split_brain_warnings()
+    parent = str(tmp_path)
+    a = str(tmp_path / "a")
+    b = str(tmp_path / "b")
+    _make_store(parent, rows=0)
+    _make_store(a, rows=1)
+    _make_store(b, rows=2)
+
+    with caplog.at_level(logging.WARNING, logger="mempalace.config"):
+        assert config_mod.canonical_palace_path(parent) == parent
+
+    messages = [record.message for record in caplog.records]
+    assert any(parent in m and a in m and b in m for m in messages)
+
+
+def test_split_brain_empty_parent_no_populated_child_stays_silent(tmp_path, caplog):
+    """Empty parent + empty child: not a split brain, no re-point, no noise."""
+    import mempalace.config as config_mod
+
+    _reset_split_brain_warnings()
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    _make_store(parent, rows=0)
+    _make_store(child, rows=0)
+
+    with caplog.at_level(logging.WARNING, logger="mempalace.config"):
+        assert config_mod.canonical_palace_path(parent) == parent
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_palace_path_property_split_brain_repoints_and_caches(tmp_path):
+    """Property level: split-brain resolves to the child and memoizes it.
+
+    The populated leaf is definitive, so the cache is written and repeated
+    reads stay O(1) — the performance contract holds in the split-brain
+    case too.
+    """
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    _make_store(parent, rows=0)
+    _make_store(child, rows=1)
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+    cfg._file_config["palace_path"] = parent
+    with mock.patch(
+        "mempalace.config.canonical_palace_path", side_effect=canonical_palace_path
+    ) as sp:
+        assert cfg.palace_path == child
+        assert cfg.palace_path == child
+    assert sp.call_count == 1
+
+
+def test_split_brain_real_chroma_stores_end_to_end(tmp_path):
+    """fatkobra's repro with stores built by chromadb itself at both paths.
+
+    Parent: a chromadb-initialized store with zero rows. Child: the same,
+    plus one drawer. The resolver must pick the child.
+    """
+    import mempalace.config as config_mod
+
+    chromadb = pytest.importorskip("chromadb")
+
+    parent = str(tmp_path)
+    child = str(tmp_path / "palace")
+    parent_client = chromadb.PersistentClient(parent)
+    parent_client.get_or_create_collection("drawers")
+    child_client = chromadb.PersistentClient(child)
+    child_client.get_or_create_collection("drawers").add(
+        ids=["drawer-1"],
+        documents=["the verbatim words"],
+        embeddings=[[0.5] * 16],
+    )
+    _close_chroma_clients(parent_client, child_client)
+
+    _reset_split_brain_warnings()
+    assert config_mod.canonical_palace_path(parent) == child
+
+
+def _close_chroma_clients(*clients):
+    """Release chromadb clients so the store files are closed and readable."""
+    for client in clients:
+        system = getattr(client, "_system", None)
+        try:
+            if system is not None:
+                system.stop()
+                continue
+        except Exception:
+            pass
+        try:
+            client.__del__()
+        except Exception:
+            pass
