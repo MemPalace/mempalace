@@ -269,3 +269,213 @@ def test_numeric_filter_coercion_matches_python_fallback(tmp_path):
 
     result = col.query(query_embeddings=[_vec(0.1)], n_results=5, where={"n": {"$lt": 100}})
     assert set(result["ids"][0]) == {"s2"}
+
+
+# ── Review-round tests (independent model review, 2026-12-07) ─────────────
+# Each test pins one finding that the pre-existing suite could not see:
+# the Python-filter branch ranked by insertion rowid (blocker a returned),
+# case-folded vec0 table collisions, the dead FTS-cleanup guard in
+# delete_collection, the full-collection scan of get(ids=...), n_results=0,
+# read-only opens that mutated, and inverted lexical score signs.
+
+
+def _unit_angle(angle: float) -> list[float]:
+    import math
+
+    v = [0.0] * DIM
+    v[0], v[1] = math.cos(angle), math.sin(angle)
+    return v
+
+
+def test_filtered_python_branch_returns_nearest_not_rowid(tmp_path):
+    """$or forces the Python-filter branch. Insertion order is FARTHEST-first;
+    a rowid-ordered truncation would return m0,m1,m2 - the query must return
+    the NEAREST matches (m5,m4,m3), proving distances rank the whole set."""
+    backend, col = _collection(tmp_path)
+    ids, docs, metas, embs = [], [], [], []
+    for k in range(6):
+        ids.append(f"m{k}")
+        docs.append(f"needle {k}")
+        metas.append({"kind": "m"})
+        embs.append(_unit_angle((6 - k) * 0.15))  # m5 closest to [1,0,...]
+    for k in range(6):
+        ids.append(f"x{k}")
+        docs.append(f"noise {k}")
+        metas.append({"kind": "x"})
+        embs.append(_unit_angle(0.02))  # closer than any m, but filtered out
+    col.add(documents=docs, ids=ids, metadatas=metas, embeddings=embs)
+
+    result = col.query(
+        query_embeddings=[[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        n_results=3,
+        where={"$or": [{"kind": "m"}, {"kind": "never"}]},
+    )
+    assert result["ids"][0] == ["m5", "m4", "m3"]
+    dists = result["distances"][0]
+    assert dists == sorted(dists)
+
+
+def test_collection_names_cannot_collide_by_case(tmp_path):
+    """SQLite folds doc_vec_Foo and doc_vec_foo into one table; the names are
+    BINARY-unique rows. Creation must reject the collision, not share a table."""
+    backend, foo = _collection(tmp_path, name="Foo")
+    foo.add(documents=["f"], ids=["f1"], embeddings=[_vec(0.5)])
+    with pytest.raises(ValueError):
+        backend.get_collection(
+            palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+            collection_name="foo",
+            create=True,
+        )
+    # the original collection must stay intact and queryable
+    assert foo.query(query_embeddings=[_vec(0.5)], n_results=1)["ids"][0] == ["f1"]
+
+
+def test_delete_collection_clears_fts_rows(tmp_path):
+    """The meta lookup compared sqlite3.Row to a tuple: always False, so
+    docs_fts rows were never deleted and grew unbounded across cycles."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["alpha needle text"], ids=["t1"], embeddings=[_vec(0.5)])
+    backend.delete_collection(str(tmp_path), "mempalace_drawers")
+
+    conn = sqlite3.connect(tmp_path / "sqlite_vec.sqlite3")
+    try:
+        left = conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
+    finally:
+        conn.close()
+    assert left == 0
+
+
+def test_get_by_ids_uses_targeted_lookup(tmp_path):
+    """get(ids=[one]) must not read every row and every embedding blob of a
+    200-row collection: assert the executed SQL, via a recording handle."""
+
+    class _RecordingCursor:
+        def __init__(self, real, sqls):
+            self._real = real
+            self._sqls = sqls
+
+        def execute(self, sql, *args, **kwargs):
+            self._sqls.append(sql)
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._real.__exit__(*exc)
+
+    class _RecordingConn:
+        def __init__(self, real):
+            self._real = real
+            self.sqls: list[str] = []
+
+        def cursor(self):
+            return _RecordingCursor(self._real.cursor(), self.sqls)
+
+        def execute(self, sql, *args, **kwargs):
+            self.sqls.append(sql)
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=[f"d{i}" for i in range(200)],
+        ids=[f"i{i}" for i in range(200)],
+        embeddings=[_vec(0.1 + (i % 9) * 0.01) for i in range(200)],
+    )
+    handle = col._handle
+    real = handle.conn
+    rec = _RecordingConn(real)
+    handle.conn = rec
+    try:
+        got = col.get(ids=["i7"])
+    finally:
+        handle.conn = real
+    assert got["ids"] == ["i7"]
+    doc_reads = [s for s in rec.sqls if "FROM documents" in s]
+    # exactly ONE targeted statement: no full-collection scan, no per-row pass
+    assert len(doc_reads) == 1
+    assert " IN (" in doc_reads[0]
+
+
+def test_query_zero_results_returns_empty(tmp_path):
+    """n_results=0 used to return one hit: max(n*3, 10) fetched ten, then the
+    len>=0 break kept the first append."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    result = col.query(query_embeddings=[_vec(0.5)], n_results=0)
+    assert result["ids"][0] == []
+    assert result["distances"][0] == []
+
+
+def test_read_only_open_does_not_mutate(tmp_path):
+    """A read-only inspection must not create WAL sidecars nor write schema:
+    the old path ignored options and ran _init_schema (meta write + WAL)."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    backend.close()  # clean shutdown checkpoints and removes the WAL
+
+    db = tmp_path / "sqlite_vec.sqlite3"
+    before = db.stat().st_mtime_ns
+    ro_backend = SQLiteVecBackend()
+    ro = ro_backend.get_collection(str(tmp_path), "mempalace_drawers", options={"read_only": True})
+    assert ro.get()["ids"] == ["x1"]
+    # inspections on the same backend must also stay write-free
+    assert ro_backend.list_collection_names(str(tmp_path)) == ["mempalace_drawers"]
+    assert not (tmp_path / "sqlite_vec.sqlite3-wal").exists()
+    assert db.stat().st_mtime_ns == before
+    with pytest.raises(sqlite3.OperationalError):
+        ro.add(documents=["nope"], ids=["n1"], embeddings=[_vec(0.3)])
+    ro_backend.close()
+
+
+def test_read_only_handle_retires_when_writer_touches(tmp_path):
+    """immutable=1 bypasses SQLite change detection: a cached read-only
+    handle must not serve a stale snapshot once a writer commits - the
+    sibling retires such handles, this test pins the same contract."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    backend.close()  # checkpoint: the writer leaves no sidecar behind
+
+    ro_backend = SQLiteVecBackend()
+    ro = ro_backend.get_collection(str(tmp_path), "mempalace_drawers", options={"read_only": True})
+    assert ro.get()["ids"] == ["x1"]
+
+    writer = SQLiteVecBackend()
+    wcol = writer.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+    )
+    wcol.add(documents=["y"], ids=["y2"], embeddings=[_vec(0.6)])
+    writer.close()  # final close checkpoints the WAL into the main db
+
+    # retirement happens on the next backend-level open (the status/wakeup
+    # pattern); a collection already bound to the frozen handle keeps its
+    # snapshot, exactly like the sibling's contract
+    ro2 = ro_backend.get_collection(str(tmp_path), "mempalace_drawers", options={"read_only": True})
+    try:
+        assert "y2" in ro2.get()["ids"]
+    finally:
+        ro_backend.close()
+
+
+def test_lexical_fts_scores_are_higher_is_better(tmp_path):
+    """FTS5 rank is negative-best; the LexicalHit contract (sibling backend and
+    this class's own BM25 fallback) is positive-best. Inverted signs make any
+    downstream merge rank upside down."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["zeta zeta zeta alpha", "beta beta gamma delta"],
+        ids=["strong", "weak"],
+        embeddings=[_vec(0.5), _vec(0.6)],
+    )
+    hits = col.lexical_search(query="alpha zeta", n_results=5).hits
+    assert [h.id for h in hits][0] == "strong"
+    assert all(h.score > 0 for h in hits)
+    scores = [h.score for h in hits]
+    assert scores == sorted(scores, reverse=True)

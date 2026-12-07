@@ -74,7 +74,9 @@ def main() -> None:
     vec_db_path = os.path.join(args.vec_path, "sqlite_vec.sqlite3")
     if os.path.exists(vec_db_path):
         print(f"   Removing existing {vec_db_path} (migration is not incremental)")
-        os.unlink(vec_db_path)
+        for stale in (vec_db_path, vec_db_path + "-wal", vec_db_path + "-shm"):
+            if os.path.exists(stale):
+                os.unlink(stale)
 
     backend = SQLiteVecBackend()
     dst = backend.create_collection(args.vec_path, args.collection)
@@ -89,7 +91,10 @@ def main() -> None:
     # 3. Import in batches through the backend API
     print(f"3. Importing {len(all_ids)} drawers...")
     page_size = 500
+    source_total = len(all_ids)
     imported = 0
+    skipped_empty = 0
+    failed = 0
     for start in range(0, len(all_ids), page_size):
         batch_ids = [str(i) for i in all_ids[start : start + page_size]]
         batch_docs = [str(d or "") for d in all_docs[start : start + page_size]]
@@ -105,6 +110,7 @@ def main() -> None:
             for doc_id, doc, meta, emb in zip(batch_ids, batch_docs, batch_metas, batch_embs)
             if emb is not None and len(emb) > 0
         ]
+        skipped_empty += len(batch_ids) - len(kept)
         if not kept:
             continue
         try:
@@ -115,19 +121,33 @@ def main() -> None:
                 embeddings=[k[3] for k in kept],
             )
         except Exception as exc:
-            print(f"   WARNING batch at offset {start}: {exc}")
+            failed += len(kept)
+            print(f"   ERROR batch at offset {start}: {exc}")
             continue
         imported += len(kept)
-        print(f"   {imported}/{len(all_ids)}...")
+        print(f"   {imported}/{source_total}...")
 
     count = dst.count()
     size_mb = os.path.getsize(vec_db_path) / 1024 / 1024
     backend.close()
 
-    print(f"\nDone! {count} drawers in sqlite_vec palace ({imported} imported, {size_mb:.1f} MB)")
-    print(f"   Palace: {args.vec_path}")
-    if count != imported:
-        print("   WARNING: backend count differs from imported rows — rerun the migration")
+    print(
+        f"\nMigration report: source={source_total} imported={imported} "
+        f"skipped_no_embedding={skipped_empty} failed={failed} backend_count={count}"
+    )
+    print(f"   Palace: {args.vec_path} ({size_mb:.1f} MB)")
+    # Every source row must land in exactly one of the three counters and the
+    # backend must agree: the old count!=imported check passed silently on
+    # failed batches because BOTH sides excluded them.
+    if (
+        failed
+        or skipped_empty
+        or count != imported
+        or imported + failed + skipped_empty != source_total
+    ):
+        print("MIGRATION INCOMPLETE - data would be silently lost; fix the cause and rerun")
+        raise SystemExit(1)
+    print("Done! Migration verified complete.")
 
 
 if __name__ == "__main__":
