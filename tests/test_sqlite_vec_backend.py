@@ -13,6 +13,7 @@ import struct
 import pytest
 
 from mempalace.backends import (
+    BackendClosedError,
     DimensionMismatchError,
     PalaceRef,
     available_backends,
@@ -455,8 +456,9 @@ def test_read_only_handle_retires_when_writer_touches(tmp_path):
     writer.close()  # final close checkpoints the WAL into the main db
 
     # retirement happens on the next backend-level open (the status/wakeup
-    # pattern); a collection already bound to the frozen handle keeps its
-    # snapshot, exactly like the sibling's contract
+    # pattern); the retired handle is then marked closed, so collections
+    # already bound to it fail with BackendClosedError instead of serving a
+    # frozen snapshot (see test_retired_read_only_handle_raises_backend_closed)
     ro2 = ro_backend.get_collection(str(tmp_path), "mempalace_drawers", options={"read_only": True})
     try:
         assert "y2" in ro2.get()["ids"]
@@ -479,3 +481,166 @@ def test_lexical_fts_scores_are_higher_is_better(tmp_path):
     assert all(h.score > 0 for h in hits)
     scores = [h.score for h in hits]
     assert scores == sorted(scores, reverse=True)
+
+
+# ── Review-round tests, second pass (independent deepseek-v4-pro review,
+# forwarded by IRIS 2026-12-07 n3997) ──
+# Pins: unvalidated name in backend delete DDL, JSON1 CAST coercion leaking
+# non-numeric text through range filters, the retired ro handle that stayed
+# "open", the FTS window truncation before metadata filtering, and the
+# missing-flag path that dropped a live vec0 table without backfill.
+
+
+def test_delete_collection_rejects_injection_names(tmp_path):
+    """The backend delete concatenated the name straight into DROP DDL; the
+    same identifier charset the collection constructor enforces must reject
+    hostile names with a clean ValueError and leave the palace untouched."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    with pytest.raises(ValueError):
+        backend.delete_collection(str(tmp_path), 'evil"; DROP TABLE collections; --')
+    assert backend.list_collection_names(str(tmp_path)) == ["mempalace_drawers"]
+    assert col.get()["ids"] == ["x1"]
+    # a legitimate delete still works
+    backend.delete_collection(str(tmp_path), "mempalace_drawers")
+    assert backend.list_collection_names(str(tmp_path)) == []
+
+
+def test_delete_collection_failure_leaves_no_open_transaction(tmp_path):
+    """A mid-delete failure used to leave an open write transaction on the
+    shared writer connection: the dropped vec table and deleted documents
+    stayed visible to every other collection on that handle until someone
+    else committed. The rollback path must restore the pre-delete view."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    # force the FTS cleanup statement to fail: flag says available, table gone
+    raw = sqlite3.connect(tmp_path / "sqlite_vec.sqlite3")
+    try:
+        raw.execute("DROP TABLE docs_fts")
+        raw.commit()
+    finally:
+        raw.close()
+
+    with pytest.raises(sqlite3.OperationalError):
+        backend.delete_collection(str(tmp_path), "mempalace_drawers")
+    # same (cached, shared) handle must still see the document: the DELETE
+    # FROM documents was executed before the failing statement and must have
+    # been rolled back, not left pending on the open transaction
+    assert col.get()["ids"] == ["x1"]
+
+
+def test_range_pushdown_matches_python_filter_semantics(tmp_path):
+    """CAST('abc' AS REAL)=0.0 let non-numeric strings satisfy numeric range
+    filters via JSON1 pushdown while _compare() rejects them outright; probe
+    showed query() returning the text row and get() not. Both paths must
+    agree, and a non-numeric operand must match nothing, not coerce to 0."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["five", "zero", "text"],
+        ids=["d5", "d0", "dabc"],
+        metadatas=[{"n": 5}, {"n": 0}, {"n": "abc"}],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3)],
+    )
+    q = col.query(query_embeddings=[_vec(0.15)], n_results=10, where={"n": {"$lt": 1}})
+    assert sorted(q["ids"][0]) == ["d0"]
+    g = col.get(where={"n": {"$lt": 1}})
+    assert sorted(g["ids"]) == ["d0"]  # pushdown and python paths agree
+    q2 = col.query(query_embeddings=[_vec(0.15)], n_results=10, where={"n": {"$gt": "abc"}})
+    assert q2["ids"][0] == []
+
+
+def test_retired_read_only_handle_raises_backend_closed(tmp_path):
+    """Retirement closed the connection but left handle.closed False, so a
+    bound collection passed _ensure_open and died mid-query on a raw
+    ProgrammingError. The sibling marks retirement on the handle first."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
+    backend.close()
+
+    ro_backend = SQLiteVecBackend()
+    ro = ro_backend.get_collection(str(tmp_path), "mempalace_drawers", options={"read_only": True})
+    assert ro.get()["ids"] == ["x1"]  # warms the immutable cache
+
+    writer = SQLiteVecBackend()
+    wcol = writer.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+    )
+    wcol.add(documents=["y"], ids=["y2"], embeddings=[_vec(0.6)])
+    writer.close()  # checkpoint changes the file signature
+
+    fresh = ro_backend.get_collection(
+        str(tmp_path), "mempalace_drawers", options={"read_only": True}
+    )
+    assert "y2" in fresh.get()["ids"]  # backend-level reopen is fresh
+    with pytest.raises(BackendClosedError):
+        ro.get()  # the old binding fails cleanly, not mid-cursor
+    ro_backend.close()
+
+
+def test_lexical_fts_window_with_filter(tmp_path):
+    """LIMIT n_results*3 applied BEFORE _matches_where: three high-ranked
+    wrong-filter docs pushed the only matching doc out of the window and the
+    search returned nothing. With a filter the window is the full match set."""
+    backend, col = _collection(tmp_path)
+    docs = ["needle " * reps + "filler words here" for reps in (9, 8, 7)]
+    docs.append("needle mention")
+    col.add(
+        documents=docs,
+        ids=["z0", "z1", "z2", "m1"],
+        metadatas=[{"kind": "z"}, {"kind": "z"}, {"kind": "z"}, {"kind": "m"}],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3), _vec(0.4)],
+    )
+    hits = col.lexical_search(query="needle", n_results=1, where={"kind": "m"}).hits
+    assert [h.id for h in hits] == ["m1"]
+
+
+def test_missing_vec0_meta_flag_adopts_instead_of_wiping(tmp_path):
+    """With vec0_table_created missing but the table alive, the old code
+    dropped and recreated the table empty: every existing vector vanished
+    from ANN while documents stayed and count() looked healthy."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["one"], ids=["d1"], embeddings=[_vec(0.4)])
+    backend.close()
+
+    raw = sqlite3.connect(tmp_path / "sqlite_vec.sqlite3")
+    try:
+        raw.execute("DELETE FROM meta WHERE key = 'vec0_table_created:mempalace_drawers'")
+        raw.commit()
+    finally:
+        raw.close()
+
+    backend2 = SQLiteVecBackend()
+    col2 = backend2.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+    )
+    col2.add(documents=["two"], ids=["d2"], embeddings=[_vec(0.5)])
+    got = col2.query(query_embeddings=[_vec(0.45)], n_results=5)["ids"][0]
+    backend2.close()
+    assert "d1" in got and "d2" in got
+
+
+def test_adopted_table_dimension_conflict_raises(tmp_path):
+    """The adopt path must never silently keep a wrong-dimension table: a
+    declared dimension conflict is an error, not a wipe and not garbage."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["one"], ids=["d1"], embeddings=[_vec(0.4)])
+    backend.close()
+
+    raw = sqlite3.connect(tmp_path / "sqlite_vec.sqlite3")
+    try:
+        raw.execute("DELETE FROM meta WHERE key = 'vec0_table_created:mempalace_drawers'")
+        raw.execute("UPDATE collections SET dimension = 4 WHERE name = 'mempalace_drawers'")
+        raw.commit()
+    finally:
+        raw.close()
+
+    backend2 = SQLiteVecBackend()
+    col2 = backend2.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+    )
+    with pytest.raises(DimensionMismatchError):
+        col2.add(documents=["small"], ids=["d4"], embeddings=[[0.1, 0.2, 0.3, 0.4]])
+    backend2.close()

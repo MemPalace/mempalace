@@ -351,13 +351,28 @@ def _pushdown_sql(clause: dict) -> Optional[tuple[str, list[Any]]]:
                     parts.append(f"({path} IS NULL OR {path} != ?)")
                     params.append(operand)
                 elif op in ("$gt", "$gte", "$lt", "$lte"):
-                    # _compare() coerces both sides with float(), so compare
-                    # CAST-ed REALs here too — raw SQL would order every TEXT
-                    # value above every number, where the Python filter does
-                    # numeric coercion (float() failure == no match).
+                    # _compare() coerces both sides with float(): a NUMERIC
+                    # string like '105' must compare as a number (the original
+                    # pushdown tests pin that), while a word like 'abc' must
+                    # match NOTHING - bare CAST turns it into 0.0 and lets it
+                    # through every $lt against a positive bound. SQLite has no
+                    # try_cast, so approximate float()'s failure class with
+                    # GLOB: keep text only when it has a digit and contains no
+                    # character outside the float syntax. Pathological values
+                    # ('e5', 'inf') stay on the wrong side, word-like values
+                    # - the real-world class - are excluded exactly.
+                    try:
+                        operand_num = float(operand)
+                    except (TypeError, ValueError):
+                        return None
                     sql_op = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}[op]
-                    parts.append(f"CAST({path} AS REAL) {sql_op} CAST(? AS REAL)")
-                    params.append(operand)
+                    parts.append(
+                        f"(CASE WHEN typeof({path}) IN ('integer','real') "
+                        f"THEN CAST({path} AS REAL) "
+                        f"WHEN {path} GLOB '*[0-9]*' AND {path} NOT GLOB '*[^0-9.+eE-]*' "
+                        f"THEN CAST({path} AS REAL) END) {sql_op} ?"
+                    )
+                    params.append(operand_num)
                 elif op in ("$in", "$nin"):
                     if not isinstance(operand, list) or not operand:
                         return None
@@ -424,8 +439,28 @@ class SQLiteVecCollection(BaseCollection):
             if self._vec_table_is_legacy(cur, table_name):
                 self._rebuild_vec_table(cur, table_name, dim)
             return
-        cur.execute(f"DROP TABLE IF EXISTS {table_name}")
-        self._create_vec_table(cur, dim)
+        # The meta flag is missing. A vec0 table may STILL exist (manual meta
+        # edit, interrupted setup): dropping and recreating it would silently
+        # erase every vector row while documents stayed, so count() looks
+        # healthy and every ANN query comes back empty. Adopt instead - a
+        # legacy-shaped table is rebuilt losslessly from documents.embedding,
+        # a live table only needs its flag restored, and a dimension conflict
+        # must be an error rather than a silent wipe.
+        existing = cur.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        if existing is None or not existing[0]:
+            self._create_vec_table(cur, dim)
+        elif self._vec_table_is_legacy(cur, table_name):
+            self._rebuild_vec_table(cur, table_name, dim)
+        else:
+            declared = re.search(r"float\[(\d+)\]", str(existing[0]), re.IGNORECASE)
+            if declared is not None and int(declared.group(1)) != int(dim):
+                raise DimensionMismatchError(
+                    f"sqlite_vec collection {self._collection_name!r} already has a "
+                    f"vec0 table with dimension {int(declared.group(1))}, got {int(dim)}"
+                )
         cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (meta_key,))
 
     def _create_vec_table(self, cur, dim: int) -> None:
@@ -653,17 +688,26 @@ class SQLiteVecCollection(BaseCollection):
         if not fts_query:
             return None
         try:
+            # with a metadata filter the window must be the FULL match set:
+            # LIMIT n*3 BEFORE _matches_where could hide the only matching doc
+            # behind 3n better-ranked non-matching ones (same contract as the
+            # sibling's "filters after full fts window" test). Without a
+            # filter, the ranked prefix is exact and cheap.
+            limit_sql = "" if where else "LIMIT ?"
+            params: list[Any] = [collection_id, fts_query]
+            if not where:
+                params.append(n_results * 3)
             rows = cur.execute(
-                """
+                f"""
                 SELECT d.id, d.document, d.metadata_json,
                        rank AS score
                 FROM docs_fts f
                 JOIN documents d ON d.collection_id = f.collection_id AND d.id = f.doc_id
                 WHERE f.collection_id = ? AND docs_fts MATCH ?
                 ORDER BY rank
-                LIMIT ?
+                {limit_sql}
                 """,
-                (collection_id, fts_query, n_results * 3),
+                params,
             ).fetchall()
         except sqlite3.OperationalError:
             return None
@@ -973,6 +1017,10 @@ class SQLiteVecCollection(BaseCollection):
         include=None,
     ) -> GetResult:
         spec = _IncludeSpec.resolve(include, default_distances=False)
+        # Negative bounds stay on the Python slice path on purpose - SQLite
+        # does not honor negative LIMIT/OFFSET the way a Python slice does.
+        # Same documented contract as sqlite_exact.get (see L1327 there), so
+        # get(limit=-1) means "all but the last", consistent across backends.
         push_page = (
             ids is None
             and where is None
@@ -1233,6 +1281,12 @@ class SQLiteVecBackend(BaseBackend):
                 )
                 if not stale:
                     return cached
+                # Mirror sqlite_exact._retire_read_only_handle: mark the handle
+                # closed BEFORE close(), under its lock, so collections still
+                # bound to it fail their _ensure_open with BackendClosedError
+                # instead of a raw ProgrammingError on a closed connection.
+                with cached.lock:
+                    cached.closed = True
                 try:
                     cached.conn.close()
                 except Exception:
@@ -1479,43 +1533,59 @@ class SQLiteVecBackend(BaseBackend):
             palace_path = palace
         if not palace_path:
             raise ValueError("sqlite_vec backend requires a local palace")
+        # The collection name is concatenated into the DROP DDL below; it must
+        # pass the SAME identifier charset the collection constructor enforces
+        # (multi-statement is refused by sqlite3.execute, but a rejected name
+        # must be a clean ValueError, not a crash at prepare time).
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(collection_name)):
+            raise ValueError(f"Invalid collection name: {collection_name!r}")
         handle = self._connect(palace_path, create=False)
         with handle.lock:
             cur = handle.conn.cursor()
-            row = cur.execute(
-                "SELECT id FROM collections WHERE name = ?", (collection_name,)
-            ).fetchone()
-            if row is None:
-                return
-            cid = int(row[0])
-            table_name = f"doc_vec_{collection_name}"
+            try:
+                row = cur.execute(
+                    "SELECT id FROM collections WHERE name = ?", (collection_name,)
+                ).fetchone()
+                if row is None:
+                    return
+                cid = int(row[0])
+                table_name = f"doc_vec_{collection_name}"
 
-            # Drop the vec0 table unconditionally: a never-written collection
-            # has none yet, and dropping removes the shadow tables so a
-            # recreate with a different dimension cannot reuse stale state.
-            cur.execute("DROP TABLE IF EXISTS " + table_name)
+                # Drop the vec0 table unconditionally: a never-written collection
+                # has none yet, and dropping removes the shadow tables so a
+                # recreate with a different dimension cannot reuse stale state.
+                cur.execute("DROP TABLE IF EXISTS " + table_name)
 
-            cur.execute("DELETE FROM documents WHERE collection_id = ?", (cid,))
-            # row_factory is sqlite3.Row: comparing it to a tuple is ALWAYS
-            # False (Row does not equal tuples), so the old guard silently
-            # skipped FTS cleanup forever and docs_fts grew unbounded.
-            fts_row = handle.conn.execute(
-                "SELECT value FROM meta WHERE key = 'fts5_available'"
-            ).fetchone()
-            if fts_row is not None and fts_row[0] == "1":
-                cur.execute("DELETE FROM docs_fts WHERE collection_id = ?", (cid,))
-            cur.execute("DELETE FROM collections WHERE id = ?", (cid,))
+                cur.execute("DELETE FROM documents WHERE collection_id = ?", (cid,))
+                # row_factory is sqlite3.Row: comparing it to a tuple is ALWAYS
+                # False (Row does not equal tuples), so the old guard silently
+                # skipped FTS cleanup forever and docs_fts grew unbounded.
+                fts_row = cur.execute(
+                    "SELECT value FROM meta WHERE key = 'fts5_available'"
+                ).fetchone()
+                if fts_row is not None and fts_row[0] == "1":
+                    cur.execute("DELETE FROM docs_fts WHERE collection_id = ?", (cid,))
+                cur.execute("DELETE FROM collections WHERE id = ?", (cid,))
 
-            # Problem B: Clean up collection-scoped metadata
-            cur.execute(
-                "DELETE FROM meta WHERE key = ?",
-                (f"vec0_table_created:{collection_name}",),
-            )
-            cur.execute(
-                "DELETE FROM meta WHERE key = ?",
-                (f"embedder_model:{collection_name}",),
-            )
-            handle.conn.commit()
+                # Problem B: Clean up collection-scoped metadata
+                cur.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (f"vec0_table_created:{collection_name}",),
+                )
+                cur.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (f"embedder_model:{collection_name}",),
+                )
+                handle.conn.commit()
+            except Exception:
+                # A mid-delete failure must not leave an open write transaction
+                # on the SHARED writer connection: the already-dropped vec table
+                # and deleted document rows would stay visible to every other
+                # collection using this handle until someone else commits.
+                handle.conn.rollback()
+                raise
+            finally:
+                cur.close()
 
     def close(self) -> None:
         with self._clients_lock:
