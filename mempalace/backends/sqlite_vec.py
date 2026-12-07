@@ -19,10 +19,12 @@ import sqlite3
 import struct
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, ClassVar, Optional, Union
 
 import numpy as np
 
+from ._magic import has_sqlite_magic
 from .base import (
     BackendClosedError,
     BaseBackend,
@@ -283,11 +285,37 @@ def _validate_write_batch(
 # ── Handle ────────────────────────────────────────────────────────────────
 
 
+def _file_signature(path: str) -> Optional[tuple]:
+    """(size, mtime_ns, ctime_ns) - enough to detect a completed writer or
+    replacement cycle without reading the database. None on stat failure."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 class _SQLiteVecHandle:
-    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        lock: threading.RLock,
+        read_only: bool = False,
+        *,
+        immutable: bool = False,
+        immutable_signature: Optional[tuple] = None,
+    ):
         self.conn = conn
         self.lock = lock
         self.closed = False
+        self.read_only = read_only
+        # immutable=1 snapshots bypass SQLite's change detection; remember the
+        # file signature captured before open so a long-lived cache can retire
+        # staleness once a writer touches the database (the sibling does the
+        # same; the filesystem clock can reuse mtime ticks, hence size and
+        # ctime ride along).
+        self.immutable = immutable
+        self.immutable_signature = immutable_signature
 
 
 # ── Collection ─────────────────────────────────────────────────────────────
@@ -354,7 +382,9 @@ class SQLiteVecCollection(BaseCollection):
     """Per-collection operations backed by sqlite-vec."""
 
     def __init__(self, handle: _SQLiteVecHandle, collection_name: str):
-        if not re.match(r"^[a-zA-Z0-9_-]+$", collection_name):
+        # fullmatch, not match+$.: $ accepts a trailing newline, and the name
+        # is interpolated into the vec0 table identifier.
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", collection_name):
             raise ValueError(f"Invalid collection name: {collection_name!r}")
         self._handle = handle
         self._collection_name = collection_name
@@ -647,18 +677,50 @@ class SQLiteVecCollection(BaseCollection):
                     id=doc_id,
                     document=doc or "",
                     metadata=meta,
-                    score=float(score) if score else 0.0,
+                    # FTS5 rank is negative and more-negative is better; the
+                    # LexicalHit contract (and the sibling, and this class's
+                    # own Python BM25 fallback) is higher-is-better. Without
+                    # the negation the two lexical paths merge inverted.
+                    score=(-float(score)) if score else 0.0,
                 )
             )
             if len(hits) >= n_results:
                 break
         return hits if hits else []
 
-    def _rows(self, cur, *, where=None, where_document=None, limit=None, offset=None):
+    def _rows(self, cur, *, where=None, where_document=None, limit=None, offset=None, ids=None):
         """Retrieve all matching rows. Used by get() and lexical fallback."""
         _validate_where(where)
         _validate_where(where_document)
         collection_id = self._collection_id(cur)
+        if ids is not None and where is None and where_document is None:
+            # Targeted PK lookup, chunked under SQLite's variable limit:
+            # reading every row + every embedding blob to answer ids=[one]
+            # is O(collection) per call (the sibling uses _rows_by_ids).
+            out = []
+            id_list = [str(doc_id) for doc_id in ids]
+            for start in range(0, len(id_list), 500):
+                chunk = id_list[start : start + 500]
+                if not chunk:
+                    continue
+                placeholders = ",".join("?" * len(chunk))
+                rows = cur.execute(
+                    "SELECT id, document, metadata_json, embedding\n"
+                    "FROM documents\n"
+                    f"WHERE collection_id = ? AND id IN ({placeholders})\n"
+                    "ORDER BY rowid",
+                    [collection_id, *chunk],
+                ).fetchall()
+                for doc_id, doc, meta_json, emb_blob in rows:
+                    out.append(
+                        {
+                            "id": doc_id,
+                            "document": doc or "",
+                            "metadata": _json_loads(meta_json),
+                            "embedding": emb_blob,
+                        }
+                    )
+            return out
         sql = (
             "SELECT id, document, metadata_json, embedding\n"
             "FROM documents\n"
@@ -784,18 +846,23 @@ class SQLiteVecCollection(BaseCollection):
             params.extend(pushdown[1])
 
         if needs_python_filter or where_document:
-            out: list[tuple] = []
-            for doc_id, doc, meta_json, emb_blob, dist in cur.execute(
-                sql + " ORDER BY rowid", params
-            ):
-                if not _matches_where(_json_loads(meta_json), where):
-                    continue
-                if not _matches_where_document(doc or "", where_document):
-                    continue
-                out.append((doc_id, float(dist), doc, meta_json, emb_blob))
-                if len(out) >= n_results:
-                    break
-            return out
+            out = [
+                (doc_id, float(dist), doc, meta_json, emb_blob)
+                for doc_id, doc, meta_json, emb_blob, dist in cur.execute(
+                    sql + " ORDER BY rowid", params
+                )
+                if _matches_where(_json_loads(meta_json), where)
+                and _matches_where_document(doc or "", where_document)
+            ]
+            # Rank EVERY match by distance before truncating: first-n in
+            # insertion order is not nearest-n, and silently dropping the
+            # nearer matches beyond n_results is exactly the bounded-window
+            # miss this whole method replaced (maintainer blocker a). The
+            # rowid scan above computes _dist for every row already; sorting
+            # it here costs no extra reads and makes the ranking claim in the
+            # docstring true for the Python branch too.
+            out.sort(key=lambda row: row[1])
+            return out[: max(0, int(n_results))]
         rows = cur.execute(sql + " ORDER BY _dist LIMIT ?", params + [int(n_results)]).fetchall()
         return [
             (doc_id, float(dist), doc, meta_json, emb_blob)
@@ -828,6 +895,7 @@ class SQLiteVecCollection(BaseCollection):
         outer_metas: list[list[dict]] = []
         outer_dists: list[list[float]] = []
         outer_embeds: list[list[list[float]]] = []
+        n_results = max(0, int(n_results))
 
         with self._cursor() as cur:
             collection_id = self._collection_id(cur)
@@ -840,6 +908,15 @@ class SQLiteVecCollection(BaseCollection):
                         f"sqlite_vec collection {self._collection_name!r} expects "
                         f"embedding dimension {expected_dim}, got {int(q.size)}"
                     )
+                if n_results == 0:
+                    # zero results means zero, not "the first one"
+                    outer_ids.append([])
+                    outer_docs.append([])
+                    outer_metas.append([])
+                    outer_dists.append([])
+                    if spec.embeddings:
+                        outer_embeds.append([])
+                    continue
                 q_blob = _encode_vector(query_vector)
 
                 ids_out: list[str] = []
@@ -907,6 +984,8 @@ class SQLiteVecCollection(BaseCollection):
         with self._cursor() as cur:
             if push_page:
                 rows = self._rows(cur, limit=limit, offset=offset)
+            elif ids is not None and where is None and where_document is None:
+                rows = self._rows(cur, ids=ids)
             else:
                 rows = self._rows(cur, where=where, where_document=where_document)
         if not push_page:
@@ -1066,30 +1145,35 @@ class SQLiteVecBackend(BaseBackend):
 
     def __init__(self):
         self._clients: dict[str, _SQLiteVecHandle] = {}
+        self._ro_clients: dict[str, _SQLiteVecHandle] = {}
         self._clients_lock = threading.RLock()
         self._closed = False
 
     @classmethod
     def detect(cls, path: str) -> bool:
-        filepath = os.path.join(path, _DB_FILENAME)
-        if not os.path.isfile(filepath):
-            return False
-        try:
-            with open(filepath, "rb") as f:
-                return f.read(16) == b"SQLite format 3\x00"
-        except (OSError, IOError):
-            return False
+        # Lock-safe header probe. A plain open()+close() on the database inode
+        # drops every POSIX fcntl lock the process holds on it — including the
+        # SHARED lock of a live WAL connection (see _magic module docs, the
+        # corruption class that module exists to eliminate). has_sqlite_magic
+        # reads through SQLite itself (mode=ro&immutable) and takes no locks;
+        # the sibling sqlite_exact.detect uses the same helper.
+        return has_sqlite_magic(os.path.join(path, _DB_FILENAME))
 
     @staticmethod
     def _db_path(palace_path: str) -> str:
         return os.path.join(palace_path, _DB_FILENAME)
 
-    def _connect(self, palace_path: str, create: bool):
+    def _connect(self, palace_path: str, create: bool, *, read_only: bool = False):
         if self._closed:
             raise BackendClosedError("SQLiteVecBackend has been closed")
+        if create and read_only:
+            raise ValueError("sqlite_vec read-only connections cannot create a palace")
         db_path = self._db_path(palace_path)
-        if not create and not os.path.isfile(db_path):
-            raise PalaceNotFoundError(db_path)
+        if not os.path.isfile(db_path):
+            if not create:
+                raise PalaceNotFoundError(db_path)
+        if read_only:
+            return self._connect_read_only(db_path)
         if create:
             os.makedirs(palace_path, exist_ok=True)
             try:
@@ -1114,6 +1198,78 @@ class SQLiteVecBackend(BaseBackend):
                 conn.close()
                 raise
             self._clients[palace_path] = handle
+            return handle
+
+    def _connect_read_only(self, db_path: str) -> _SQLiteVecHandle:
+        """Open without creating WAL sidecars while preserving an active WAL.
+
+        Same contract as sqlite_exact._connect_read_only: mode=ro when the
+        writer left sidecars (its uncheckpointed rows live in the WAL),
+        immutable=1 only for a clean database (otherwise SQLite itself creates
+        -wal/-shm on connect). Never runs _init_schema — a read-only
+        inspection must not mutate the palace.
+        """
+        with self._clients_lock:
+            if self._closed:
+                raise BackendClosedError("SQLiteVecBackend has been closed")
+            cached = self._ro_clients.get(db_path)
+            if cached is not None and not cached.closed:
+                if not cached.immutable:
+                    # a plain mode=ro reader opens a fresh snapshot per query
+                    # and sees later commits; keep it.
+                    return cached
+                # Same retirement contract as sqlite_exact: a completed
+                # writer/checkpoint cycle shows up as a changed signature; an
+                # active committed WAL shows up as a non-empty -wal plus its
+                # -shm. A lone EMPTY sidecar is a transient mid-open state
+                # and must not evict the warm handle.
+                signature = _file_signature(db_path)
+                try:
+                    wal_has_data = os.path.getsize(f"{db_path}-wal") > 0
+                except OSError:
+                    wal_has_data = False
+                stale = (wal_has_data and os.path.exists(f"{db_path}-shm")) or (
+                    signature is None or signature != cached.immutable_signature
+                )
+                if not stale:
+                    return cached
+                try:
+                    cached.conn.close()
+                except Exception:
+                    pass
+                del self._ro_clients[db_path]
+            # capture the signature BEFORE opening: a concurrent writer must
+            # not make an old snapshot appear to hold the new file's signature
+            signature = _file_signature(db_path)
+            wal_exists = os.path.exists(f"{db_path}-wal") or os.path.exists(f"{db_path}-shm")
+            db_uri = Path(db_path).resolve().as_uri()
+            immutable = not wal_exists
+            db_uri += "?mode=ro" if wal_exists else "?mode=ro&immutable=1"
+            conn = sqlite3.connect(db_uri, uri=True, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA mmap_size=0")
+                # vec0 tables need the extension on THIS connection to be
+                # queryable; schema is already present (read-only never writes).
+                vec_mod = _ensure_sqlite_vec()
+                if vec_mod and hasattr(conn, "enable_load_extension"):
+                    conn.enable_load_extension(True)
+                    try:
+                        vec_mod.load(conn)
+                    finally:
+                        conn.enable_load_extension(False)
+                handle = _SQLiteVecHandle(
+                    conn,
+                    threading.RLock(),
+                    read_only=True,
+                    immutable=immutable,
+                    immutable_signature=signature if immutable else None,
+                )
+            except BaseException:
+                conn.close()
+                raise
+            self._ro_clients[db_path] = handle
             return handle
 
     def _init_schema(self, conn: sqlite3.Connection) -> None:
@@ -1188,37 +1344,109 @@ class SQLiteVecBackend(BaseBackend):
                 "INSERT INTO meta(key, value) VALUES ('fts5_available', '0') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
+        # commit the bootstrap transaction: an open one here outlives the
+        # first caller's rollback and matches sqlite_exact._init_schema.
+        conn.commit()
 
-    def get_collection(
-        self,
-        *,
-        palace: PalaceRef,
-        collection_name: str,
-        create: bool = False,
-        options: Optional[dict] = None,
-    ):
+    def get_collection(self, *args, **kwargs):
+        palace, collection_name, create, read_only = self._normalize_args(args, kwargs)
         self.require_namespace_support(palace)
-        if not palace.local_path:
+        palace_path = palace.local_path
+        if palace_path is None:
             raise ValueError("sqlite_vec backend requires a local palace")
-        handle = self._connect(palace.local_path, create=create)
+        handle = self._connect(palace_path, create=create, read_only=read_only)
         collection = SQLiteVecCollection(handle, collection_name)
         if create:
             with collection._cursor() as cur:
+                # vec0 table names fold case inside SQLite (doc_vec_Foo ==
+                # doc_vec_foo) while collections.name is BINARY-unique: two
+                # distinct names could otherwise share one physical table and
+                # silently DROP each other's index. Reject the collision at
+                # creation instead of corrupting either collection.
+                clash = cur.execute(
+                    "SELECT name FROM collections WHERE LOWER(name) = LOWER(?) AND name IS NOT ?",
+                    (collection_name, collection_name),
+                ).fetchone()
+                if clash is not None:
+                    raise ValueError(
+                        f"collection name {collection_name!r} collides with existing "
+                        f"{clash[0]!r}: vec0 table names are case-insensitive in SQLite"
+                    )
                 cur.execute(
                     "INSERT OR IGNORE INTO collections(name, created_at) VALUES (?, ?)",
                     (collection_name, _utcnow()),
                 )
         return collection
 
+    @staticmethod
+    def _normalize_args(args, kwargs):
+        """Accept both call shapes used across the tree: keyword ``palace=``
+        (RFC 001 contract, same as sqlite_exact._normalize_args) and legacy
+        positional ``(palace_path, collection_name, create)``."""
+        if "palace" in kwargs:
+            palace = kwargs.pop("palace")
+            if not isinstance(palace, PalaceRef):
+                raise TypeError("palace= must be a PalaceRef instance")
+            collection_name = kwargs.pop("collection_name")
+            create = bool(kwargs.pop("create", False))
+            options = kwargs.pop("options", None) or {}
+            read_only = bool(options.get("read_only", False))
+            if args or kwargs:
+                raise TypeError("unexpected arguments to get_collection")
+            return palace, collection_name, create, read_only
+        if args:
+            palace_path = args[0]
+            rest = list(args[1:])
+            collection_name = kwargs.pop("collection_name", None) or (rest.pop(0) if rest else None)
+            if collection_name is None:
+                raise TypeError("collection_name is required")
+            create = kwargs.pop("create", False)
+            options = kwargs.pop("options", None) or {}
+            read_only = bool(options.get("read_only", False))
+            if rest:
+                create = rest.pop(0)
+            if rest or kwargs:
+                raise TypeError("unexpected arguments to get_collection")
+            return (
+                PalaceRef(id=palace_path, local_path=palace_path),
+                collection_name,
+                bool(create),
+                read_only,
+            )
+        if "palace_path" in kwargs:
+            palace_path = kwargs.pop("palace_path")
+            collection_name = kwargs.pop("collection_name", None)
+            if collection_name is None:
+                raise TypeError("collection_name is required")
+            create = bool(kwargs.pop("create", False))
+            options = kwargs.pop("options", None) or {}
+            read_only = bool(options.get("read_only", False))
+            if kwargs:
+                raise TypeError("unexpected arguments to get_collection")
+            return (
+                PalaceRef(id=palace_path, local_path=palace_path),
+                collection_name,
+                create,
+                read_only,
+            )
+        raise TypeError("get_collection requires palace= or a positional palace_path")
+
     def list_collection_names(self, palace_path: str) -> list[str]:
-        if not os.path.exists(self._db_path(palace_path)):
+        db_path = self._db_path(palace_path)
+        if not os.path.exists(db_path):
             return []
         try:
-            handle = self._connect(palace_path, create=False)
+            # listing is an inspection: the writer-path open used to run
+            # _init_schema and create WAL sidecars just to read a name list
+            handle = self._connect_read_only(db_path)
         except PalaceNotFoundError:
             return []
         with handle.lock:
-            rows = handle.conn.execute("SELECT name FROM collections ORDER BY name").fetchall()
+            try:
+                rows = handle.conn.execute("SELECT name FROM collections ORDER BY name").fetchall()
+            except sqlite3.OperationalError:
+                # a valid database without the backend schema holds none
+                return []
         return [row[0] for row in rows]
 
     def create_collection(self, palace_path: str, collection_name: str) -> SQLiteVecCollection:
@@ -1268,9 +1496,13 @@ class SQLiteVecBackend(BaseBackend):
             cur.execute("DROP TABLE IF EXISTS " + table_name)
 
             cur.execute("DELETE FROM documents WHERE collection_id = ?", (cid,))
-            if handle.conn.execute(
+            # row_factory is sqlite3.Row: comparing it to a tuple is ALWAYS
+            # False (Row does not equal tuples), so the old guard silently
+            # skipped FTS cleanup forever and docs_fts grew unbounded.
+            fts_row = handle.conn.execute(
                 "SELECT value FROM meta WHERE key = 'fts5_available'"
-            ).fetchone() == ("1",):
+            ).fetchone()
+            if fts_row is not None and fts_row[0] == "1":
                 cur.execute("DELETE FROM docs_fts WHERE collection_id = ?", (cid,))
             cur.execute("DELETE FROM collections WHERE id = ?", (cid,))
 
@@ -1288,19 +1520,28 @@ class SQLiteVecBackend(BaseBackend):
     def close(self) -> None:
         with self._clients_lock:
             self._closed = True
-            for handle in self._clients.values():
+            for handle in list(self._clients.values()) + list(self._ro_clients.values()):
                 handle.closed = True
                 try:
                     handle.conn.close()
                 except Exception:
                     pass
             self._clients.clear()
+            self._ro_clients.clear()
 
     def health(self, palace: Optional[PalaceRef] = None) -> HealthStatus:
         if palace is None or not palace.local_path:
             return HealthStatus.unhealthy("No local path for sqlite_vec backend")
         try:
-            handle = self._connect(palace.local_path, create=False)
+            db_path = self._db_path(palace.local_path)
+            if os.path.isfile(db_path):
+                # liveness must not bootstrap schema or WAL into an untouched
+                # palace: read the existing database instead of opening the
+                # writer path (the missing-file case still falls through to
+                # _connect, whose PalaceNotFoundError makes us unhealthy)
+                handle = self._connect_read_only(db_path)
+            else:
+                handle = self._connect(palace.local_path, create=False)
             handle.conn.execute("SELECT 1")
             return HealthStatus.healthy()
         except Exception as exc:
