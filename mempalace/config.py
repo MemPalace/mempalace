@@ -329,6 +329,17 @@ DEFAULT_MAX_BACKUPS = 10
 DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
 DEFAULT_HYBRID_BM25_WEIGHT = 0.4
 
+# Local ONNX cross-encoder reranker defaults. Strictly opt-in: leaving
+# ``rerank_enabled`` false keeps search free of ONNX reranker downloads and
+# preserves historical hybrid ranking byte-for-byte.
+DEFAULT_RERANK_ENABLED = False
+DEFAULT_RERANK_MODEL = "minilm-l6"
+DEFAULT_RERANK_POOL = 40
+DEFAULT_RERANK_MAX_LENGTH = 256
+_MAX_RERANK_POOL = 500
+_MIN_RERANK_MAX_LENGTH = 32
+_MAX_RERANK_MAX_LENGTH = 512
+
 
 def normalize_milvus_consistency_level(value) -> str:
     raw = str(value).strip() if value else DEFAULT_MILVUS_CONSISTENCY_LEVEL
@@ -1381,6 +1392,63 @@ class MempalaceConfig:
             "hybrid_rank_bm25_weight",
             DEFAULT_HYBRID_BM25_WEIGHT,
         )
+
+    @property
+    def rerank_enabled(self) -> bool:
+        """Whether the opt-in local ONNX cross-encoder reranker is enabled.
+
+        Priority: env ``MEMPALACE_RERANK_ENABLED`` > ``rerank_enabled`` in
+        ``config.json`` > ``False``. Unrecognised values fall back to ``False``.
+        """
+        env_val = env_flag("MEMPALACE_RERANK_ENABLED")
+        if env_val is not None:
+            return env_val
+        cfg_val = parse_bool(self._file_config.get("rerank_enabled"))
+        return DEFAULT_RERANK_ENABLED if cfg_val is None else cfg_val
+
+    @property
+    def rerank_model(self) -> str:
+        """Cross-encoder preset or HuggingFace repo ID for local ONNX reranking.
+
+        Priority: env ``MEMPALACE_RERANK_MODEL`` > ``rerank_model`` in
+        ``config.json`` > ``"minilm-l6"``. Built-in presets are ``"minilm-l6"``
+        (higher accuracy, default) and ``"minilm-l2"`` (faster on CPU); custom
+        ``"owner/model"`` HuggingFace repo IDs are also accepted.
+        """
+        return self._resolve_str_setting("MEMPALACE_RERANK_MODEL", "rerank_model") or (
+            DEFAULT_RERANK_MODEL
+        )
+
+    @property
+    def rerank_pool(self) -> int:
+        """Minimum candidate pool size fed into the cross-encoder reranker.
+
+        Priority: env ``MEMPALACE_RERANK_POOL`` > ``rerank_pool`` in
+        ``config.json`` > ``40``. Clamped to ``[1, 500]``; non-positive or
+        unparseable values fall back to the default so a bad edit never breaks
+        search.
+        """
+        val = env_int("MEMPALACE_RERANK_POOL")
+        if val is None or val < 1:
+            val = self._try_coerce_int(self._file_config.get("rerank_pool"), minimum=1)
+        if val is None:
+            return DEFAULT_RERANK_POOL
+        return min(val, _MAX_RERANK_POOL)
+
+    @property
+    def rerank_max_length(self) -> int:
+        """Maximum token length for each ``(query, candidate)`` rerank pair.
+
+        Priority: env ``MEMPALACE_RERANK_MAX_LENGTH`` > ``rerank_max_length`` in
+        ``config.json`` > ``256``. Clamped to ``[32, 512]``; invalid values fall
+        back to the default.
+        """
+        val = env_int("MEMPALACE_RERANK_MAX_LENGTH")
+        if val is None or val < 1:
+            val = self._try_coerce_int(self._file_config.get("rerank_max_length"), minimum=1)
+        if val is None:
+            return DEFAULT_RERANK_MAX_LENGTH
+        return max(_MIN_RERANK_MAX_LENGTH, min(val, _MAX_RERANK_MAX_LENGTH))
 
     def set_embedding_model(self, model: str) -> None:
         """Persist the embedding-model choice to ``config.json``.

@@ -78,6 +78,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Opt-in local ONNX cross-encoder reranker.** Search can now re-rank the top
+  deduplicated hybrid candidates with a local ONNX sequence-classification
+  cross-encoder (`mempalace.rerank`) using the `onnxruntime`, `tokenizers`,
+  `huggingface_hub`, and `numpy` packages already in core dependencies — no
+  PyTorch and no external API calls. Disabled by default; enable with
+  `MEMPALACE_RERANK_ENABLED=1` or `"rerank_enabled": true` in `config.json`.
+  Built-in pinned presets are `minilm-l6` (`cross-encoder/ms-marco-MiniLM-L-6-v2`,
+  default) and `minilm-l2` (`cross-encoder/ms-marco-MiniLM-L-2-v2`, faster on
+  CPU), selectable via `MEMPALACE_RERANK_MODEL` / `rerank_model`, along with `rerank_pool`
+  (`MEMPALACE_RERANK_POOL`, default `40`) and `rerank_max_length`
+  (`MEMPALACE_RERANK_MAX_LENGTH`, default `256`). Any model-load or inference
+  error logs a one-shot warning and falls back to the hybrid-rank order.
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
