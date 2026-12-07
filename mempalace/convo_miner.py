@@ -18,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
+from . import palace as _palace_mod
 from ._source_state import source_fingerprint
 from .backends import PalaceNotFoundError
 from .entities import entities_metadata
@@ -36,10 +37,10 @@ from .normalize import (
 from .palace import (
     CHUNKER_VERSIONS,
     CONVO_CHUNKER_VERSION,
-    DRAWER_UPSERT_BATCH_SIZE,
     MINE_ABORTS,
     NORMALIZE_VERSION,
     SKIP_DIRS,
+    _archive_prior_text,
     _metadata_matches_extract_mode,
     _validate_palace_fts5_after_mine,
     assert_no_collisions,
@@ -55,10 +56,22 @@ from .palace import (
     raise_if_files_failed,
     write_file_drawers,
 )
+from .retention import owns
 from .source_identity import identity_metadata, source_directory_identity
 from .timeutil import parse_timestamp, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+# Effective upsert batch size for the incremental re-mine. Kept as a module
+# global so tests can monkeypatch ``convo_miner.DRAWER_UPSERT_BATCH_SIZE``;
+# the helper also honors a patch on the palace constant (the legacy
+# ``write_file_drawers`` path reads that one), taking the smaller of the two
+# so whichever constant is overridden is picked up.
+DRAWER_UPSERT_BATCH_SIZE = _palace_mod.DRAWER_UPSERT_BATCH_SIZE
+
+
+def _upsert_batch_size() -> int:
+    return min(_palace_mod.DRAWER_UPSERT_BATCH_SIZE, DRAWER_UPSERT_BATCH_SIZE)
 
 # Cached hall keywords — avoids re-reading config per drawer
 _HALL_KEYWORDS_CACHE = None
@@ -293,7 +306,9 @@ def _source_file_delete_ids(collection, source_file: str, extract_mode: str) -> 
     return ids
 
 
-def _source_file_stored_drawers(collection, source_file: str, extract_mode: str) -> dict:
+def _source_file_stored_drawers(
+    collection, source_file: str, extract_mode: str, wing: Optional[str] = None
+) -> dict:
     """Fetch ``{drawer_id: (document, metadata)}`` for one source file + mode.
 
     Same row scoping as ``_source_file_delete_ids`` (which decides which
@@ -301,6 +316,12 @@ def _source_file_stored_drawers(collection, source_file: str, extract_mode: str)
     so an incremental re-mine can byte-compare each stored chunk against the
     re-derived one and skip the identical ones. Raises on backend
     errors so the caller can fall back to the legacy full-purge path.
+
+    When ``wing`` is supplied, rows filed to a *different* wing are left out
+    of the delta: re-mining a source into a new wing is additive, and the
+    original wing's active drawers must stay — the same rule as
+    ``write_file_drawers(prune_wing=...)``. Rows without a wing stamp stay
+    in scope (matching the legacy prune, which never takes unwinged rows).
     """
     stored: dict = {}
     offset = 0
@@ -316,10 +337,13 @@ def _source_file_stored_drawers(collection, source_file: str, extract_mode: str)
         documents = list(batch.get("documents") or [])
         for idx, drawer_id in enumerate(batch_ids):
             meta = metadatas[idx] if idx < len(metadatas) else None
-            if not _metadata_matches_extract_mode(meta or {}, extract_mode):
+            meta = meta or {}
+            if wing is not None and meta.get("wing") not in (None, wing):
+                continue
+            if not _metadata_matches_extract_mode(meta, extract_mode):
                 continue
             doc = documents[idx] if idx < len(documents) else None
-            stored[drawer_id] = (doc, meta or {})
+            stored[drawer_id] = (doc, meta)
         if not batch_ids:
             break
         offset += len(batch_ids)
@@ -803,7 +827,7 @@ _INCREMENTAL_ROLLED_BACK = "_convo_incremental_rolled_back"
 # Sentinel: the legacy stale-drawer purge failed, so the file was left
 # untouched (old drawers still stored) and the caller counts it as skipped
 # rather than mined — the stored mtime is unchanged, so the next mine
-# retries the rebuild instead of trusting a half-purged set (#105).
+# retries the rebuild instead of trusting a half-purged set.
 PURGE_FAILED = "_convo_purge_failed"
 
 
@@ -816,74 +840,57 @@ def _apply_incremental_pass(
     ids,
     metas,
     room_counts_delta,
+    palace_path,
+    owner="convo",
 ) -> tuple:
     """Execute the incremental re-mine (bounded slice).
 
-    Purges only the orphans this pass will not rewrite, upserts only the
-    changed / new drawers (batched), and refreshes the bookkeeping
-    metadata (``source_mtime`` / ``chunk_total`` / ``content_hash``) on
-    the skipped byte-identical rows so ``file_already_mined`` /
-    ``prefetch_mined_set`` still see one complete, current group.
+    Preserves the previous complete set on failure: completed upserts
+    are kept (marked unfinished via chunk_total+1), the failed batch and
+    subsequent are not applied, and the orphan purge is not run. The
+    source-wide partial cleanup belongs to the legacy rebuild only.
+
+    Per-batch journaling (overwrite + prune) mirrors write_file_drawers:
+    - Overwrite: for each drawer this batch rewrites, journal the prior
+      text as remine_overwrite before upserting.
+    - Prune: for each orphan this pass drops, journal the prior text as
+      remine_prune before deleting.
+
+    Owner-scoped purge: orphans are scoped to the owner's rows (owns()),
+    so a conversation re-mine never deletes project or format drawers.
+
     Returns ``(drawers_added, room_counts_delta)`` — the caller combines
-    that with ``skipped=False``. On an upsert failure after the orphan
-    purge already ran, performs a *targeted* rollback: deletes only the
-    chunks that were successfully upserted in this pass before the later
-    batch failed, and leaves the unchanged byte-identical drawers (which
-    were never in the upsert set) in place. The source-wide partial
-    cleanup belongs to the legacy rebuild only — that path deletes the
-    full set before upserting, so a mid-file crash there is lossy
-    regardless (fail-safe: re-file from scratch).
-    The metadata-only ``update()`` failure is fail-safe only (wasteful,
-    never lossy) and does NOT fall into any cleanup.
+    that with ``skipped=False``.
     """
-    # Purge only orphans: stored ids this pass does not rewrite
-    # (the file shrank, or /compact re-chunked the head so
-    # position N no longer maps to the old chunk N). Identical
-    # and changed chunks are both rewritten in place by the
-    # upsert below — no delete needed for id correctness
-    # (drawer ids are positional, as this re-file rewrites by index),
-    # and upsert-overwrite
-    # re-embeds the changed content exactly like a rebuild.
-    keep_ids = set(ids)
-    orphan_ids = [drawer_id for drawer_id in incremental if drawer_id not in keep_ids]
-    if orphan_ids:
-        collection.delete(ids=orphan_ids)
-    # Split into skipped (byte-identical) and changed, and
-    # build the metadata-only refresh for the skipped rows:
-    # source_mtime + chunk_total + (content_hash on the
-    # chunk-0 row) must track THIS pass, or
-    # file_already_mined / prefetch_mined_set keep grouping
-    # them under the file's old mtime with the old chunk_total
-    # and the file is never "complete" at the new mtime again.
+    # Build the complete (final) metas for each drawer, so the
+    # post-success update can restore chunk_total=total.
+    complete_meta_by_id: dict = {}
+    for drawer_id, meta in zip(ids, metas):
+        complete_meta_by_id[drawer_id] = meta
+
+    # Split into skipped (byte-identical) and changed, and build the
+    # metadata-only refresh for the skipped rows. All drawers carry
+    # chunk_total = total + 1 (unfinished) so file_already_mined /
+    # prefetch_mined_set see an incomplete group until the full pass
+    # (upsert + prune) succeeds.
     skip_ids: list = []
     skip_refresh_metas: dict = {}
     upsert_docs: list = []
     upsert_ids: list = []
     upsert_metas: list = []
     for doc, drawer_id, meta in zip(docs, ids, metas):
-        stored_doc = incremental.get(drawer_id)
-        if stored_doc is not None and stored_doc[0] == doc:
+        stored = incremental.get(drawer_id)
+        if stored is not None and stored[0] == doc:
             skip_ids.append(drawer_id)
             refresh = {
                 "source_mtime": meta.get("source_mtime"),
-                "chunk_total": meta["chunk_total"],
+                "chunk_total": meta["chunk_total"] + 1,  # unfinished marker
             }
             if meta.get("source_fingerprint") is not None:
-                # The pass's verified source snapshot (develop's
-                # fingerprint-based skip decisions): re-stamp the current
-                # one so the untouched rows still pass
-                # file_already_mined / prefetch_mined_set after the source
-                # changed — otherwise every later mine re-enters this path
-                # for a file whose rows are all already current.
                 refresh["source_fingerprint"] = meta["source_fingerprint"]
-            # Re-stamp the chunk-0 hash when the pass stamps
-            # one AND the stored row already carries one.
-            # When the pass has no mtime, ``update()`` uses None to
-            # *remove* keys, so leave the hash alone in that case
-            # rather than clobbering a valid stored hash.
             if (
                 meta.get("source_mtime") is not None
-                and incremental[drawer_id][1].get("content_hash") is not None
+                and stored[1].get("content_hash") is not None
                 and meta.get("content_hash") is not None
             ):
                 refresh["content_hash"] = meta["content_hash"]
@@ -891,92 +898,95 @@ def _apply_incremental_pass(
         else:
             upsert_docs.append(doc)
             upsert_ids.append(drawer_id)
-            upsert_metas.append(meta)
+            upsert_metas.append({**meta, "chunk_total": meta["chunk_total"] + 1})
+
+    # Orphans: stored rows this pass does NOT rewrite, scoped to
+    # owner's rows. A conversation re-mine must never delete project
+    # or format drawers.
+    keep_ids = set(ids)
+    orphan_ids = [
+        drawer_id for drawer_id in incremental
+        if drawer_id not in keep_ids and owns(owner, incremental[drawer_id][1] or {})
+    ]
+
     upserted_ok_ids: list = []
     try:
+        # Upsert (changed) with journaling (overwrite) per batch.
         if upsert_ids:
-            # Batch bounded upserts so large transcripts keep
-            # most of the embedding speedup without one
-            # huge Chroma/SQLite request.
-            for batch_start in range(0, len(upsert_ids), DRAWER_UPSERT_BATCH_SIZE):
-                slice_end = min(batch_start + DRAWER_UPSERT_BATCH_SIZE, len(upsert_ids))
+            for batch_start in range(0, len(upsert_ids), _upsert_batch_size()):
+                slice_end = min(batch_start + _upsert_batch_size(), len(upsert_ids))
                 batch_ids = upsert_ids[batch_start:slice_end]
-                assert_no_collisions(
-                    list(zip(batch_ids, upsert_metas[batch_start:slice_end])),
-                    collection,
-                )
+                batch_docs = upsert_docs[batch_start:slice_end]
+                batch_metas = upsert_metas[batch_start:slice_end]
+                # Journal prior text for the drawers this batch overwrites
+                # (those whose stored content differs from the new content).
+                # The revision journal is a palace-level artifact, so it only
+                # exists when a palace_path was supplied; without one there is
+                # no journal to append to and no palace text to destroy.
+                prior_rows = [
+                    (drawer_id, incremental[drawer_id][0], incremental[drawer_id][1] or {})
+                    for drawer_id, new_doc in zip(batch_ids, batch_docs)
+                    if drawer_id in incremental and incremental[drawer_id][0] != new_doc
+                ]
+                if palace_path and prior_rows:
+                    _archive_prior_text(
+                        palace_path, source_file, prior_rows, "remine_overwrite"
+                    )
+                assert_no_collisions(list(zip(batch_ids, batch_metas)), collection)
                 try:
                     collection.upsert(
-                        documents=upsert_docs[batch_start:slice_end],
+                        documents=batch_docs,
                         ids=batch_ids,
-                        metadatas=upsert_metas[batch_start:slice_end],
+                        metadatas=batch_metas,
                     )
                 except Exception as e:
                     if "already exists" not in str(e).lower():
                         raise
                 upserted_ok_ids.extend(batch_ids)
-        drawers_added = len(upsert_ids)
-    except Exception as exc:
-        # Targeted rollback: delete only the chunks this
-        # pass successfully upserted before the later batch failed. The
-        # unchanged, byte-identical drawers are NOT in upsert_ids (they
-        # were routed to skip_ids), so they survive the crash — the
-        # documented requirement that a mid-file crash leaves the
-        # existing palace untouched (fail-safe).
-        # The source-wide ``cleanup_partial()`` is NOT invoked here;
-        # that semantic belongs to the legacy rebuild only, where the
-        # full set was already deleted before the upsert started.
-        if upserted_ok_ids:
-            try:
-                collection.delete(ids=upserted_ok_ids)
-            except Exception:
-                logger.warning(
-                    "Failed to roll back partially-upserted convo drawers for %s",
-                    source_file,
-                    exc_info=True,
-                )
-        # Flag the exception so the outer handler in
-        # _file_chunks_locked skips its redundant source-wide
-        # cleanup — the incremental path already rolled back
-        # its own upserts above.
-        setattr(exc, _INCREMENTAL_ROLLED_BACK, True)
-        raise
-    else:
-        # Metadata-only: no documents, no embeddings — a
-        # backend that merges metadata leaves entities,
-        # novelty tags and the stored vectors intact. A None
-        # value removes the key (ChromaDB update() semantics),
-        # which is exactly right when the pass has no mtime.
-        # If this fails the skipped rows simply keep their old
-        # mtime and the file is re-mined next pass: wasteful,
-        # never lossy (fail-safe) — so it must NOT fall
-        # through to the full-rebuild cleanup, where the
-        # already-upserted changed chunks would be deleted and
-        # re-filed needlessly.
+
+        # Refresh skip (unchanged) metadata (chunk_total+1, unfinished).
         if skip_ids:
             grouped: dict = {}
             for drawer_id in skip_ids:
                 refresh = skip_refresh_metas[drawer_id]
                 grouped.setdefault(tuple(sorted(refresh.items())), []).append(drawer_id)
-            # Chroma update() takes parallel lists; group by
-            # identical refresh shape — in practice one group,
-            # since the refresh is identical across the pass —
-            # so one call per shape.
-            try:
-                for group_ids in grouped.values():
-                    collection.update(
-                        ids=group_ids,
-                        metadatas=[skip_refresh_metas[d] for d in group_ids],
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to refresh metadata on %d unchanged "
-                    "convo drawers for %s: %r; the file will be "
-                    "re-mined on the next pass",
-                    len(skip_ids),
-                    source_file,
-                    exc,
+            for group_ids in grouped.values():
+                collection.update(
+                    ids=group_ids,
+                    metadatas=[skip_refresh_metas[d] for d in group_ids],
                 )
+
+        # Prune orphans (journal + delete), owner-scoped.
+        if orphan_ids:
+            orphan_rows = [
+                (drawer_id, incremental[drawer_id][0], incremental[drawer_id][1] or {})
+                for drawer_id in orphan_ids
+            ]
+            if palace_path:
+                _archive_prior_text(
+                    palace_path, source_file, orphan_rows, "remine_prune"
+                )
+            collection.delete(ids=orphan_ids)
+
+        drawers_added = len(upsert_ids)
+    except Exception as exc:
+        # Preserve the previous complete set: completed batches are kept
+        # (marked unfinished), the failed batch and subsequent are not
+        # applied, and the orphan purge is not run. No rollback — the
+        # unfinished marker (chunk_total+1) is enough for the next mine
+        # to retry.
+        setattr(exc, _INCREMENTAL_ROLLED_BACK, True)
+        raise
+
+    # Update chunk_total to total (complete) for all drawers
+    # (upserted + skipped) once the full pass succeeds.
+    complete_ids = upserted_ok_ids + skip_ids
+    if complete_ids:
+        for start in range(0, len(complete_ids), _upsert_batch_size()):
+            batch_ids = complete_ids[start : start + _upsert_batch_size()]
+            batch_metas = [complete_meta_by_id[d] for d in batch_ids]
+            collection.update(ids=batch_ids, metadatas=batch_metas)
+
     return drawers_added, room_counts_delta
 
 
@@ -1131,7 +1141,9 @@ def _file_chunks_locked(
             incremental = None  # type: Optional[dict]
             if chunks:
                 try:
-                    stored = _source_file_stored_drawers(collection, source_file, extract_mode)
+                    stored = _source_file_stored_drawers(
+                        collection, source_file, extract_mode, wing=wing
+                    )
                 except Exception as exc:
                     logger.debug(
                         "Incremental re-mine prefetch failed for %s: %r — "
@@ -1160,6 +1172,8 @@ def _file_chunks_locked(
                     ids,
                     metas,
                     room_counts_delta,
+                    palace_path,
+                    owner="convo",
                 )
                 return drawers_added, room_counts_delta, False
 
