@@ -1,7 +1,10 @@
+import datetime
+import logging
 import os
 import pickle
 import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -16,15 +19,21 @@ from mempalace.backends import (
     QueryResult,
     UnsupportedFilterError,
     available_backends,
+    chroma as chroma_module,
+    chroma_sqlite,
     get_backend,
 )
-from mempalace.backends import chroma as chroma_module
 from mempalace.backends.chroma import (
+    _CORRUPT_SUFFIX,
+    _DRIFT_SUFFIX,
+    _HNSW_METADATA_STABILITY_ATTEMPTS,
+    _HNSW_METADATA_STABILITY_DELAY_SECONDS,
+    _HNSW_MISSING_METADATA_DATA_FLOOR,
     ChromaBackend,
     ChromaCollection,
-    _HNSW_MISSING_METADATA_DATA_FLOOR,
     _fix_blob_seq_ids,
     _fix_missing_collection_type,
+    _load_hnsw_metadata_stable,
     _pin_hnsw_threads,
     _segment_appears_healthy,
     quarantine_invalid_hnsw_metadata,
@@ -155,6 +164,40 @@ def test_chroma_collection_delegates_writes():
     assert kinds == ["add", "upsert", "delete", "count"]
 
 
+def test_chroma_clients_are_opened_with_telemetry_disabled(monkeypatch, tmp_path):
+    """Both client paths must say anonymized_telemetry=False explicitly (GHSA-8h77)."""
+    seen = []
+
+    def fake_client(path, settings=None, **kwargs):
+        seen.append(settings)
+        return object()
+
+    monkeypatch.setattr(chroma_module.chromadb, "PersistentClient", fake_client)
+    monkeypatch.setattr(
+        chroma_module.ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: None)
+    )
+
+    ChromaBackend()._client(str(tmp_path))
+    ChromaBackend.make_client(str(tmp_path))
+
+    assert len(seen) == 2, f"expected both client paths to open one client each, got {len(seen)}"
+    for settings in seen:
+        assert settings is not None, "client opened without explicit Settings"
+        assert settings.anonymized_telemetry is False
+
+
+def test_chroma_telemetry_env_default_is_off():
+    """Importing mempalace opts out for any chromadb client in the process."""
+    import os
+
+    from chromadb.config import Settings
+
+    import mempalace  # noqa: F401  (import for its side effects)
+
+    assert os.environ.get("ANONYMIZED_TELEMETRY") == "False"
+    assert Settings().anonymized_telemetry is False
+
+
 def test_registry_exposes_chroma_by_default():
     names = available_backends()
     assert "chroma" in names
@@ -164,6 +207,18 @@ def test_registry_exposes_chroma_by_default():
 def test_registry_unknown_backend_raises():
     with pytest.raises(KeyError):
         get_backend("no-such-backend-exists")
+
+
+def test_registry_unknown_backend_names_the_resolved_config_file(tmp_path, monkeypatch):
+    from mempalace.backends.registry import BackendUnavailableError
+
+    config_dir = tmp_path / "xdg" / "mempalace"
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+
+    with pytest.raises(BackendUnavailableError) as excinfo:
+        get_backend("no-such-backend-exists")
+
+    assert str(config_dir / "config.json") in excinfo.value.args[0]
 
 
 def test_resolve_backend_priority_order(tmp_path):
@@ -311,6 +366,37 @@ def test_chroma_lexical_search_ids_roundtrip_through_get(tmp_path):
     # Every returned id must resolve back through get() — proving it is a public id.
     fetched = col.get(ids=hit_ids)
     assert set(fetched.ids) == set(hit_ids)
+    backend.close()
+
+
+def test_chroma_lexical_search_window_keeps_best_match_filed_last(tmp_path):
+    """The capped FTS window holds the best matches, not the first ones filed.
+
+    Regression for #2667: with more than 500 matches and no ``where``, the
+    window was read in rowid order, so a strong match filed late was never
+    scored.
+    """
+    backend = ChromaBackend()
+    palace = tmp_path / "palace"
+    ref = PalaceRef(id=str(palace), local_path=str(palace))
+    col = backend.get_collection(palace=ref, collection_name="mempalace_drawers", create=True)
+    ids = [f"filler-{i:03d}" for i in range(600)] + ["target"]
+    documents = [
+        f"Note {i}: a kestrel was seen near the north field during the morning survey."
+        for i in range(600)
+    ] + ["The kestrel migration is blocked on the kestrel migration permit."]
+    for start in range(0, len(ids), 200):
+        batch = slice(start, start + 200)
+        col.add(
+            ids=ids[batch],
+            documents=documents[batch],
+            embeddings=[[1.0, 0.0, 0.0]] * len(ids[batch]),
+            metadatas=[{"wing": "w"}] * len(ids[batch]),
+        )
+
+    hits = col.lexical_search(query="kestrel migration", n_results=5).hits
+
+    assert [hit.id for hit in hits][:1] == ["target"]
     backend.close()
 
 
@@ -614,12 +700,47 @@ def test_chroma_client_rebuild_closes_displaced_client(tmp_path, monkeypatch):
     backend = ChromaBackend()
     backend._clients[str(palace_path)] = _Sentinel()
     backend._freshness[str(palace_path)] = (st.st_ino, st.st_mtime)
+    backend._system_generation[str(palace_path)] = chroma_module.chroma_system_generation()
     # External write forces the rebuild branch.
     os.utime(db_file, (st.st_atime, st.st_mtime + 60))
 
     try:
         backend._client(str(palace_path))
         assert closed == [1], "displaced client was dropped without being closed"
+    finally:
+        backend.close()
+
+
+def test_chroma_client_rebuild_stops_each_displaced_system(tmp_path, monkeypatch):
+    """#2375: every external-change rebuild must stop its displaced System."""
+    from chromadb.config import System
+
+    stopped = []
+    original_stop = System.stop
+
+    def recording_stop(system, *args, **kwargs):
+        stopped.append(system)
+        return original_stop(system, *args, **kwargs)
+
+    monkeypatch.setattr(System, "stop", recording_stop)
+
+    palace_path = tmp_path / "palace"
+    backend = ChromaBackend()
+    displaced_systems = []
+
+    try:
+        client = backend._client(str(palace_path))
+        db_file = palace_path / "chroma.sqlite3"
+        assert db_file.is_file()
+
+        for _ in range(3):
+            displaced_systems.append(client._system)
+            st = db_file.stat()
+            os.utime(db_file, (st.st_atime, st.st_mtime + 60))
+            client = backend._client(str(palace_path))
+
+        assert stopped == displaced_systems
+        assert client._system not in displaced_systems
     finally:
         backend.close()
 
@@ -635,6 +756,368 @@ def test_base_collection_update_default_rejects_mismatched_lengths():
 
     with pytest.raises(ValueError, match="metadatas length"):
         BaseCollection.update(collection, ids=["1", "2"], metadatas=[{"k": 9}])
+
+
+class _PagedCollection:
+    """Minimal collection exposing only ``get`` with real limit/offset paging."""
+
+    def __init__(self, records):
+        self._records = records
+        self.calls = []
+
+    def get(self, *, ids=None, where=None, limit=None, offset=None, include=None, **kwargs):
+        self.calls.append({"where": where, "limit": limit, "offset": offset, "include": include})
+        rows = self._records
+        if where:
+            rows = [r for r in rows if all(r[1].get(k) == v for k, v in where.items())]
+        start = offset or 0
+        end = start + (limit if limit is not None else len(rows))
+        page = rows[start:end]
+        return GetResult(
+            ids=[r[0] for r in page],
+            documents=[r[2] for r in page],
+            metadatas=[r[1] for r in page],
+        )
+
+
+def _recent(collection, **kwargs):
+    from mempalace.backends.base import BaseCollection
+
+    return BaseCollection.get_recent(collection, **kwargs)
+
+
+def test_base_get_recent_default_sorts_window_newest_first():
+    """The ABC default scans a window and sorts it locally by filed_at."""
+    col = _PagedCollection(
+        [
+            ("a", {"filed_at": "2024-01-01T00:00:00Z"}, "oldest"),
+            ("b", {"filed_at": "2026-08-06T00:00:00Z"}, "newest"),
+            ("c", {"filed_at": "2025-05-05T00:00:00Z"}, "middle"),
+        ]
+    )
+    page = _recent(col, limit=10)
+    assert page.ids == ["b", "c", "a"]
+    assert page.documents == ["newest", "middle", "oldest"]
+
+
+def test_base_get_recent_default_sorts_missing_field_last():
+    col = _PagedCollection(
+        [
+            ("a", {}, "undated"),
+            ("b", {"filed_at": ""}, "empty"),
+            ("c", {"filed_at": 20260806}, "not-a-string"),
+            ("d", {"filed_at": "2025-01-01T00:00:00Z"}, "dated"),
+        ]
+    )
+    assert _recent(col, limit=10).ids[0] == "d"
+    assert set(_recent(col, limit=10).ids[1:]) == {"a", "b", "c"}
+
+
+def test_base_get_recent_default_window_is_capped_at_limit():
+    """The default is approximate above ``limit``: it only sees the first window.
+
+    This is exactly the scan-order limitation documented on #1630 — a backend
+    that can push ORDER BY into storage overrides the method to fix it.
+    """
+    records = [("old%d" % i, {"filed_at": "2020-01-01T00:00:00Z"}, "old") for i in range(1200)]
+    records.append(("newest", {"filed_at": "2026-08-06T00:00:00Z"}, "the newest drawer"))
+    col = _PagedCollection(records)
+
+    page = _recent(col, limit=1000)
+
+    assert len(page.ids) == 1000
+    assert "newest" not in page.ids
+    # Paged in 500-record batches rather than one giant fetch.
+    assert [c["limit"] for c in col.calls] == [500, 500]
+    assert [c["offset"] for c in col.calls] == [0, 500]
+
+
+def test_base_get_recent_default_passes_where_and_zero_limit():
+    col = _PagedCollection(
+        [
+            ("a", {"wing": "x", "filed_at": "2024-01-01T00:00:00Z"}, "x drawer"),
+            ("b", {"wing": "y", "filed_at": "2026-01-01T00:00:00Z"}, "y drawer"),
+        ]
+    )
+    page = _recent(col, limit=10, where={"wing": "x"})
+    assert page.ids == ["a"]
+    assert col.calls[0]["where"] == {"wing": "x"}
+
+    assert _recent(col, limit=0).ids == []
+
+
+def test_base_get_recent_default_honours_include_projection():
+    """Unrequested projections come back empty, as they do from ``get``.
+
+    ``metadatas`` is fetched from the backend regardless because the local
+    sort reads ``order_field`` out of it, but it is only returned when the
+    caller asked for it. Without that, a backend without recency pushdown
+    would answer ``include=["metadatas"]`` with a list of padding strings
+    while pgvector answers with ``[]``.
+    """
+
+    class _ProjectingCollection:
+        """Honours ``include`` the way the real backends do."""
+
+        def __init__(self):
+            self.calls = []
+
+        def get(self, *, include=None, limit=None, offset=None, **kwargs):
+            self.calls.append(list(include or []))
+            if offset:
+                return GetResult(ids=[], documents=[], metadatas=[])
+            keys = set(include or [])
+            return GetResult(
+                ids=["a", "b"],
+                documents=["older", "newer"] if "documents" in keys else [],
+                metadatas=(
+                    [
+                        {"filed_at": "2024-01-01T00:00:00Z"},
+                        {"filed_at": "2026-01-01T00:00:00Z"},
+                    ]
+                    if "metadatas" in keys
+                    else []
+                ),
+            )
+
+    col = _ProjectingCollection()
+    page = _recent(col, limit=5, include=["metadatas"])
+    assert page.ids == ["b", "a"]
+    assert page.documents == []
+    assert page.metadatas == [
+        {"filed_at": "2026-01-01T00:00:00Z"},
+        {"filed_at": "2024-01-01T00:00:00Z"},
+    ]
+
+    col = _ProjectingCollection()
+    page = _recent(col, limit=5, include=["documents"])
+    # metadatas are fetched anyway so the sort has order_field to read...
+    assert "metadatas" in col.calls[0]
+    # ...which is why the newest document leads, but they are not returned.
+    assert page.documents == ["newer", "older"]
+    assert page.metadatas == []
+
+
+def test_base_get_recent_default_accepts_dict_shaped_get():
+    """Collections still returning Chroma-shaped dicts page correctly."""
+
+    class _DictCollection:
+        def get(self, **kwargs):
+            if kwargs.get("offset"):
+                return {"ids": [], "documents": [], "metadatas": []}
+            return {
+                "ids": ["a", "b"],
+                "documents": ["older", "newer"],
+                "metadatas": [
+                    {"filed_at": "2024-01-01T00:00:00Z"},
+                    {"filed_at": "2026-01-01T00:00:00Z"},
+                ],
+            }
+
+    assert _recent(_DictCollection(), limit=5).documents == ["newer", "older"]
+
+
+def _recent_palace(tmp_path):
+    """A Chroma collection whose recency order has ties, undated rows, typed
+    metadata, a sparse wing, and a record with no metadata at all."""
+    import random
+
+    palace = tmp_path / "palace"
+    col = ChromaBackend().get_collection(
+        palace=PalaceRef(id=str(palace), local_path=str(palace)),
+        collection_name="mempalace_drawers",
+        create=True,
+    )
+    rng = random.Random(5)
+    ids, docs, metas, vecs = [], [], [], []
+    for i in range(200):
+        meta = {
+            "wing": "rare" if i % 50 == 0 else rng.choice(["a", "b"]),
+            "room": rng.choice(["x", "y"]),
+            "n": i,
+            "f": i / 3,
+            "flag": i % 3 == 0,
+        }
+        roll = rng.random()
+        if roll < 0.7:
+            meta["filed_at"] = f"2026-09-{rng.randint(1, 9):02d}T00:00:00"
+        elif roll < 0.85:
+            meta["filed_at"] = ""
+        ids.append(f"d{i}")
+        docs.append(f"doc {i}")
+        metas.append(meta)
+        vecs.append([rng.random() for _ in range(4)])
+    col.add(ids=ids, documents=docs, metadatas=metas, embeddings=vecs)
+    col.add(ids=["bare"], documents=["no metadata"], embeddings=[[0.1] * 4])
+    return col
+
+
+@pytest.mark.parametrize("filter_driven", [True, False], ids=["filter_driven", "order_driven"])
+def test_chroma_get_recent_matches_exact_order_from_sqlite(tmp_path, monkeypatch, filter_driven):
+    """The sqlite window is the true newest ``limit``: the base default's
+    order over the whole matching set, cut to ``limit``, and never a Chroma
+    ``get`` (which loads the whole HNSW segment first)."""
+    from mempalace.backends.base import BaseCollection
+
+    col = _recent_palace(tmp_path)
+    monkeypatch.setattr(chroma_sqlite, "_RECENT_FILTER_DRIVEN_MAX", 10**9 if filter_driven else 0)
+    wheres = [
+        None,
+        {"wing": "a"},
+        {"wing": "rare"},
+        {"$and": [{"room": "x"}, {"wing": {"$eq": "b"}}]},
+        {"wing": "missing"},
+        # A wing with its old spellings (wing_aliases).
+        {"wing": {"$in": ["rare", "missing", "b"]}},
+        {"$and": [{"wing": {"$in": ["a", "rare"]}}, {"room": "y"}]},
+    ]
+    exact = {
+        repr(where): BaseCollection.get_recent(col, limit=10_000, where=where) for where in wheres
+    }
+
+    def _no_chroma_get(**_kwargs):
+        raise AssertionError("Chroma get() loads the HNSW segment")
+
+    monkeypatch.setattr(col._collection, "get", _no_chroma_get)
+    for where in wheres:
+        full = exact[repr(where)]
+        for limit in (1, 3, 25, 120, 1000):
+            got = col.get_recent(limit=limit, where=where)
+            assert got.ids == full.ids[:limit], (where, limit)
+            assert got.documents == full.documents[:limit], (where, limit)
+            assert got.metadatas == full.metadatas[:limit], (where, limit)
+
+
+def test_chroma_get_recent_falls_back_for_filters_sqlite_does_not_evaluate(tmp_path):
+    from mempalace.backends.base import BaseCollection
+
+    col = _recent_palace(tmp_path)
+    where = {"n": {"$gte": 150}}
+    assert chroma_sqlite._string_equalities(where) is None
+    got = col.get_recent(limit=5, where=where)
+    assert got.ids == BaseCollection.get_recent(col, limit=5, where=where).ids
+    assert all(meta["n"] >= 150 for meta in got.metadatas)
+
+
+def test_chroma_get_recent_honours_include_projection(tmp_path):
+    col = _recent_palace(tmp_path)
+    got = col.get_recent(limit=3, include=["documents"])
+    assert len(got.ids) == 3 and len(got.documents) == 3
+    assert got.metadatas == []
+
+
+def test_chroma_advertises_exact_recency_order():
+    assert "supports_recency_order" in ChromaBackend.capabilities
+
+
+def _insert_vector_segment_ghost(palace: Path) -> None:
+    """A VECTOR-segment embeddings row with drawer-shaped metadata.
+
+    Current chromadb stores drawers on the METADATA segment only. A row on
+    the VECTOR segment must not come back from the sqlite readers.
+    """
+    conn = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        vector_id = conn.execute("SELECT id FROM segments WHERE scope = 'VECTOR'").fetchone()[0]
+        cursor = conn.execute(
+            "INSERT INTO embeddings (segment_id, embedding_id, seq_id) VALUES (?, 'ghost', 99)",
+            (vector_id,),
+        )
+        row_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO embedding_metadata (id, key, string_value) VALUES (?, ?, ?)",
+            [
+                (row_id, "chroma:document", "ghost doc"),
+                (row_id, "filed_at", "2099-01-01T00:00:00"),
+                (row_id, "wing", "vector-only"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("filter_driven", [True, False], ids=["filter_driven", "order_driven"])
+def test_chroma_sqlite_readers_skip_vector_segment_rows(tmp_path, monkeypatch, filter_driven):
+    palace = tmp_path / "palace"
+    ref = PalaceRef(id=str(palace), local_path=str(palace))
+    backend = ChromaBackend()
+    try:
+        col = backend.get_collection(palace=ref, collection_name="mempalace_drawers", create=True)
+        col.add(
+            ids=["real"],
+            documents=["real doc"],
+            embeddings=[[0.1, 0.2, 0.3, 0.4]],
+            metadatas=[{"wing": "a", "filed_at": "2020-01-01T00:00:00"}],
+        )
+    finally:
+        backend.close()
+    _insert_vector_segment_ghost(palace)
+
+    monkeypatch.setattr(chroma_sqlite, "_RECENT_FILTER_DRIVEN_MAX", 10**9 if filter_driven else 0)
+    backend = ChromaBackend()
+    try:
+        col = backend.get_collection(palace=ref, collection_name="mempalace_drawers", create=False)
+        recent = col.get_recent(limit=10)
+        assert recent.ids == ["real"]
+        assert recent.documents == ["real doc"]
+        scoped = col.get_recent(limit=10, where={"wing": "vector-only"})
+        assert scoped.ids == []
+        metas = col.get_all_metadata()
+        assert len(metas) == 1
+        assert metas[0]["wing"] == "a"
+        assert metas[0]["filed_at"] == "2020-01-01T00:00:00"
+    finally:
+        backend.close()
+
+
+def test_chroma_get_all_metadata_reads_sqlite_in_one_pass(tmp_path, monkeypatch):
+    """Same list the base implementation pages out (order, typed values, None
+    for a drawer without metadata), without Chroma's OFFSET paging."""
+    from mempalace.backends.base import BaseCollection
+
+    col = _recent_palace(tmp_path)
+    expected = BaseCollection.get_all_metadata(col)
+
+    def _no_chroma_get(**_kwargs):
+        raise AssertionError("Chroma get() pages with SQL OFFSET")
+
+    monkeypatch.setattr(col._collection, "get", _no_chroma_get)
+    assert col.get_all_metadata() == expected
+    assert expected[-1] is None  # the "bare" drawer
+
+
+def test_chroma_iter_metadata_projects_keys_and_requires_a_key(tmp_path):
+    col = _recent_palace(tmp_path)
+    rows = list(col.iter_metadata(["wing", "flag"]))
+    assert len(rows) == 200  # the bare drawer has neither key
+    assert all(set(row) == {"wing", "flag"} for row in rows)
+    assert isinstance(rows[0]["flag"], bool)
+    dated = list(col.iter_metadata(["filed_at"], require_key="filed_at"))
+    holding = [m for m in col.get_all_metadata() if m and isinstance(m.get("filed_at"), str)]
+    assert len(dated) == len(holding) > 0  # an empty string is still a string value
+    assert col.iter_metadata(["wing"], require_key="missing_key") is not None
+    assert list(col.iter_metadata(["wing"], require_key="missing_key")) == []
+
+
+def test_chroma_iter_metadata_equals_scopes_the_scan(tmp_path):
+    col = _recent_palace(tmp_path)
+    everything = [m for m in col.get_all_metadata() if m]
+    rare = list(col.iter_metadata(["wing", "room"], equals={"wing": "rare"}))
+    assert rare == [
+        {"wing": m["wing"], "room": m["room"]} for m in everything if m["wing"] == "rare"
+    ]
+    assert len(rare) == 4
+    # Several equalities all apply, and they combine with require_key.
+    rare_x = list(col.iter_metadata(["room"], equals={"wing": "rare", "room": "x"}))
+    assert rare_x == [{"room": "x"}] * sum(
+        1 for m in everything if m["wing"] == "rare" and m["room"] == "x"
+    )
+    dated_a = list(col.iter_metadata(["wing"], require_key="filed_at", equals={"wing": "a"}))
+    assert len(dated_a) == sum(
+        1 for m in everything if m["wing"] == "a" and isinstance(m.get("filed_at"), str)
+    )
+    assert list(col.iter_metadata(["wing"], equals={"wing": "no_such_wing"})) == []
 
 
 def test_chroma_backend_accepts_palace_ref_kwarg(tmp_path):
@@ -686,7 +1169,7 @@ def test_palace_wrapper_embeds_for_chroma(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_embed(texts):
+    def fake_embed(texts, **_kwargs):
         texts = list(texts)
         calls.append(texts)
         return [[float(len(text)), 1.0, 0.0, 0.0] for text in texts]
@@ -1038,6 +1521,7 @@ def test_fix_blob_seq_ids_skips_sqlite_when_marker_present(tmp_path):
     never want to open it again, even read-only.
     """
     from unittest.mock import patch
+
     from mempalace.backends.chroma import _BLOB_FIX_MARKER
 
     # Pre-create the marker so the function should short-circuit.
@@ -1297,6 +1781,253 @@ def test_quarantine_stale_hnsw_leaves_healthy_segment_with_drift_alone(tmp_path)
     assert seg.exists()
 
 
+def test_quarantine_stale_hnsw_orphan_dir_falls_back_to_sqlite_mtime(tmp_path, caplog):
+    """A HNSW dir with no segments row (orphaned, production case 9a0d0fab)
+    resolves no collection, so the two-hop baseline is NULL — the scan must
+    fall back to the shared sqlite mtime exactly as before the baseline
+    existed, never treat NULL as 'fresh forever'."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute("CREATE TABLE segments (id TEXT, type TEXT, scope TEXT, collection TEXT)")
+        con.execute(
+            "CREATE TABLE embeddings (id TEXT, segment_id TEXT, embedding_id TEXT,"
+            " seq_id INTEGER, created_at TEXT)"
+        )
+        # A different collection's segments; nothing references seg.name.
+        con.execute(
+            "INSERT INTO segments VALUES ('vec-other', 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-other')"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-other', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-other')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e1', 'meta-other', 'emb-1', 1, ?)",
+            (datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc).isoformat(),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []  # healthy metadata -> left in place
+    assert any("mtime gap" in r.message for r in caplog.records), (
+        "orphan dir did not fall back to the shared sqlite mtime baseline"
+    )
+
+
+def _add_segment_write_history(palace, seg_name, created_at):
+    """Give the fixture palace a segments+embeddings schema with one write.
+
+    Models chroma's real keying (verified against a production chroma.sqlite3,
+    2026-11-02): embeddings rows belong to the collection's METADATA segment;
+    the HNSW dir name is the VECTOR segment's id and never appears in
+    embeddings.segment_id.
+    """
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute("CREATE TABLE segments (id TEXT, type TEXT, scope TEXT, collection TEXT)")
+        con.execute(
+            "CREATE TABLE embeddings (id TEXT, segment_id TEXT, embedding_id TEXT,"
+            " seq_id INTEGER, created_at TEXT)"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES (?, 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-1')",
+            (seg_name,),
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-1', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-1')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e1', 'meta-1', 'emb-1', 1, ?)",
+            (created_at,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _add_other_collection_fresh_write(palace, created_at):
+    """A second collection whose METADATA segment was written just now.
+
+    Guards the collection scoping: coll-2's freshness must not bleed into
+    coll-1's baseline (an unscoped MAX over all METADATA segments is the
+    production bug in modified form — every idle wing looks fresh whenever
+    any wing is written).
+    """
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute(
+            "INSERT INTO segments VALUES ('vec-2', 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-2')"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-2', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-2')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e2', 'meta-2', 'emb-2', 1, ?)",
+            (created_at,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_quarantine_stale_hnsw_skips_idle_segment_fresh_against_own_writes(tmp_path, caplog):
+    """A long-idle collection must not trip the staleness scan forever.
+
+    The shared chroma.sqlite3 mtime moves with EVERY collection's writes, so
+    a wing that has not been written in months looks perpetually stale
+    against it even though its segment is exactly as fresh as its own last
+    write allows. Baseline the comparison against the segment's own newest
+    embeddings row instead (production case: three wings tripping the
+    flush-lag log on every server start with 20-89 day gaps).
+    """
+    now = 1_700_000_000.0
+    idle_write = datetime.datetime.fromtimestamp(now - 90 * 86400, tz=datetime.timezone.utc)
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 90 * 86400,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    # Naive 19-char UTC — the exact shape every production created_at row
+    # carries (CURRENT_TIMESTAMP default), exercising the naive→UTC branch.
+    _add_segment_write_history(palace, seg.name, idle_write.strftime("%Y-%m-%d %H:%M:%S"))
+    _add_other_collection_fresh_write(
+        palace, datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc).isoformat()
+    )
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+    assert not any("mtime gap" in r.message for r in caplog.records), (
+        "idle segment tripped the flush-lag scan despite no writes since flush"
+    )
+
+
+def test_quarantine_stale_hnsw_still_trips_segment_lagging_its_own_writes(tmp_path, caplog):
+    """A segment older than its own last write still trips the scan.
+
+    Writes that sit in chroma's embeddings_queue below the sync threshold
+    are exactly the at-risk case (#1963): the segment file predates data
+    the collection has accepted, so the mtime-gap check must keep firing
+    even though the shared sqlite mtime is irrelevant here.
+    """
+    now = 1_700_000_000.0
+    recent_write = datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc)
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    _add_segment_write_history(palace, seg.name, recent_write.isoformat())
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []  # healthy metadata -> left in place
+    assert any("mtime gap" in r.message for r in caplog.records), (
+        "segment lagging its own writes did not trip the flush-lag scan"
+    )
+
+
+def test_quarantine_stale_hnsw_catches_torn_pickle_after_unobserved_mutation(tmp_path):
+    """A delete/update does not advance MAX(created_at), so the flush that
+    applies it leaves the HNSW files NEWER than the own-write baseline. A
+    pickle torn during that flush must still reach the integrity gate and be
+    quarantined — the early-continue must not suppress the gate on a baseline
+    that cannot observe the mutation (review P2 on #2891)."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=_CORRUPT_META,
+    )
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert len(moved) == 1
+    assert ".drift-" in moved[0]
+    assert not seg.exists()
+
+
+def test_unvouched_flush_sniff_runs_once_per_flush_version(tmp_path, caplog):
+    """The unvouched-flush sniff is bounded: a healthy segment is sniffed
+    once per flush version, not on every re-armed scan — otherwise every
+    flushed-idle wing would log on every open, the #2887 spam this PR
+    removes."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="mempalace.backends.chroma"):
+        first = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+        second = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert first == [] and second == []
+    assert seg.exists()
+    sniffed = [r for r in caplog.records if "newer than the segment's last" in r.message]
+    assert len(sniffed) == 1, "unvouched-flush sniff did not bound to one per flush version"
+
+
+def test_unvouched_flush_does_not_widen_pickle_absent_exposure(tmp_path):
+    """Pickle-absent segments keep the pre-fix behavior even with an
+    unvouched flush: the sniff reads them as interrupted persists (#1274)
+    while chromadb >= 1.5 Rust backends legitimately write no pickle
+    (#2333/#2571) — routing them into the gate here would quarantine
+    healthy segments."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=None,
+    )
+    (seg / "link_lists.bin").write_bytes(b"\x01" * 128)
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+
+
 def test_quarantine_stale_hnsw_leaves_empty_segment_without_metadata_alone(tmp_path):
     """Missing metadata is okay only when the segment has no meaningful data yet."""
 
@@ -1530,8 +2261,16 @@ def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch)
         backend.close()
 
     assert not seg.exists(), "_client() should have quarantined the corrupt segment"
-    drift_dirs = [p for p in palace.iterdir() if ".drift-" in p.name]
-    assert len(drift_dirs) == 1
+    quarantined_segments = []
+    for palace_entry in palace.iterdir():
+        is_quarantined = _DRIFT_SUFFIX in palace_entry.name or _CORRUPT_SUFFIX in palace_entry.name
+        if is_quarantined:
+            quarantined_segments.append(palace_entry)
+
+    assert len(quarantined_segments) == 1
+    quarantined_name = quarantined_segments[0].name
+    assert quarantined_name.count(_CORRUPT_SUFFIX) == 1
+    assert _DRIFT_SUFFIX not in quarantined_name
 
 
 def test_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeypatch):
@@ -1890,6 +2629,223 @@ def test_quarantine_invalid_hnsw_metadata_skips_truncated_pickle(tmp_path, monke
     assert seg.exists()
 
 
+# Pickle opcodes that raise ``AttributeError: 'int' object has no attribute
+# 'append'`` on load: push int 5, push int 6, APPEND tries ``5.append(6)``.
+# A torn ``index_metadata.pickle`` read mid-rewrite produces exactly this
+# failure (#2897) — it is not a truncated-pickle error, so the old guard
+# quarantined the segment on first sight.
+_TORN_PICKLE_ATTRIBUTE_ERROR = b"\x80\x02K\x05K\x06a."
+_TORN_PICKLE_ATTRIBUTE_ERROR_ALT = b"\x80\x02K\x07K\x08a."
+
+
+def test_quarantine_invalid_hnsw_metadata_renames_stable_torn_pickle_attribute_error(tmp_path):
+    """A torn pickle that stays byte-identical is still quarantined (#2897).
+
+    The stability gate only protects files that are moving; settled bytes
+    that keep failing the same way are genuine corruption.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    (seg / "index_metadata.pickle").write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert len(moved) == 1
+    assert ".corrupt-" in moved[0]
+    assert not seg.exists()
+
+
+def test_quarantine_invalid_hnsw_metadata_skips_live_writer_rewrite(tmp_path):
+    """A writer rewriting the pickle in place is never quarantined (#2897).
+
+    The guard scans while the writer alternates torn bytes; the segment
+    must survive and the writer must be able to finish with valid metadata
+    instead of dying with FileNotFoundError on a renamed directory.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    stop = threading.Event()
+    errors = []
+
+    def _rewrite_while_scanning():
+        toggle = False
+        while not stop.is_set():
+            try:
+                meta.write_bytes(
+                    _TORN_PICKLE_ATTRIBUTE_ERROR if toggle else _TORN_PICKLE_ATTRIBUTE_ERROR_ALT
+                )
+            except OSError as exc:  # the test records writer failures
+                errors.append(exc)
+                return
+            toggle = not toggle
+
+    writer = threading.Thread(target=_rewrite_while_scanning, daemon=True)
+    writer.start()
+    try:
+        moved = quarantine_invalid_hnsw_metadata(str(palace))
+    finally:
+        stop.set()
+        writer.join(timeout=5)
+
+    assert moved == []
+    assert seg.exists()
+    assert errors == []
+
+    with open(meta, "wb") as f:
+        pickle.dump({"dimensionality": 8, "id_to_label": {}}, f)
+    assert pickle.loads(meta.read_bytes()) == {"dimensionality": 8, "id_to_label": {}}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EOFError("flush in progress"),
+        OSError("read interrupted"),
+        pickle.UnpicklingError("pickle data was truncated"),
+        pickle.UnpicklingError("pickle exhausted before end of frame: ran out of input"),
+    ],
+)
+def test_load_hnsw_metadata_stable_transient_errors_skip_without_delay(
+    tmp_path, monkeypatch, error
+):
+    """Known-transient read errors skip quarantine with no stability delay."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(b"partial")
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(error),
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "transient"
+    assert value is None
+    assert sleeps == []
+
+
+def test_load_hnsw_metadata_stable_returns_uncertain_when_bytes_change(tmp_path, monkeypatch):
+    """A file that moves between stability checks is uncertain, not corrupt."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+
+    def _rewrite_during_sleep(seconds):
+        meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR_ALT)
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=_rewrite_during_sleep)
+
+    assert outcome == "uncertain"
+    assert value is None
+
+
+def test_load_hnsw_metadata_stable_spots_same_stat_rewrite(tmp_path, monkeypatch):
+    """The sha256 snapshot catches a rewrite that keeps size and mtime.
+
+    A rewrite landing with the same size and a restored mtime leaves the
+    stat signature identical, so only the content hash can tell the file
+    moved. Without it the guard would quarantine a live rewrite.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+    stat = os.stat(meta)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+
+    def _rewrite_with_same_stat(seconds):
+        meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR_ALT)
+        os.utime(meta, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=_rewrite_with_same_stat)
+
+    assert outcome == "uncertain"
+    assert value is None
+
+
+def test_load_hnsw_metadata_stable_quarantines_after_bounded_attempts(tmp_path, monkeypatch):
+    """A stable file that keeps failing is corrupt after exactly 6 checks."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "corrupt"
+    assert "'int' object has no attribute 'append'" in value
+    assert sleeps == [_HNSW_METADATA_STABILITY_DELAY_SECONDS] * _HNSW_METADATA_STABILITY_ATTEMPTS
+
+
+def test_load_hnsw_metadata_stable_returns_loaded_when_retry_succeeds(tmp_path, monkeypatch):
+    """A load that succeeds on retry is healthy; no further checks run."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    calls = []
+
+    def _fail_once_then_load(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise AttributeError("'int' object has no attribute 'append'")
+        return {"dimensionality": 8, "id_to_label": {}}
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load", _fail_once_then_load
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "loaded"
+    assert value == {"dimensionality": 8, "id_to_label": {}}
+    assert len(sleeps) == 1
+
+
 def test_chroma_backend_preflights_metadata_before_persistent_client(tmp_path, monkeypatch):
     palace = tmp_path / "palace"
     palace.mkdir()
@@ -1915,7 +2871,8 @@ def test_chroma_backend_preflights_metadata_before_persistent_client(tmp_path, m
         pass
 
     monkeypatch.setattr(
-        "mempalace.backends.chroma.chromadb.PersistentClient", lambda path: DummyClient()
+        "mempalace.backends.chroma.chromadb.PersistentClient",
+        lambda path, settings=None: DummyClient(),
     )
 
     backend = ChromaBackend()
@@ -1958,7 +2915,8 @@ def test_chroma_backend_quarantine_rearms_on_mtime_refresh(tmp_path, monkeypatch
         pass
 
     monkeypatch.setattr(
-        "mempalace.backends.chroma.chromadb.PersistentClient", lambda path: DummyClient()
+        "mempalace.backends.chroma.chromadb.PersistentClient",
+        lambda path, settings=None: DummyClient(),
     )
 
     backend = ChromaBackend()
@@ -2007,7 +2965,8 @@ def test_chroma_backend_requarantines_after_inode_replacement(tmp_path, monkeypa
         pass
 
     monkeypatch.setattr(
-        "mempalace.backends.chroma.chromadb.PersistentClient", lambda path: DummyClient()
+        "mempalace.backends.chroma.chromadb.PersistentClient",
+        lambda path, settings=None: DummyClient(),
     )
 
     backend = ChromaBackend()
@@ -2030,64 +2989,80 @@ def test_chroma_backend_requarantines_after_inode_replacement(tmp_path, monkeypa
 
 
 def test_chroma_backend_resets_system_cache_on_inode_change(tmp_path, monkeypatch):
-    """#2028: ``_client`` must drop chromadb's path-keyed ``SharedSystemClient``
-    cache *before* reconstructing ``PersistentClient`` on an inode/mtime change.
-
-    chromadb caches its ``System`` (and live HNSW segment) keyed by path, so a
-    bare reopen reuses the stale segment and persists an outdated index over a
-    peer/rebuild's on-disk changes -- the #2002 data-loss class reached via
-    ``_client`` instead of ``mcp_server._get_client``. The reset must fire only
-    on a genuine external change (not first open) and must precede the reopen.
-    """
+    """#2028/#2375: drain owned clients, clear the cache, then reopen."""
     palace = tmp_path / "palace"
     palace.mkdir()
     (palace / "chroma.sqlite3").write_text("")
-
+    other_palace = tmp_path / "other-palace"
     events = []
 
-    # Neutralize the on-disk HNSW pre-checks so the test exercises only the
-    # cache-reset / client-rebuild ordering.
-    for _name in (
+    # Neutralize the on-disk HNSW pre-checks so this test exercises only the
+    # client-close / cache-reset / client-rebuild ordering.
+    for name in (
         "_fix_missing_collection_type",
         "_fix_blob_seq_ids",
         "quarantine_invalid_hnsw_metadata",
         "quarantine_stale_hnsw",
     ):
-        monkeypatch.setattr(f"mempalace.backends.chroma.{_name}", lambda path, *a, **k: [])
+        monkeypatch.setattr(
+            f"mempalace.backends.chroma.{name}",
+            lambda path, *args, **kwargs: [],
+        )
 
     monkeypatch.setattr(ChromaBackend, "_quarantined_paths", set())
 
     class DummyClient:
-        pass
+        def __init__(self, label):
+            self.label = label
 
-    def _record_open(path):
+        def close(self):
+            events.append(("close", self.label))
+
+    def record_open(path, settings=None):
         events.append(("open", path))
-        return DummyClient()
+        return DummyClient(path)
 
-    monkeypatch.setattr("mempalace.backends.chroma.chromadb.PersistentClient", _record_open)
+    monkeypatch.setattr(
+        "mempalace.backends.chroma.chromadb.PersistentClient",
+        record_open,
+    )
 
     from chromadb.api.client import SharedSystemClient
 
-    def _record_clear(*args, **kwargs):
+    def record_clear(*args, **kwargs):
         events.append(("clear", None))
 
-    monkeypatch.setattr(SharedSystemClient, "clear_system_cache", _record_clear)
+    monkeypatch.setattr(
+        SharedSystemClient,
+        "clear_system_cache",
+        record_clear,
+    )
 
     backend = ChromaBackend()
-    # ``_db_stat`` is called twice per ``_client`` call (freshness check, then
-    # re-stat after reopen). Same inode on the first call (first open, no prior
-    # freshness -> no reset), changed inode on the second (external change).
+
+    # _db_stat is called before each decision and after each open. The second
+    # call observes an external inode change.
     stats = iter([(1, 1.0), (1, 1.0), (2, 2.0), (2, 2.0)])
     monkeypatch.setattr(backend, "_db_stat", lambda path: next(stats))
 
-    backend._client(str(palace))  # first open: no external change -> no clear
-    backend._client(str(palace))  # inode 1 -> 2: clear, then reopen
+    try:
+        backend._client(str(palace))
+        backend._clients[str(other_palace)] = DummyClient(str(other_palace))
+        backend._freshness[str(other_palace)] = (7, 7.0)
 
-    assert events == [
-        ("open", str(palace)),  # first open, no cache reset
-        ("clear", None),  # #2028: reset fires on the inode change...
-        ("open", str(palace)),  # ...strictly before the PersistentClient reopen
-    ], events
+        backend._client(str(palace))
+
+        assert events == [
+            ("open", str(palace)),
+            ("close", str(palace)),
+            ("close", str(other_palace)),
+            ("clear", None),
+            ("open", str(palace)),
+        ]
+        assert set(backend._clients) == {str(palace)}
+        assert set(backend._freshness) == {str(palace)}
+    finally:
+        backend.close()
 
 
 def test_explain_ef_mismatch_recognizes_chromadb_conflict():
@@ -2106,6 +3081,28 @@ def test_explain_ef_mismatch_recognizes_chromadb_conflict():
     assert "/tmp/palace.db" in msg
     assert "MEMPALACE_EMBEDDING_MODEL" in msg
     assert "mempalace --palace /tmp/palace.db repair rebuild-index" in msg
+
+
+def test_explain_ef_mismatch_also_offers_a_separate_palace_rebuild():
+    """Same two re-embed routes as the identity-mismatch hint: in place, or
+    into a separate palace with ``--mode from-sqlite``."""
+    err = ValueError("Embedding function conflict: new: embeddinggemma2 vs persisted: default")
+    msg = ChromaBackend._explain_ef_mismatch(err, "/tmp/palace.db")
+    assert "mempalace --palace /tmp/palace.db repair rebuild-index" in msg
+    assert (
+        "mempalace --palace <new-palace> repair --mode from-sqlite --source /tmp/palace.db" in msg
+    )
+
+
+def test_explain_ef_mismatch_prints_a_windows_path_as_typed():
+    """Eve's GPU recheck on Windows: the message formatted the path with
+    ``!r``, so ``search`` showed it quoted, with every backslash doubled."""
+    err = ValueError("Embedding function conflict: new: embeddinggemma2 vs persisted: default")
+    path = r"C:\Users\igorl\.mempalace\palace"
+    msg = ChromaBackend._explain_ef_mismatch(err, path)
+    first_line = msg.splitlines()[0]
+    assert first_line == rf"Embedding model mismatch reading palace at {path}."
+    assert "\\\\" not in msg
 
 
 def test_explain_ef_mismatch_returns_none_for_unrelated_errors():
@@ -2137,13 +3134,18 @@ def test_get_collection_translates_ef_mismatch_to_helpful_error(tmp_path):
             return [[0.0] * _TEST_EMBED_DIM for _ in input]
 
     original_resolver = backend._resolve_embedding_function
-    backend._resolve_embedding_function = lambda: _ConflictingEF()
+    backend._resolve_embedding_function = lambda **_: _ConflictingEF()
     # Drop the cached client so the next call goes through the open path.
     backend.close_palace(palace_path)
 
     try:
-        with pytest.raises(ValueError, match=r"rebuild-index"):
+        with pytest.raises(ValueError, match=r"rebuild-index") as excinfo:
             backend.get_collection(palace_path, "drawers", create=False)
+        # A ValueError subclass, so callers like `mine` can report it cleanly.
+        from mempalace.backends.base import EmbeddingFunctionMismatchError
+
+        assert isinstance(excinfo.value, EmbeddingFunctionMismatchError)
+        assert "unset MEMPALACE_EMBEDDING_MODEL" not in str(excinfo.value)
     finally:
         backend._resolve_embedding_function = original_resolver
         backend.close_palace(palace_path)
@@ -2170,3 +3172,61 @@ def test_palace_get_collection_uses_configured_collection_name(monkeypatch):
         "collection_name": "custom_drawers",
         "create": False,
     }
+
+
+def test_chroma_client_opened_before_a_system_reset_is_reopened(monkeypatch):
+    """A client from before another owner's System reset reads a discarded
+    segment even when chroma.sqlite3's stat is unchanged. It is reopened, and
+    dropped without close(): Chroma's maps now point at the replacement."""
+    from unittest.mock import patch
+
+    backend = ChromaBackend()
+    key = "/synthetic-palace"
+    closed = []
+
+    class _Old:
+        def close(self):
+            closed.append(1)
+
+    old = _Old()
+    backend._clients[key] = old
+    backend._freshness[key] = (123, 456.0)
+    backend._system_generation[key] = chroma_module.chroma_system_generation()
+    fresh = object()
+    with (
+        patch.object(chroma_module, "_SYSTEM_GENERATION", chroma_module._SYSTEM_GENERATION + 1),
+        patch.object(backend, "_db_stat", return_value=(123, 456.0)),
+        patch.object(chroma_module.os.path, "isfile", return_value=True),
+        patch.object(ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: None)),
+        patch.object(chroma_module.chromadb, "PersistentClient", return_value=fresh),
+        patch.object(chroma_module, "_clear_chroma_system_cache") as reset,
+    ):
+        assert backend._client_locked(key) is fresh
+    assert closed == []
+    reset.assert_not_called()  # the reset already happened; no second one
+
+
+def test_chroma_reset_by_another_owner_reopens_backend_and_keeps_its_client(tmp_path):
+    """Two owners on one palace: one resets the shared System (as after a peer
+    write) and reopens. The other must not keep its pre-reset client, and
+    reopening it must not discard the first owner's replacement System."""
+    palace = tmp_path / "palace"
+    ref = PalaceRef(id=str(palace), local_path=str(palace))
+    first, second = ChromaBackend(), ChromaBackend()
+    try:
+        col = first.get_collection(palace=ref, collection_name="mempalace_drawers", create=True)
+        col.add(ids=["a"], documents=["alpha"], embeddings=[[0.1, 0.2, 0.3, 0.4]])
+        stale_client = first._client(str(palace))
+
+        chroma_module._clear_chroma_system_cache()
+        assert first._clients == {}, "reset left the other owner's client open"
+        fresh = second.get_collection(palace=ref, collection_name="mempalace_drawers")
+        assert fresh.count() == 1
+
+        assert first._client(str(palace)) is not stale_client
+        reopened = first.get_collection(palace=ref, collection_name="mempalace_drawers")
+        reopened.add(ids=["b"], documents=["beta"], embeddings=[[0.4, 0.3, 0.2, 0.1]])
+        assert sorted(fresh.get(ids=["a", "b"]).ids) == ["a", "b"]
+    finally:
+        first.close()
+        second.close()
