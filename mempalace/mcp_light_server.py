@@ -935,11 +935,17 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for name, tool_def in LIGHT_TOOLS.items():
             if read_only and name in ("palace_exec", "palace_coordinate"):
                 continue
+            # Same annotation rules as the full catalog: a closed world, and
+            # only palace_query (the one tool read-only mode keeps) is a read.
+            annotations = {"openWorldHint": False}
+            if name == "palace_query":
+                annotations["readOnlyHint"] = True
             tools_list.append(
                 {
                     "name": name,
                     "description": tool_def["description"],
                     "inputSchema": tool_def["input_schema"],
+                    "annotations": annotations,
                 }
             )
         return {

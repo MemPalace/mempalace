@@ -20,6 +20,11 @@ Each tool is ``read``, ``write``, or ``maintenance``, plus flags:
   database or no palace state); a five-minute event_wait must not hold it.
 * ``embedding_release``: HTTP drops the request lock around its one embedding call.
 * ``yielding``: HTTP lets queued requests run between its steps (a mine between files).
+* ``additive``: never overwrites or deletes anything it did not just create (an
+  existing id is reported, not replaced), so ``tools/list`` advertises
+  ``destructiveHint: false``. Every other non-read tool keeps the MCP default,
+  ``true``; a tool that can update an existing record (``kg_add`` refreshes a
+  fact's provenance, ``create_tunnel`` relabels a tunnel) is not additive.
 
 Read-only mode refuses every tool that is not a read, unless it is
 ``read_only_allowed``. That covers hook_settings, which writes config.json, and
@@ -51,8 +56,8 @@ TOOL_CAPABILITIES = {
     "mempalace_follow_tunnels": ("read", ""),
     "mempalace_search": ("read", "embedding_release"),
     "mempalace_check_duplicate": ("read", "embedding_release"),
-    "mempalace_add_drawer": ("write", "mutating vector_write"),
-    "mempalace_checkpoint": ("write", "mutating vector_write embedding_release"),
+    "mempalace_add_drawer": ("write", "mutating vector_write additive"),
+    "mempalace_checkpoint": ("write", "mutating vector_write embedding_release additive"),
     "mempalace_delete_drawer": ("write", "mutating vector_write"),
     "mempalace_delete_drawers": ("write", "mutating vector_write"),
     "mempalace_mine": ("maintenance", "mutating vector_write yielding"),
@@ -62,19 +67,28 @@ TOOL_CAPABILITIES = {
     "mempalace_get_drawers": ("read", ""),
     "mempalace_list_drawers": ("read", ""),
     "mempalace_update_drawer": ("write", "mutating vector_write"),
-    "mempalace_diary_write": ("write", "mutating vector_write embedding_release"),
+    "mempalace_diary_write": ("write", "mutating vector_write embedding_release additive"),
     "mempalace_diary_read": ("read", ""),
     "mempalace_hook_settings": ("write", ""),
     "mempalace_memories_filed_away": ("write", ""),
-    "mempalace_reconnect": ("maintenance", "integrity_allowed read_only_allowed"),
-    "mempalace_event_append": ("write", "mutating peer_exempt lock_free integrity_allowed"),
-    "mempalace_task_create": ("write", "mutating peer_exempt lock_free integrity_allowed"),
+    "mempalace_reconnect": ("maintenance", "integrity_allowed read_only_allowed additive"),
+    "mempalace_event_append": (
+        "write",
+        "mutating peer_exempt lock_free integrity_allowed additive",
+    ),
+    "mempalace_task_create": ("write", "mutating peer_exempt lock_free integrity_allowed additive"),
     "mempalace_event_list": ("read", "lock_free integrity_allowed"),
     "mempalace_event_wait": ("read", "lock_free integrity_allowed"),
     "mempalace_event_ack": ("write", "mutating peer_exempt lock_free integrity_allowed"),
-    "mempalace_artifact_put": ("write", "mutating peer_exempt lock_free integrity_allowed"),
+    "mempalace_artifact_put": (
+        "write",
+        "mutating peer_exempt lock_free integrity_allowed additive",
+    ),
     "mempalace_artifact_get": ("read", "lock_free integrity_allowed"),
-    "mempalace_patch_submit": ("write", "mutating peer_exempt lock_free integrity_allowed"),
+    "mempalace_patch_submit": (
+        "write",
+        "mutating peer_exempt lock_free integrity_allowed additive",
+    ),
 }
 
 _KNOWN_FLAGS = {
@@ -86,6 +100,7 @@ _KNOWN_FLAGS = {
     "lock_free",
     "embedding_release",
     "yielding",
+    "additive",
 }
 _FLAGS = {name: frozenset(flags.split()) for name, (_, flags) in TOOL_CAPABILITIES.items()}
 
@@ -124,6 +139,7 @@ SQLITE_INTEGRITY_ALLOWED_TOOLS = _tools(flag="integrity_allowed")
 HTTP_LOCK_FREE_TOOLS = _tools(flag="lock_free")
 HTTP_EMBEDDING_RELEASE_TOOLS = _tools(flag="embedding_release")
 HTTP_YIELDING_TOOLS = _tools(flag="yielding")
+ADDITIVE_TOOLS = _tools(flag="additive")
 
 
 def classify_tool(name: str) -> str:
