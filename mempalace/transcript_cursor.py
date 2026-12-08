@@ -22,8 +22,9 @@ cursor written by another one. The lower-level steps (:func:`anchor_digest`,
 :func:`verify`, :func:`iter_complete_lines`) are public so a reader that
 commits at a record boundary other than the last newline can reuse them.
 
-Imports stay stdlib-only so the Stop hook can use this without pulling in
-chromadb or numpy; ``orjson`` is imported lazily and is optional.
+Imports stay stdlib-only (plus :mod:`mempalace.fsio`, itself stdlib-only) so
+the Stop hook can use this without pulling in chromadb or numpy; ``orjson`` is
+imported lazily and is optional.
 """
 
 from __future__ import annotations
@@ -32,10 +33,11 @@ import hashlib
 import json
 import os
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+
+from .fsio import atomic_write_bytes
 
 CURSOR_FORMAT = 1
 # The anchor covers the whole last committed line, but at least ANCHOR_BYTES
@@ -325,19 +327,13 @@ def load_cursor(sidecar: Path) -> Optional[Cursor]:
 
 
 def save_cursor(sidecar: Path, cursor: Cursor) -> None:
-    """Atomically write ``cursor`` to ``sidecar`` (temp file, fsync, rename)."""
+    """Atomically write ``cursor`` to ``sidecar`` (temp file, fsync, rename).
+
+    Through :func:`mempalace.fsio.atomic_write_bytes`: a bounded temporary
+    name (``tempfile.mkstemp`` can spin for minutes on Windows when the
+    directory refuses new files) and a rename retried over Windows sharing
+    violations, since this runs on every Stop hook.
+    """
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(cursor.to_json(), separators=(",", ":")).encode("utf-8")
-    fd, tmp = tempfile.mkstemp(dir=sidecar.parent, prefix=".cursor-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, sidecar)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(sidecar, payload)
