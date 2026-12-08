@@ -189,6 +189,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **The first `mempalace mine` on a machine with no network says what it
+  needs.** MiniLM runs locally, but its model files are fetched once, on the
+  first embed. With no route to that host, `mine` printed its abort summary
+  and then two chained httpx tracebacks ending in `ConnectError`, which named
+  neither the model nor where it is cached. The failure is now one message
+  with the model, the download URL and the cache directory, and `mine` exits
+  1 without a traceback. A checksum mismatch or a full disk keeps its own
+  error. (#1048)
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
     the repo's moving `main`. A palace, which records only the model name,

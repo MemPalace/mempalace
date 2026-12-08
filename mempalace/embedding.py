@@ -356,6 +356,30 @@ def _resolve_embeddinggemma_batch_size() -> int:
         return _EMBEDDINGGEMMA_BATCH_SIZE
 
 
+class EmbeddingModelDownloadError(RuntimeError):
+    """The MiniLM model files could not be fetched on first use.
+
+    MiniLM embeds on this machine, but chromadb downloads its ONNX files
+    once, on the first embed, into ``~/.cache/chroma``. On a machine with no
+    route to that host the fetch dies inside httpx, and the caller got a
+    transport traceback that names neither the model nor the directory.
+    Raised for transport failures only: a full disk or a checksum mismatch
+    keeps its own error, since the network advice would be wrong for them.
+    """
+
+    def __init__(self, model_name: str, url: str, download_path, cause: BaseException):
+        self.download_path = str(download_path)
+        self.cause = cause
+        super().__init__(
+            f"Could not download the embedding model {model_name!r}: "
+            f"{type(cause).__name__}: {cause}\n"
+            "MemPalace embeds on this machine, but the model files are fetched once, "
+            f"on first use, from {url} into {self.download_path}. Check the network "
+            "or proxy settings and retry, or copy that directory from a machine that "
+            "already has it."
+        )
+
+
 def _build_ef_class():
     """Subclass ``ONNXMiniLM_L6_V2`` with name ``"default"``.
 
@@ -382,6 +406,18 @@ def _build_ef_class():
 
         def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol; embed_query routes here
             return super().__call__(as_text_batch(input))
+
+        def _download_model_if_not_exists(self):
+            # Upstream's only network call, made on the first embed of a
+            # machine that has no cached model.
+            import httpx
+
+            try:
+                super()._download_model_if_not_exists()
+            except httpx.HTTPError as exc:
+                raise EmbeddingModelDownloadError(
+                    self.MODEL_NAME, self.MODEL_DOWNLOAD_URL, self.DOWNLOAD_PATH, exc
+                ) from exc
 
         def _forward(self, documents, batch_size=32):
             # Every upstream embed path (__call__, embed_query) runs the

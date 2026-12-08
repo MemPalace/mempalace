@@ -65,6 +65,7 @@ def cmd_mine(args):
     from ..embedding import (
         EmbeddingAPIError,
         EmbeddingFunctionUnavailableError,
+        EmbeddingModelDownloadError,
         UnknownEmbeddingModelError,
     )
     from ..media import MediaAssetError, MediaAssetSetupError
@@ -107,7 +108,7 @@ def cmd_mine(args):
         except MineAlreadyRunning as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
-        except (*model_errors, EmbeddingAPIError) as exc:
+        except (*model_errors, EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
         suffix = " would be written" if args.dry_run else " written"
@@ -201,9 +202,10 @@ def cmd_mine(args):
         # instead of a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
-    except EmbeddingAPIError as exc:
+    except (EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
         # The openai-compat endpoint refused the connection, failed, or sent
-        # something other than embeddings. The miner has already printed its
+        # something other than embeddings; or the first embed of an offline
+        # machine could not fetch MiniLM. The miner has already printed its
         # "Mine aborted" summary (drawers filed so far are kept, and a re-run
         # resumes); the cause needs one line, not a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
