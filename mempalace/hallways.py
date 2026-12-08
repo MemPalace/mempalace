@@ -324,6 +324,28 @@ def _writing(config=None) -> Iterator[sqlite3.Connection]:
             )
 
 
+def hallway_count(record: dict) -> int:
+    """A record's ``co_occurrence_count`` as an int; 0 when missing or not a number.
+
+    Records are stored verbatim, so a hand-edited count can be a string,
+    ``null`` or a float. The store's own ordering reads it with an SQL
+    ``CAST``; this is the Python side's reading, so a sort never compares
+    a string with an int or calls ``int()`` on text.
+    """
+    value = record.get("co_occurrence_count")
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return 0
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except (OverflowError, ValueError):
+            return 0
+    return 0
+
+
 def _records(rows) -> list[dict]:
     return [json.loads(row[0]) for row in rows]
 
@@ -385,16 +407,33 @@ def _load_hallways_json(config=None) -> list[dict]:
     current_hallway_file = _get_hallway_file(config)
     if os.path.exists(current_hallway_file):
         try:
-            with open(current_hallway_file, encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            logger.debug("hallways: load failed, treating as empty", exc_info=True)
+            with open(current_hallway_file, "rb") as f:
+                raw = json.loads(f.read().decode("utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
+            # Not exc_info: a decoder message can quote the file's contents.
+            logger.debug("hallways: %s could not be read, treating as empty", current_hallway_file)
             return []
-        if isinstance(raw, dict) and "hallways" in raw:
-            return raw.get("hallways") or []
-        if isinstance(raw, list):
-            return raw
-        return []
+        if isinstance(raw, dict) and isinstance(raw.get("hallways"), list):
+            records = raw["hallways"]
+        elif isinstance(raw, list):
+            records = raw
+        else:
+            # The first write refuses this file and moves it aside.
+            logger.warning(
+                "hallways: %s is not a hallway document; reading it as empty",
+                current_hallway_file,
+            )
+            return []
+        # The same records the first write imports: anything that is not an
+        # object is left in the file, never handed to a caller.
+        kept = [h for h in records if isinstance(h, dict)]
+        if len(kept) != len(records):
+            logger.warning(
+                "hallways: skipped %d non-record entries in %s",
+                len(records) - len(kept),
+                current_hallway_file,
+            )
+        return kept
 
     legacy = _legacy_hallway_file()
     if legacy != current_hallway_file and os.path.exists(legacy):
@@ -1180,7 +1219,7 @@ def list_hallways_page(
     if conn is None:
         rows = sorted(
             list_hallways(wing, config=config),
-            key=lambda h: -int(h.get("co_occurrence_count") or 0),
+            key=lambda h: -hallway_count(h),
         )
         return rows[offset : offset + limit], len(rows)
     where, params = ("WHERE wing = ?", (wing,)) if wing is not None else ("", ())
@@ -1289,7 +1328,7 @@ def _merge_variant_group(members: list[dict], kept: list[dict], duplicates: list
     if len(members) == 1:
         kept.append(members[0])
         return
-    members.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
+    members.sort(key=lambda h: -hallway_count(h))
     survivor = dict(members[0])
     # Variants may arrive with reversed endpoints (``a ↔ b`` and ``b.py ↔ a``),
     # so canonicalize per entity across both columns rather than per column,
@@ -1329,8 +1368,8 @@ def _prune_spelling_hallways_locked(config, apply: bool) -> dict:
     for h in self_links + duplicates:
         wing = str(h.get("wing") or "?")
         by_wing[wing] = by_wing.get(wing, 0) + 1
-    self_links.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
-    duplicates.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
+    self_links.sort(key=lambda h: -hallway_count(h))
+    duplicates.sort(key=lambda h: -hallway_count(h))
     sample = [f"{h.get('entity_a')} ↔ {h.get('entity_b')}" for h in (self_links + duplicates)[:10]]
     doomed = len(self_links) + len(duplicates)
     removed = 0
@@ -1363,7 +1402,7 @@ def _merge_hallways(dst: dict, src: dict) -> None:
     """Fold ``src`` into ``dst`` in place when two hallways collapse onto the
     same (wing, entity-pair). Counts/rooms combine; dynamics keep the stronger
     and more-recent signal so the learned connection state is not reset."""
-    count = int(dst.get("co_occurrence_count", 0)) + int(src.get("co_occurrence_count", 0))
+    count = hallway_count(dst) + hallway_count(src)
     rooms = sorted(set(dst.get("rooms") or []) | set(src.get("rooms") or []))
     dst["co_occurrence_count"] = count
     dst["rooms"] = rooms

@@ -40,6 +40,7 @@ from .backends._inproc_sqlite import open_reader as open_palace_reader
 from .config import MempalaceConfig, normalize_wing_name
 from .hallways import (
     association_groups,
+    hallway_count,
     is_generic_entity,
     is_self_link,
     list_hallways,
@@ -471,7 +472,7 @@ def _analyze_hallways(hallways: list[dict]) -> dict:
     total = len(hallways)
 
     def strength(h: dict) -> int:
-        return -int(h.get("co_occurrence_count") or 0)
+        return -hallway_count(h)
 
     artifacts: set = set()
     self_link_records = [h for h in records if is_self_link(h)]
@@ -489,7 +490,7 @@ def _analyze_hallways(hallways: list[dict]) -> dict:
         for h in sorted(records, key=strength)
         if id(h) in artifacts
     ][:_SAMPLE_LIMIT]
-    top = sorted(records, key=lambda h: -int(h.get("co_occurrence_count") or 0))[:HALLWAY_TOP_N]
+    top = sorted(records, key=strength)[:HALLWAY_TOP_N]
     top_artifacts = sum(1 for h in top if id(h) in artifacts)
     return {
         "total": total,

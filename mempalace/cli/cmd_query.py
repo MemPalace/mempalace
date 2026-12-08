@@ -106,7 +106,7 @@ def cmd_migrate_wings(args):
 
 def cmd_hallways(args):
     """List within-wing entity hallways (the auto-built associative graph)."""
-    from ..hallways import list_hallways
+    from ..hallways import hallway_count, list_hallways
 
     palace_path = (
         os.path.expanduser(args.palace)
@@ -168,7 +168,7 @@ def cmd_hallways(args):
     if not rows:
         print("No hallways yet -- they are built from drawer entities when you mine.")
         return
-    rows.sort(key=lambda h: h.get("co_occurrence_count", 0), reverse=True)
+    rows.sort(key=hallway_count, reverse=True)
     print(f"  {len(rows)} hallway(s):")
     for h in rows[: max(0, args.limit)]:
         label = h.get("label") or f"{h.get('entity_a', '?')} <-> {h.get('entity_b', '?')}"
