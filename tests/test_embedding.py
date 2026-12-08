@@ -1101,3 +1101,45 @@ def test_resolving_providers_does_not_preload(preload_armed, monkeypatch):
     assert embedding._resolve_providers("auto")[1] == "cuda"
     assert embedding._resolve_providers("cuda")[1] == "cuda"
     assert calls == []
+
+
+def _minilm_whose_download_raises(monkeypatch, exc):
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    def refuse(self):
+        raise exc
+
+    monkeypatch.setattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists", refuse)
+    return embedding._build_ef_class()(preferred_providers=["CPUExecutionProvider"])
+
+
+def test_minilm_offline_first_embed_names_the_model_and_its_cache_dir(monkeypatch):
+    """#1048: the first embed on a machine with no network and no cached model
+    used to end in a bare httpx traceback that named neither."""
+    import httpx
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    cause = httpx.ConnectError("[Errno 61] Connection refused")
+    ef = _minilm_whose_download_raises(monkeypatch, cause)
+
+    with pytest.raises(embedding.EmbeddingModelDownloadError) as excinfo:
+        ef(["first embed"])
+
+    message = str(excinfo.value)
+    assert "all-MiniLM-L6-v2" in message
+    assert str(ONNXMiniLM_L6_V2.DOWNLOAD_PATH) in message
+    assert ONNXMiniLM_L6_V2.MODEL_DOWNLOAD_URL in message
+    assert "ConnectError: [Errno 61] Connection refused" in message
+    assert excinfo.value.__cause__ is cause
+
+
+def test_minilm_download_failure_that_is_not_the_network_keeps_its_error(monkeypatch):
+    """A checksum mismatch is not fixed by checking the network, so it is not
+    relabelled as a download-transport failure."""
+    cause = ValueError("Downloaded file does not match expected SHA256 hash.")
+    ef = _minilm_whose_download_raises(monkeypatch, cause)
+
+    with pytest.raises(ValueError) as excinfo:
+        ef(["first embed"])
+
+    assert excinfo.value is cause
