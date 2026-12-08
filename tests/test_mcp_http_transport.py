@@ -21,6 +21,7 @@ import http.client
 import json
 import logging
 import os
+import socket
 import socketserver
 import ssl
 import threading
@@ -29,6 +30,9 @@ import time
 import pytest
 
 from mempalace import mcp_server as mcp
+
+# Most tests drive an open loopback hub; the default token has its own tests.
+pytestmark = pytest.mark.usefixtures("tokenless_http_hub")
 
 
 def _post(port, path, body, headers=None, host_header=None):
@@ -56,11 +60,15 @@ def _post(port, path, body, headers=None, host_header=None):
 
 
 def _get(port, path, headers=None):
+    return _send(port, "GET", path, headers)[:2]
+
+
+def _send(port, method, path, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request(method, path, headers=headers or {})
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        return resp.status, resp.read(), resp.getheader("Allow")
     finally:
         conn.close()
 
@@ -82,6 +90,63 @@ def http_server():
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/light"])
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_mcp_endpoints_answer_other_methods_with_405_allow_post(http_server, method, path):
+    """No SSE stream and no sessions: streamable-HTTP clients probing with
+    GET or ending a session with DELETE get 405 Allow: POST, not 404/501."""
+    port, _ = http_server
+    status, _, allow = _send(port, method, path)
+    assert (status, allow) == (405, "POST")
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_mcp_405_still_requires_auth(http_server, method):
+    port, hub = http_server
+    hub.auth_token = "test-405-token"
+    assert _send(port, method, "/mcp")[0] == 401
+    status, _, allow = _send(port, method, "/mcp", {"Authorization": "Bearer test-405-token"})
+    assert (status, allow) == (405, "POST")
+
+
+def test_delete_elsewhere_is_not_found(http_server):
+    port, _ = http_server
+    assert _send(port, "DELETE", "/statusz")[0] == 404
+
+
+def test_listen_backlog_admits_connection_burst():
+    """A burst of simultaneous clients must not be dropped while nothing accepts.
+
+    ``socketserver.TCPServer`` defaults to ``request_queue_size = 5``: with the
+    accept loop busy (or before its first accept), the 7th+ pending connection
+    is dropped and the client sees a connect timeout. The MCP HTTP server
+    fronts a palace behind a single RWLock, so a burst of session handshakes
+    arriving while one slow request holds the lock is the normal case, not an
+    anomaly. Bind the production server but never start ``serve_forever`` —
+    nothing accepts, so every connection parks in the listen queue, the
+    deterministic worst case for a busy accept loop.
+    """
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    conns = []
+    established = 0
+    try:
+        for _ in range(20):
+            try:
+                conns.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
+                established += 1
+            except OSError:
+                pass
+        assert established == 20, (
+            f"listen backlog dropped {20 - established}/20 pending connections "
+            f"(request_queue_size={type(httpd).request_queue_size})"
+        )
+    finally:
+        for s in conns:
+            s.close()
+        httpd.server_close()
+
+
 def test_post_dispatches_to_handle_request(http_server):
     """A real POST to /mcp reaches handle_request and returns its JSON-RPC reply."""
     port, _ = http_server
@@ -98,6 +163,108 @@ def test_initialize_reports_server_info(http_server):
     status, body = _post(port, "/mcp", {"jsonrpc": "2.0", "id": 7, "method": "initialize"})
     assert status == 200
     assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace"
+
+
+def test_light_endpoint_reuses_http_auth_and_exposes_three_tools(http_server):
+    port, hub = http_server
+    hub.auth_token = "test-light-token"
+    headers = {"Authorization": "Bearer test-light-token"}
+    path = "/mcp/light"
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+    assert _post(port, path, request)[0] == 401
+    assert _post(port, path, request, headers, host_header="wrong.example")[0] == 403
+    assert _post(port, path, request, {**headers, "Origin": "https://wrong.example"})[0] == 403
+    status, body = _post(port, path, request, headers)
+    assert status == 200
+    assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace-light"
+    list_request = {**request, "method": "tools/list"}
+    status, body = _post(port, path, list_request, headers)
+    assert status == 200
+    assert {tool["name"] for tool in json.loads(body)["result"]["tools"]} == {
+        "palace_coordinate",
+        "palace_exec",
+        "palace_query",
+    }
+    assert _get(port, path, headers)[0] == 405
+    status, body = _post(port, "/mcp", list_request, headers)
+    assert status == 200
+    full_names = {tool["name"] for tool in json.loads(body)["result"]["tools"]}
+    assert "mempalace_search" in full_names
+    assert "palace_query" not in full_names
+
+
+def _light_call(port, name, arguments):
+    status, body = _post(
+        port,
+        "/mcp/light",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert status == 200
+    return json.loads(body)
+
+
+def test_light_http_coordination_preserves_author_and_body(http_server, monkeypatch, config):
+    port, _ = http_server
+    monkeypatch.setattr(mcp, "_config", config)
+    author = "test:codex:mempalace"
+    body = "First line.\n  Second line."
+    event = {
+        "action": "event_append",
+        "type": "status",
+        "from_agent": author,
+        "stream": "project/example",
+        "room": "status",
+        "body": body,
+    }
+    status, body_bytes = _post(
+        port,
+        "/mcp/light",
+        {
+            "jsonrpc": "1.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "palace_coordinate", "arguments": event},
+        },
+    )
+    assert status == 200
+    assert json.loads(body_bytes)["error"]["code"] == -32600
+    appended = _light_call(port, "palace_coordinate", event)
+    assert json.loads(appended["result"]["content"][0]["text"])["success"]
+    response = _light_call(port, "palace_coordinate", "EVENT LIST stream:project/example")
+    (item,) = json.loads(response["result"]["content"][0]["text"])["events"]
+    assert (item["from_agent"], item["body"]) == (author, body)
+
+
+def test_light_http_read_only_hides_and_refuses_writes(http_server, monkeypatch):
+    port, _ = http_server
+    monkeypatch.setattr(mcp, "_READ_ONLY", True)
+    status, body = _post(port, "/mcp/light", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert status == 200
+    assert [tool["name"] for tool in json.loads(body)["result"]["tools"]] == ["palace_query"]
+    response = _light_call(port, "palace_exec", 'ADD IN example/test "Never saved"')
+    assert "read-only" in json.dumps(response).lower()
+    assert "error" in _light_call(port, "mempalace_add_drawer", {})
+
+
+def test_light_http_search_resolves_wings_and_enriches_core_results(http_server, monkeypatch):
+    port, _ = http_server
+    original = "keep this  spacing\nand line break"
+
+    def search(query, wing):
+        assert (query, wing) == ("example", "project_demo")
+        return {"results": [{"distance": 0.2, "content": original}]}
+
+    monkeypatch.setattr(mcp, "tool_list_wings", lambda: {"wings": ["project_demo"]})
+    monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", search)
+    result = _light_call(port, "palace_query", "FIND example IN demo")
+    payload = json.loads(result["result"]["content"][0]["text"])
+    assert payload["results"][0]["content"] == original
+    assert payload["results"][0]["recency_rank"] == 1
 
 
 class TestPalaceReadsDoNotStarveTheHub:
@@ -292,6 +459,78 @@ class TestPalaceReadsDoNotStarveTheHub:
         assert search_at < names.index("m:file2:end"), "the read waited for the whole mine"
         assert names[search_at - 1].endswith(":end"), f"read ran inside a file: {names}"
 
+    def test_reader_progress_inside_cpu_phase_does_not_admit_mutation(
+        self, http_server, monkeypatch
+    ):
+        """An HTTP mine's CPU handoff permits a search, not a competing write."""
+        from mempalace.palace import mine_yield_readers_point
+
+        port, _ = http_server
+        cpu_started = threading.Event()
+        resume_cpu = threading.Event()
+        finish_mine = threading.Event()
+        read_ran = threading.Event()
+        other_write_ran = threading.Event()
+        errors = []
+
+        def in_cpu_mine(**_kwargs):
+            cpu_started.set()
+            assert resume_cpu.wait(timeout=5)
+            assert mine_yield_readers_point() is True
+            assert not other_write_ran.is_set()
+            assert finish_mine.wait(timeout=5)
+            return {"success": True}
+
+        def read(**_kwargs):
+            read_ran.set()
+            return {"query": "needle", "results": []}
+
+        def other_write(**_kwargs):
+            other_write_ran.set()
+            return {"success": True}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_mine"], "handler", in_cpu_mine)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", read)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_add_drawer"], "handler", other_write)
+
+        def call(name, args, request_id):
+            try:
+                self._call(port, name, args, req_id=request_id)
+            except Exception as exc:
+                errors.append(exc)
+
+        mine_thread = threading.Thread(
+            target=call, args=("mempalace_mine", {"source": "project"}, 951), daemon=True
+        )
+        read_thread = threading.Thread(
+            target=call, args=("mempalace_search", {"query": "needle"}, 952), daemon=True
+        )
+        write_thread = threading.Thread(
+            target=call, args=("mempalace_add_drawer", {"text": "x"}, 953), daemon=True
+        )
+        mine_thread.start()
+        assert cpu_started.wait(timeout=5)
+        read_thread.start()
+        deadline = time.monotonic() + 5
+        while mcp._HTTP_REQUEST_LOCK._waiting_readers == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert mcp._HTTP_REQUEST_LOCK._waiting_readers > 0
+
+        write_thread.start()
+        try:
+            resume_cpu.set()
+            assert read_ran.wait(timeout=5), "a reader was not served inside hallway CPU work"
+            assert not other_write_ran.is_set(), "a competing mutation slipped into CPU work"
+        finally:
+            finish_mine.set()
+            resume_cpu.set()
+            mine_thread.join(timeout=5)
+            read_thread.join(timeout=5)
+            write_thread.join(timeout=5)
+        assert not any(t.is_alive() for t in (mine_thread, read_thread, write_thread))
+        assert other_write_ran.is_set()
+        assert not errors, errors
+
     def test_a_second_mine_waits_for_the_first(self, http_server, monkeypatch):
         port, _ = http_server
         log: list = []
@@ -309,6 +548,326 @@ class TestPalaceReadsDoNotStarveTheHub:
         second.join(timeout=10)
         names = [name for name, _ in log]
         assert names.index("a:file1:end") < names.index("b:file0:start"), names
+
+
+class TestEmbeddingDoesNotHoldTheHttpLock:
+    """Embedding inference must not extend how long unrelated requests wait."""
+
+    @staticmethod
+    def _request(port, body, timeout=10):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request(
+                "POST",
+                "/mcp",
+                json.dumps(body),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def _call(self, port, name, arguments, req_id=1, timeout=10):
+        status, payload = self._request(
+            port,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            timeout=timeout,
+        )
+        assert status == 200, payload
+        text = payload["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return payload["result"]
+
+    def test_status_completes_while_diary_write_embeds(self, http_server, monkeypatch):
+        """A write's embedding phase must not stall an unrelated status read."""
+
+        port, _ = http_server
+        # Make diary_write call embedding_section then return success.
+        embed_started = threading.Event()
+
+        def slow_diary(**_kwargs):
+            from mempalace.embedding import embedding_section
+
+            with embedding_section():
+                embed_started.set()
+                time.sleep(1.0)
+            return {"success": True}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_diary_write"], "handler", slow_diary)
+
+        def quick_status(**_kwargs):
+            return {"total_drawers": 0, "wings": {}, "rooms": {}}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_status"], "handler", quick_status)
+
+        errors = []
+
+        def writer():
+            try:
+                self._call(
+                    port,
+                    "mempalace_diary_write",
+                    {"agent_name": "a", "entry": "x"},
+                    req_id=61,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert embed_started.wait(timeout=3)
+        started_at = time.perf_counter()
+        result = self._call(port, "mempalace_status", {}, req_id=62)
+        elapsed = time.perf_counter() - started_at
+        thread.join(timeout=5)
+
+        assert not errors, errors
+        assert result["total_drawers"] == 0
+        assert elapsed < 0.5, f"status waited on diary embedding: {elapsed:.3f}s"
+
+    def test_status_completes_while_checkpoint_embeds(self, http_server, monkeypatch):
+        """A multi-item checkpoint must yield the lock during each item's embed.
+
+        ``mempalace_checkpoint`` is a composite of ``check_duplicate`` /
+        ``add_drawer`` / ``diary_write``; ``check_duplicate`` and
+        ``diary_write`` already release the request lock around embedding
+        inference (``embedding_release``), while ``add_drawer`` does not —
+        which is why the composite must carry the flag itself rather than
+        inherit it. Held monolithically, an N-item checkpoint blocks every
+        palace request for the whole batch; with the release installed, a
+        concurrent read lands inside the first item's embed window.
+        """
+        port, _ = http_server
+        first_embed_started = threading.Event()
+
+        def slow_checkpoint(**_kwargs):
+            from mempalace.embedding import embedding_section
+
+            for item in range(2):
+                with embedding_section():
+                    if item == 0:
+                        first_embed_started.set()
+                    time.sleep(1.0)
+            return {"added": [], "duplicates": [], "errors": []}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_checkpoint"], "handler", slow_checkpoint)
+
+        def quick_status(**_kwargs):
+            return {"total_drawers": 0, "wings": {}, "rooms": {}}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_status"], "handler", quick_status)
+
+        errors = []
+
+        def writer():
+            try:
+                self._call(
+                    port,
+                    "mempalace_checkpoint",
+                    {"items": [{"wing": "w", "room": "r", "content": "x"}]},
+                    req_id=71,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert first_embed_started.wait(timeout=3)
+        started_at = time.perf_counter()
+        result = self._call(port, "mempalace_status", {}, req_id=72)
+        elapsed = time.perf_counter() - started_at
+        thread.join(timeout=5)
+
+        assert not errors, errors
+        assert result["total_drawers"] == 0
+        assert elapsed < 0.9, f"status waited on the checkpoint's embedding: {elapsed:.3f}s"
+
+    def test_status_completes_while_search_embeds(self, http_server, monkeypatch):
+        port, _ = http_server
+        embed_started = threading.Event()
+
+        def slow_search(**_kwargs):
+            from mempalace.embedding import embedding_section
+
+            with embedding_section():
+                embed_started.set()
+                time.sleep(1.0)
+            return {"query": "x", "results": []}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", slow_search)
+
+        def quick_status(**_kwargs):
+            return {"total_drawers": 0, "wings": {}, "rooms": {}}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_status"], "handler", quick_status)
+
+        errors = []
+
+        def searcher():
+            try:
+                self._call(port, "mempalace_search", {"query": "x"}, req_id=71)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=searcher)
+        thread.start()
+        assert embed_started.wait(timeout=3)
+        started_at = time.perf_counter()
+        self._call(port, "mempalace_status", {}, req_id=72)
+        elapsed = time.perf_counter() - started_at
+        thread.join(timeout=5)
+
+        assert not errors, errors
+        assert elapsed < 0.5, f"status waited on search embedding: {elapsed:.3f}s"
+
+    def test_write_still_waits_for_search_backend_phase(self, http_server, monkeypatch):
+        """Releasing only around embedding must not let writes overlap a read's backend work."""
+        port, _ = http_server
+        search_backend_started = threading.Event()
+        search_release = threading.Event()
+        write_started = threading.Event()
+
+        def search_with_backend_hold(**_kwargs):
+            from mempalace.embedding import embedding_section
+
+            with embedding_section():
+                time.sleep(0.05)  # brief embed window — lock released
+            search_backend_started.set()
+            search_release.wait(timeout=5)
+            return {"query": "x", "results": []}
+
+        def state_change(**_kwargs):
+            write_started.set()
+            return {"success": True}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", search_with_backend_hold)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_add_drawer"], "handler", state_change)
+
+        search_thread = threading.Thread(
+            target=lambda: self._call(port, "mempalace_search", {"query": "x"}, req_id=81)
+        )
+        search_thread.start()
+        assert search_backend_started.wait(timeout=3)
+        write_thread = threading.Thread(
+            target=lambda: self._call(
+                port,
+                "mempalace_add_drawer",
+                {"wing": "w", "room": "r", "content": "c"},
+                req_id=82,
+            )
+        )
+        write_thread.start()
+        time.sleep(0.25)
+        assert not write_started.is_set(), "write ran during search backend phase"
+        search_release.set()
+        search_thread.join(timeout=5)
+        write_thread.join(timeout=5)
+        assert write_started.is_set()
+
+    def test_cli_compatible_search_keeps_the_request_lock(self, http_server, monkeypatch):
+        """The CLI capture lock is held across embed, so this path must not drop the lease."""
+        port, _ = http_server
+        seen = []
+
+        def cli_search(**_kwargs):
+            from mempalace.embedding import _embedding_section_hook_local
+
+            seen.append(getattr(_embedding_section_hook_local, "hook", None))
+            return {"query": "x", "cli_output": "ok"}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", cli_search)
+        result = self._call(
+            port,
+            "mempalace_search",
+            {"query": "x", "cli_compatible": True},
+            req_id=91,
+        )
+        assert result["cli_output"] == "ok"
+        assert seen == [None]
+
+    def test_plain_search_installs_the_embedding_hook(self, http_server, monkeypatch):
+        port, _ = http_server
+        seen = []
+
+        def plain_search(**_kwargs):
+            from mempalace.embedding import _embedding_section_hook_local
+
+            seen.append(getattr(_embedding_section_hook_local, "hook", None))
+            return {"query": "x", "results": []}
+
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", plain_search)
+        self._call(port, "mempalace_search", {"query": "x"}, req_id=92)
+        assert seen[0] is not None
+
+
+def test_embedding_reacquires_the_request_lock_before_releasing_lifecycle():
+    """Reconnect takes the lifecycle lock first, so it must not win that lock
+    until the embedding request holds its lease again."""
+    entered = threading.Event()
+    release_embed = threading.Event()
+    still_holding = threading.Event()
+    lifecycle_seen = threading.Event()
+    left_request = threading.Event()
+    errors = []
+
+    def embedder():
+        try:
+            with mcp._HTTP_REQUEST_LOCK:
+                with mcp._http_release_request_lock_for_embedding("write"):
+                    entered.set()
+                    assert release_embed.wait(timeout=3)
+                still_holding.set()
+                assert lifecycle_seen.wait(timeout=3)
+            left_request.set()
+        except Exception as exc:
+            errors.append(exc)
+            still_holding.set()
+            left_request.set()
+
+    def reconnect():
+        try:
+            assert entered.wait(timeout=3)
+            with mcp._http_embedding_lifecycle():
+                assert still_holding.is_set()
+                assert mcp._HTTP_REQUEST_LOCK._writer is True
+                lifecycle_seen.set()
+                assert left_request.wait(timeout=3)
+                with mcp._HTTP_REQUEST_LOCK:
+                    assert mcp._HTTP_REQUEST_LOCK._writer is True
+        except Exception as exc:
+            errors.append(exc)
+            lifecycle_seen.set()
+            left_request.set()
+
+    embed_thread = threading.Thread(target=embedder)
+    reconnect_thread = threading.Thread(target=reconnect)
+    embed_thread.start()
+    try:
+        assert entered.wait(timeout=3)
+        reconnect_thread.start()
+        time.sleep(0.2)
+        assert not still_holding.is_set()
+        release_embed.set()
+        embed_thread.join(timeout=5)
+        reconnect_thread.join(timeout=5)
+    finally:
+        release_embed.set()
+        lifecycle_seen.set()
+        left_request.set()
+        embed_thread.join(timeout=5)
+        reconnect_thread.join(timeout=5)
+
+    assert not errors, errors
+    assert still_holding.is_set()
+    assert left_request.is_set()
 
 
 class TestRWLockYield:
@@ -383,6 +942,148 @@ class TestRWLockYield:
         self._in_thread(lambda: (lock.acquire_read(), entered.set()))
         assert not entered.wait(timeout=0.2), "writer preference was lost"
         lock.release_read()
+
+
+class TestRWLockReaderOnlyHandoff:
+    """A hallway CPU stage yields to reads but never another mutation."""
+
+    def test_queued_reader_runs_without_admitting_waiting_writer(self):
+        lock = mcp._RWLock()
+        order = []
+        lock.acquire_write()
+
+        def reader():
+            with lock.read_lock():
+                order.append("reader")
+
+        def other_writer():
+            with lock:
+                order.append("other writer")
+
+        reader_thread = threading.Thread(target=reader, daemon=True)
+        writer_thread = threading.Thread(target=other_writer, daemon=True)
+        reader_thread.start()
+        time.sleep(0.05)
+        writer_thread.start()
+        time.sleep(0.05)
+        assert lock._waiting_readers >= 1
+        assert lock._waiting_writers >= 1
+
+        try:
+            assert lock.yield_to_waiting_readers() is True
+            order.append("mine resumed")
+            assert order == ["reader", "mine resumed"]
+            assert lock.owns_write()
+        finally:
+            lock.release_write()
+        reader_thread.join(timeout=2)
+        writer_thread.join(timeout=2)
+        assert order == ["reader", "mine resumed", "other writer"]
+
+    def test_late_reader_cannot_extend_reader_only_handoff(self):
+        """Only the readers queued before the CPU yield may enter it."""
+        lock = mcp._RWLock()
+        initial_entered = threading.Event()
+        late_started = threading.Event()
+        late_entered = threading.Event()
+        observed = []
+
+        def late_reader():
+            late_started.set()
+            with lock.read_lock():
+                late_entered.set()
+
+        late_thread = threading.Thread(target=late_reader, daemon=True)
+
+        def initial_reader():
+            with lock.read_lock():
+                initial_entered.set()
+                late_thread.start()
+                if not late_started.wait(timeout=3):
+                    observed.append("late thread never started")
+                    return
+                observed.append(late_entered.wait(timeout=0.2))
+
+        initial_thread = threading.Thread(target=initial_reader, daemon=True)
+        lock.acquire_write()
+        initial_thread.start()
+        deadline = time.monotonic() + 3
+        while lock._waiting_readers == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert lock._waiting_readers == 1, "initial reader did not queue"
+        try:
+            assert lock.yield_to_waiting_readers() is True
+            assert initial_entered.is_set()
+            assert observed == [False], "a late reader entered the frozen handoff"
+            assert not late_entered.is_set()
+            assert lock.owns_write()
+            assert lock.try_acquire_read() is False
+        finally:
+            lock.release_write()
+        initial_thread.join(timeout=3)
+        late_thread.join(timeout=3)
+        assert not initial_thread.is_alive()
+        assert not late_thread.is_alive()
+        assert late_entered.is_set()
+
+    def test_late_reader_rejected_during_frozen_handoff(self):
+        """Exercise the frozen admission interval independently of scheduling."""
+        lock = mcp._RWLock()
+        entered = threading.Event()
+        started = threading.Event()
+
+        # The writer has yielded to previously queued readers. The existing
+        # handoff must not admit a late read, even with writer preference
+        # temporarily lifted for that original cohort.
+        with lock._cond:
+            lock._readers_only_handoff = True
+            lock._readers_only_owed = {object()}
+            lock._handoff = True
+            lock._waiting_writers = 1
+
+        def late_reader():
+            started.set()
+            with lock.read_lock():
+                entered.set()
+
+        thread = threading.Thread(target=late_reader, daemon=True)
+        thread.start()
+        try:
+            assert started.wait(timeout=2)
+            assert not entered.wait(timeout=0.15)
+            assert lock.try_acquire_read() is False
+        finally:
+            with lock._cond:
+                lock._readers_only_handoff = False
+                lock._readers_only_owed = set()
+                lock._handoff = False
+                lock._waiting_writers = 0
+                lock._cond.notify_all()
+            thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert entered.is_set()
+
+    def test_no_reader_does_not_yield_to_writer(self):
+        lock = mcp._RWLock()
+        lock.acquire_write()
+        entered = threading.Event()
+
+        def other_writer():
+            with lock:
+                entered.set()
+
+        thread = threading.Thread(target=other_writer, daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        try:
+            assert lock._waiting_writers >= 1
+            assert lock.yield_to_waiting_readers() is False
+            assert lock.owns_write()
+            assert not entered.is_set()
+        finally:
+            lock.release_write()
+        assert entered.wait(timeout=2)
+        thread.join(timeout=2)
 
 
 def test_healthz_ok(http_server):
@@ -657,15 +1358,27 @@ def test_rejects_cross_origin(http_server):
     assert status == 403
 
 
-def test_allows_loopback_origin(http_server):
-    port, _ = http_server
-    status, _ = _post(
-        port,
-        "/mcp",
-        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        headers={"Origin": "http://localhost:5173"},
+def test_a_token_hub_allows_any_loopback_origin(monkeypatch):
+    """With a token the bearer check guards the hub, so a local dev page on
+    another port may call it; a tokenless hub accepts only its own origin."""
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "s3cret")
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
-    assert status == 200
+    thread.start()
+    try:
+        status, _ = _post(
+            port,
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={"Origin": "http://localhost:5173", "Authorization": "Bearer s3cret"},
+        )
+        assert status == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_bearer_token_enforced_when_configured(monkeypatch):
@@ -697,6 +1410,193 @@ def test_bearer_token_enforced_when_configured(monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def _tokenless_loopback_hub(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = str(tmp_path / "palace")
+    monkeypatch.setattr(mcp, "_config", SimpleNamespace(palace_path=palace, backend="chroma"))
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    return httpd, palace
+
+
+def test_loopback_hub_needs_no_token_by_default(monkeypatch, tmp_path):
+    """A loopback hub serves local clients with no token and mints no token file."""
+    from mempalace import server_registry
+
+    httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    try:
+        assert httpd.auth_token == ""
+        assert not server_registry.server_token_path(palace).exists()
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 200
+        assert _get(port, "/healthz")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tokenless_loopback_hub_still_refuses_other_hosts_and_origins(monkeypatch, tmp_path):
+    """No token on loopback leans on the Host pin and Origin check: a page that
+    rebinds a domain to 127.0.0.1, or a cross-origin browser call, is refused."""
+    httpd, _palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    try:
+        assert _post(port, "/mcp", ping, host_header=f"evil.example:{port}")[0] == 403
+        assert _post(port, "/mcp", ping, headers={"Origin": "https://evil.example"})[0] == 403
+        assert _post(port, "/mcp", ping, headers={"Origin": f"http://127.0.0.1:{port}"})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tokenless_loopback_hub_refuses_proxied_requests(monkeypatch, tmp_path):
+    """A local proxy relaying outside traffic must not reach a hub with no token."""
+    httpd, _palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    try:
+        for header in (
+            {"X-Forwarded-For": "203.0.113.7"},
+            {"X-Forwarded-Host": "box.example.ts.net"},
+            {"X-Real-IP": "203.0.113.7"},
+            {"Forwarded": "for=203.0.113.7"},
+            {"Tailscale-User-Login": "someone@example.com"},
+            {"X-Forwarded-Proto": "https"},
+            {"X-Forwarded-Server": "proxy"},
+            {"X-Original-Host": "memory.example.com"},
+            {"CF-Connecting-IP": "203.0.113.7"},
+            {"True-Client-IP": "203.0.113.7"},
+            {"X-Client-IP": "203.0.113.7"},
+            {"Via": "1.1 proxy"},
+        ):
+            status, body = _post(port, "/mcp", ping, headers=header)
+            assert status == 403, header
+            assert b"token" in body
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tokenless_loopback_hub_refuses_cross_site_browser_requests(monkeypatch, tmp_path):
+    """A page's <img src=.../logstream/stream> sends no Origin but does send
+    Sec-Fetch-Site, so it can't hold a stream slot; own clients send neither."""
+    httpd, _palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    try:
+        for site, expected in (("cross-site", 403), ("same-site", 403)):
+            status, _ = _get(port, "/logstream/stream", headers={"Sec-Fetch-Site": site})
+            assert status == expected, site
+        assert _get(port, "/healthz", headers={"Sec-Fetch-Site": "none"})[0] == 200
+        assert _get(port, "/healthz", headers={"Sec-Fetch-Site": "same-origin"})[0] == 200
+        assert _get(port, "/healthz")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tokenless_loopback_hub_accepts_only_its_own_origin(monkeypatch, tmp_path):
+    httpd, _palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    try:
+        assert _post(port, "/mcp", ping)[0] == 200
+        assert _post(port, "/mcp", ping, headers={"Origin": f"http://localhost:{port}"})[0] == 200
+        other = port + 1 if port < 65535 else port - 1
+        assert _post(port, "/mcp", ping, headers={"Origin": f"http://localhost:{other}"})[0] == 403
+        assert _post(port, "/mcp", ping, headers={"Origin": "http://127.0.0.1"})[0] == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_post_mcp_requires_a_json_content_type(monkeypatch, tmp_path):
+    """text/plain is what a browser can send cross-origin without a preflight."""
+    httpd, _palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
+    port = httpd.server_address[1]
+    raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+    try:
+        for content_type, expected in (
+            ("text/plain", 415),
+            ("application/x-www-form-urlencoded", 415),
+            ("application/json; charset=utf-8", 200),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/mcp", body=raw, headers={"Content-Type": content_type})
+                assert conn.getresponse().status == expected, content_type
+            finally:
+                conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_loopback_hub_enforces_an_explicit_token(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "explicit-token")
+    monkeypatch.setattr(
+        mcp, "_config", SimpleNamespace(palace_path=str(tmp_path / "palace"), backend="chroma")
+    )
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    try:
+        assert _post(port, "/mcp", ping)[0] == 401
+        auth = {"Authorization": "Bearer explicit-token"}
+        assert _post(port, "/mcp", ping, headers=auth)[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_proxied_loopback_hub_requires_the_stored_token(monkeypatch, tmp_path):
+    """A loopback hub fronted by a proxy (EXTRA_ALLOWED_HOSTS set) is reachable
+    from other machines, so it mints and requires the palace's token."""
+    from types import SimpleNamespace
+
+    from mempalace import server_registry
+
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS", "box.example.ts.net")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = str(tmp_path / "palace")
+    monkeypatch.setattr(mcp, "_config", SimpleNamespace(palace_path=palace, backend="chroma"))
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    try:
+        tokens = server_registry.load_server_tokens(palace)
+        assert tokens and httpd.auth_token == tokens[0]
+    finally:
+        httpd.server_close()
+
+
+def test_network_hub_without_token_or_palace_refuses_to_start(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setattr(mcp, "_config", SimpleNamespace(palace_path="", backend="chroma"))
+    with pytest.raises(ValueError, match="bearer token"):
+        mcp._build_http_server("0.0.0.0", 0)
 
 
 def test_read_only_hides_and_refuses_mutating_tools(http_server, monkeypatch):
@@ -971,6 +1871,119 @@ def test_writable_http_releases_writer_lease_after_bind_failure(monkeypatch):
     assert mcp._MCP_WRITER_LOCK_CM is None
 
 
+def test_two_sequential_writable_mutations_over_http_both_succeed(
+    http_server, monkeypatch, tmp_path
+):
+    """Regression for #2413: two sequential mutating tools/call over HTTP.
+
+    The original bug (v3.5.0): the writer-lease re-entrance credit was
+    thread-local (``_palace_lock_holders = threading.local()``). ThreadingHTTPServer
+    serves each request on a fresh thread, so the FIRST mutating call acquired the
+    per-palace lock and held it for process lifetime; the SECOND call — landing on
+    a different handler thread — was not credited as holder, re-opened the lock
+    file, and hit the server's OWN flock → ``MineAlreadyRunning`` naming the
+    server's own PID.
+
+    The fix (PR #1859, landed in 3.9.0): the re-entrance credit is
+    PROCESS-scoped — any thread in the holding process short-circuits via a
+    PID-keyed guard rather than re-acquiring the flock. Each request gets its
+    own lease scope and releases it when done.
+
+    This test drives two real ``tools/call`` POSTs to the production
+    ``_build_http_server`` server in writable mode and asserts BOTH succeed.
+    It exercises the full dispatch path:
+        _http_dispatch → (exclusive lock) → handle_request
+          → _mcp_peer_writer_refusal → _acquire_mcp_writer_lock
+              1st call: lease acquired (mine_palace_lock → flock), PID registered
+              2nd call: same-process credit → short-circuits (no flock re-acquire)
+          → tool_diary_write → _get_collection → col.add(...)
+    """
+    port, _ = http_server
+
+    # --- writable mode, no peer conflict ---
+    monkeypatch.setattr(mcp, "_READ_ONLY", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_READ_ONLY", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_FAILED", False)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_ERROR", "")
+
+    # --- point config at tmp_path so mine_palace_lock has a real path ---
+    monkeypatch.setattr(
+        type(mcp._config), "palace_path", property(lambda self: str(tmp_path / "palace"))
+    )
+    (tmp_path / "palace").mkdir(parents=True, exist_ok=True)
+
+    # --- record writes via a mock collection ---
+    # Mirror ChromaCollection._write_lock (backends/chroma.py:1881-1907): every
+    # write method re-enters mine_palace_lock(palace_path) for the duration of
+    # the write. This is Site B of the re-entrance chain — the write happens on
+    # a ThreadingHTTPServer worker thread while the process-wide writer lease
+    # (Site A, held from _acquire_mcp_writer_lock) is already in hand. Under the
+    # old thread-local credit (v3.5.0) that worker thread had no re-entrant
+    # credit here, re-acquired the flock, and collided with the server's own
+    # PID -> MineAlreadyRunning. The process-scoped fix short-circuits it.
+    from mempalace.palace import mine_palace_lock
+
+    writes = []
+
+    class _RecordingCollection:
+        def add(self, **kwargs):
+            with mine_palace_lock(str(tmp_path / "palace")):  # Site B re-entrance
+                writes.append(kwargs)
+
+        def count(self):
+            return len(writes)
+
+    monkeypatch.setattr(mcp, "_get_collection", lambda create=False: _RecordingCollection())
+    monkeypatch.setattr(mcp, "_wal_log", lambda *a, **kw: None)
+
+    # --- reset the writer-lease cache so call #1 does a real acquire ---
+    monkeypatch.setattr(mcp, "_MCP_WRITER_LOCK_CM", None)
+    monkeypatch.setattr(mcp, "_MCP_WRITER_ATEXIT_REGISTERED", True)  # skip atexit re-register
+    monkeypatch.setattr(mcp, "_discard_mcp_storage_handles", lambda: None)
+
+    # --- two sequential real HTTP POSTs ---
+    def _diary_call(call_id, entry):
+        return {
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {
+                "name": "mempalace_diary_write",
+                "arguments": {"agent_name": "test-agent", "entry": entry, "topic": "regression"},
+            },
+        }
+
+    # First call: acquires the real writer lease (mine_palace_lock → flock).
+    status, body = _post(port, "/mcp", _diary_call(1, "first write entry"))
+    assert status == 200, f"first call: status={status} body={body[:200]}"
+    first = json.loads(body)
+    assert "error" not in first, f"first call got JSON-RPC error: {first}"
+    first_result = json.loads(first["result"]["content"][0]["text"])
+    assert first_result["success"] is True, f"first call not successful: {first_result}"
+
+    # Second call: lands on a DIFFERENT thread (ThreadingHTTPServer).
+    # With the old thread-local bug, THIS call would see no credit,
+    # re-acquire, and get MineAlreadyRunning naming the server's own PID.
+    # Process-scoped fix: same-process PID credit → short-circuits (no flock re-acquire).
+    status, body = _post(port, "/mcp", _diary_call(2, "second write entry"))
+    assert status == 200, f"second call: status={status} body={body[:200]}"
+    second = json.loads(body)
+    assert "error" not in second, f"second call got JSON-RPC error (self-conflict?): {second}"
+    second_result = json.loads(second["result"]["content"][0]["text"])
+    assert second_result["success"] is True, (
+        f"second call not successful (thread-local re-entrance bug?): {second_result}"
+    )
+
+    # --- both writes landed in the collection ---
+    assert len(writes) == 2, f"expected 2 recorded writes, got {len(writes)}"
+
+    # --- lease scope released after each request (per-request lifecycle) ---
+    # The writer lease is now scoped to individual requests and released on
+    # completion. The test above proves both calls succeeded independently
+    # via the process-wide short-circuit; no stale-state assertion needed.
+    mcp._discard_mcp_storage_handles()
+
+
 def _hook_settings_call(req_id):
     return {
         "jsonrpc": "2.0",
@@ -1004,6 +2017,9 @@ def test_read_only_refuses_the_hook_settings_config_write(http_server, monkeypat
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HOMEDRIVE", os.path.splitdrive(str(home))[0] or "C:")
     monkeypatch.setenv("HOMEPATH", os.path.splitdrive(str(home))[1] or str(home))
+    # MEMPALACE_CONFIG_DIR wins over HOME: an inherited one would point the
+    # tool at another config.json and fail the control below.
+    monkeypatch.delenv("MEMPALACE_CONFIG_DIR", raising=False)
     pristine = cfg_file.read_bytes()
 
     port, _ = http_server
@@ -1108,7 +2124,7 @@ def test_handle_error_quiets_client_disconnect(caplog, monkeypatch, disconnect_e
         )
         addr = ("127.0.0.1", 51234)
 
-        with caplog.at_level(logging.DEBUG, logger="mempalace_mcp"):
+        with caplog.at_level(logging.DEBUG, logger="mempalace"):
             try:
                 raise disconnect_exc
             except type(disconnect_exc):
@@ -1117,7 +2133,7 @@ def test_handle_error_quiets_client_disconnect(caplog, monkeypatch, disconnect_e
         assert delegated == []  # noisy default handler NOT invoked
         rec = next(r for r in caplog.records if "disconnect" in r.getMessage().lower())
         assert rec.levelno == logging.DEBUG
-        assert rec.name == "mempalace_mcp"
+        assert rec.name == "mempalace.mcp_server"
     finally:
         httpd.server_close()
 
@@ -1261,3 +2277,63 @@ def test_extra_allowed_hosts_default_empty(monkeypatch):
     monkeypatch.delenv("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS", raising=False)
     allowed = mcp._http_allowed_host_values("127.0.0.1", 8765)
     assert not any("ts.net" in v for v in allowed)
+
+
+def test_bind_does_not_resolve_the_address_back_to_a_name(monkeypatch):
+    """``http.server.HTTPServer.server_bind`` names the server through
+    ``socket.getfqdn``, a reverse lookup that waits out the resolver on a host
+    without reverse DNS for the bind address (35 s on one hosted runner).
+    Nothing reads the name, so the server binds as ``TCPServer`` does."""
+    import http.server
+
+    def _through_the_resolver(*args, **kwargs):
+        raise AssertionError("server_bind resolved the bind address through DNS")
+
+    monkeypatch.setattr(socket, "getfqdn", _through_the_resolver)
+    monkeypatch.setattr(http.server.HTTPServer, "server_bind", _through_the_resolver)
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    try:
+        assert httpd.server_name == "127.0.0.1"
+        assert httpd.server_port == httpd.server_address[1]
+        assert httpd.server_port != 0
+    finally:
+        httpd.server_close()
+
+
+def test_bearer_token_read_from_token_file(monkeypatch, tmp_path):
+    """MEMPALACE_MCP_HTTP_TOKEN_FILE supplies the bearer token (#2626)."""
+    token_file = tmp_path / "token"
+    token_file.write_text("file-s3cret\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
+    monkeypatch.setattr(mcp, "_sqlite_integrity_payload", lambda: {"ok": True, "errors": []})
+    httpd = mcp._build_http_server("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 401
+        # The trailing newline in the file is not part of the token.
+        assert _post(port, "/mcp", ping, headers={"Authorization": "Bearer file-s3cret"})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("both_set", [True, False])
+def test_misconfigured_token_file_fails_before_bind(monkeypatch, tmp_path, both_set):
+    """Both forms set, or an unreadable file, is a startup error, never "no token"."""
+    if both_set:
+        token_file = tmp_path / "token"
+        token_file.write_text("file-s3cret", encoding="utf-8")
+        monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "env-s3cret")
+    else:
+        token_file = tmp_path / "missing"
+        monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
+    with pytest.raises(ValueError, match="MEMPALACE_MCP_HTTP_TOKEN_FILE"):
+        mcp._build_http_server("127.0.0.1", 0)

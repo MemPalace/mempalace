@@ -33,6 +33,7 @@ mempalace init .                     # initialize from the current directory
 |---------|------------------------------------------------------------------------------|
 | `<dir>` | **Required.** Project directory to scan. Pass `.` for the current directory. |
 | `--yes` | Auto-accept all detected entities                                            |
+| `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
 
 What it does:
 
@@ -66,6 +67,8 @@ mempalace mine <dir> --wing myapp
 | `--extract` | `exchange` | `exchange` or `general` (for convos mode) |
 | `--no-gitignore` | — | Don't respect .gitignore |
 | `--include-ignored` | — | Always scan these paths even if ignored |
+
+Exits `1` when one or more files could not be mined (a stale-drawer purge failed). The summary shows `Files failed: N`, and stderr reports the failed files. Those files keep their existing drawers and are retried by the next mine.
 
 ## `mempalace search`
 
@@ -118,7 +121,9 @@ mempalace wake-up --wing driftwood
 
 ## `mempalace compress`
 
-Compress drawers using AAAK Dialect.
+Compress drawers using AAAK Dialect. Summaries go to the `mempalace_aaak`
+collection, keyed by drawer id, and never into the closets that search reads.
+Drawers are not changed.
 
 ```bash
 mempalace compress --wing myapp
@@ -140,6 +145,22 @@ Show what's been filed — drawer count, wing/room breakdown.
 mempalace status
 ```
 
+## `mempalace export`
+
+Write the palace out as a folder of markdown files: an `index.md` table of
+contents, then one folder per wing and one file per room, with each drawer's
+text as a section. Drawers are streamed in batches, so memory stays bounded on
+large palaces.
+
+```bash
+mempalace export ~/palace-export
+mempalace --palace ~/other-palace export ./out
+```
+
+| Option | Description |
+|--------|-------------|
+| `<output_dir>` | **Required.** Directory to write the markdown tree into |
+
 ## `mempalace repair`
 
 Rebuild palace vector index from stored data. Fixes segfaults after database corruption.
@@ -153,15 +174,75 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | Flag | Description |
 |------|-------------|
 | `rebuild-index` | Positional alias for `--mode from-sqlite --archive-existing` |
-| `--mode` | `legacy` (default), `max-seq-id`, or `from-sqlite` |
+| `--mode` | `legacy` (default), `max-seq-id`, `from-sqlite`, `fts-rebuild`, or offline `salvage-sqlite` |
 | `--dry-run` | Print what the repair would do and exit without modifying the palace |
 | `--yes` | Skip confirmation for destructive changes |
 | `--backup` | Back up SQLite before mutation (default: on) |
-| `--source` | Source palace for `--mode from-sqlite` (defaults to `--palace`) |
+| `--source` | Source palace for `from-sqlite` (defaults to `--palace`); required archived source for `salvage-sqlite` |
+| `--salvage-timeout` | Combined SQLite subprocess timeout for `salvage-sqlite`, in seconds (default: 300) |
 | `--archive-existing` | Rename the existing palace to `<palace>.pre-rebuild-<timestamp>` first |
 | `--segment` | Segment UUID filter for `--mode max-seq-id` |
 | `--from-sidecar` | Pre-corruption `chroma.sqlite3` to copy clean `max_seq_id` values from |
 | `--confirm-truncation-ok` | Override the truncation safety guard. Disables the abort that protects you when the collection layer returns fewer drawers than SQLite holds |
+
+### Rebuilding only the full-text index
+
+When search or `repair` reports a malformed FTS5 index (`malformed inverted
+index for FTS5 table`, or `fts5: corruption found reading blob ...`), rebuild
+just that index:
+
+```bash
+mempalace repair --mode fts-rebuild --dry-run   # show status, write nothing
+mempalace repair --mode fts-rebuild
+```
+
+This mode touches only the FTS5 index inside `chroma.sqlite3`: drawers,
+embeddings and HNSW files are left alone, and no backup is written because the
+work runs in one SQLite transaction. It holds the palace writer lease (exit 2 if
+another writer has it), restores any FTS5 content row that disagrees with the
+stored drawer text before rebuilding from it, and prints quick_check and FTS5
+`integrity-check` status before and after. It succeeds only when both checks
+are clean afterwards. If quick_check reports damage anywhere outside the FTS5
+index, it refuses and changes nothing; use the recovery steps it prints instead.
+
+### Unreadable SQLite: offline salvage
+
+If a damaged `chroma.sqlite3` header prevents SQLite from opening it, preserve
+the original palace and stop its writers. Try recovery from an archived copy
+into a **new, absent directory**:
+
+```bash
+mempalace repair --mode salvage-sqlite --source /path/to/archived-palace \
+  --palace /path/to/new-salvage --dry-run
+# Remove --dry-run to attempt recovery.
+```
+
+This optional mode uses a local `sqlite3` CLI with working `.recover` and `-safe`
+support. It snapshots SQLite and any WAL/SHM sidecars under the existing writer
+lease, detects file changes during copying, and runs recovery against that
+private copy. A live cooperating writer prevents the snapshot. Paths cannot
+alias or nest inside one another; database and sidecar symlinks are refused.
+Dry-run writes nothing and launches no SQLite process.
+
+Some system SQLite builds list `.recover` in help but lack its required
+`sqlite_dbpage` extension. Such a build cannot perform salvage; the command
+reports the SQLite error and preserves its forensic snapshot. Use a local CLI
+with the recovery extension enabled, as described in
+[SQLite's recovery build requirements](https://www.sqlite.org/recovery.html#source_code_files).
+
+The result contains `chroma.sqlite3`, `recovery.sql`, the source snapshot, and
+`salvage-manifest.json` with input/output hashes, integrity results, recovered
+collection/text counts and queued/unassigned record counts. Failures leave
+forensic staging files at the printed location. The command never opens Chroma,
+loads an embedding model, overwrites the source, or activates the result.
+
+Recovery is best effort: [SQLite's recovery documentation](https://www.sqlite.org/recovery.html)
+explains that records may be missing, changed, or resurrected. A clean integrity
+check proves database structure, not complete original text. Compare the
+recovered text with backups and transcripts, and review queued writes before
+using `repair --mode from-sqlite --source /path/to/new-salvage --palace
+/path/to/another-new-palace`. Knowledge graph and media files need separate
+recovery. Missing document text cannot be reconstructed from HNSW vectors.
 
 ## `mempalace mcp`
 

@@ -119,10 +119,14 @@ def _load_known_names() -> set:
 
         reg = EntityRegistry.load()
         names = set()
-        for entity in reg._data.get("entities", {}).values():
-            names.add(entity.get("canonical", "").lower())
+        for name, entity in reg.people.items():
+            names.add(name.lower())
+            if entity.get("canonical"):
+                names.add(entity["canonical"].lower())
             for alias in entity.get("aliases", []):
                 names.add(alias.lower())
+        for project in reg.projects:
+            names.add(project.lower())
         return names
     except Exception:
         return set()
@@ -210,60 +214,3 @@ def spellcheck_user_text(text: str, known_names: Optional[set] = None) -> str:
         return corrected + punct
 
     return _TOKEN_RE.sub(_fix, text)
-
-
-def spellcheck_transcript_line(line: str) -> str:
-    """
-    Spell-correct a single transcript line.
-    Only touches lines that start with '>' (user turns).
-    Assistant turns are never modified.
-    """
-    stripped = line.lstrip()
-    if not stripped.startswith(">"):
-        return line
-
-    # '> actual message here'
-    prefix_len = len(line) - len(stripped) + 2  # '> '
-    message = line[prefix_len:]
-    if not message.strip():
-        return line
-
-    corrected = spellcheck_user_text(message)
-    return line[:prefix_len] + corrected
-
-
-def spellcheck_transcript(content: str) -> str:
-    """
-    Spell-correct all user turns in a full transcript.
-    Only lines starting with '>' are touched.
-    """
-    lines = content.split("\n")
-    return "\n".join(spellcheck_transcript_line(line) for line in lines)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Quick test
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    test_cases = [
-        "lsresdy knoe the question befor",
-        "isn't there meny diferent benchmarks tesing questions?",
-        "also can you pleese spell chekc my questions befroe storing",
-        "it's realy hard for me to writte coherently at 3am",
-        "Mempalace cant be fine-tunned if you alredy kno the question",
-        # Should NOT change these:
-        "ChromaDB bge-large-en-v1.5 NDCG@10 R@5",
-        "Riley picked up Sam from school",
-        "hybrid_v4 top-k=50 longmemeval_bench.py",
-    ]
-
-    print("Spell-check test\n" + "=" * 50)
-    for msg in test_cases:
-        result = spellcheck_user_text(msg, known_names={"riley", "sam", "mempalace"})
-        changed = " ← CHANGED" if result != msg else ""
-        print(f"\nIN:  {msg}")
-        if result != msg:
-            print(f"OUT: {result}{changed}")
-        else:
-            print("OUT: (unchanged)")

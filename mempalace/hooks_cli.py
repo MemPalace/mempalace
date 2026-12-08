@@ -13,20 +13,26 @@ with ``cwd`` on every record, and passes that file's path here.
 """
 
 import hashlib
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from mempalace.config import MempalaceConfig
+from mempalace import paths, transcript_cursor
+from mempalace._env import env_float, env_str, parse_bool
+from mempalace._proc import pid_alive as _pid_alive
+from mempalace.config import MempalaceConfig, normalize_wing_name
+from mempalace.fsio import decode_source
+from mempalace.normalize import codex_response_message
+from mempalace.timeutil import utc_now_iso
 from mempalace.write_routing import (
     ResolvedWriteRoutingPolicy,
     WriteRoutingDecision,
@@ -36,8 +42,8 @@ from mempalace.write_routing import (
 )
 
 SAVE_INTERVAL = 15
-STATE_DIR = Path.home() / ".mempalace" / "hook_state"
-PALACE_ROOT = Path.home() / ".mempalace"
+STATE_DIR = paths.state_path("hook_state")
+PALACE_ROOT = paths.state_home()
 
 
 def _detached_popen_kwargs() -> dict:
@@ -45,7 +51,7 @@ def _detached_popen_kwargs() -> dict:
 
     Without these, Windows holds the parent open until the child closes the
     inherited stdout/stderr handles — manifesting as "Stop hook hangs" at
-    session end (#1268). On POSIX the parent can already exit (orphan
+    session end. On POSIX the parent can already exit (orphan
     reparents to init), but ``start_new_session`` makes the boundary
     explicit so signals to the hook don't propagate to the background mine.
     """
@@ -62,10 +68,8 @@ def _detached_popen_kwargs() -> dict:
 
 
 def _config_root() -> Path:
-    """The directory this install keeps its config in (XDG-aware since #148)."""
-    from .config import _default_config_dir
-
-    return _default_config_dir()
+    """The directory this install keeps its config in (XDG-aware)."""
+    return paths.config_dir()
 
 
 def _palace_root_exists() -> bool:
@@ -76,7 +80,7 @@ def _palace_root_exists() -> bool:
     creation, mining, ingestion) must respect this and short-circuit BEFORE
     touching disk — including before logging the short-circuit itself.
 
-    Since #148 a fresh install keeps its config and palace in the XDG config
+    A fresh install keeps its config and palace in the XDG config
     directory (``~/.config/mempalace`` by default) and never creates
     ``~/.mempalace``, so checking only the legacy path silently disabled every
     hook on new installs. The legacy directory still passes on its own, which
@@ -119,8 +123,7 @@ def _mempalace_python() -> str:
     # ``/work``, ``/opt/app``, or other minimal-prefix installs don't have 4
     # (or sometimes even 2) parent directories. Use ``len(parents)`` to
     # check the depth before indexing; LBYL is the standard Python idiom
-    # for bounded-integer lookups. Per PR #1580 review (gemini-code-assist,
-    # medium priority).
+    # for bounded-integer lookups.
     parents = Path(__file__).resolve().parents
     if len(parents) > 3:
         venv_bin = parents[3] / "bin" / "python"
@@ -134,19 +137,31 @@ def _mempalace_python() -> str:
     return sys.executable
 
 
+# The children start in the user's project directory, which may be untrusted.
+# ``python -m`` would put that directory first on sys.path, so a project holding
+# mempalace/ or mempalace.py would run instead of the installed package. This
+# launcher drops the empty sys.path entry ``-c`` adds, leaving the working
+# directory itself (and every relative path) unchanged. Python 3.11+ honours
+# PYTHONSAFEPATH, which the hook wrappers export, and adds no entry at all.
+_SAFE_MAIN = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '': del sys.path[0]\n"
+    "import runpy\n"
+    "runpy.run_module('mempalace', run_name='__main__', alter_sys=True)\n"
+)
+
+
+def _mempalace_command(*args: str) -> list:
+    """Command line that runs ``mempalace <args>`` without importing from the cwd."""
+    return [_mempalace_python(), "-c", _SAFE_MAIN, *args]
+
+
 _RECENT_MSG_COUNT = 30  # how many recent user messages to summarize
 
 STOP_BLOCK_REASON = (
     "MemPalace auto-save checkpoint. "
     "Use mempalace_diary_write (session summary) and mempalace_add_drawer "
     "(quotes, decisions, code) to save session content. "
-    "Do NOT use native auto-memory files."
-)
-
-PRECOMPACT_BLOCK_REASON = (
-    "MemPalace emergency save — compaction imminent. "
-    "Use mempalace_diary_write (thorough summary) and mempalace_add_drawer "
-    "(ALL quotes, decisions, code, context) to save ALL content before context is lost. "
     "Do NOT use native auto-memory files."
 )
 
@@ -176,8 +191,124 @@ def _validate_transcript_path(transcript_path: str) -> Path:
     return path
 
 
+# Bump when the counting rules below change, so stored cursors are recounted.
+_COUNT_RECIPE = "human-messages/1"
+_CURSOR_SUBDIR = "transcript_cursors"
+
+# A counted line always holds the exact string "user" (a role) or
+# "user_message" (a Codex event type). JSON can spell those only literally or
+# with \u005f / \u006X / \u007X escapes, so a line with none of the three is
+# provably not counted and is never parsed.
+_USER_ESCAPE = re.compile(rb"\\u00[5-7]")
+
+
+def _may_count(line: bytes) -> bool:
+    return b'"user"' in line or b'"user_message"' in line or _USER_ESCAPE.search(line) is not None
+
+
+def _new_count_state() -> dict:
+    return {"count": 0, "codex_events": 0, "codex_items": 0}
+
+
+def _count_entry(state: dict, entry) -> None:
+    """Fold one parsed transcript record into the human-message counters."""
+    try:
+        msg = entry.get("message", {})
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                if "<command-message>" in content:
+                    return
+            elif isinstance(content, list):
+                text = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+                if "<command-message>" in text:
+                    return
+            state["count"] += 1
+        # Codex CLI transcripts nest a user turn as an event_msg
+        # whose payload has type user_message and a message field.
+        elif entry.get("type") == "event_msg":
+            payload = entry.get("payload", {})
+            if isinstance(payload, dict) and payload.get("type") == "user_message":
+                msg_text = payload.get("message", "")
+                if isinstance(msg_text, str) and "<command-message>" not in msg_text:
+                    state["codex_events"] += 1
+        # Newer Codex rollouts may only record the turn as a
+        # response_item message.
+        elif entry.get("type") == "response_item":
+            payload = entry.get("payload", {})
+            if isinstance(payload, dict):
+                turn = codex_response_message(payload)
+                if turn and turn[0] == "user":
+                    state["codex_items"] += 1
+    except (AttributeError, TypeError):
+        # Non-dict records, or a list block whose "text" is not a string.
+        pass
+
+
+def _feed_count(state: dict, chunk: bytes) -> None:
+    for entry in transcript_cursor.iter_records(chunk, keep=_may_count):
+        _count_entry(state, entry)
+
+
+def _count_total(state: dict) -> int:
+    return state["count"] + (state["codex_events"] or state["codex_items"])
+
+
+def _cursor_sidecar(path: Path) -> Path:
+    return STATE_DIR / _CURSOR_SUBDIR / transcript_cursor.sidecar_name(path)
+
+
+def _valid_count_state(state: dict) -> bool:
+    keys = _new_count_state().keys()
+    return state.keys() == keys and all(type(state[k]) is int and state[k] >= 0 for k in keys)
+
+
+def _ensure_cursor_dir() -> None:
+    for d in (STATE_DIR, STATE_DIR / _CURSOR_SUBDIR):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d.chmod(0o700)
+        except (OSError, NotImplementedError):
+            pass
+
+
+def _count_with_cursor(path: Path) -> int:
+    """Count via the stored cursor, parsing only what was appended since."""
+    sidecar = _cursor_sidecar(path)
+    previous = transcript_cursor.load_cursor(sidecar)
+    if previous is not None and not _valid_count_state(previous.state):
+        previous = None
+    scan = transcript_cursor.advance(
+        path,
+        previous,
+        recipe=_COUNT_RECIPE,
+        initial_state=_new_count_state,
+        feed=_feed_count,
+    )
+    if scan is None:
+        return 0
+    if previous is not None and not scan.resumed:
+        _log(f"transcript cursor {scan.reason}; recounted {path.name}")
+    if scan.cursor != previous and _palace_root_exists():
+        try:
+            _ensure_cursor_dir()
+            transcript_cursor.save_cursor(sidecar, scan.cursor)
+        except OSError as exc:
+            _log(f"WARNING: could not save transcript cursor: {exc}")
+    state = dict(scan.cursor.state)
+    if scan.tail:
+        # An unterminated last line still counts, but is not committed: the
+        # writer may be mid-line.
+        _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
 def _count_human_messages(transcript_path: str) -> int:
-    """Count human messages in a JSONL transcript, skipping command-messages."""
+    """Count human messages in a JSONL transcript, skipping command-messages.
+
+    Keeps a verified append cursor per transcript under ``hook_state/`` so a
+    Stop only parses the lines appended since the previous one.
+    """
     path = _validate_transcript_path(transcript_path)
     if path is None:
         if transcript_path:
@@ -185,38 +316,38 @@ def _count_human_messages(transcript_path: str) -> int:
         return 0
     if not path.is_file():
         return 0
-    count = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                    msg = entry.get("message", {})
-                    if isinstance(msg, dict) and msg.get("role") == "user":
-                        content = msg.get("content", "")
-                        if isinstance(content, str):
-                            if "<command-message>" in content:
-                                continue
-                        elif isinstance(content, list):
-                            text = " ".join(
-                                b.get("text", "") for b in content if isinstance(b, dict)
-                            )
-                            if "<command-message>" in text:
-                                continue
-                        count += 1
-                    # Also handle Codex CLI transcript format
-                    # {"type": "event_msg", "payload": {"type": "user_message", "message": "..."}}
-                    elif entry.get("type") == "event_msg":
-                        payload = entry.get("payload", {})
-                        if isinstance(payload, dict) and payload.get("type") == "user_message":
-                            msg_text = payload.get("message", "")
-                            if isinstance(msg_text, str) and "<command-message>" not in msg_text:
-                                count += 1
-                except (json.JSONDecodeError, AttributeError):
-                    pass
+        return _count_with_cursor(path)
     except OSError:
         return 0
-    return count
+    except Exception as exc:  # never let cursor bookkeeping break the hook
+        _log(f"WARNING: transcript cursor failed ({exc!r}); counting without it")
+        try:
+            _cursor_sidecar(path).unlink()
+        except OSError:
+            pass
+    try:
+        scan = transcript_cursor.advance(
+            path, None, recipe=_COUNT_RECIPE, initial_state=_new_count_state, feed=_feed_count
+        )
+    except Exception as exc:
+        _log(f"WARNING: could not count transcript messages ({exc!r})")
+        return 0
+    if scan is None:
+        return 0
+    state = dict(scan.cursor.state)
+    _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
+def _clear_transcript_cursor(transcript_path: str) -> None:
+    """Drop the stored count cursor for a transcript whose session ended."""
+    try:
+        path = _validate_transcript_path(transcript_path) if transcript_path else None
+        if path is not None:
+            _cursor_sidecar(path).unlink()
+    except Exception:  # best-effort cleanup inside a finally; never raise
+        pass
 
 
 _state_dir_initialized = False
@@ -287,7 +418,7 @@ def _get_mine_targets() -> list[tuple[str, str]]:
     MEMPAL_DIR (when set and resolvable) contributes a ``"projects"``
     target. Transcript ingestion is handled separately by
     ``_ingest_transcript`` — emitting it here too would double-mine the
-    same JSONL into a different wing on every hook fire (#1231 review).
+    same JSONL into a different wing on every hook fire.
 
     An empty list means no MEMPAL_DIR ingest should run.
     """
@@ -305,8 +436,8 @@ def _get_mine_targets() -> list[tuple[str, str]]:
 # Hook fires ingest mines in the background. If a previous fire's child is
 # still running for the *same* target (same source dir, mode, wing), the new
 # fire should skip rather than pile up — multiple concurrent mines against the
-# same source corrupt the HNSW index and exhaust disk via duplicate upserts
-# (#1212, #1206). But mines targeting *different* sources / modes must remain
+# same source corrupt the HNSW index and exhaust disk via duplicate upserts.
+# But mines targeting *different* sources / modes must remain
 # independent so the user can have e.g. project-mining and transcript-ingest
 # running in parallel.
 #
@@ -326,7 +457,7 @@ _MINE_PID_FILE_ENV = "MEMPALACE_MINE_PID_FILE"
 # Maximum wall-clock hours a mine subprocess is allowed to run before its
 # PID slot is treated as stale (even if the process is still alive).  A
 # wedged mine — e.g. one that is blocking indefinitely on ChromaDB
-# cold-init under concurrent Windows load (#1552) — would otherwise hold
+# cold-init under concurrent Windows load — would otherwise hold
 # its slot forever.  Set MEMPALACE_MINE_TIMEOUT_HOURS=0 to disable the
 # timeout (slots are reclaimed only when the PID is dead).
 _MINE_TIMEOUT_HOURS_ENV = "MEMPALACE_MINE_TIMEOUT_HOURS"
@@ -339,14 +470,9 @@ def _mine_slot_timeout_secs() -> float:
     Reads ``MEMPALACE_MINE_TIMEOUT_HOURS`` from the environment (float).
     Returns 0 if the env var is set to 0 or is not parseable.
     """
-    raw = os.environ.get(_MINE_TIMEOUT_HOURS_ENV, "")
-    if raw:
-        try:
-            hours = float(raw)
-            return max(0.0, hours) * 3600
-        except ValueError:
-            return 0.0
-    return _MINE_TIMEOUT_HOURS_DEFAULT * 3600
+    if env_str(_MINE_TIMEOUT_HOURS_ENV) is None:
+        return _MINE_TIMEOUT_HOURS_DEFAULT * 3600
+    return max(0.0, env_float(_MINE_TIMEOUT_HOURS_ENV, 0.0)) * 3600
 
 
 def _pid_file_for_cmd(cmd: list[str]) -> Path:
@@ -366,44 +492,11 @@ def _pid_file_for_cmd(cmd: list[str]) -> Path:
     return _MINE_PID_DIR / f"mine_{digest}.pid"
 
 
-def _pid_alive(pid: int) -> bool:
-    """Cross-platform existence check for a PID.
-
-    On POSIX, ``os.kill(pid, 0)`` is the well-known no-op existence probe.
-    On Windows, ``os.kill`` maps to ``TerminateProcess(handle, sig)`` and
-    would *terminate* the target process with exit code ``sig`` — using
-    it here would kill our own mine child (or worse, the caller itself).
-    Use ``OpenProcess`` + ``GetExitCodeProcess`` via ctypes instead.
-    """
-    if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        try:
-            code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
-            return code.value == STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ValueError):
-        return False
-
-
 def _mine_already_running(cmd: list[str]) -> bool:
     """Return True if a previous mine for ``cmd``'s target is still alive.
 
-    The PID file format is ``{pid} {unix_timestamp}`` (timestamp added in
-    #1552 to detect wedged subprocesses).  Old-format files (bare ``{pid}``)
+    The PID file format is ``{pid} {unix_timestamp}`` (the timestamp detects
+    wedged subprocesses).  Old-format files (bare ``{pid}``)
     use the PID file's mtime as the approximate start time so a still-running
     pre-upgrade mine is not immediately misclassified as stale.
 
@@ -447,7 +540,7 @@ def _create_mine_slot_with_placeholder(pid_file: Path) -> Path:
 
     The slot body is ``{pid} {unix_timestamp}`` so that stale-by-age
     detection in ``_mine_already_running`` can determine how long the
-    recorded process has been running (#1552).
+    recorded process has been running.
     """
     fd = os.open(str(pid_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
@@ -505,8 +598,10 @@ def _claim_mine_slot(cmd: list[str]) -> Optional[Path]:
         return None
 
 
-def _spawn_mine(cmd: list) -> None:
+def _spawn_mine(cmd: list) -> bool:
     """Spawn a mine subprocess if no live mine is already targeting it.
+
+    Returns whether a process was started.
 
     The PID slot is claimed atomically *before* the spawn, so two near-
     simultaneous hook fires can't both proceed — the second sees the
@@ -519,7 +614,7 @@ def _spawn_mine(cmd: list) -> None:
     pid_file = _claim_mine_slot(cmd)
     if pid_file is None:
         _log(f"Skipping mine: target already running ({' '.join(cmd[-3:])})")
-        return
+        return False
     child_env = os.environ.copy()
     child_env[_MINE_PID_FILE_ENV] = str(pid_file)
     with open(log_path, "a") as log_f:
@@ -543,18 +638,7 @@ def _spawn_mine(cmd: list) -> None:
         pid_file.write_text(f"{proc.pid} {int(time.time())}")
     except OSError:
         pass
-
-
-def _hooks_daemon_enabled() -> bool:
-    """Legacy compatibility helper for the pre-policy hook setting.
-
-    New hook write paths use ``resolve_write_routing("hooks")``. This
-    helper remains for callers/tests that still inspect ``hooks.daemon``.
-    """
-    try:
-        return MempalaceConfig().hook_use_daemon is True
-    except Exception:
-        return False
+    return True
 
 
 def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
@@ -749,7 +833,7 @@ def _submit_daemon_job(
         wait=wait,
         auto_start=False,
         timeout=timeout,
-        # A job refused the palace lock is deferred, not failed (#2014), so it
+        # A job refused the palace lock is deferred, not failed, so it
         # is never terminal while the holder lives. The waiting callers below
         # wait on purpose, but a parked job cannot reach the state they wait
         # for: they would burn the whole timeout and then report a failure that
@@ -782,7 +866,7 @@ def _maybe_auto_ingest():
     Transcript convos are ingested separately via ``_ingest_transcript``
     in the hook handlers — this function does not handle them, to avoid
     asymmetric interpreter handling and PID-file overwrite when both
-    targets fire from a single hook call (#1231 review).
+    targets fire from a single hook call.
 
     Per-target dedup is done by ``_spawn_mine`` itself: each (dir, mode)
     target gets its own PID slot, so distinct targets never block each
@@ -812,7 +896,7 @@ def _maybe_auto_ingest():
                     # Daemon accepted context — don't fall back (would double-mine).
                     _log(f"Daemon mine submission failed: {exc}")
                 continue
-            _spawn_mine([_mempalace_python(), "-m", "mempalace", "mine", mine_dir, "--mode", mode])
+            _spawn_mine(_mempalace_command("mine", mine_dir, "--mode", mode))
         except OSError:
             pass
         except Exception as exc:
@@ -827,7 +911,7 @@ def _mine_sync():
 
     Transcript convos are ingested separately via ``_ingest_transcript``
     in ``hook_precompact`` — keeping them out of this function avoids
-    timeout stacking against the harness 30s ceiling (#1231 review).
+    timeout stacking against the harness 30s ceiling.
     """
     targets = _get_mine_targets()
     if not targets:
@@ -843,6 +927,8 @@ def _mine_sync():
     for mine_dir, mode in targets:
         try:
             if routing.use_daemon:
+                from .daemon import DaemonWaitTimeout
+
                 try:
                     job = _submit_daemon_job(
                         "mine",
@@ -855,25 +941,20 @@ def _mine_sync():
                     if _job_deferred_by_lock(job):
                         # Parked behind the palace lock, not failed: the daemon
                         # runs it once the holder exits. Saying "failed" here
-                        # would be the false report #2014 is about.
+                        # would be a false report.
                         _log(f"Daemon sync mine deferred: {_lock_deferral_reason(job)}")
                     elif job.get("state") != "succeeded" or not result.get("success", True):
                         _log(f"Daemon sync mine failed: {result.get('error', job.get('error'))}")
+                except DaemonWaitTimeout as exc:
+                    # Accepted, and the daemon still runs it: not a failure.
+                    _log(f"Daemon sync mine still {exc.state}: job {exc.job_id}")
                 except Exception as exc:
                     # Daemon accepted context — don't fall back (would double-mine).
                     _log(f"Daemon sync mine submission failed: {exc}")
                 continue
             with open(log_path, "a") as log_f:
                 subprocess.run(
-                    [
-                        _mempalace_python(),
-                        "-m",
-                        "mempalace",
-                        "mine",
-                        mine_dir,
-                        "--mode",
-                        mode,
-                    ],
+                    _mempalace_command("mine", mine_dir, "--mode", mode),
                     stdout=log_f,
                     stderr=log_f,
                     timeout=60,
@@ -961,10 +1042,10 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
         return []
     messages = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            for raw_line in f:
                 try:
-                    entry = json.loads(line)
+                    entry = json.loads(decode_source(raw_line)[0])
                     # Claude Code format
                     msg = entry.get("message") or entry.get("event_message") or {}
                     if isinstance(msg, dict) and msg.get("role") == "user":
@@ -1022,6 +1103,191 @@ def _extract_themes(messages: list[str], max_themes: int = 3) -> list[str]:
     return [w for w, _ in words.most_common(max_themes)]
 
 
+def _diary_checkpoint_path(session_id: str) -> Path:
+    return STATE_DIR / f"diary_checkpoint_{_sanitize_session_id(session_id)}.json"
+
+
+def _diary_checkpoint_argv(payload_path: Path) -> list[str]:
+    # The entry stays in the payload file. It must not appear on argv.
+    return [
+        _mempalace_python(),
+        "-c",
+        "import sys; from mempalace.hooks_cli import run_detached_diary_checkpoint; "
+        "run_detached_diary_checkpoint(sys.argv[1])",
+        str(payload_path),
+    ]
+
+
+def _queue_diary_checkpoint(payload: dict) -> bool:
+    """Detach the diary write. The foreground must not import mcp_server."""
+    from .fsio import atomic_write_json
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    payload_path = _diary_checkpoint_path(str(payload.get("session_id") or "unknown"))
+    cmd = _diary_checkpoint_argv(payload_path)
+    # Checked before the write so a running child's payload is not replaced.
+    if _mine_already_running(cmd):
+        _log("Skipping diary checkpoint: already running")
+        return False
+    atomic_write_json(payload_path, payload)
+    return _spawn_mine(cmd)
+
+
+# Waits for a palace lock held by another writer: about 30s in all.
+_DIARY_LOCK_RETRY_DELAYS = (1, 2, 4, 8, 16)
+
+
+def run_detached_diary_checkpoint(payload_path: str) -> None:
+    """Child entry: file the checkpoint, then start the mines the hook deferred.
+
+    The mines start only after the diary write, so they never hold the palace
+    lock that write needs.
+    """
+    from .miner import _arm_hook_mine_exit_watchdog, _cleanup_mine_pid_file
+
+    exit_code = 0
+    try:
+        path = Path(payload_path)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _log(f"Diary checkpoint payload unreadable: {type(exc).__name__}")
+            payload = None
+        try:
+            if payload is not None:
+                _apply_diary_checkpoint(payload)
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            _cleanup_mine_pid_file()
+        if payload is None:
+            return
+        with _hook_write_routing_context():
+            transcript = payload.get("ingest_transcript")
+            if isinstance(transcript, str) and transcript:
+                _ingest_transcript(transcript)
+            _maybe_auto_ingest()
+    except SystemExit as exc:
+        exit_code = (
+            exc.code
+            if isinstance(exc.code, int) and not isinstance(exc.code, bool)
+            else (0 if exc.code is None else 1)
+        )
+        raise
+    except BaseException:
+        exit_code = 1
+        raise
+    finally:
+        _arm_hook_mine_exit_watchdog(exit_code=exit_code)
+
+
+def _diary_write_locked(tool_diary_write, **kwargs) -> dict:
+    """File a diary entry while holding the MCP writer lease.
+
+    ``_apply_diary_checkpoint`` calls ``tool_diary_write`` in-process, not
+    through an MCP round trip, so nothing has promoted this process to writer.
+    On ``sqlite_exact``/``rust_exact`` ``_get_collection`` then opens the
+    palace read-only and the write fails with "attempt to write a readonly
+    database". Taking the same per-palace writer lease a real stdio MCP
+    server takes before mutating lets the collection open read/write.
+    """
+    from . import mcp_server as mcp
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+
+    already_owned = mcp._MCP_WRITER_LOCK_CM is not None
+    acquired, reason = mcp._acquire_mcp_writer_lock()
+    if not acquired:
+        if not mcp._MCP_WRITER_LOCK_FAILED:
+            return {
+                "success": False,
+                "error": reason,
+                "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            }
+        return {"success": False, "error": reason}
+    try:
+        result = tool_diary_write(**kwargs)
+    finally:
+        if not already_owned:
+            mcp._release_mcp_writer_lock()
+    return result if isinstance(result, dict) else {}
+
+
+def _diary_write_in_process(arguments: dict) -> dict:
+    """File a diary entry in this process, waiting out a briefly held lock."""
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .mcp_server import tool_diary_write
+
+    for delay in _DIARY_LOCK_RETRY_DELAYS + (None,):
+        result = _diary_write_locked(tool_diary_write, **arguments)
+        if result.get("success") or result.get("error_class") != LOCK_REFUSAL_ERROR_CLASS:
+            break
+        if delay is not None:
+            time.sleep(delay)
+    return result
+
+
+def _apply_diary_checkpoint(payload: dict) -> bool:
+    """File the checkpoint and write its ack.
+
+    A running ``mempalace serve`` hub holds the palace writer lease for its
+    whole lifetime, so an in-process write would be refused for as long as it
+    runs. The entry therefore goes to the hub when a writable one is serving
+    this palace, the same way the hook's transcript mine is forwarded, and is
+    written here only when none answers. Only that fallback imports mcp_server.
+    """
+    from .hub_client import forward_tool_call
+
+    entry = payload.get("entry")
+    if not isinstance(entry, str) or not entry:
+        return False
+    arguments = {
+        "agent_name": str(payload.get("agent_name") or "claude"),
+        "entry": entry,
+        "topic": str(payload.get("topic") or "checkpoint"),
+        "wing": str(payload.get("wing") or ""),
+    }
+    handled, result = forward_tool_call(
+        MempalaceConfig().palace_path, "mempalace_diary_write", arguments
+    )
+    if handled and result is None:
+        # The hub took the request but gave no readable answer. The entry may
+        # already be filed, so it is not written again here; the save marker
+        # stays put and the next Stop files a fresh checkpoint.
+        _log("Diary checkpoint sent to the palace hub, which did not report back")
+        return False
+    if handled:
+        _log("Diary checkpoint forwarded to the palace hub")
+    else:
+        result = _diary_write_in_process(arguments)
+    if not result.get("success"):
+        # The save marker stays put, so the next Stop files a fresh checkpoint.
+        _log(f"Diary checkpoint failed: {result.get('error', 'unknown')}")
+        return False
+    _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
+    messages_folded = int(payload.get("messages_folded") or 0)
+    try:
+        (STATE_DIR / "last_checkpoint").write_text(
+            json.dumps({"msgs": messages_folded, "ts": payload.get("ack_ts") or ""}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    exchange_count = payload.get("exchange_count")
+    if isinstance(exchange_count, int) and not isinstance(exchange_count, bool):
+        session_id = _sanitize_session_id(str(payload.get("session_id") or "unknown"))
+        try:
+            (STATE_DIR / f"{session_id}_last_save").write_text(
+                str(exchange_count), encoding="utf-8"
+            )
+        except OSError:
+            pass
+    if payload.get("toast"):
+        _desktop_toast(f"Checkpoint saved \u2014 {messages_folded} messages archived")
+    return True
+
+
 def _save_diary_direct(
     transcript_path: str,
     session_id: str,
@@ -1029,30 +1295,45 @@ def _save_diary_direct(
     toast: bool = False,
     *,
     agent_name: str,
+    exchange_count: Optional[int] = None,
 ) -> dict:
-    """Write a diary checkpoint by calling the tool function directly (no MCP roundtrip).
+    """Queue a diary checkpoint without importing ``mempalace.mcp_server``.
+
+    The daemon path still waits on a job. The direct path spawns a detached
+    child (``run_detached_diary_checkpoint``) and returns immediately with
+    ``checkpoint_queued`` and ``drawers_filed`` 0. The child files the drawer,
+    writes the ack and the save marker, and then runs the transcript and
+    project mines, so the caller must not start them itself.
 
     The entry is filed under `agent_name` so the agent that later calls
-    `mempalace_diary_read(agent_name=...)` discovers it (#1693). If `wing` is
+    `mempalace_diary_read(agent_name=...)` discovers it. If `wing` is
     set, the entry lands in that wing (typically the project wing derived from
     the transcript path); a `diary_read` with an empty wing spans every wing
     the agent wrote to, so project-derived wings stay discoverable.
 
-    Returns {"count": N, "themes": [...]} on success, {"count": 0} on failure.
-    A daemon lock deferral also returns {"count": 0}: nothing is filed yet, but
-    the entry is queued and the daemon files it once the holder exits, so the
-    checkpoint marker is deliberately not advanced.
+    Returns (success):  {"drawers_filed": 1, "messages_folded": N, "themes": [...]}
+    Returns (failure / no messages / routing blocked / daemon deferral):
+        {"drawers_filed": 0, "messages_folded": 0}
+        (+ "routing_blocked" / "routing_message" when blocked).
+
+    drawers_filed is the number of palace drawers (memory entries) filed by this
+    call. One checkpoint write files exactly ONE drawer -- never N. That is the
+    distinction that matters: the legacy return conflated "memories stored"
+    (drawers) with the transcript-message count compressed into that single
+    drawer, which is now reported separately as messages_folded. The render path
+    must label each unit correctly.
     """
     messages = _extract_recent_messages(transcript_path)
     if not messages:
         _log("No recent messages to save")
-        return {"count": 0}
+        return {"drawers_filed": 0, "messages_folded": 0}
 
     routing = _current_hook_write_routing()
     if routing.blocked:
         _log_hook_write_blocked(routing, "diary checkpoint")
         return {
-            "count": 0,
+            "drawers_filed": 0,
+            "messages_folded": 0,
             "routing_blocked": True,
             "routing_message": routing.notice,
         }
@@ -1069,6 +1350,8 @@ def _save_diary_direct(
 
     try:
         if routing.use_daemon:
+            from .daemon import DaemonWaitTimeout
+
             try:
                 job = _submit_daemon_job(
                     "diary_write",
@@ -1082,60 +1365,66 @@ def _save_diary_direct(
                     wait=True,
                     timeout=30,
                 )
+            except DaemonWaitTimeout as exc:
+                # The daemon runs one job at a time, so a checkpoint submitted
+                # while a mine from an earlier Stop hook still runs waits behind
+                # it. It is filed once that mine ends: not a failure, and not a
+                # reason to write it here as well.
+                _log(f"Daemon diary checkpoint still {exc.state}: job {exc.job_id}")
+                return {"drawers_filed": 0, "messages_folded": 0}
             except Exception as exc:
                 # Daemon accepted context — don't fall back (would double-write).
                 _log(f"Daemon diary checkpoint failed: {exc}")
-                return {"count": 0}
+                return {"drawers_filed": 0, "messages_folded": 0}
             result = job.get("result") or {}
             if job.get("state") == "succeeded" and result.get("success"):
                 _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
                 try:
                     ack_file = STATE_DIR / "last_checkpoint"
                     ack_file.write_text(
-                        json.dumps({"msgs": len(messages), "ts": now.isoformat()}),
+                        json.dumps({"msgs": len(messages), "ts": utc_now_iso()}),
                         encoding="utf-8",
                     )
                 except OSError:
                     pass
                 if toast:
                     _desktop_toast(f"Checkpoint saved - {len(messages)} messages archived")
-                return {"count": len(messages), "themes": themes}
+                return {"drawers_filed": 1, "messages_folded": len(messages), "themes": themes}
             if _job_deferred_by_lock(job):
                 # Queued behind the palace lock: the entry is held and the daemon
                 # files it once the holder exits. Not a failure, and not a reason
                 # to re-file it here -- that would duplicate verbatim content.
                 _log(f"Daemon diary checkpoint deferred: {_lock_deferral_reason(job)}")
-                return {"count": 0}
+                return {"drawers_filed": 0, "messages_folded": 0}
             _log(f"Daemon diary checkpoint failed: {result.get('error', job.get('error'))}")
-            return {"count": 0}
+            return {"drawers_filed": 0, "messages_folded": 0}
 
-        from .mcp_server import tool_diary_write
-
-        result = tool_diary_write(
-            agent_name=agent_name,
-            entry=entry,
-            topic="checkpoint",
-            wing=wing,
+        queued = _queue_diary_checkpoint(
+            {
+                "agent_name": agent_name,
+                "entry": entry,
+                "topic": "checkpoint",
+                "wing": wing,
+                "toast": bool(toast),
+                "messages_folded": len(messages),
+                "themes": themes,
+                "session_id": session_id,
+                "exchange_count": exchange_count,
+                "ack_ts": utc_now_iso(),
+                "ingest_transcript": transcript_path,
+            }
         )
-        if result.get("success"):
-            _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
-            # Write state for ack tool to read
-            try:
-                ack_file = STATE_DIR / "last_checkpoint"
-                ack_file.write_text(
-                    json.dumps({"msgs": len(messages), "ts": now.isoformat()}),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
-            if toast:
-                _desktop_toast(f"Checkpoint saved \u2014 {len(messages)} messages archived")
-            return {"count": len(messages), "themes": themes}
-        else:
-            _log(f"Diary checkpoint failed: {result.get('error', 'unknown')}")
+        if queued:
+            _log("Diary checkpoint queued")
+            return {
+                "drawers_filed": 0,
+                "messages_folded": len(messages),
+                "themes": themes,
+                "checkpoint_queued": True,
+            }
     except Exception as e:
-        _log(f"Diary checkpoint error: {e}")
-    return {"count": 0}
+        _log(f"Diary checkpoint error: {type(e).__name__}")
+    return {"drawers_filed": 0, "messages_folded": 0}
 
 
 def _ingest_transcript(transcript_path: str):
@@ -1159,7 +1448,7 @@ def _ingest_transcript(transcript_path: str):
         _log_hook_write_blocked(routing, "transcript ingest")
         return
 
-    wing = _ingest_wing(str(path))
+    wing = _project_wing(str(path))
     try:
         if routing.use_daemon:
             try:
@@ -1183,19 +1472,7 @@ def _ingest_transcript(transcript_path: str):
         # Route through ``_spawn_mine`` so the per-target PID guard kicks
         # in here too — repeated Stop/PreCompact fires for the same
         # transcript should not stack up parallel ingest mines.
-        _spawn_mine(
-            [
-                _mempalace_python(),
-                "-m",
-                "mempalace",
-                "mine",
-                str(path),
-                "--mode",
-                "convos",
-                "--wing",
-                wing,
-            ]
-        )
+        _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing))
         _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError:
         pass
@@ -1215,7 +1492,7 @@ def _diary_agent_for_harness(harness: str) -> str:
     Stop-hook checkpoints must be filed beside the agent's own entries so
     ``mempalace_diary_read(agent_name=...)`` surfaces them. The old code filed
     them under a fixed ``"session-hook"`` identity that no reader ever queried,
-    hiding every checkpoint (#1693). A ``claude-code`` session reads its diary
+    hiding every checkpoint. A ``claude-code`` session reads its diary
     as ``"claude"``; every other harness already reads under its own name, so
     returning the harness name keeps a newly supported harness discoverable
     instead of silently invisible again.
@@ -1250,25 +1527,86 @@ _ENCODED_PARENT_PREFIXES = (
     "Documents-",
 )
 
+# Git worktree parents that belong to the enclosing project, not to the
+# ephemeral worktree: Claude Code's own ``.claude/worktrees/`` plus the common
+# hand-rolled ``<project>/.worktrees/`` layout. Encoded forms are how the same
+# paths look once Claude Code flattens ``/`` and ``.`` to ``-``.
+_WORKTREE_CWD_MARKERS = ("/.claude/worktrees/", "/.worktrees/")
+_WORKTREE_ENCODED_MARKERS = ("-claude-worktrees-", "--worktrees-")
 
-def _safe_wing_slug(name: str) -> str:
-    """Normalize a project directory name into a wing slug ``sanitize_name`` accepts.
 
-    Builds on the historical space/hyphen handling: map characters outside
-    ``sanitize_name``'s set to ``_`` while keeping ``.`` and ``'`` so existing wings
-    for names like ``my.app`` are preserved (renaming a wing would orphan diary
-    entries already filed under it), collapse ``..`` which the validator rejects as
-    path traversal, trim edge separators it won't accept, and cap the length so
-    ``wing_<slug>`` stays within ``sanitize_name``'s 128-character limit. Without
-    this a folder containing e.g. a leading ``+`` produced ``wing_+project``, which
-    ``sanitize_name`` rejects — silently breaking diary auto-save. Falls back to
-    ``sessions`` when a name reduces to nothing (e.g. ``+``).
+def _wing_slug(name: str) -> str:
+    """The project wing for a directory name; ``sessions`` when nothing is left."""
+    return normalize_wing_name(name) or "sessions"
+
+
+# Bounds for the linked-worktree lookup: how far up from the cwd to look for
+# ``.git``, and how much of each pointer file to read. Both keep the Stop hook
+# to a handful of small reads, with no ``git`` subprocess.
+_WORKTREE_MAX_DEPTH = 64
+_WORKTREE_POINTER_MAX_BYTES = 4096
+
+
+def _read_git_pointer(path: str) -> Optional[str]:
+    """The first line of a small git pointer file, stripped, or ``None``."""
+    with open(path, "r", encoding="utf-8", errors="strict") as f:
+        line = f.read(_WORKTREE_POINTER_MAX_BYTES).splitlines()
+    return line[0].strip() if line and line[0].strip() else None
+
+
+def _linked_worktree_project(cwd_norm: str) -> Optional[str]:
+    """The main checkout's directory when ``cwd_norm`` is in a linked git worktree.
+
+    Walks up from ``cwd_norm`` to the nearest ``.git``. A ``.git`` *file* marks
+    a linked worktree: its ``gitdir:`` line names ``<common>/worktrees/<name>``,
+    whose ``commondir`` file points back at the main repository's git dir. The
+    project is that dir's parent when it is a dot folder (``<project>/.git``,
+    or a bare ``<project>/.bare``), or else the dir itself minus a trailing
+    ``.git`` (a bare ``<project>.git``). Returns ``None`` (keep today's
+    derivation) for a normal checkout (``.git`` is a directory), a non-git or
+    deleted folder, a submodule (no ``commondir``), the home directory, or any
+    read error -- so the hook never fails because of this.
     """
-    slug = name.lower().replace(" ", "_").replace("-", "_")
-    slug = re.sub(r"[^\w.']+", "_", slug)
-    slug = re.sub(r"\.{2,}", ".", slug)
-    slug = slug[:120].strip("_.'")
-    return slug or "sessions"
+    try:
+        if not os.path.isdir(cwd_norm):
+            return None
+        home = os.path.normcase(os.path.normpath(str(Path.home())))
+        current = os.path.normpath(cwd_norm)
+        for _ in range(_WORKTREE_MAX_DEPTH):
+            if os.path.normcase(current) == home:
+                return None
+            dot_git = os.path.join(current, ".git")
+            if os.path.isdir(dot_git):
+                return None
+            if os.path.isfile(dot_git):
+                pointer = _read_git_pointer(dot_git)
+                if not pointer or not pointer.startswith("gitdir:"):
+                    return None
+                gitdir = pointer[len("gitdir:") :].strip().replace("\\", "/")
+                gitdir = os.path.normpath(os.path.join(current, gitdir))
+                commondir = _read_git_pointer(os.path.join(gitdir, "commondir"))
+                if not commondir:
+                    return None
+                common = os.path.normpath(os.path.join(gitdir, commondir.replace("\\", "/")))
+                if not os.path.isdir(common):
+                    return None
+                name = os.path.basename(common)
+                if name.startswith("."):
+                    # "<project>/.git", or a bare repo kept in a dot folder
+                    # such as "<project>/.bare".
+                    project = os.path.dirname(common)
+                elif name.lower().endswith(".git"):
+                    project = os.path.join(os.path.dirname(common), name[: -len(".git")])
+                else:
+                    project = common
+                return project.replace("\\", "/").rstrip("/") or None
+            parent = os.path.dirname(current)
+            if parent == current:
+                return None
+            current = parent
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
@@ -1276,11 +1614,13 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
 
     Claude Code stores the absolute working directory on most message
     types (tool_use, tool_result, user/assistant turns), but not all
-    (e.g. queue-operation lines lack it). Scans up to 200 lines. Returns
-    the path with forward slashes and no trailing slash, with a git
-    worktree under ``<project>/.claude/worktrees/`` collapsed to
-    ``<project>``, or ``None`` if the file is unreadable, empty, or
-    records no cwd.
+    (e.g. queue-operation lines lack it). Codex rollouts store it as
+    ``payload.cwd`` on their ``session_meta`` line. Scans up to 200 lines. Returns
+    the path with forward slashes and no trailing slash, with a linked git
+    worktree resolved to its main checkout (or, when the worktree folder is
+    gone, one under ``<project>/.claude/worktrees/`` or
+    ``<project>/.worktrees/`` collapsed to ``<project>``), or ``None`` if
+    the file is unreadable, empty, or records no cwd.
     """
     try:
         path = Path(transcript_path).expanduser()
@@ -1298,17 +1638,30 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
                 except (json.JSONDecodeError, ValueError):
                     continue
                 cwd = data.get("cwd")
+                # Codex rollouts record it one level down, on the
+                # session_meta / turn_context payload.
+                if not cwd and isinstance(data.get("payload"), dict):
+                    cwd = data["payload"].get("cwd")
                 if not cwd or not isinstance(cwd, str):
                     continue
                 cwd_norm = cwd.replace("\\", "/").rstrip("/")
                 if not cwd_norm:
                     continue
-                # A cwd inside "<project>/.claude/worktrees/<wt>" (a git
-                # worktree) belongs to <project>, not the ephemeral worktree
-                # directory -- otherwise every worktree spawns its own wing.
-                _wt_marker = "/.claude/worktrees/"
-                if _wt_marker in cwd_norm:
-                    cwd_norm = cwd_norm.split(_wt_marker, 1)[0]
+                # A cwd inside a linked git worktree belongs to the main
+                # checkout's project, wherever the worktree lives (T3 Code,
+                # Herdr, Conductor, `git worktree add ../repo-branch`), not
+                # to the ephemeral worktree directory -- otherwise every
+                # worktree spawns its own wing.
+                main_project = _linked_worktree_project(cwd_norm)
+                if main_project:
+                    return main_project
+                # Once the worktree folder is gone, fall back to collapsing
+                # "<project>/.claude/worktrees/<wt>" and
+                # "<project>/.worktrees/<wt>" by name.
+                for _wt_marker in _WORKTREE_CWD_MARKERS:
+                    if _wt_marker in cwd_norm:
+                        cwd_norm = cwd_norm.split(_wt_marker, 1)[0]
+                        break
                 return cwd_norm
     except OSError:
         pass
@@ -1316,13 +1669,13 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
 
 
 def _wing_from_jsonl_cwd(transcript_path: str) -> Optional[str]:
-    """``wing_<project>`` from the transcript's cwd leaf, or ``None``."""
+    """The project wing from the transcript's cwd leaf, or ``None``."""
     cwd_norm = _cwd_from_jsonl(transcript_path)
     if not cwd_norm:
         return None
     project = cwd_norm.rsplit("/", 1)[-1]
     if project:
-        return f"wing_{_safe_wing_slug(project)}"
+        return _wing_slug(project)
     return None
 
 
@@ -1335,23 +1688,22 @@ def _workstation_wing() -> str:
     return "linux_workstation"
 
 
-def _ingest_wing(transcript_path: str) -> str:
-    """Wing for a hook-ingested transcript: the project the session ran in.
+def _project_wing(transcript_path: str) -> str:
+    """The one wing a session files into: its diary and its transcript both.
 
-    Same derivation the diary uses (cwd first, encoded project folder
-    second) without the ``wing_`` prefix, so a session in
-    ``~/dev/mempalace`` files into ``mempalace`` next to everything else
-    about that project instead of a flat ``sessions`` wing that
-    ``mempalace audit`` then flags. A session started in the home directory
-    belongs to no project and goes to the machine's workstation wing.
+    The project the session ran in (cwd first, encoded project folder
+    second), so a session in ``~/dev/mempalace`` files into ``mempalace``
+    next to everything else about that project instead of a flat
+    ``sessions`` wing that ``mempalace audit`` then flags. A session started
+    in the home directory belongs to no project and goes to the machine's
+    workstation wing.
     """
     cwd_norm = _cwd_from_jsonl(transcript_path)
     if cwd_norm:
         home = str(Path.home()).replace("\\", "/").rstrip("/")
         if cwd_norm.lower() == home.lower():
             return _workstation_wing()
-    wing = _wing_from_transcript_path(transcript_path)
-    return wing[len("wing_") :] if wing.startswith("wing_") else wing
+    return _wing_from_transcript_path(transcript_path)
 
 
 def _wing_from_transcript_path(transcript_path: str) -> str:
@@ -1377,9 +1729,7 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
     3. LEGACY — Match an explicit ``-Projects-<name>`` segment for
        transcripts not under the standard Claude Code projects dir.
 
-    4. DEFAULT — ``wing_sessions``.
-
-    Closes #1410.
+    4. DEFAULT — ``sessions``.
     """
     # 1. Primary — cwd from JSONL is the canonical source of truth
     cwd_wing = _wing_from_jsonl_cwd(transcript_path)
@@ -1394,11 +1744,13 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
     if match:
         encoded = match.group(1)
         # "<project>/.claude/worktrees/<wt>" flattens to "-<project>--claude-worktrees-<wt>"
-        # here; collapse it to <project> like _wing_from_jsonl_cwd already does for cwd,
-        # or every worktree spawns its own wing.
-        _wt_marker = "-claude-worktrees-"
-        if _wt_marker in encoded:
-            encoded = encoded.split(_wt_marker, 1)[0]
+        # and "<project>/.worktrees/<wt>" to "-<project>--worktrees-<wt>" here; collapse
+        # both to <project> like _wing_from_jsonl_cwd already does for cwd, or every
+        # worktree spawns its own wing.
+        for _wt_marker in _WORKTREE_ENCODED_MARKERS:
+            if _wt_marker in encoded:
+                encoded = encoded.split(_wt_marker, 1)[0]
+                break
         # Strip platform user-home prefix so the wing isn't dominated by
         # /Users/<user>/ or /home/<user>/.
         m = re.match(r"(?:Users|home)-[^-]+-(.+)", encoded)
@@ -1411,15 +1763,15 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
             if encoded.startswith(prefix):
                 encoded = encoded[len(prefix) :]
                 break
-        return f"wing_{_safe_wing_slug(encoded)}"
+        return _wing_slug(encoded)
 
     # 3. Legacy — explicit -Projects-<name> segment
     match = re.search(r"-Projects-([^/]+?)(?:/|$)", normalized)
     if match:
-        return f"wing_{_safe_wing_slug(match.group(1))}"
+        return _wing_slug(match.group(1))
 
     # 4. Default
-    return "wing_sessions"
+    return "sessions"
 
 
 def hook_stop(data: dict, harness: str):
@@ -1441,7 +1793,7 @@ def hook_stop(data: dict, harness: str):
     # Silent mode saves directly without returning {"decision":"block"}, so there's
     # no loop to prevent — and Claude Code's plugin dispatch sets this flag on every
     # fire after the first, which would otherwise suppress all subsequent auto-saves.
-    if str(stop_hook_active).lower() in ("true", "1", "yes"):
+    if parse_bool(stop_hook_active):
         # Safe default: assume silent mode on any config-read failure so saves
         # proceed rather than being silently dropped. Silent mode is the default
         # (v3.3.0+), so if we can't read config, behave as if it's still on.
@@ -1489,11 +1841,11 @@ def hook_stop(data: dict, harness: str):
                 silent = True
                 toast = False
 
-            project_wing = _wing_from_transcript_path(transcript_path)
+            project_wing = _project_wing(transcript_path)
 
             if silent:
                 # Save directly via Python API — systemMessage renders in terminal
-                result = {"count": 0}
+                result = {"drawers_filed": 0, "messages_folded": 0}
                 if transcript_path:
                     result = _save_diary_direct(
                         transcript_path,
@@ -1501,24 +1853,35 @@ def hook_stop(data: dict, harness: str):
                         wing=project_wing,
                         toast=toast,
                         agent_name=_diary_agent_for_harness(harness),
+                        exchange_count=exchange_count,
                     )
-                    _ingest_transcript(transcript_path)
-                _maybe_auto_ingest()
-                # Only advance save marker after successful save
-                count = result.get("count", 0)
-                if count > 0:
+                queued = result.get("checkpoint_queued", False)
+                if not queued:
+                    if transcript_path:
+                        _ingest_transcript(transcript_path)
+                    _maybe_auto_ingest()
+                # Only advance the save marker after a genuine drawer was filed
+                #: the legacy "count" was the compressed-message count and
+                # was misread as a storage count. Report each unit truthfully. A
+                # queued checkpoint's child advances the marker once it has filed.
+                drawers_filed = result.get("drawers_filed", 0)
+                messages_folded = result.get("messages_folded", 0)
+                themes = result.get("themes", [])
+                tag = " \u2014 " + ", ".join(themes) if themes else ""
+                if drawers_filed > 0:
                     try:
                         last_save_file.write_text(str(exchange_count), encoding="utf-8")
                     except OSError:
                         pass
-                    themes = result.get("themes", [])
-                    if themes:
-                        tag = " \u2014 " + ", ".join(themes)
-                    else:
-                        tag = ""
                     _output(
                         {
-                            "systemMessage": f"\u2726 {count} memories woven into the palace{tag}",
+                            "systemMessage": f"\u2726 {drawers_filed} checkpoint saved \u2014 {messages_folded} messages woven into the palace{tag}",
+                        }
+                    )
+                elif queued:
+                    _output(
+                        {
+                            "systemMessage": f"\u2726 checkpoint queued \u2014 {messages_folded} messages being woven into the palace{tag}",
                         }
                     )
                 else:
@@ -1584,7 +1947,7 @@ def _clear_session_last_save(session_id: str) -> None:
 def hook_session_end(data: dict, harness: str):
     """Session end hook: one final flush when a session exits cleanly.
 
-    Closes the gap (#1341) where a session that never crosses ``SAVE_INTERVAL``
+    Closes the gap where a session that never crosses ``SAVE_INTERVAL``
     on ``Stop`` and never triggers ``PreCompact`` exits with nothing saved —
     the common case for short, useful sessions.
 
@@ -1593,13 +1956,10 @@ def hook_session_end(data: dict, harness: str):
     plugin-provided hooks do not raise the budget"
     (https://code.claude.com/docs/en/hooks). A cold ``mempalace`` start alone
     exceeds 1.5s, so this handler must never mine in the hook foreground. The
-    shell wrapper backgrounds it and returns immediately; the heavy capture is
-    spawned *detached* via ``_ingest_transcript`` / ``_maybe_auto_ingest`` (both
-    route through ``_spawn_mine`` / ``_detached_popen_kwargs``). On POSIX that
-    detached child reliably outlives the session (verified). On Windows only the
-    mine grandchild (spawned with detached-process flags) is designed to break
-    away from the session; the backgrounded hook process and the in-process
-    diary write are best-effort there (no Windows CI coverage yet). This
+    shell wrapper backgrounds it and returns immediately; the diary write and
+    the heavy capture are spawned *detached* (all through ``_spawn_mine`` /
+    ``_detached_popen_kwargs``), so they outlive the session on POSIX and are
+    designed to break away from it on Windows. This
     honors the "background everything / hooks under 500ms" budget. SessionEnd
     has no decision control, so this only ever saves; it never emits a block
     payload.
@@ -1611,6 +1971,7 @@ def hook_session_end(data: dict, harness: str):
     # Parse inside the try so a malformed payload (e.g. non-dict stdin that
     # makes _parse_harness_input raise) still runs the finally cleanup below.
     session_id = "unknown"
+    transcript_path = ""
     try:
         parsed = _parse_harness_input(data, harness)
         session_id = parsed["session_id"]
@@ -1650,11 +2011,10 @@ def hook_session_end(data: dict, harness: str):
             else:
                 valid_transcript = str(validated)
 
-        # Flush. The diary checkpoint (in-process ChromaDB write) runs FIRST,
-        # before any detached mine is spawned, so it never contends for the
-        # palace lock; this handler is already backgrounded by the wrapper, so it
-        # is not under the SessionEnd budget and has time to finish. The detached
-        # transcript ingest follows; re-mining a transcript ``Stop`` already
+        # Flush. The diary checkpoint is filed before any mine starts, so the
+        # mines never hold the palace lock it needs: a queued checkpoint's
+        # detached child runs the mines itself after its write, and the daemon
+        # serializes its own jobs. Re-mining a transcript ``Stop`` already
         # captured is a near no-op (deterministic convo IDs + ``file_already_mined``
         # short-circuit + upsert). ``reason`` is intentionally not branched on:
         # every clean-exit reason (incl. ``/clear`` / ``resume``) warrants the
@@ -1665,20 +2025,24 @@ def hook_session_end(data: dict, harness: str):
                 _output(_blocked_hook_output(routing))
                 return
 
+            result = {}
             if valid_transcript:
-                _save_diary_direct(
+                result = _save_diary_direct(
                     valid_transcript,
                     session_id,
-                    wing=_wing_from_transcript_path(valid_transcript),
+                    wing=_project_wing(valid_transcript),
                     toast=toast,
                     agent_name=_diary_agent_for_harness(harness),
                 )
-                _ingest_transcript(valid_transcript)
-            _maybe_auto_ingest()
+            if not result.get("checkpoint_queued"):
+                if valid_transcript:
+                    _ingest_transcript(valid_transcript)
+                _maybe_auto_ingest()
 
         _output({})
     finally:
         _clear_session_last_save(session_id)
+        _clear_transcript_cursor(transcript_path)
 
 
 def hook_precompact(data: dict, harness: str):
