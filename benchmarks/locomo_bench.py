@@ -373,8 +373,8 @@ def _llm_base_url(model):
 
 
 def _llm_options(model, max_tokens):
-    """Leave room for Flash's required adaptive reasoning before the short answer."""
-    if model == "MiniMax-M3.1-Flash":
+    """Leave room for required adaptive reasoning before the short answer."""
+    if model in ("MiniMax-M3.1-Flash", "MiniMax-M4"):
         return {
             "max_tokens": max(max_tokens, 16384),
             "thinking": {"type": "adaptive"},
@@ -1018,7 +1018,7 @@ if __name__ == "__main__":
         "--llm-model",
         default="claude-sonnet-4-6",
         help="Model for LLM rerank (default: claude-sonnet-4-6). "
-        "MiniMax models: MiniMax-M3.1-Flash (recommended), MiniMax-M3. "
+        "MiniMax models: MiniMax-M3.1-Flash (recommended), MiniMax-M4, MiniMax-M3. "
         "Set MINIMAX_API_KEY; MINIMAX_BASE_URL overrides the endpoint. "
         "Explicit legacy/custom model IDs are passed through.",
     )

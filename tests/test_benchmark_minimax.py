@@ -142,7 +142,7 @@ def test_longmemeval_rerank_reads_final_text_after_thinking(monkeypatch):
 
 @pytest.mark.parametrize("module", [_locomo, _longmem])
 @pytest.mark.parametrize(
-    "model", ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-custom", "custom"]
+    "model", ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-custom", "custom"]
 )
 @pytest.mark.parametrize(
     "endpoint", [None, "https://api.minimaxi.com/anthropic/", "https://custom.invalid/anthropic/"]
@@ -173,7 +173,7 @@ def test_serialized_rerank_routes_preserve_models(monkeypatch, module, model, en
     assert payload["model"] == model
     assert payload["messages"][0]["role"] == "user"
     assert "service_tier" not in payload
-    if model == "MiniMax-M3.1-Flash":
+    if model in ("MiniMax-M3.1-Flash", "MiniMax-M4"):
         assert payload["thinking"] == {"type": "adaptive"}
         assert payload["max_tokens"] == 16384
     else:
