@@ -1744,6 +1744,12 @@ def _prefetched_as_mined(source_file: str, mined_mtimes: Optional[dict]) -> bool
     return any(abs(mtime - current_mtime) < 0.001 for mtime in stored)
 
 
+def _source_has_drawers(collection, source_file: str) -> bool:
+    """Whether the palace holds any drawer filed under ``source_file``."""
+    got = collection.get(where={"source_file": source_file}, limit=1, include=[])
+    return bool(got.get("ids"))
+
+
 def process_file(
     filepath: Path,
     project_path: Path,
@@ -1764,9 +1770,10 @@ def process_file(
 
     Returns ``(drawer_count, room_name, skip_reason)``. ``skip_reason`` is
     ``None`` on success and on every non-chunk-cap skip path: already
-    filed (pre- or post-lock re-check), unreadable (``OSError``), or zero
-    chunks after filtering. It is ``"chunk_cap"``
-    when the per-file chunk cap aborted the file. Callers use the tag to
+    filed (pre- or post-lock re-check), unreadable (``OSError``), or no
+    chunks after filtering. Content below ``min_chunk_size`` files nothing,
+    and a path that had drawers loses them the way a re-mine's stale drawers
+    go. It is ``"chunk_cap"`` when the per-file chunk cap aborted the file. Callers use the tag to
     surface a separate counter in the mine summary. It is
     ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
     stay marked unfinished, and the mine counts it as an error rather than a
@@ -1791,8 +1798,17 @@ def process_file(
 
     content = content.strip()
 
-    # Short files still run through the normal lock/purge path. chunk_text()
-    # yields no chunks, and mine() continues to count 0 drawers as skipped.
+    # Content below min_chunk_size yields no chunks. A path the palace has
+    # nothing filed under is skipped here, before the lock. A path it does
+    # have drawers for (a source that shrank) takes the normal lock and
+    # prune below with zero drawers, so its old drawers, closets and AAAK
+    # summaries go exactly as a re-mine's stale ones do.
+    effective_min = min_chunk_size if min_chunk_size is not None else MIN_CHUNK_SIZE
+    if len(content) < effective_min and (
+        dry_run or not _source_has_drawers(collection, source_file)
+    ):
+        return 0, "general", None
+
     room = detect_room(filepath, content, rooms, project_path)
     chunks = chunk_text(
         content,

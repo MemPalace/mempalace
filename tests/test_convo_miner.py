@@ -1747,3 +1747,46 @@ def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_
         f"Expected a failure status, got {proc.returncode}; stderr={proc.stderr!r}"
     )
     assert not pid_file.exists()
+
+
+def _bump_mtime(path: Path) -> None:
+    future = path.stat().st_mtime + 10
+    os.utime(path, (future, future))
+
+
+def test_mine_convos_shrink_below_min_chunk_size_replaces_and_journals_2608(tmp_path):
+    """A transcript that shrinks below min_chunk_size is still re-mined (#2608).
+
+    The convo chunker keeps short text instead of dropping it, so the short
+    version is filed and the old drawers are pruned through the normal
+    re-mine path, which journals their text first.
+    """
+    from mempalace.revisions import load_drawer_revisions
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    convo_path = convo_dir / "chat.txt"
+    convo_path.write_text(
+        "> What is OLD_SENTINEL about?\nIt was the first answer, long enough.\n\n"
+        "> And then?\nA second exchange with plenty of words in it.\n\n"
+        "> Finally?\nA third exchange that also has enough text.\n",
+        encoding="utf-8",
+    )
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(convo_dir), palace_path, wing="test")
+
+    source = str(convo_path.resolve())
+    col = palace.get_collection(palace_path)
+    first = col.get(where={"source_file": source}, include=["documents"])
+    assert any("OLD_SENTINEL" in doc for doc in first["documents"])
+
+    convo_path.write_text("> hi\nyo\n", encoding="utf-8")
+    _bump_mtime(convo_path)
+    mine_convos(str(convo_dir), palace_path, wing="test")
+
+    col = palace.get_collection(palace_path)
+    after = col.get(where={"source_file": source}, include=["documents"])
+    assert after["ids"], "the short transcript is still filed"
+    assert not any("OLD_SENTINEL" in doc for doc in after["documents"])
+    journaled = load_drawer_revisions(palace_path)
+    assert any("OLD_SENTINEL" in row["content"] for row in journaled)

@@ -2108,12 +2108,15 @@ def test_mine_purges_stale_drawers_when_source_shrinks_below_min_chunk_size_2608
     OLD_SENTINEL remain searchable even though chunk_text() now yields no
     chunks."""
     from mempalace.palace import get_closets_collection, get_collection
+    from mempalace.searcher import search_memories
 
     root = tmp_path
     project_root = root / "proj"
     project_root.mkdir()
     source = project_root / "notes.md"
     source.write_text("OLD_SENTINEL " + ("long enough to mine. " * 6), encoding="utf-8")
+    neighbour = project_root / "other.md"
+    neighbour.write_text("NEIGHBOUR_SENTINEL " + ("stays filed as it was. " * 6), encoding="utf-8")
     write_file(project_root / "mempalace.yaml", "wing: test_project\nrooms:\n  - name: general\n")
     palace_path = root / "palace"
 
@@ -2124,6 +2127,8 @@ def test_mine_purges_stale_drawers_when_source_shrinks_below_min_chunk_size_2608
     where = {"source_file": str(source)}
     assert drawers.get(where=where)["ids"]
     assert closets.get(where=where)["ids"]
+    neighbour_ids = drawers.get(where={"source_file": str(neighbour)})["ids"]
+    assert neighbour_ids
 
     source.write_text("short", encoding="utf-8")
     os.utime(source, (source.stat().st_atime + 10, source.stat().st_mtime + 10))
@@ -2133,10 +2138,45 @@ def test_mine_purges_stale_drawers_when_source_shrinks_below_min_chunk_size_2608
     closets = get_closets_collection(str(palace_path))
     assert drawers.get(where=where)["ids"] == []
     assert closets.get(where=where)["ids"] == []
+    assert drawers.get(where={"source_file": str(neighbour)})["ids"] == neighbour_ids
+    hits = search_memories("OLD_SENTINEL", str(palace_path), n_results=10)["results"]
+    assert any("NEIGHBOUR_SENTINEL" in hit["text"] for hit in hits)
+    assert not any("OLD_SENTINEL" in hit["text"] for hit in hits)
+
+    # Growing back past the floor files the new text, and only that.
+    source.write_text("NEW_SENTINEL " + ("long enough to mine again. " * 6), encoding="utf-8")
+    os.utime(source, (source.stat().st_atime + 20, source.stat().st_mtime + 20))
+    mine(str(project_root), str(palace_path))
+
+    docs = get_collection(str(palace_path)).get(where=where)["documents"]
+    assert docs and all("NEW_SENTINEL" in doc for doc in docs)
 
 
-def test_process_file_new_short_file_still_files_no_drawers_2608(tmp_path):
-    """New content below min_chunk_size still produces zero drawers (#2608)."""
+def test_process_file_dry_run_keeps_drawers_of_shrunk_source_2608(tmp_path):
+    """A dry run over a source that shrank below min_chunk_size removes nothing."""
+    from mempalace.palace import get_collection
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    source = project_root / "notes.md"
+    source.write_text("OLD_SENTINEL " + ("long enough to mine. " * 6), encoding="utf-8")
+    write_file(project_root / "mempalace.yaml", "wing: test_project\nrooms:\n  - name: general\n")
+    palace_path = tmp_path / "palace"
+    mine(str(project_root), str(palace_path))
+    where = {"source_file": str(source)}
+    before = get_collection(str(palace_path)).get(where=where)["ids"]
+    assert before
+
+    source.write_text("short", encoding="utf-8")
+    os.utime(source, (source.stat().st_atime + 10, source.stat().st_mtime + 10))
+    mine(str(project_root), str(palace_path), dry_run=True)
+
+    assert get_collection(str(palace_path)).get(where=where)["ids"] == before
+
+
+def test_process_file_new_short_file_still_files_no_drawers_2608(tmp_path, monkeypatch):
+    """New content below min_chunk_size still produces zero drawers (#2608),
+    and a path with nothing filed under it skips the lock and the prune."""
     from mempalace import miner
 
     class FakeCol:
@@ -2144,11 +2184,15 @@ def test_process_file_new_short_file_still_files_no_drawers_2608(tmp_path):
             return {"ids": []}
 
         def delete(self, *args, **kwargs):
-            pass
+            raise AssertionError("a new short file has nothing to prune")
 
         def upsert(self, documents, ids, metadatas):
             raise AssertionError("short files should not upsert drawers")
 
+    def no_lock(source_file):
+        raise AssertionError("a new short file should not take the mine lock")
+
+    monkeypatch.setattr(miner, "mine_lock", no_lock)
     root = tmp_path
     source = root / "short.md"
     source.write_text("short", encoding="utf-8")
@@ -2182,6 +2226,9 @@ def test_process_file_default_min_chunk_size_boundary_2608(tmp_path):
 
         def upsert(self, documents, ids, metadatas):
             self.upserted += len(documents)
+
+        def update(self, *args, **kwargs):
+            pass
 
     root = tmp_path
     short = root / "short.md"
