@@ -366,6 +366,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   erase; deleting a source erases its re-mine history in
   `drawer_revisions.jsonl` too. Deleting a single drawer keeps the re-mine
   history of its position until its source is deleted.
+- **The Stop hook no longer counts tool output as human messages.** Claude
+  Code records each tool's result as a `role: "user"` message whose content
+  is a list of `tool_result` blocks, and `mempalace hook run` counted every
+  one, so a tool-heavy session reached the 15-message save interval after
+  a few typed prompts. Messages whose content holds only `tool_result`
+  blocks, or is an empty list, are no longer counted; a message that mixes
+  a tool result with typed text still is. Stored transcript cursors are
+  recounted once under the new rule, and a session whose save marker was
+  written under the old, higher count has it lowered to the new count, so
+  its saves do not stall until the real count catches up. Codex transcripts
+  were not affected. ([#549](https://github.com/MemPalace/mempalace/issues/549))
 
 ---
 

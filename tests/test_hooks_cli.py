@@ -285,6 +285,71 @@ def test_count_skips_empty_content_list(tmp_path):
     assert _count_human_messages(str(transcript)) == 1
 
 
+def _tool_result_turn(i: int) -> dict:
+    return {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": f"tu_{i}", "content": "ok"}],
+        },
+    }
+
+
+def test_count_recounts_a_cursor_stored_under_the_old_rules(tmp_path):
+    """A cursor saved while tool results still counted must not keep their count."""
+    transcript = tmp_path / "t.jsonl"
+    entries = [{"message": {"role": "user", "content": "typed"}}]
+    entries += [_tool_result_turn(i) for i in range(5)]
+    _write_transcript(transcript, entries)
+    assert _count_human_messages(str(transcript)) == 1
+    sidecar = hooks_cli_mod._cursor_sidecar(transcript.resolve())
+    stored = json.loads(sidecar.read_text(encoding="utf-8"))
+    stored["recipe"] = "human-messages/1"
+    stored["state"]["count"] = 6
+    sidecar.write_text(json.dumps(stored), encoding="utf-8")
+
+    assert _count_human_messages(str(transcript)) == 1
+
+
+def test_stop_hook_tool_results_do_not_trigger_a_save(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    entries = []
+    for i in range(SAVE_INTERVAL - 1):
+        entries.append({"message": {"role": "user", "content": f"msg {i}"}})
+        entries.append(_tool_result_turn(i))
+    _write_transcript(transcript, entries)
+    with patch("mempalace.hooks_cli._save_diary_direct") as mock_save:
+        result = _capture_hook_output(
+            hook_stop,
+            {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    assert result == {}
+    mock_save.assert_not_called()
+
+
+def test_stop_hook_rebases_a_save_marker_above_the_count(tmp_path):
+    """A marker written when tool results counted would otherwise stall saves."""
+    transcript = tmp_path / "t.jsonl"
+    human = [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(40)]
+    _write_transcript(transcript, human[:20])
+    marker = tmp_path / "test_last_save"
+    marker.write_text("38", encoding="utf-8")
+    data = {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)}
+
+    with patch("mempalace.hooks_cli._save_diary_direct") as mock_save:
+        assert _capture_hook_output(hook_stop, data, state_dir=tmp_path) == {}
+    mock_save.assert_not_called()
+    assert marker.read_text(encoding="utf-8") == "20"
+
+    _write_transcript(transcript, human[: 20 + SAVE_INTERVAL])
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": []}
+    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
+        _capture_hook_output(hook_stop, data, state_dir=tmp_path)
+    mock_save.assert_called_once()
+    assert mock_save.call_args.kwargs["exchange_count"] == 20 + SAVE_INTERVAL
+
+
 def test_count_missing_file():
     assert _count_human_messages("/nonexistent/path.jsonl") == 0
 
