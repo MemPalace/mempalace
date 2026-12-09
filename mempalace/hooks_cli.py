@@ -618,14 +618,25 @@ def _spawn_mine(cmd: list) -> bool:
     child_env = os.environ.copy()
     child_env[_MINE_PID_FILE_ENV] = str(pid_file)
     with open(log_path, "a") as log_f:
+        popen_kwargs = _detached_popen_kwargs()
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=log_f,
-                stderr=log_f,
-                env=child_env,
-                **_detached_popen_kwargs(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=log_f, stderr=log_f, env=child_env, **popen_kwargs
+                )
+            except OSError as exc:
+                # A hook child can run inside a Windows job object that does
+                # not allow breakaway; CreateProcess then fails with
+                # WinError 5. Retry once without CREATE_BREAKAWAY_FROM_JOB.
+                breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+                flags = popen_kwargs.get("creationflags", 0)
+                if not (breakaway and flags & breakaway):
+                    raise
+                _log(f"Detached spawn refused ({exc}); retrying without CREATE_BREAKAWAY_FROM_JOB")
+                popen_kwargs["creationflags"] = flags & ~breakaway
+                proc = subprocess.Popen(
+                    cmd, stdout=log_f, stderr=log_f, env=child_env, **popen_kwargs
+                )
         except OSError:
             # Spawn failed; release the slot we just claimed so the next
             # hook fire can try again rather than skipping forever.
@@ -1474,8 +1485,8 @@ def _ingest_transcript(transcript_path: str):
         # transcript should not stack up parallel ingest mines.
         _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing))
         _log(f"Transcript ingest started: {path.name} -> {wing}")
-    except OSError:
-        pass
+    except OSError as exc:
+        _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
     except Exception as exc:
         # Non-daemon ingest spawn path failed. Hooks must never crash the
         # user's shell — log and continue (not a daemon failure; the daemon
