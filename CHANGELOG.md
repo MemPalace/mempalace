@@ -377,7 +377,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   keeps verbatim, no longer crashes the CLI sort, `--prune-spellings`,
   `mempalace audit` or entity tunnels; it is read as the store's SQL reads
   it, 0 when it is not a number. The file and the stored records are not
-  changed. ([#2270](https://github.com/MemPalace/mempalace/issues/2270))
+  changed. A wing re-key that would merge such a count still stops and
+  rolls back. ([#2270](https://github.com/MemPalace/mempalace/issues/2270))
 
 ---
 

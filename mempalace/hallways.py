@@ -1402,7 +1402,9 @@ def _merge_hallways(dst: dict, src: dict) -> None:
     """Fold ``src`` into ``dst`` in place when two hallways collapse onto the
     same (wing, entity-pair). Counts/rooms combine; dynamics keep the stronger
     and more-recent signal so the learned connection state is not reset."""
-    count = hallway_count(dst) + hallway_count(src)
+    # A merge writes the summed count back, so a count that is not a number
+    # stops the re-key (and rolls it back) instead of being stored as 0.
+    count = int(dst.get("co_occurrence_count", 0)) + int(src.get("co_occurrence_count", 0))
     rooms = sorted(set(dst.get("rooms") or []) | set(src.get("rooms") or []))
     dst["co_occurrence_count"] = count
     dst["rooms"] = rooms
