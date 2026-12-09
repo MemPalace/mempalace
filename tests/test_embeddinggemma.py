@@ -24,7 +24,6 @@ import mempalace.embedding as embedding  # noqa: E402  (after importorskip)
 @pytest.fixture(autouse=True)
 def isolate_embedding_state(monkeypatch):
     monkeypatch.setattr(embedding, "_EF_CACHE", {})
-    monkeypatch.setattr(embedding, "_WARNED", set())
 
 
 def _make_fake_session(out_dim=768):
@@ -95,9 +94,11 @@ def patched_lazy_load(monkeypatch):
     each was called (e.g. confirm lazy-load caches after first call).
     """
     calls = {"hf_hub_download": 0, "InferenceSession": 0, "Tokenizer.from_file": 0}
+    calls["download_revisions"] = []
 
     def fake_download(repo, filename=None, subfolder=None, **kwargs):
         calls["hf_hub_download"] += 1
+        calls["download_revisions"].append(kwargs.get("revision"))
         return f"/tmp/fake/{subfolder or ''}/{filename}"
 
     fake_session_cls = _make_fake_session()
@@ -137,6 +138,19 @@ def test_lazy_load_runs_once(patched_lazy_load):
     assert patched_lazy_load["hf_hub_download"] == 3  # model + weights + tokenizer, once
     assert patched_lazy_load["InferenceSession"] == 1
     assert patched_lazy_load["Tokenizer.from_file"] == 1
+
+
+def test_every_download_is_pinned_to_one_commit(patched_lazy_load):
+    """Model, weights and tokenizer come from the same pinned commit.
+
+    A full 40-hex commit hash is what lets huggingface_hub serve a cached file
+    without resolving ``main`` on the Hub first; a branch or tag name would
+    still make that request on every cold load.
+    """
+    embedding.EmbeddinggemmaONNX()(["one"])
+    revision = embedding._EMBEDDINGGEMMA_REVISION
+    assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+    assert patched_lazy_load["download_revisions"] == [revision] * 3
 
 
 def test_output_shape_is_truncated_to_384(patched_lazy_load):
@@ -695,6 +709,9 @@ def _patch_provider_sensitive_session(monkeypatch, verdict):
         def __init__(self, providers):
             self.providers = list(providers)
 
+        def get_providers(self):
+            return self.providers
+
         def get_outputs(self):
             return [_ProviderOut("last_hidden_state"), _ProviderOut("sentence_embedding")]
 
@@ -746,6 +763,23 @@ def test_degenerate_accelerator_output_falls_back_to_cpu(
     ], "the failed session must be rebuilt CPU-only"
     assert ef._providers == ["CPUExecutionProvider"], "the fallback must be visible on the EF"
     assert "CoreMLExecutionProvider" in caplog.text and "falling back" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["nan", "zeros"])
+def test_device_label_updates_after_the_accelerator_health_check(
+    patched_lazy_load, monkeypatch, bad
+):
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+    _patch_provider_sensitive_session(monkeypatch, _accelerator_returns(bad))
+    ef = embedding.get_embedding_function("coreml", "embeddinggemma")
+    assert embedding.describe_device("coreml", "embeddinggemma") == "coreml"
+
+    ef(["texto de prueba"])
+
+    assert embedding.describe_device("coreml", "embeddinggemma") == "cpu"
 
 
 def test_healthy_accelerator_is_kept(patched_lazy_load, monkeypatch):

@@ -76,6 +76,9 @@ export MEMPALACE_QDRANT_URL=http://localhost:6333
 export MEMPALACE_QDRANT_API_KEY=your-qdrant-api-key   # if your Qdrant requires one
 ```
 
+The Qdrant API key can come from a file instead: see
+[Secrets from files](#secrets-from-files).
+
 | Variable | Default | Purpose |
 |---|---|---|
 | `MEMPALACE_BACKEND` | `chroma` | Set to `milvus`, `qdrant`, or `pgvector` to select the backend |
@@ -86,6 +89,7 @@ export MEMPALACE_QDRANT_API_KEY=your-qdrant-api-key   # if your Qdrant requires 
 | `MEMPALACE_MILVUS_CONSISTENCY_LEVEL` | `Strong` | Milvus consistency level |
 | `MEMPALACE_QDRANT_URL` | `http://localhost:6333` | Qdrant REST endpoint |
 | `MEMPALACE_QDRANT_API_KEY` | _(none)_ | Sent as the `api-key` header when set |
+| `MEMPALACE_QDRANT_API_KEY_FILE` | _(none)_ | File holding the API key, instead of `MEMPALACE_QDRANT_API_KEY` |
 | `MEMPALACE_QDRANT_NAMESPACE` | _(none)_ | Optional collection namespace prefix |
 | `MEMPALACE_QDRANT_TIMEOUT` | backend default | REST request timeout (seconds) |
 
@@ -119,17 +123,21 @@ and needs no extra.
 
 ## 3. Serve MCP over HTTP
 
-One command — `mempalace serve` — runs the server with secure defaults. On a
-network-exposed (`0.0.0.0`) bind it **auto-generates a strong bearer token**
-(stored `0600` under `~/.mempalace/server/`, printed once), prints a
-ready-to-paste client config, and runs in the foreground so Docker/systemd own
-the lifecycle.
+One command — `mempalace serve` — runs the server with secure defaults. A
+network bind, or a loopback bind a proxy publishes (see *Fronting proxies*
+below), **requires a bearer token**: unless you pass one, the server reuses or
+auto-generates a strong token stored `0600` at
+`~/.mempalace/server/<key>/token`, where local `mempalace` clients (the CLI,
+the save hooks, the stdio proxy) read it automatically. A plain loopback bind
+serves local clients with no token unless you pass `--token`. It prints the
+token's path and a ready-to-paste client config, never the token itself, and
+runs in the foreground so Docker/systemd own the lifecycle.
 
 ```bash
 mempalace serve --host 0.0.0.0 --port 8765 --backend milvus
 ```
 
-Output includes the token and the exact client command. Useful flags:
+Read the token from the printed path to hand it to remote clients. Useful flags:
 
 | Flag | Default | Purpose |
 |---|---|---|
@@ -138,12 +146,18 @@ Output includes the token and the exact client command. Useful flags:
 | `--backend` | config/env | Storage backend (e.g. `qdrant`) |
 | `--tls-cert` / `--tls-key` | _(none)_ | PEM cert + key to terminate **TLS natively** (server speaks `https`) |
 | `--read-only` | off | Expose recall only — the tools that change state are hidden and refused |
-| `--token` | auto | Use a specific bearer token instead of the generated one |
+| `--token` | auto on network binds | Use a specific bearer token (also enforces one on loopback) |
+| `--no-token` | off | Accepted for compatibility: a plain loopback bind already needs none (refused on a network bind or a proxied loopback bind) |
 | `--allow-insecure` | off | Permit a non-loopback bind with no token (only behind a trusted proxy) |
 
-The token always travels via the environment, never the command line, so it
-can't leak through `ps`. Binding to a non-loopback host with no token and no
-`--allow-insecure` refuses to start. The server also guards against
+`mempalace serve` hands the server its token through the environment, or by
+path when it comes from a file, never on the server's command line, where `ps`
+would show it. Off loopback, or behind a proxy, the server never runs
+tokenless without `--allow-insecure`; `mempalace-mcp --transport http` follows
+the same rule, and `MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN=1` is its
+explicit opt-out.
+Tool arguments are checked against each tool's schema before any handler runs,
+and an internal error reaches a client as its error class only. The server also guards against
 DNS-rebinding with a `Host` allowlist and an `Origin` loopback check, and
 serializes concurrent writes — so multiple teammates can write to the shared
 palace at once over HTTP.
@@ -238,9 +252,20 @@ messages between machines.
 
   Clients connect to `https://yourbox.your-tailnet.ts.net/mcp` with the same
   bearer token. `MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS` (comma-separated `host`
-  or `host:port` values) is required because proxies preserve the public
-  name in the `Host` header, which the loopback bind's DNS-rebinding pin
-  would otherwise reject.
+  or `host:port` values) lists the public names a proxy may pass through in
+  the `Host` header (`tailscale serve` and many nginx setups do), which the
+  loopback bind's DNS-rebinding pin would otherwise reject. Setting it also
+  marks the hub as reachable from other machines, so it requires a token like
+  a network bind, and `--no-token` is refused.
+
+  **Configure a token whenever anything forwards to the hub.** A loopback hub
+  serving without one refuses requests carrying the usual proxy headers
+  (`X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `X-Original-Host`,
+  `CF-Connecting-IP`, `True-Client-IP`, `Forwarded`, `Via`, `Tailscale-*`), but
+  that check is best effort. An nginx `proxy_pass` that rewrites `Host` to
+  `127.0.0.1` and adds no headers, or a TCP forwarder such as `ssh -R`, `socat`,
+  HAProxy in TCP mode or `tailscale serve --tcp`, makes a tokenless hub public
+  with nothing for it to detect.
 - **Backups** are now your storage backend's responsibility (Milvus / Zilliz
   Cloud backups, Qdrant snapshots, or Postgres backups) rather than a single
   laptop's palace directory.
@@ -259,7 +284,10 @@ docker compose -f deploy/docker-compose.server.yml --env-file deploy/.env up -d
 
 This brings up a Qdrant container and a MemPalace server running
 `serve --host 0.0.0.0 --backend qdrant`, with a `/healthz` healthcheck and
-persistent volumes. Embeddings stay local to the MemPalace container.
+persistent volumes. Embeddings stay local to the MemPalace container. The
+bearer token reaches the server as a Compose secret, a file under
+`/run/secrets`, so it is not in the container's environment and
+`docker inspect` does not show it.
 
 **systemd:**
 
@@ -267,6 +295,90 @@ persistent volumes. Embeddings stay local to the MemPalace container.
 (`NoNewPrivileges`, `ProtectSystem=strict`, dedicated user) that runs
 `mempalace serve` with its config from `/etc/mempalace/server.env`. Install
 steps are in the file's header comment.
+
+**launchd (macOS):**
+
+`deploy/com.mempalace.server.plist` is a LaunchAgent template that runs
+`mempalace serve` on loopback at login. Install steps are in the file's header
+comment.
+
+It sets `ProcessType` to `Interactive`, which matters more than it looks.
+`launchd.plist(5)`: "If left unspecified, the system will apply light resource
+limits to the job, throttling its CPU usage and I/O bandwidth." A throttled
+server still answers, just slowly and erratically, so it reads as MemPalace
+being slow rather than as a launchd policy. Check a running agent with
+`ps -o pri= -p <pid>`: a throttled job sits at `PRI 20` where a normal process
+sits at `31`, while `nice` stays `0` in both cases, so `nice` and `renice` give
+no hint.
+
+One more launchd difference: the job gets the minimal
+`/usr/bin:/bin:/usr/sbin:/sbin` PATH rather than your shell's, so
+`ProgramArguments` needs the absolute path to `mempalace` (`which mempalace`
+prints it).
+
+**Windows (scheduled task):**
+
+`deploy/windows/install-hub-task.ps1` registers a per-user scheduled task that
+runs `mempalace serve` on loopback at logon, with no console window and no
+administrator prompt:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-hub-task.ps1
+# remove it again:
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-hub-task.ps1 -Uninstall
+```
+
+It finds `mempalace.exe` on `PATH` (or takes `-Mempalace <path>`), copies
+`deploy/windows/mempalace-hub-runner.ps1` to `~/.mempalace/hub-runner.ps1` so
+the task does not depend on the checkout, starts the task, and waits for
+`/healthz`. Server output goes to `~/.mempalace/hub.log`. `-Port` and
+`-BindHost` change the bind; a non-loopback bind needs a token as above.
+
+The runner, not Task Scheduler, restarts the server: Task Scheduler restarts
+only a task that fails, and `serve` exits `0` on a clean stop. It turns the
+idle watchdog off (`MEMPALACE_MCP_IDLE_HOURS=0`) and starts the server again
+after any exit. Status `2`, the writer-lease refusal, is retried every 60 s
+rather than treated as final as the systemd template does: on a workstation
+the holder is usually an agent session's stdio server that started before the
+hub, and it lets go when that session closes. Close those sessions, or end
+their `mempalace-mcp` processes, to let the hub start at once.
+
+Once the hub is up, the `mempalace-mcp` servers that agent sessions start
+forward to it without any client configuration change, so one process holds
+the palace however many sessions are open.
+
+## Secrets from files
+
+The bearer token and the Qdrant API key can be read from a file rather than
+from the environment, so they do not appear in `docker inspect`,
+`docker compose config`, or the process environment:
+
+| Variable | Instead of |
+|---|---|
+| `MEMPALACE_MCP_HTTP_TOKEN_FILE` | `MEMPALACE_MCP_HTTP_TOKEN` |
+| `MEMPALACE_QDRANT_API_KEY_FILE` | `MEMPALACE_QDRANT_API_KEY` |
+
+Each names a file whose contents are the secret; a trailing newline is
+ignored. This is the `_FILE` convention of the official postgres and mysql
+images, and it fits Docker Compose secrets (`/run/secrets/<name>`, which
+`deploy/docker-compose.server.yml` uses for the token) and systemd's
+`LoadCredential=` (`%d/<name>`):
+
+```ini
+# in the [Service] section of the unit
+LoadCredential=mempalace_mcp_http_token:/etc/mempalace/token
+Environment=MEMPALACE_MCP_HTTP_TOKEN_FILE=%d/mempalace_mcp_http_token
+```
+
+Set one form or the other. MemPalace refuses to start when both are set, or
+when the file cannot be read or is empty, rather than falling back to running
+without the secret. An empty value counts as unset. `mempalace serve --token`
+still takes precedence over both, as it does over the variable today.
+
+`mempalace serve` passes a token file on to the server by path, including the
+stored token it reuses or generates for a bind that requires one, so the token
+stays out of the server process's environment too. A token given with `--token` or as
+`MEMPALACE_MCP_HTTP_TOKEN` is passed as before.
 
 ## See also
 

@@ -34,6 +34,10 @@ def cmd_mine(args):
             False,
         ),
         "include_subagents": bool(getattr(args, "include_subagents", False)),
+        "related_drawer_id": getattr(args, "related_drawer_id", None),
+        # The daemon names the palace in every job, so it cannot tell on its
+        # own whether --palace was given; the graph path depends on that.
+        "explicit_palace": bool(args.palace),
     }
     if source_adapter:
         payload["source_adapter"] = source_adapter
@@ -63,8 +67,8 @@ def cmd_mine(args):
         EmbeddingFunctionUnavailableError,
         UnknownEmbeddingModelError,
     )
-    from ..palace import MineAlreadyRunning, MineFileErrors, MineValidationError
     from ..media import MediaAssetError, MediaAssetSetupError
+    from ..palace import MineAlreadyRunning, MineFileErrors, MineValidationError
 
     model_errors = (
         UnknownEmbeddingModelError,
@@ -87,14 +91,9 @@ def cmd_mine(args):
                 source_path=args.dir,
                 palace_path=palace_path,
                 dry_run=args.dry_run,
-                **(
-                    {
-                        "project": getattr(args, "wing", None),
-                        "related_drawer_id": getattr(args, "related_drawer_id", None),
-                    }
-                    if source_adapter == "media"
-                    else {}
-                ),
+                project=payload["wing"],
+                related_drawer_id=payload["related_drawer_id"],
+                explicit_palace=payload["explicit_palace"],
             )
         except (UnknownSourceAdapterError, UnsupportedSourceAdapterProtocolError) as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
@@ -124,6 +123,16 @@ def cmd_mine(args):
         args, palace_path, include_ignored=include_ignored
     ):
         return
+
+    # Only convos takes a single file; the other modes walk a tree, so a file
+    # would mine nothing and still report "Done". tool_mine rejects it the same way.
+    if mode != "convos" and os.path.isfile(os.path.expanduser(args.dir)):
+        print(
+            f"mempalace: {mode} mode mines directories; {args.dir!r} is a file — "
+            "pass its directory, or use --mode convos for a single conversation file",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # --redetect-origin re-runs corpus_origin on the current corpus state
     # and overwrites <palace>/.mempalace/origin.json before mining proceeds.
@@ -200,6 +209,11 @@ def cmd_mine(args):
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except MineValidationError as exc:
+        if exc.unverified:
+            # The check never ran; the recovery banner below would send the
+            # operator to back up and recover a palace nothing found broken.
+            print(f"\n  mempalace: {exc}", file=sys.stderr)
+            sys.exit(1)
         # PRAGMA quick_check on chroma.sqlite3 returned errors at end of mine.
         # The corruption may pre-date the mine; we surface it here so automation
         # cannot proceed against a half-broken palace. Reuse cmd_repair's
@@ -297,6 +311,7 @@ def mine_source_adapter(
     dry_run: bool = False,
     project: Optional[str] = None,
     related_drawer_id: Optional[str] = None,
+    explicit_palace: bool = False,
 ) -> int:
     """Run an explicitly selected RFC 002 source adapter through ``PalaceContext``.
 
@@ -307,16 +322,16 @@ def mine_source_adapter(
     import logging
 
     from ..knowledge_graph import KnowledgeGraph
+    from ..media import MediaAsset, MediaAssetError, MediaAssetSetupError, store_media_asset
     from ..palace import get_collection, mine_palace_lock
     from ..sources import (
         DrawerRecord,
         PalaceContext,
-        SourceRef,
         SourceItemMetadata,
+        SourceRef,
         get_adapter,
         resolve_adapter_for_source,
     )
-    from ..media import MediaAsset, MediaAssetError, MediaAssetSetupError, store_media_asset
 
     logger = logging.getLogger(__name__)
 
@@ -349,7 +364,7 @@ def mine_source_adapter(
             else:
                 drawer_collection = get_collection(palace_path)
                 knowledge_graph = KnowledgeGraph(
-                    db_path=os.path.join(palace_path, "knowledge_graph.sqlite3")
+                    db_path=paths.knowledge_graph_path(palace_path, explicit=explicit_palace)
                 )
             context = PalaceContext(
                 drawer_collection=drawer_collection,

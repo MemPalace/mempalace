@@ -22,7 +22,7 @@ def _reconfigure_stdio_utf8_on_windows():
 def main():
     """CLI entry point for the ``mempalace`` console script.
 
-    Side effect: pops ``PYTHONPATH`` from ``os.environ`` (see #1423) so
+    Side effect: pops ``PYTHONPATH`` from ``os.environ`` so
     any subprocess this CLI spawns inherits a clean env. Host applications
     that call ``main()`` programmatically should be aware that the parent
     process loses ``PYTHONPATH`` as well. Library imports
@@ -70,7 +70,7 @@ def main():
         "--palace",
         default=argparse.SUPPRESS,
         help="Where the palace lives (default: from ~/.mempalace/config.json or ~/.mempalace/palace); "
-        "may be passed before or after the subcommand — both positions are accepted (#2366)",
+        "may be passed before or after the subcommand",
     )
     p_init.add_argument(
         "--backend",
@@ -98,6 +98,16 @@ def main():
             "(e.g. 'en' or 'en,pt-br'). Defaults to value from config "
             "(MEMPALACE_ENTITY_LANGUAGES env var or config.json), or 'en'. "
             "When given, the value is also persisted to config.json."
+        ),
+    )
+    p_init.add_argument(
+        "--embedding-model",
+        default=None,
+        choices=["embeddinggemma", "embeddinggemma2", "minilm", "openai-compat"],
+        help=(
+            "Embedding model to record in config.json for this palace. "
+            "embeddinggemma is multilingual (~300 MB download); minilm is "
+            "English-only (~30 MB). Left unset, the configured or default model applies."
         ),
     )
     p_init.add_argument(
@@ -150,7 +160,7 @@ def main():
         action="store_true",
         help=(
             "Bypass the interactive consent prompt that fires when an external "
-            "LLM is configured via an environment-variable API key (issue #26). "
+            "LLM is configured via an environment-variable API key. "
             "Use this in CI / non-interactive runs where you've already decided "
             "the external send is acceptable."
         ),
@@ -245,7 +255,7 @@ def main():
             f"Per-file chunk cap; files producing more chunks are skipped with a "
             f"summary counter. Default {_CLI_MAX_CHUNKS_PER_FILE_DEFAULT} "
             f"(or MEMPALACE_MAX_CHUNKS_PER_FILE). Set 0 to disable. Lower this on "
-            f"Windows if you hit ONNX bad_alloc (#1455)."
+            f"Windows if you hit ONNX bad_alloc."
         ),
     )
     p_mine.add_argument(
@@ -275,7 +285,7 @@ def main():
     add_cli_write_routing_flags(p_sweep)
     p_sync = sub.add_parser(
         "sync",
-        help="Prune drawers whose source files are gitignored, deleted, or moved (#1252)",
+        help="Prune drawers whose source files are gitignored, deleted, or moved",
     )
     p_sync.add_argument(
         "dir",
@@ -450,8 +460,8 @@ def main():
     p_repair = sub.add_parser(
         "repair",
         help=(
-            "Rebuild palace vector index (legacy mode) or un-poison max_seq_id rows "
-            "(--mode max-seq-id)"
+            "Rebuild palace vector index (legacy mode), un-poison max_seq_id rows "
+            "(--mode max-seq-id), or rebuild only the full-text index (--mode fts-rebuild)"
         ),
     )
     p_repair.add_argument(
@@ -470,31 +480,49 @@ def main():
         "--confirm-truncation-ok",
         action="store_true",
         help=(
-            "Override the #1208 safety guard. Required when chromadb's collection-layer "
+            "Override the 10,000-drawer safety guard. Required when chromadb's collection-layer "
             "extraction returns exactly 10,000 drawers and the SQLite ground-truth check "
             "either matches or can't be read. Use only after independently confirming "
             "the palace really contains that count."
         ),
     )
     p_repair.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        help="Palace path, or the required fresh destination for --mode salvage-sqlite",
+    )
+    p_repair.add_argument(
         "--mode",
-        choices=["legacy", "max-seq-id", "from-sqlite"],
+        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild", "salvage-sqlite"],
         default="legacy",
         help=(
             "legacy: full-palace rebuild via the chromadb client (default). "
             "max-seq-id: un-poison max_seq_id rows corrupted by the legacy 0.6.x shim. "
             "from-sqlite: rebuild by reading rows directly from chroma.sqlite3, "
             "bypassing the chromadb client. Use when legacy mode bails because the "
-            "chromadb client cannot open the collection."
+            "chromadb client cannot open the collection. "
+            "fts-rebuild: rebuild only the full-text (FTS5) index inside chroma.sqlite3 "
+            "under the palace writer lease and verify it with FTS5's integrity-check; "
+            "drawers, embeddings and HNSW files are not touched. Refuses when quick_check "
+            "reports damage outside the index. "
+            "salvage-sqlite: recover unreadable SQLite pages into a fresh offline "
+            "directory using local sqlite3; requires explicit --source and --palace."
         ),
     )
     p_repair.add_argument(
         "--source",
         default=None,
         help=(
-            "Source palace path for --mode from-sqlite (defaults to --palace). "
+            "Source palace path for --mode from-sqlite (defaults to --palace), "
+            "or the required archived source for --mode salvage-sqlite. "
             "Use when extracting from an archived corrupt palace into a new location."
         ),
+    )
+    p_repair.add_argument(
+        "--salvage-timeout",
+        type=float,
+        default=300,
+        help="Combined sqlite3 subprocess timeout in seconds for --mode salvage-sqlite (300)",
     )
     p_repair.add_argument(
         "--archive-existing",
@@ -530,10 +558,21 @@ def main():
         help="Print what the repair would do and exit without modifying the palace",
     )
 
-    # repair-status — read-only HNSW capacity health check (#1222)
+    # repair-status — read-only HNSW capacity health check
     sub.add_parser(
         "repair-status",
         help="Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client)",
+    )
+
+    p_integrity = sub.add_parser(
+        "integrity-check",
+        help=(
+            "Full SQLite quick_check of the palace in a child process (read-only); "
+            "reuses a clean result while the palace is unchanged"
+        ),
+    )
+    p_integrity.add_argument(
+        "--force", action="store_true", help="Re-run even if a clean result is cached"
     )
 
     # daemon
@@ -568,7 +607,7 @@ def main():
         help="Storage backend to include in the MCP startup command",
     )
 
-    # serve — turnkey remote HTTP MCP server (#1877)
+    # serve — turnkey remote HTTP MCP server
     p_serve = sub.add_parser(
         "serve",
         help="Run a secure remote HTTP MCP server for a team to share one palace",
@@ -580,12 +619,22 @@ def main():
     p_serve.add_argument(
         "--backend", default=None, help="Storage backend (default: config/env/detected)"
     )
-    p_serve.add_argument("--palace", default=None, help="Palace path (overrides config/env)")
+    p_serve.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        help="Palace path (overrides config/env); may be passed before or after the subcommand",
+    )
     p_serve.add_argument(
         "--token",
         default=None,
-        help="Bearer token clients must present. Default: reuse/auto-generate one for "
-        "non-loopback binds (stored 0600 under ~/.mempalace/server/).",
+        help="Bearer token clients must present. A loopback bind needs none unless this is "
+        "given; a network bind reuses/auto-generates one (stored 0600 under "
+        "~/.mempalace/server/; local clients read it from there).",
+    )
+    p_serve.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Accepted for compatibility: a loopback bind already serves without a token",
     )
     p_serve.add_argument("--tls-cert", default=None, help="PEM certificate to enable TLS")
     p_serve.add_argument("--tls-key", default=None, help="PEM private key matching --tls-cert")
@@ -618,7 +667,7 @@ def main():
     # migrate-wings
     p_migrate_wings = sub.add_parser(
         "migrate-wings",
-        help="Normalize legacy wing names (strip leading/trailing separators) so pre-#1675 palaces stay discoverable",
+        help="Normalize legacy wing names (strip leading/trailing separators) so palaces filed under older wing names stay discoverable",
     )
     p_migrate_wings.add_argument(
         "--dry-run",
@@ -754,6 +803,18 @@ def main():
     p_kg_norm.add_argument("--llm-api-key", default=None)
     p_kg_norm.add_argument("--llm-timeout", type=int, default=600)
     p_kg_norm.add_argument("--accept-external-llm", action="store_true")
+    p_kg_import = kg_sub.add_parser(
+        "import-legacy",
+        help="Copy facts from another knowledge graph file into this palace's graph "
+        "(dry run first; --yes applies; rows already here are kept)",
+    )
+    p_kg_import.add_argument(
+        "--from",
+        dest="source",
+        default=None,
+        help="Graph file to copy from (default: ~/.mempalace/knowledge_graph.sqlite3)",
+    )
+    p_kg_import.add_argument("--yes", action="store_true", help="Write the copied rows")
     p_tunnels = sub.add_parser("tunnels", help="Propose or prune cross-wing tunnels")
     tunnels_sub = p_tunnels.add_subparsers(dest="tunnels_action")
     p_tunnels_propose = tunnels_sub.add_parser(
@@ -774,6 +835,8 @@ def main():
         default=None,
         help="Storage backend to use for status (default: config/env/detected/chroma)",
     )
+    p_export = sub.add_parser("export", help="Export the palace as a folder of markdown files")
+    p_export.add_argument("output_dir", help="Directory to write the markdown tree into")
     p_update = sub.add_parser("update", help="Opt-in release checks and upgrade planning")
     update_sub = p_update.add_subparsers(dest="update_action")
     p_update_configure = update_sub.add_parser("configure", help="Configure periodic checks")
@@ -1163,6 +1226,7 @@ def main():
         "wake-up": cmd_wakeup,
         "repair": cmd_repair,
         "repair-status": cmd_repair_status,
+        "integrity-check": cmd_integrity_check,
         "migrate": cmd_migrate,
         "migrate-wings": cmd_migrate_wings,
         "hallways": cmd_hallways,
@@ -1171,7 +1235,29 @@ def main():
         "wings": cmd_wings,
         "kg": cmd_kg,
         "tunnels": cmd_tunnels,
+        "export": cmd_export,
         "status": cmd_status,
         "update": cmd_update,
     }
-    dispatch[args.command](args)
+    exit_code = 0
+    try:
+        dispatch[args.command](args)
+    except SystemExit as exc:
+        if exc.code is None:
+            exit_code = 0
+        elif isinstance(exc.code, int) and not isinstance(exc.code, bool):
+            exit_code = exc.code
+        else:
+            exit_code = 1
+        raise
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
+    except BaseException:
+        exit_code = 1
+        raise
+    finally:
+        if args.command == "mine" and os.environ.get("MEMPALACE_MINE_PID_FILE"):
+            from ..miner import _arm_hook_mine_exit_watchdog
+
+            _arm_hook_mine_exit_watchdog(exit_code=exit_code)
