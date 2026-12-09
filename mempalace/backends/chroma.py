@@ -3604,8 +3604,9 @@ class ChromaBackend(BaseBackend):
 
         Draining invalidates every ``ChromaCollection`` previously returned by
         those clients, including collections for unchanged palaces. When the
-        drain is part of a System reset, a handle from :meth:`get_collection`
-        reopens before its next read or write (see ``ChromaCollection._current``).
+        drain is part of a System reset, a handle from :meth:`get_collection` or
+        :meth:`create_collection` reopens before its next read or write (see
+        ``ChromaCollection._current``).
         """
         clients = list(self._clients.values())
         self._clients.clear()
