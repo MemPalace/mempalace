@@ -366,6 +366,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   erase; deleting a source erases its re-mine history in
   `drawer_revisions.jsonl` too. Deleting a single drawer keeps the re-mine
   history of its position until its source is deleted.
+- **A collection handle keeps working after a Chroma System reset.** A reset
+  closes the MCP session's and every backend's clients, and a handle taken
+  before it failed with `'RustBindingsAPI' object has no attribute
+  'bindings'`: a hub mine skipped changed files while still answering
+  `success: true`, `mempalace_delete_drawers` failed every id after the first,
+  and `mempalace sync --apply` kept the closets of removed sources. A handle
+  from the backend, the session or `create_collection` now reopens its
+  collection on the next call, never onto another palace and never creating
+  it, and a call that a finished reset cut off runs once more.
+  ([#2622](https://github.com/MemPalace/mempalace/issues/2622))
 
 ---
 

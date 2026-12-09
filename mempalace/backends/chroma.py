@@ -2638,8 +2638,7 @@ class ChromaCollection(BaseCollection):
         # Opens this collection again from its owner. A System reset closes the
         # backend and session clients, including the one behind this handle,
         # while callers may still hold it; the handle then reopens instead of
-        # failing. None for handles that do not reopen: test doubles and the
-        # ones ChromaBackend.create_collection returns.
+        # failing. None for handles that do not reopen, such as test doubles.
         self._reopen = reopen
         # The collection and the System generation its client was opened on,
         # kept as one value so no reader pairs one with the other's replacement.
@@ -4046,13 +4045,23 @@ class ChromaBackend(BaseBackend):
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
         ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
-            collection = self._client(palace_path).create_collection(
+            client = self._client(palace_path)
+            generation = self._system_generation.get(palace_path, -1)
+            collection = client.create_collection(
                 collection_name,
                 metadata=_hnsw_creation_metadata({"hnsw_space": hnsw_space}),
                 **ef_kwargs,
             )
             self._restamp(palace_path)
-        return ChromaCollection(collection, palace_path=palace_path, backend=self)
+        # A repair holds this handle for a whole rebuild; after a reset it
+        # reopens the collection it created rather than creating it again.
+        return ChromaCollection(
+            collection,
+            palace_path=palace_path,
+            backend=self,
+            reopen=lambda: self.get_collection(palace_path, collection_name, create=False),
+            generation=generation,
+        )
 
 
 # Every live ChromaBackend, drained before any reset of the shared System cache

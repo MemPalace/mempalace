@@ -3481,3 +3481,43 @@ def test_chroma_caller_vector_handle_reopens_with_its_options(tmp_path):
         assert getattr(col._collection, "_embedding_function", None) is None
     finally:
         backend.close()
+
+
+def test_chroma_created_collection_handle_reopens_after_a_reset(tmp_path, monkeypatch):
+    """``create_collection`` hands repair a handle it keeps for a whole rebuild.
+    After a reset it reopens the collection it created (#2622), without
+    creating it a second time."""
+    palace = tmp_path / "palace"
+    backend = ChromaBackend()
+    try:
+        col = backend.create_collection(str(palace), "rebuilt")
+        col.add(ids=["a"], documents=["alpha"], embeddings=[[0.1, 0.2, 0.3, 0.4]])
+        opened = _count_collection_opens(monkeypatch, backend)
+        chroma_module._clear_chroma_system_cache()
+
+        col.add(ids=["b"], documents=["beta"], embeddings=[[0.4, 0.3, 0.2, 0.1]])
+        assert sorted(col.get(ids=["a", "b"]).ids) == ["a", "b"]
+        assert opened == [1]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("method", ["get", "query"])
+def test_chroma_handle_document_filtered_read_reopens_after_a_reset(tmp_path, method):
+    """A ``where_document`` read refills from chromadb in a loop of its own;
+    each round goes through the handle's reopen like a plain read (#2622)."""
+    backend, _ref, col = _palace_with_one_drawer(tmp_path)
+    try:
+        chroma_module._clear_chroma_system_cache()
+        where_document = {"$contains": "alpha"}
+        if method == "get":
+            assert col.get(where_document=where_document).ids == ["a"]
+        else:
+            found = col.query(
+                query_embeddings=[[0.1, 0.2, 0.3, 0.4]],
+                n_results=1,
+                where_document=where_document,
+            )
+            assert found.ids == [["a"]]
+    finally:
+        backend.close()
