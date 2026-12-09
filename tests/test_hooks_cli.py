@@ -2,34 +2,42 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from hypothesis import given, strategies as st
 
 import mempalace.hooks_cli as hooks_cli_mod
+from mempalace.config import sanitize_name
 from mempalace.hooks_cli import (
     SAVE_INTERVAL,
+    _claim_mine_slot,
     _count_human_messages,
+    _diary_agent_for_harness,
     _extract_recent_messages,
     _get_mine_targets,
+    _is_harness_boilerplate,
     _log,
     _maybe_auto_ingest,
     _mempalace_python,
     _mine_already_running,
     _mine_sync,
     _parse_harness_input,
+    _pid_file_for_cmd,
     _sanitize_session_id,
+    _save_diary_direct,
     _validate_transcript_path,
     _wing_from_transcript_path,
-    hook_stop,
-    hook_session_start,
+    _wing_slug,
     hook_precompact,
+    hook_session_end,
+    hook_session_start,
+    hook_stop,
     run_hook,
-    _claim_mine_slot,
-    _pid_file_for_cmd,
 )
 
 
@@ -293,6 +301,48 @@ def test_count_malformed_json_lines(tmp_path):
     assert _count_human_messages(str(transcript)) == 1
 
 
+def test_count_codex_response_item_messages(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+
+    def item(role, text, kind):
+        content = [{"type": kind, "text": text}]
+        return {
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": content},
+        }
+
+    _write_transcript(
+        transcript,
+        [
+            {"type": "session_meta", "payload": {}},
+            item("user", "<environment_context>cwd</environment_context>", "input_text"),
+            item("user", "first", "input_text"),
+            item("assistant", "ok", "output_text"),
+            item("user", "second", "input_text"),
+        ],
+    )
+    assert _count_human_messages(str(transcript)) == 2
+
+
+def test_count_codex_event_msg_not_doubled_by_response_item(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                },
+            },
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
+        ],
+    )
+    assert _count_human_messages(str(transcript)) == 1
+
+
 # --- _extract_recent_messages ---
 
 
@@ -323,6 +373,168 @@ def test_extract_recent_messages_skips_commands(tmp_path):
     assert msgs[0] == "real msg"
 
 
+def test_extract_recent_messages_skips_harness_boilerplate(tmp_path):
+    """Harness-injected role=user text must not become the checkpoint summary."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "message": {
+                    "role": "user",
+                    "content": "<local-command-caveat>Caveat: the messages below...",
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification>\n<task-id>abc</task-id>\n",
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": "[SYSTEM NOTIFICATION - NOT USER INPUT] background task done",
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": "Base directory for this skill: /skills/example",
+                }
+            },
+            {"message": {"role": "user", "content": "why is wake-up showing old drawers"}},
+        ],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["why is wake-up showing old drawers"]
+
+
+def test_extract_recent_messages_skips_boilerplate_in_list_content(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "<task-notification>done</...>"}],
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "ship the fix"}],
+                }
+            },
+        ],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["ship the fix"]
+
+
+def test_extract_recent_messages_skips_boilerplate_in_codex_format(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "[SYSTEM NOTIFICATION - NOT USER INPUT] agent finished",
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "review the diff"},
+            },
+        ],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["review the diff"]
+
+
+def test_extract_recent_messages_keeps_text_mentioning_a_marker_word(tmp_path):
+    """Only the literal wrappers are filtered, not ordinary talk about them."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": "the task notification arrived late"}}],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["the task notification arrived late"]
+
+
+def test_extract_recent_messages_keeps_long_message_quoting_a_wrapper(tmp_path):
+    """Regression: a wrapper quoted deep in genuine prose is not boilerplate.
+
+    Taken from a real transcript: a 7.7k-character message that discusses how
+    background events arrive, quoting the literal tag around 5k characters in.
+    Matching the marker anywhere threw the whole message away even though the
+    first 200 characters, the only part the checkpoint keeps, are pure prose.
+    """
+    real_text = (
+        "the deck should keep a persistent watcher instead of polling, so arm one "
+        "now with persistent true and let it idle between runs. "
+    )
+    real_text += "Padding out the body the way a long design message runs on. " * 90
+    real_text += "Its events arrive as <task-notification> messages and wake this loop."
+    assert len(real_text) > 5000
+    assert real_text.index("<task-notification>") > 5000
+
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(transcript, [{"message": {"role": "user", "content": real_text}}])
+
+    msgs = _extract_recent_messages(str(transcript))
+    assert len(msgs) == 1
+    assert msgs[0].startswith("the deck should keep a persistent watcher")
+
+
+def test_extract_recent_messages_skips_additional_harness_wrappers(tmp_path):
+    """Wrappers seen leading real transcripts but missing from the first pass."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {"message": {"role": "user", "content": "<local-command-stdout>Set model to opus"}},
+            {"message": {"role": "user", "content": "<command-name>/dira</command-name>"}},
+            {"message": {"role": "user", "content": "[Request interrupted by user for tool use]"}},
+            {
+                "message": {
+                    "role": "user",
+                    "content": "[Image: original 2880x1458, displayed at 2000x1013.]",
+                }
+            },
+            {"message": {"role": "user", "content": "now wire the checkpoint to the deck"}},
+        ],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["now wire the checkpoint to the deck"]
+
+
+def test_is_harness_boilerplate_is_anchored_to_the_message_opening():
+    """The unit contract: a leading wrapper is boilerplate, a quote is not."""
+    assert _is_harness_boilerplate("<system-reminder>do the thing</system-reminder>")
+    assert _is_harness_boilerplate("   \n <task-notification>done</task-notification>")
+    assert not _is_harness_boilerplate("x" * 400 + "<system-reminder>quoted</system-reminder>")
+
+
+def test_is_harness_boilerplate_keeps_a_wrapper_quoted_inside_the_kept_window():
+    """A quote at offset 20 is inside the 200 characters the checkpoint keeps.
+
+    Bounding the match to a leading window instead of anchoring it is not
+    enough: this message's wrapper sits well inside that window, and every
+    character of it is text the checkpoint would store. Position, not
+    proximity, is what separates an injection from prose about one.
+    """
+    quoted = (
+        "The harness sends <task-notification> blocks to wake the loop, so the "
+        "stop hook has to ignore them when it composes the recent line."
+    )
+    offset = quoted.index("<task-notification>")
+    assert 0 < offset < 200 and len(quoted) < 200  # entirely inside the kept window
+    assert not _is_harness_boilerplate(quoted)
+
+    # ...and the same wrapper genuinely opening the message is still caught.
+    assert _is_harness_boilerplate("<task-notification>" + quoted)
+
+
 def test_extract_recent_messages_missing_file():
     assert _extract_recent_messages("/nonexistent.jsonl") == []
 
@@ -349,6 +561,15 @@ def _capture_hook_output(hook_fn, data, harness="claude-code", state_dir=None):
     type(mock_config).hook_silent_save = PropertyMock(return_value=True)
     type(mock_config).hook_desktop_toast = PropertyMock(return_value=False)
     patches.append(patch("mempalace.config.MempalaceConfig", return_value=mock_config))
+    # A Stop or PreCompact hook spawns the transcript ingest through
+    # ``_spawn_mine``, and a real child here outlives the test that started
+    # it: it holds the palace's writer lease, and the next test file to ask
+    # for one is refused with "Peer MCP writer active". Nothing in this file
+    # asserts on a real mine. A test that asserts on the spawn installs its
+    # own stand-in before calling this helper, so only put one here when the
+    # attribute is still the real ``Popen``.
+    if not isinstance(hooks_cli_mod.subprocess.Popen, Mock):
+        patches.append(patch("mempalace.hooks_cli.subprocess.Popen"))
     with contextlib.ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
@@ -400,7 +621,7 @@ def test_stop_hook_saves_silently_at_interval(tmp_path):
         transcript,
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
-    save_result = {"count": 15, "themes": ["hooks", "notifications"]}
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": ["hooks", "notifications"]}
     with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
         result = _capture_hook_output(
             hook_stop,
@@ -408,10 +629,17 @@ def test_stop_hook_saves_silently_at_interval(tmp_path):
             state_dir=tmp_path,
         )
     # Saves silently — systemMessage notification with themes, no block
-    assert result["systemMessage"].startswith("\u2726 15 memories woven into the palace")
+    assert result["systemMessage"].startswith("\u2726 1 checkpoint saved")
     assert "hooks" in result["systemMessage"]
-    # tmp_path has no "-Projects-" segment, so _wing_from_transcript_path falls back to "wing_sessions"
-    mock_save.assert_called_once_with(str(transcript), "test", wing="wing_sessions", toast=False)
+    # tmp_path has no "-Projects-" segment, so _wing_from_transcript_path falls back to "sessions"
+    mock_save.assert_called_once_with(
+        str(transcript),
+        "test",
+        wing="sessions",
+        toast=False,
+        agent_name="claude",
+        exchange_count=SAVE_INTERVAL,
+    )
 
 
 def test_stop_hook_derives_wing_from_transcript_path(tmp_path):
@@ -423,14 +651,46 @@ def test_stop_hook_derives_wing_from_transcript_path(tmp_path):
         transcript,
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
-    save_result = {"count": 15, "themes": []}
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": []}
     with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
         _capture_hook_output(
             hook_stop,
             {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
             state_dir=tmp_path,
         )
-    mock_save.assert_called_once_with(str(transcript), "test", wing="wing_myproject", toast=False)
+    mock_save.assert_called_once_with(
+        str(transcript),
+        "test",
+        wing="myproject",
+        toast=False,
+        agent_name="claude",
+        exchange_count=SAVE_INTERVAL,
+    )
+
+
+def test_stop_hook_diary_files_into_the_same_wing_as_the_transcript(tmp_path, monkeypatch):
+    """D-17: a session's diary and its ingested transcript share one wing,
+    including a home-directory session's workstation wing."""
+    import mempalace.hooks_cli as hooks_cli
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(hooks_cli.Path, "home", classmethod(lambda cls: home))
+    transcript = tmp_path / "session.jsonl"
+    lines = [
+        {"cwd": str(home), "message": {"role": "user", "content": f"msg {i}"}}
+        for i in range(SAVE_INTERVAL)
+    ]
+    _write_transcript(transcript, lines)
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": []}
+    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    diary_wing = mock_save.call_args.kwargs["wing"]
+    assert diary_wing == hooks_cli._project_wing(str(transcript)) == hooks_cli._workstation_wing()
 
 
 def test_stop_hook_tracks_save_point(tmp_path):
@@ -446,7 +706,7 @@ def test_stop_hook_tracks_save_point(tmp_path):
     }
 
     # First call saves silently with systemMessage notification
-    save_result = {"count": 15, "themes": ["hooks"]}
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": ["hooks"]}
     with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
         result = _capture_hook_output(hook_stop, data, state_dir=tmp_path)
     assert "systemMessage" in result
@@ -456,6 +716,439 @@ def test_stop_hook_tracks_save_point(tmp_path):
         result = _capture_hook_output(hook_stop, data, state_dir=tmp_path)
     assert result == {}
     mock_save.assert_not_called()
+
+
+# --- #1693: hook checkpoints must be discoverable by diary_read ---
+
+
+def test_diary_agent_for_harness_maps_known_harnesses():
+    assert _diary_agent_for_harness("claude-code") == "claude"
+    assert _diary_agent_for_harness("codex") == "codex"
+
+
+def test_diary_agent_for_harness_unknown_falls_back_to_name():
+    """A future harness must never collapse to the legacy 'session-hook'
+    identity, which no diary_read(agent_name=...) call ever matches (#1693)."""
+    assert _diary_agent_for_harness("cursor") == "cursor"
+    for harness in ("claude-code", "codex", "cursor", "gemini"):
+        assert _diary_agent_for_harness(harness) != "session-hook"
+
+
+def test_dsh_harness_is_accepted_and_reads_diary_under_its_own_name():
+    """The DeepSeek Harness plugin drives `hook run --harness dsh`.
+
+    DSH supplies its own transcript (its on-disk session logs are
+    zstd-compressed and unreadable outside the harness), so `dsh` needs nothing
+    beyond being a recognised harness: the same input shape as Claude Code, and
+    a diary identity a `diary_read(agent_name="dsh")` call can actually find.
+    """
+    parsed = hooks_cli_mod._parse_harness_input(
+        {"session_id": "session-x", "transcript_path": "/tmp/t.jsonl"},
+        "dsh",
+    )
+    assert parsed == {
+        "session_id": "session-x",
+        "stop_hook_active": False,
+        "transcript_path": "/tmp/t.jsonl",
+    }
+    assert _diary_agent_for_harness("dsh") == "dsh"
+    assert "dsh" in hooks_cli_mod.SUPPORTED_HARNESSES
+
+
+@pytest.mark.parametrize(
+    "harness,expected_agent",
+    [("claude-code", "claude"), ("codex", "codex"), ("dsh", "dsh")],
+)
+def test_stop_hook_files_checkpoint_under_harness_agent(tmp_path, harness, expected_agent):
+    """The Stop hook must file checkpoints under the agent identity that the
+    session's harness reads with, not the legacy hardcoded 'session-hook'
+    (#1693)."""
+    # _save_diary_direct is mocked below, so the transcript format is irrelevant
+    # here: _count_human_messages counts both harness shapes, and we assert only
+    # the harness -> agent_name routing, not transcript parsing.
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    with patch(
+        "mempalace.hooks_cli._save_diary_direct",
+        return_value={"drawers_filed": 1, "messages_folded": 5, "themes": []},
+    ) as mock_save:
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
+            harness=harness,
+            state_dir=tmp_path,
+        )
+    assert mock_save.call_args.kwargs["agent_name"] == expected_agent
+
+
+def test_stop_hook_checkpoint_visible_to_diary_read(monkeypatch, config, palace_path, kg, tmp_path):
+    """End-to-end regression for #1693: a checkpoint written by the Stop hook
+    save path is discoverable via diary_read under the harness agent identity,
+    and is not siloed under the legacy 'session-hook' identity."""
+    import chromadb
+
+    from mempalace import mcp_server
+    from mempalace.mcp_server import tool_diary_read
+
+    monkeypatch.setattr(mcp_server, "_config", config)
+    monkeypatch.setattr(mcp_server, "_get_kg", lambda *a, **kw: kg)
+    client = chromadb.PersistentClient(path=palace_path)
+    client.get_or_create_collection("mempalace_drawers", metadata={"hnsw:space": "cosine"})
+    del client
+
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(5)],
+    )
+
+    spawned = {}
+
+    def _fake_popen(cmd, **kwargs):
+        spawned["cmd"] = list(cmd)
+
+        class _Proc:
+            pid = os.getpid()
+
+        return _Proc()
+
+    agent = _diary_agent_for_harness("claude-code")
+    with patch("mempalace.hooks_cli.subprocess.Popen", _fake_popen):
+        res = _save_diary_direct(str(transcript), "sess1", wing="wing_.claude", agent_name=agent)
+    assert res.get("checkpoint_queued") is True
+    assert res["drawers_filed"] == 0
+    argv = " ".join(spawned["cmd"])
+    assert "run_detached_diary_checkpoint" in argv
+    assert "CHECKPOINT" not in argv
+
+    # The child starts the transcript mine only after the diary entry is filed.
+    filed_before_ingest = []
+
+    def _ingest(path):
+        filed_before_ingest.append(tool_diary_read(agent_name="claude").get("total", 0) >= 1)
+
+    with (
+        patch("mempalace.hooks_cli._ingest_transcript", side_effect=_ingest) as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
+        hooks_cli_mod.run_detached_diary_checkpoint(spawned["cmd"][-1])
+    ingest.assert_called_once_with(str(transcript))
+    assert filed_before_ingest == [True]
+
+    visible = tool_diary_read(agent_name="claude")
+    assert visible.get("total", 0) >= 1
+    assert "CHECKPOINT" in visible["entries"][0]["content"]
+
+    # The legacy identity no longer captures hook checkpoints.
+    legacy = tool_diary_read(agent_name="session-hook")
+    assert legacy.get("entries") == []
+
+
+def test_stop_foreground_does_not_import_mcp_server(tmp_path):
+    """The default Stop path must stay inside the 500ms budget.
+
+    Importing mempalace.mcp_server alone is about half a second. The
+    foreground queues a detached child and must not import it.
+    """
+    import time
+
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    removed = {
+        key: sys.modules.pop(key)
+        for key in list(sys.modules)
+        if key == "mempalace.mcp_server" or key.startswith("mempalace.mcp_server.")
+    }
+    try:
+        started = time.perf_counter()
+        result = _capture_hook_output(
+            hook_stop,
+            {
+                "session_id": "budget",
+                "stop_hook_active": False,
+                "transcript_path": str(transcript),
+            },
+            state_dir=tmp_path,
+        )
+        elapsed = time.perf_counter() - started
+        assert "mempalace.mcp_server" not in sys.modules
+        assert "checkpoint queued" in result["systemMessage"]
+        assert elapsed < 0.5, f"foreground stop took {elapsed:.3f}s"
+    finally:
+        sys.modules.update(removed)
+
+
+def test_stop_leaves_the_mines_to_a_queued_checkpoint(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    queued = {"drawers_filed": 0, "messages_folded": 3, "checkpoint_queued": True}
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=queued),
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest") as auto_ingest,
+    ):
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "q", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    ingest.assert_not_called()
+    auto_ingest.assert_not_called()
+    # The child advances the marker once it has filed, not the foreground.
+    assert not (tmp_path / "q_last_save").exists()
+
+
+def test_queue_reports_nothing_when_no_child_started(tmp_path):
+    with (
+        patch.object(hooks_cli_mod, "STATE_DIR", tmp_path),
+        patch.object(hooks_cli_mod, "_MINE_PID_DIR", tmp_path / "mine_pids"),
+        patch("mempalace.hooks_cli._claim_mine_slot", return_value=None),
+        patch("mempalace.hooks_cli.subprocess.Popen") as popen,
+    ):
+        assert hooks_cli_mod._queue_diary_checkpoint({"session_id": "s", "entry": "x"}) is False
+    popen.assert_not_called()
+
+
+def test_checkpoint_child_waits_out_a_held_palace_lock(tmp_path):
+    from mempalace.daemon import LOCK_REFUSAL_ERROR_CLASS
+
+    refused = {"success": False, "error": "busy", "error_class": LOCK_REFUSAL_ERROR_CLASS}
+    filed = {"success": True, "entry_id": "e1"}
+    with (
+        patch.object(hooks_cli_mod, "STATE_DIR", tmp_path),
+        patch("mempalace.mcp_server.tool_diary_write", side_effect=[refused, refused, filed]) as w,
+        patch("mempalace.hooks_cli.time.sleep") as sleep,
+    ):
+        ok = hooks_cli_mod._apply_diary_checkpoint(
+            {"entry": "CHECKPOINT:x", "session_id": "s", "exchange_count": 15}
+        )
+    assert ok is True
+    assert w.call_count == 3
+    assert sleep.call_count == 2
+    assert (tmp_path / "s_last_save").read_text(encoding="utf-8") == "15"
+
+
+def test_checkpoint_child_takes_writer_lock_on_sqlite_exact(tmp_path, monkeypatch):
+    """Issue #2884: the Stop/PreCompact checkpoint must write on sqlite_exact.
+
+    ``_apply_diary_checkpoint`` calls ``tool_diary_write`` in-process rather
+    than through a stdio MCP round trip, so without taking the writer lease
+    ``_get_collection`` opens sqlite_exact read-only and every checkpoint fails
+    with "attempt to write a readonly database".
+    """
+    from mempalace import mcp_server as mcp
+    from mempalace.config import MempalaceConfig
+
+    palace_dir = tmp_path / "palace"
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    monkeypatch.setattr(mcp, "_config", MempalaceConfig(palace_path=palace_dir))
+
+    # A mine (or a prior writer-locked call) has already created the DB.
+    ok, _reason = mcp._acquire_mcp_writer_lock()
+    assert ok
+    try:
+        seeded = mcp.tool_diary_write(
+            agent_name="claude", entry="seed", topic="seed", wing="wing_test"
+        )
+    finally:
+        mcp._release_mcp_writer_lock()
+    assert seeded.get("success"), seeded
+
+    # A fresh hook child holds no lease and has no cached writable handle.
+    mcp._collection_cache = None
+    mcp._client_cache = None
+    mcp._collection_cache_backend = None
+    mcp._collection_cache_palace = None
+
+    ok = hooks_cli_mod._apply_diary_checkpoint(
+        {
+            "entry": "CHECKPOINT:regression",
+            "agent_name": "claude",
+            "topic": "checkpoint",
+            "wing": "wing_test",
+            "session_id": "sess-2884",
+            "exchange_count": 3,
+        }
+    )
+    assert ok is True
+    assert (hooks_cli_mod.STATE_DIR / "sess-2884_last_save").read_text(encoding="utf-8") == "3"
+
+    visible = mcp.tool_diary_read(agent_name="claude")
+    assert any("CHECKPOINT:regression" in e["content"] for e in visible["entries"])
+
+
+def test_daemon_available_probe_stays_under_hook_budget(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    from mempalace import daemon
+
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "daemon-state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(palace))
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def _hang():
+        try:
+            conn, _addr = server.accept()
+            time.sleep(2)
+            conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=_hang, daemon=True).start()
+    try:
+        daemon.ensure_token(str(palace))
+        endpoint = daemon.state_dir(str(palace)) / "endpoint.json"
+        endpoint.write_text(
+            json.dumps({"host": "127.0.0.1", "port": port, "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+        started = time.perf_counter()
+        available = hooks_cli_mod._daemon_available()
+        elapsed = time.perf_counter() - started
+    finally:
+        server.close()
+
+    assert available is False
+    assert daemon.HOOK_PROBE_TIMEOUT <= 0.15
+    assert elapsed < 0.5, f"hook probe took {elapsed:.3f}s"
+    assert elapsed < daemon.HOOK_PROBE_TIMEOUT + 0.2
+
+
+def test_save_diary_direct_daemon_opt_in_submits_job(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"message {i}"}} for i in range(3)],
+    )
+    env = {"MEMPALACE_HOOKS_DAEMON": "yes", "MEMPALACE_PALACE_PATH": str(palace_dir)}
+    job = {"id": "job", "state": "succeeded", "result": {"success": True, "entry_id": "e1"}}
+
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch("mempalace.daemon.submit_job", return_value=job) as mock_submit:
+                    result = _save_diary_direct(
+                        str(transcript),
+                        "sess1",
+                        wing="wing_project",
+                        agent_name="claude",
+                    )
+
+    assert result["drawers_filed"] == 1
+    assert result["messages_folded"] == 3
+    mock_submit.assert_called_once()
+    assert mock_submit.call_args.args[0] == "diary_write"
+    payload = mock_submit.call_args.args[1]
+    assert payload["agent_name"] == "claude"
+    assert payload["wing"] == "wing_project"
+    assert payload["topic"] == "checkpoint"
+    assert (tmp_path / "last_checkpoint").exists()
+
+
+def test_save_diary_daemon_lock_deferral_does_not_stall_the_hook(tmp_path):
+    """A refused job is deferred, not failed (#2014), so it is never terminal
+    while the holder lives.
+
+    This path waits on purpose -- a real diary write takes its time -- but it
+    waits for a state that a parked job cannot reach. Without
+    stop_on_lock_deferral it burns its whole 30s timeout on every session stop
+    and then reports a submission failure that never happened: the entry is
+    queued and the daemon files it once the lock frees."""
+    transcript = tmp_path / "t.jsonl"
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"message {i}"}} for i in range(3)],
+    )
+    env = {"MEMPALACE_HOOKS_DAEMON": "yes", "MEMPALACE_PALACE_PATH": str(palace_dir)}
+    parked = {
+        "id": "job-parked",
+        "state": "queued",
+        "error": {
+            "error_class": "LockHeldByOtherProcess",
+            "message": "palace /p is held by PID 999 (mempalace-mcp)",
+        },
+        "result": None,
+    }
+
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch("mempalace.daemon.submit_job", return_value=parked) as mock_submit:
+                    with patch("mempalace.hooks_cli._log") as mock_log:
+                        result = _save_diary_direct(
+                            str(transcript), "sess1", wing="wing_project", agent_name="claude"
+                        )
+
+    # The hook must ask the daemon to hand a parked job straight back.
+    assert mock_submit.call_args.kwargs["stop_on_lock_deferral"] is True
+
+    assert result["drawers_filed"] == 0  # nothing filed yet -- the daemon still owes the write
+    assert not (tmp_path / "last_checkpoint").exists()  # and it must not be acked
+
+    logged = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+    assert "deferred" in logged
+    assert "PID 999" in logged
+    assert "Daemon diary checkpoint failed" not in logged, "a parked job is not a failure"
+
+
+def test_save_diary_daemon_wait_timeout_is_logged_as_still_queued(tmp_path):
+    """The daemon runs one job at a time, so a SessionEnd checkpoint submitted
+    while a mine from an earlier Stop hook still runs waits behind it, often for
+    longer than the 30s this path waits. The job is not failed: the daemon files
+    the entry once the mine ends, so the hook must not log a failure, must not
+    write the entry itself, and must not ack a checkpoint not yet filed (#2757)."""
+    from mempalace.daemon import DaemonWaitTimeout
+
+    transcript = tmp_path / "t.jsonl"
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"message {i}"}} for i in range(3)],
+    )
+    env = {"MEMPALACE_HOOKS_DAEMON": "yes", "MEMPALACE_PALACE_PATH": str(palace_dir)}
+
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch(
+                    "mempalace.daemon.submit_job",
+                    side_effect=DaemonWaitTimeout("job-behind-mine", "queued"),
+                ) as mock_submit:
+                    with patch("mempalace.hooks_cli._queue_diary_checkpoint") as mock_queue:
+                        with patch("mempalace.hooks_cli._log") as mock_log:
+                            result = _save_diary_direct(
+                                str(transcript), "sess1", wing="wing_project", agent_name="claude"
+                            )
+
+    mock_submit.assert_called_once()
+    mock_queue.assert_not_called()  # the daemon holds the entry; a second write would duplicate it
+    assert result["drawers_filed"] == 0
+    assert not (tmp_path / "last_checkpoint").exists()
+
+    logged = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+    assert "Daemon diary checkpoint still queued: job job-behind-mine" in logged
+    assert "failed" not in logged
 
 
 # --- hook_session_start ---
@@ -487,21 +1180,21 @@ def test_precompact_allows(tmp_path):
 
 def test_wing_from_transcript_path_extracts_project():
     path = "/home/jp/.claude/projects/-home-jp-Projects-memorypalace/session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_memorypalace"
+    assert _wing_from_transcript_path(path) == "memorypalace"
 
 
 def test_wing_from_transcript_path_fallback():
-    assert _wing_from_transcript_path("/some/random/path.jsonl") == "wing_sessions"
+    assert _wing_from_transcript_path("/some/random/path.jsonl") == "sessions"
 
 
 def test_wing_from_transcript_path_windows_backslashes():
     path = "C:\\Users\\jp\\.claude\\projects\\-home-jp-Projects-myapp\\session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_myapp"
+    assert _wing_from_transcript_path(path) == "myapp"
 
 
 def test_wing_from_transcript_path_lowercases():
     path = "/home/jp/.claude/projects/-home-jp-Projects-MyProject/session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_myproject"
+    assert _wing_from_transcript_path(path) == "myproject"
 
 
 def test_wing_from_transcript_path_non_projects_layout():
@@ -512,14 +1205,14 @@ def test_wing_from_transcript_path_non_projects_layout():
     # truncating to the last token (which would drop ``MemPalace`` here and collide
     # with any other ``-mempalace`` leaf elsewhere on the system).
     path = "/home/igor/.claude/projects/-home-igor-dev-MemPalace-mempalace/session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_mempalace_mempalace"
+    assert _wing_from_transcript_path(path) == "mempalace_mempalace"
 
 
 def test_wing_from_transcript_path_macos_users_layout():
     # macOS ~/ layout without a Projects/ segment — single-token project name
     # so the heuristic produces the same result as the leaf-only approach.
     path = "/Users/alice/.claude/projects/-Users-alice-code-MyApp/session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_myapp"
+    assert _wing_from_transcript_path(path) == "myapp"
 
 
 def test_wing_from_transcript_path_nested_deep():
@@ -530,7 +1223,7 @@ def test_wing_from_transcript_path_nested_deep():
     # path as the wing — collision-safe even if multiple clients have a
     # ``frontend/`` subdir.
     path = "/home/bob/.claude/projects/-home-bob-work-clients-acme-frontend/session.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_clients_acme_frontend"
+    assert _wing_from_transcript_path(path) == "clients_acme_frontend"
 
 
 # --- _wing_from_transcript_path: hyphenated project names (issue #1410) ---
@@ -539,13 +1232,13 @@ def test_wing_from_transcript_path_nested_deep():
 def test_wing_from_transcript_path_hyphenated_claude_code():
     """Regression: ``claude-code`` was truncated to ``wing_code`` (#1410)."""
     path = "/Users/me/.claude/projects/-Users-me-claude-code/abc.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_claude_code"
+    assert _wing_from_transcript_path(path) == "claude_code"
 
 
 def test_wing_from_transcript_path_hyphenated_react_native():
     """Regression: ``react-native`` was truncated to ``wing_native`` (#1410)."""
     path = "/Users/me/.claude/projects/-Users-me-react-native/abc.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_react_native"
+    assert _wing_from_transcript_path(path) == "react_native"
 
 
 def test_wing_from_transcript_path_no_collision_between_hyphenated_siblings():
@@ -558,8 +1251,8 @@ def test_wing_from_transcript_path_no_collision_between_hyphenated_siblings():
     admin = _wing_from_transcript_path(
         "/Users/me/.claude/projects/-Users-me-admin-portal/abc.jsonl"
     )
-    assert customer == "wing_customer_portal"
-    assert admin == "wing_admin_portal"
+    assert customer == "customer_portal"
+    assert admin == "admin_portal"
     assert customer != admin
 
 
@@ -567,10 +1260,44 @@ def test_wing_from_transcript_path_strips_parent_dir_with_hyphenated_project():
     """Reporter's example: ``-home-alice-projects-react-native`` should keep
     the full project name after stripping the ``projects-`` parent (#1410)."""
     path = "/home/alice/.claude/projects/-home-alice-projects-react-native/abc.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_react_native"
+    assert _wing_from_transcript_path(path) == "react_native"
+
+
+def test_wing_from_transcript_path_fallback_collapses_worktree():
+    """Regression: the fallback path (no cwd in the JSONL) left the flattened
+    ``--claude-worktrees-<wt>`` segment in the encoded folder name, giving every
+    worktree its own wing where the primary cwd-based path already collapses
+    it to <project> (#2388)."""
+    worktree_path = (
+        "/Users/u/.claude/projects/"
+        "-Users-u-projects-gsd-core--claude-worktrees-hardcore-wilbur-48691a/x.jsonl"
+    )
+    non_worktree_path = "/Users/u/.claude/projects/-Users-u-projects-gsd-core/x.jsonl"
+    assert _wing_from_transcript_path(worktree_path) == "gsd_core"
+    assert _wing_from_transcript_path(non_worktree_path) == "gsd_core"
+
+
+def test_wing_from_transcript_path_fallback_collapses_dot_worktrees():
+    """``<project>/.worktrees/<wt>`` flattens to ``--worktrees-<wt>``; before the
+    fix the fallback kept the worktree slug, so every branch got its own wing."""
+    worktree_path = "/Users/u/.claude/projects/-Users-u-dev-webui-app--worktrees-737-list-table-drop-unused/x.jsonl"
+    assert _wing_from_transcript_path(worktree_path) == "webui_app"
 
 
 # --- _wing_from_transcript_path: cwd-from-JSONL primary path ---
+
+
+def test_wing_from_transcript_path_cwd_collapses_dot_worktrees(tmp_path):
+    """A cwd inside ``<project>/.worktrees/<wt>`` files under <project>, same as
+    ``.claude/worktrees/``."""
+    project_dir = tmp_path / "-Users-me-dev-webui-app--worktrees-42-fix-login"
+    project_dir.mkdir()
+    transcript = project_dir / "session.jsonl"
+    transcript.write_text(
+        '{"type":"user","cwd":"/Users/me/dev/webui-app/.worktrees/42-fix-login","content":"hi"}\n',
+        encoding="utf-8",
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "webui_app"
 
 
 def test_wing_from_transcript_path_uses_cwd_from_jsonl(tmp_path):
@@ -587,7 +1314,7 @@ def test_wing_from_transcript_path_uses_cwd_from_jsonl(tmp_path):
         '{"type":"user","cwd":"/home/igor/dev/MemPalace/mempalace","content":"hi"}\n',
         encoding="utf-8",
     )
-    assert _wing_from_transcript_path(str(transcript)) == "wing_mempalace"
+    assert _wing_from_transcript_path(str(transcript)) == "mempalace"
 
 
 def test_wing_from_transcript_path_cwd_with_hyphenated_project(tmp_path):
@@ -600,7 +1327,7 @@ def test_wing_from_transcript_path_cwd_with_hyphenated_project(tmp_path):
         '{"type":"user","cwd":"/Users/me/git/claude-code","content":"hi"}\n',
         encoding="utf-8",
     )
-    assert _wing_from_transcript_path(str(transcript)) == "wing_claude_code"
+    assert _wing_from_transcript_path(str(transcript)) == "claude_code"
 
 
 def test_wing_from_transcript_path_cwd_skips_lines_without_cwd(tmp_path):
@@ -618,7 +1345,7 @@ def test_wing_from_transcript_path_cwd_skips_lines_without_cwd(tmp_path):
     ]
     transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # First cwd record wins (line 4, real-project).
-    assert _wing_from_transcript_path(str(transcript)) == "wing_real_project"
+    assert _wing_from_transcript_path(str(transcript)) == "real_project"
 
 
 def test_wing_from_transcript_path_cwd_falls_back_when_no_cwd_in_jsonl(tmp_path):
@@ -635,7 +1362,7 @@ def test_wing_from_transcript_path_cwd_falls_back_when_no_cwd_in_jsonl(tmp_path)
     # won't match and we hit the wing_sessions default. The point of this
     # test: the cwd reader doesn't crash and returns None cleanly.
     result = _wing_from_transcript_path(str(transcript))
-    assert result == "wing_sessions"
+    assert result == "sessions"
 
 
 def test_wing_from_transcript_path_cwd_handles_malformed_jsonl(tmp_path):
@@ -649,13 +1376,13 @@ def test_wing_from_transcript_path_cwd_handles_malformed_jsonl(tmp_path):
         '{"type":"valid","cwd":"/Users/me/git/clean-name","content":"ok"}\n',
         encoding="utf-8",
     )
-    assert _wing_from_transcript_path(str(transcript)) == "wing_clean_name"
+    assert _wing_from_transcript_path(str(transcript)) == "clean_name"
 
 
 def test_wing_from_transcript_path_cwd_handles_missing_file():
     """Nonexistent transcript path falls back cleanly to the encoded heuristic."""
     path = "/Users/me/.claude/projects/-Users-me-claude-code/does-not-exist.jsonl"
-    assert _wing_from_transcript_path(path) == "wing_claude_code"
+    assert _wing_from_transcript_path(path) == "claude_code"
 
 
 def test_wing_from_transcript_path_cwd_handles_non_string_cwd(tmp_path):
@@ -669,7 +1396,124 @@ def test_wing_from_transcript_path_cwd_handles_non_string_cwd(tmp_path):
         '{"type":"x","cwd":"/Users/me/git/proper-name"}\n',
         encoding="utf-8",
     )
-    assert _wing_from_transcript_path(str(transcript)) == "wing_proper_name"
+    assert _wing_from_transcript_path(str(transcript)) == "proper_name"
+
+
+def test_wing_from_transcript_path_uses_codex_session_meta_payload_cwd(tmp_path):
+    """A Codex rollout records cwd only on its session_meta payload; that is
+    the project, not the date-bucketed ``sessions/YYYY/MM/DD`` folder."""
+    day_dir = tmp_path / ".codex" / "sessions" / "2026" / "10" / "28"
+    day_dir.mkdir(parents=True)
+    transcript = day_dir / "rollout-2026-10-28T21-13-25-abc.jsonl"
+    transcript.write_text(
+        '{"type":"session_meta","payload":{"id":"abc","cwd":"/home/me/git/codex-project"}}\n'
+        '{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
+        encoding="utf-8",
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "codex_project"
+
+
+def test_wing_from_transcript_path_top_level_cwd_wins_over_payload(tmp_path):
+    """A top-level cwd keeps precedence on a line that also has a payload."""
+    project_dir = tmp_path / "-Users-me-x"
+    project_dir.mkdir()
+    transcript = project_dir / "session.jsonl"
+    transcript.write_text(
+        '{"type":"x","cwd":"/Users/me/git/top-level","payload":{"cwd":"/Users/me/git/nested"}}\n',
+        encoding="utf-8",
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "top_level"
+
+
+def test_wing_from_transcript_path_ignores_non_string_payload_cwd(tmp_path):
+    """A non-string payload cwd is skipped like a non-string top-level one."""
+    project_dir = tmp_path / "-Users-me-x"
+    project_dir.mkdir()
+    transcript = project_dir / "session.jsonl"
+    transcript.write_text(
+        '{"type":"session_meta","payload":{"cwd":42}}\n'
+        '{"type":"session_meta","payload":{"cwd":"/Users/me/git/later-name"}}\n',
+        encoding="utf-8",
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "later_name"
+
+
+# --- _wing_slug: special-character project dirs (e.g. +project) ---
+
+
+def test_wing_slug_strips_leading_plus():
+    """Regression: a ``+``-prefixed folder (e.g. ``+project``) leaked ``+`` into the
+    slug, producing ``wing_+project`` which ``sanitize_name`` rejects — silently
+    breaking diary auto-save for that project."""
+    assert _wing_slug("+project") == "project"
+
+
+def test_wing_slug_replaces_inner_special_chars():
+    assert _wing_slug("foo+bar") == "foo_bar"
+
+
+def test_wing_slug_preserves_space_and_hyphen_behavior():
+    # spaces and hyphens still collapse to underscores (no regression)
+    assert _wing_slug("React Native") == "react_native"
+    assert _wing_slug("claude-code") == "claude_code"
+
+
+def test_wing_slug_preserves_existing_valid_names():
+    """Backward compatibility: a name that already produced a valid wing keeps the
+    same slug, so previously-filed diary entries aren't orphaned (AGENTS.md: never
+    destroy existing data). ``.`` and ``'`` are both accepted by sanitize_name and
+    must survive."""
+    assert _wing_slug("myapp") == "myapp"
+    assert _wing_slug("my.app") == "my.app"
+    assert _wing_slug("v1.2.3") == "v1.2.3"
+    assert _wing_slug("o'brien") == "o'brien"
+
+
+def test_wing_slug_collapses_double_dots():
+    """``..`` must collapse — sanitize_name rejects it as path traversal."""
+    assert _wing_slug("my..app") == "my.app"
+    assert _wing_slug("..hidden..") == "hidden"
+
+
+def test_wing_slug_caps_length_for_sanitize_name():
+    """sanitize_name rejects names over 128 chars; the slug stays short enough that
+    wing_<slug> never trips that limit, even for very long directory names."""
+    slug = _wing_slug("a" * 500)
+    assert len(slug) <= 120
+    sanitize_name(f"wing_{slug}")  # must not raise
+
+
+def test_wing_slug_falls_back_to_sessions_when_empty():
+    # names made entirely of disallowed characters reduce to nothing
+    assert _wing_slug("+") == "sessions"
+    assert _wing_slug("@#$") == "sessions"
+
+
+def test_wing_from_transcript_path_cwd_plus_prefixed_dir(tmp_path):
+    """Reporter's case: a ``+``-prefixed working directory must yield a sanitizable
+    wing (``wing_project``), not the rejected ``wing_+project``."""
+    project_dir = tmp_path / "encoded-dir"
+    project_dir.mkdir()
+    transcript = project_dir / "session.jsonl"
+    transcript.write_text(
+        '{"type":"user","cwd":"/Users/me/code/+project","content":"hi"}\n',
+        encoding="utf-8",
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "project"
+
+
+def test_wing_from_transcript_path_legacy_plus_prefixed_project():
+    """Legacy ``-Projects-<name>`` path with a ``+``-prefixed project folder."""
+    path = "/Users/me/foo/-Projects-+app/session.jsonl"
+    assert _wing_from_transcript_path(path) == "app"
+
+
+@given(st.text(min_size=1, max_size=300))
+def test_wing_slug_always_yields_sanitizable_wing(name):
+    """Property: for ANY non-empty input, ``wing_<slug>`` must pass sanitize_name —
+    the entire contract of the helper (a rejected wing silently breaks auto-save)."""
+    wing = f"wing_{_wing_slug(name)}"
+    assert sanitize_name(wing) == wing
 
 
 # --- _log ---
@@ -779,6 +1623,33 @@ def test_maybe_auto_ingest_with_env(tmp_path):
                     assert cmd[cmd.index("--mode") + 1] == "projects"
 
 
+def test_maybe_auto_ingest_daemon_opt_in_submits_job(tmp_path):
+    """Daemon-enabled hooks submit a background mine instead of spawning one."""
+    mempal_dir = tmp_path / "project"
+    palace_dir = tmp_path / "palace"
+    mempal_dir.mkdir()
+    palace_dir.mkdir()
+    env = {
+        "MEMPAL_DIR": str(mempal_dir),
+        "MEMPALACE_HOOKS_DAEMON": "yes",
+        "MEMPALACE_PALACE_PATH": str(palace_dir),
+    }
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen:
+                    with patch(
+                        "mempalace.daemon.submit_job", return_value={"id": "job"}
+                    ) as mock_submit:
+                        _maybe_auto_ingest()
+
+    mock_popen.assert_not_called()
+    mock_submit.assert_called_once()
+    assert mock_submit.call_args.args[0] == "mine"
+    assert mock_submit.call_args.args[1]["source"] == str(mempal_dir.resolve())
+    assert mock_submit.call_args.kwargs["wait"] is False
+
+
 def test_maybe_auto_ingest_uses_mempalace_python(tmp_path):
     """Spawned mine command uses _mempalace_python(), not bare sys.executable.
 
@@ -812,6 +1683,66 @@ def test_mine_sync_with_env_uses_projects_mode(tmp_path):
                 mock_run.assert_called_once()
                 cmd = mock_run.call_args[0][0]
                 assert cmd[cmd.index("--mode") + 1] == "projects"
+
+
+def test_mine_sync_daemon_lock_deferral_is_not_reported_as_a_failure(tmp_path):
+    """The precompact sync path waits (wait=True, timeout=60) but is documented as
+    living under the harness 30s ceiling, so a job it can never see go terminal is
+    doubly bad here: without stop_on_lock_deferral it burns past the ceiling and
+    then logs a failure for work the daemon still holds and will run."""
+    mempal_dir = tmp_path / "project"
+    mempal_dir.mkdir()
+    parked = {
+        "id": "job-parked",
+        "state": "queued",
+        "error": {
+            "error_class": "LockHeldByOtherProcess",
+            "message": "palace /p is held by PID 999 (mempalace-mcp)",
+        },
+        "result": None,
+    }
+    env = {"MEMPAL_DIR": str(mempal_dir), "MEMPALACE_HOOKS_DAEMON": "yes"}
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch("mempalace.daemon.submit_job", return_value=parked) as mock_submit:
+                    with patch("mempalace.hooks_cli._log") as mock_log:
+                        with patch("mempalace.hooks_cli.subprocess.run") as mock_run:
+                            _mine_sync()
+
+    assert mock_submit.call_args.kwargs["stop_on_lock_deferral"] is True
+    mock_run.assert_not_called()  # the daemon owns it; spawning a mine would double-write
+
+    logged = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+    assert "deferred" in logged
+    assert "PID 999" in logged
+    assert "Daemon sync mine failed" not in logged, "a parked job is not a failure"
+
+
+def test_mine_sync_daemon_wait_timeout_is_not_reported_as_a_failure(tmp_path):
+    """A sync mine the daemon accepted but did not finish within the 60s wait is
+    still queued or running there, so the precompact path reports it as pending
+    and does not spawn its own mine of the same directory (#2757)."""
+    from mempalace.daemon import DaemonWaitTimeout
+
+    mempal_dir = tmp_path / "project"
+    mempal_dir.mkdir()
+    env = {"MEMPAL_DIR": str(mempal_dir), "MEMPALACE_HOOKS_DAEMON": "yes"}
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch(
+                    "mempalace.daemon.submit_job",
+                    side_effect=DaemonWaitTimeout("job-slow-mine", "running"),
+                ):
+                    with patch("mempalace.hooks_cli._log") as mock_log:
+                        with patch("mempalace.hooks_cli.subprocess.run") as mock_run:
+                            _mine_sync()
+
+    mock_run.assert_not_called()
+    logged = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+    assert "Daemon sync mine still running: job job-slow-mine" in logged
+    assert "failed" not in logged
 
 
 def test_mine_sync_uses_mempalace_python(tmp_path):
@@ -959,17 +1890,26 @@ def test_detached_popen_kwargs_posix(monkeypatch):
 
 
 def test_detached_popen_kwargs_windows(monkeypatch):
-    """On Windows, kwargs include creationflags that fully detach the child.
+    """On Windows, the miner child gets a hidden console (CREATE_NO_WINDOW),
+    not a detached/no-console child (DETACHED_PROCESS).
 
-    Without these, the parent hook hangs at session end on Windows because
-    the child's inherited stdout/stderr handles keep the parent's exit
-    blocked (#1268 root cause for the Python hook path).
+    DETACHED_PROCESS gave the child no console at all, which caused any
+    console grandchild it spawned to allocate a fresh *visible* window
+    (#1783). CREATE_NO_WINDOW gives a real-but-invisible console that all
+    descendants inherit, so nothing flashes — while still fixing the
+    #1268 hang (stdin=DEVNULL, close_fds, explicit stdout/stderr redirect,
+    and CREATE_NEW_PROCESS_GROUP for the signal boundary are unchanged).
+    Per the Win32 CreateProcess docs CREATE_NO_WINDOW is ignored when OR'd
+    with DETACHED_PROCESS, so the two must be mutually exclusive.
     """
     from mempalace.hooks_cli import _detached_popen_kwargs
 
     monkeypatch.setattr("mempalace.hooks_cli.os.name", "nt")
-    # Simulate Windows-only Popen flag constants. Patch on the imported
-    # subprocess module within hooks_cli so getattr() picks them up.
+    # Simulate Windows-only Popen flag constants on the imported subprocess
+    # module so getattr() picks them up cross-platform.
+    monkeypatch.setattr(
+        "mempalace.hooks_cli.subprocess.CREATE_NO_WINDOW", 0x08000000, raising=False
+    )
     monkeypatch.setattr(
         "mempalace.hooks_cli.subprocess.DETACHED_PROCESS", 0x00000008, raising=False
     )
@@ -980,7 +1920,10 @@ def test_detached_popen_kwargs_windows(monkeypatch):
     assert kwargs.get("stdin") is subprocess.DEVNULL
     assert kwargs.get("close_fds") is True
     flags = kwargs.get("creationflags", 0)
-    assert flags & 0x00000008, "DETACHED_PROCESS must be set"
+    assert flags & 0x08000000, "CREATE_NO_WINDOW must be set"
+    assert not (flags & 0x00000008), (
+        "DETACHED_PROCESS must NOT be set (it suppresses CREATE_NO_WINDOW)"
+    )
     assert flags & 0x00000200, "CREATE_NEW_PROCESS_GROUP must be set"
 
 
@@ -1105,6 +2048,31 @@ def test_ingest_transcript_uses_detached_kwargs(tmp_path):
                 assert kwargs.get("close_fds") is True
 
 
+def test_ingest_transcript_daemon_opt_in_submits_job(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    transcript.write_text("x" * 200)
+    env = {"MEMPALACE_HOOKS_DAEMON": "yes", "MEMPALACE_PALACE_PATH": str(palace_dir)}
+    with patch.dict("os.environ", env):
+        with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+            with patch("mempalace.hooks_cli._daemon_available", return_value=True):
+                with patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen:
+                    with patch(
+                        "mempalace.daemon.submit_job", return_value={"id": "job"}
+                    ) as mock_submit:
+                        from mempalace.hooks_cli import _ingest_transcript
+
+                        _ingest_transcript(str(transcript))
+
+    mock_popen.assert_not_called()
+    mock_submit.assert_called_once()
+    payload = mock_submit.call_args.args[1]
+    assert payload["source"] == str(transcript.resolve())
+    assert payload["mode"] == "convos"
+    assert payload["wing"] == "sessions"
+
+
 def test_ingest_transcript_skips_when_target_running(tmp_path):
     """Repeated transcript ingests for the same transcript should dedup."""
     transcript = tmp_path / "session.jsonl"
@@ -1120,7 +2088,7 @@ def test_ingest_transcript_skips_when_target_running(tmp_path):
                     "-m",
                     "mempalace",
                     "mine",
-                    str(transcript.parent),
+                    str(transcript.resolve()),
                     "--mode",
                     "convos",
                     "--wing",
@@ -1400,7 +2368,7 @@ def test_stop_hook_oserror_on_last_save_read(tmp_path):
     )
     # Write invalid content to last save file
     (tmp_path / "test_last_save").write_text("not_a_number")
-    save_result = {"count": 15, "themes": ["testing"]}
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": ["testing"]}
     with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
         result = _capture_hook_output(
             hook_stop,
@@ -1408,7 +2376,7 @@ def test_stop_hook_oserror_on_last_save_read(tmp_path):
             state_dir=tmp_path,
         )
     assert "systemMessage" in result
-    assert "15 memories" in result["systemMessage"]
+    assert "1 checkpoint saved" in result["systemMessage"]
 
 
 def test_stop_hook_oserror_on_write(tmp_path):
@@ -1422,7 +2390,7 @@ def test_stop_hook_oserror_on_write(tmp_path):
     def bad_write_text(*args, **kwargs):
         raise OSError("disk full")
 
-    save_result = {"count": 15, "themes": []}
+    save_result = {"drawers_filed": 1, "messages_folded": 15, "themes": []}
     with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
         with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
             with patch.object(Path, "write_text", bad_write_text):
@@ -1485,7 +2453,7 @@ def test_precompact_with_timeout(tmp_path):
     assert result == {}
 
 
-def test_precompact_mines_transcript_dir(tmp_path, monkeypatch):
+def test_precompact_mines_only_active_transcript(tmp_path, monkeypatch):
     """Precompact ingests the active transcript via _ingest_transcript.
 
     With no MEMPAL_DIR, _mine_sync is a no-op; the transcript ingest is
@@ -1509,8 +2477,8 @@ def test_precompact_mines_transcript_dir(tmp_path, monkeypatch):
     mock_run.assert_not_called()
     mock_popen.assert_called_once()
     cmd = mock_popen.call_args[0][0]
-    # Mines the transcript's parent dir as convos, into wing "sessions".
-    assert str(tmp_path) in cmd
+    # Mines only the active transcript as convos, into wing "sessions".
+    assert str(transcript.resolve()) in cmd
     assert cmd[cmd.index("--mode") + 1] == "convos"
     assert cmd[cmd.index("--wing") + 1] == "sessions"
 
@@ -1588,7 +2556,7 @@ def test_stop_hook_enabled_by_default(tmp_path):
         transcript,
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
-    save_result = {"count": 3, "themes": ["auto-save"]}
+    save_result = {"drawers_filed": 1, "messages_folded": 3, "themes": ["auto-save"]}
     with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
         mock_cfg_cls.return_value.hooks_auto_save = True
         mock_cfg_cls.return_value.hook_silent_save = True
@@ -1604,7 +2572,7 @@ def test_stop_hook_enabled_by_default(tmp_path):
                 state_dir=tmp_path,
             )
     assert "systemMessage" in result
-    assert "3 memories" in result["systemMessage"]
+    assert "1 checkpoint saved" in result["systemMessage"]
 
 
 def test_precompact_hook_disabled_by_config(tmp_path):
@@ -1725,7 +2693,8 @@ def test_stop_hook_rejects_injected_stop_hook_active(tmp_path):
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
     with patch(
-        "mempalace.hooks_cli._save_diary_direct", return_value={"count": 1, "themes": []}
+        "mempalace.hooks_cli._save_diary_direct",
+        return_value={"drawers_filed": 1, "messages_folded": 1, "themes": []},
     ) as mock_save:
         _capture_hook_output(
             hook_stop,
@@ -1755,6 +2724,9 @@ def _redirect_palace_root(monkeypatch, tmp_path):
     monkeypatch.setattr(hooks_cli_mod, "PALACE_ROOT", fake_root)
     monkeypatch.setattr(hooks_cli_mod, "STATE_DIR", fake_root / "hook_state")
     monkeypatch.setattr(hooks_cli_mod, "_state_dir_initialized", False)
+    # The config dir satisfies the kill-switch too (#148); keep it absent so
+    # these tests exercise the "user cleared everything" path.
+    monkeypatch.setattr(hooks_cli_mod, "_config_root", lambda: tmp_path / "absent-config")
     return fake_root
 
 
@@ -1770,6 +2742,308 @@ def test_hook_stop_does_not_create_palace_dir_when_absent(tmp_path, monkeypatch)
         )
     assert json.loads(buf.getvalue() or "{}") == {}
     assert not fake_root.exists()
+
+
+# ── session-end hook (#1341) ──────────────────────────────────────────────
+
+
+def test_run_hook_dispatches_session_end():
+    stdin_data = json.dumps({"session_id": "run-test"})
+    with patch("sys.stdin", io.StringIO(stdin_data)):
+        with patch("mempalace.hooks_cli.hook_session_end") as mock_hook:
+            run_hook("session-end", "claude-code")
+    mock_hook.assert_called_once_with({"session_id": "run-test"}, "claude-code")
+
+
+def test_session_end_uses_detached_paths_not_sync_mine(tmp_path):
+    """SessionEnd must spawn the detached ingest/auto-ingest and NEVER call the
+    synchronous ``_mine_sync``: the foreground SessionEnd budget (~1.5s, which a
+    plugin-provided per-hook timeout cannot raise) would kill a synchronous mine
+    before it saved anything.
+    """
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(3)],
+    )
+    last_save_file = tmp_path / "sess_last_save"
+    last_save_file.write_text("2", encoding="utf-8")
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        with (
+            patch(
+                "mempalace.hooks_cli._save_diary_direct",
+                return_value={"drawers_filed": 1, "messages_folded": 3, "themes": ["exit"]},
+            ) as mock_save,
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+            patch("mempalace.hooks_cli._mine_sync") as mock_sync,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {"session_id": "sess", "transcript_path": str(transcript)},
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    expected_path = str(transcript.resolve())
+    mock_ingest.assert_called_once_with(expected_path)
+    mock_auto.assert_called_once()
+    mock_sync.assert_not_called()
+    mock_save.assert_called_once_with(
+        expected_path, "sess", wing="sessions", toast=False, agent_name="claude"
+    )
+    # The session is over; its per-session save marker is cleared.
+    assert not last_save_file.exists()
+
+
+def test_session_end_disabled_by_config_clears_marker(tmp_path):
+    last_save_file = tmp_path / "sess_last_save"
+    last_save_file.write_text("15", encoding="utf-8")
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = False
+        with (
+            patch("mempalace.hooks_cli._save_diary_direct") as mock_save,
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {"session_id": "sess", "transcript_path": ""},
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    mock_save.assert_not_called()
+    mock_ingest.assert_not_called()
+    mock_auto.assert_not_called()
+    assert not last_save_file.exists()
+
+
+def test_session_end_defaults_to_saving_when_config_unreadable(tmp_path):
+    """A corrupt/unreadable config must not lose the final save: the handler
+    defaults to auto-save on (toasts off) instead of crashing the hook."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(transcript, [{"message": {"role": "user", "content": "hi"}}])
+    with patch("mempalace.hooks_cli.MempalaceConfig", side_effect=RuntimeError("corrupt config")):
+        with (
+            patch(
+                "mempalace.hooks_cli._save_diary_direct",
+                return_value={"drawers_filed": 1, "messages_folded": 1, "themes": []},
+            ) as mock_save,
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {"session_id": "cfg", "transcript_path": str(transcript)},
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    mock_save.assert_called_once()
+    mock_ingest.assert_called_once()
+    mock_auto.assert_called_once()
+
+
+def test_session_end_clears_marker_even_if_capture_raises(tmp_path):
+    """Marker cleanup runs in a ``finally`` so a failing ingest still cleans up
+    and never wedges the per-session marker on."""
+    last_save_file = tmp_path / "boom_last_save"
+    last_save_file.write_text("5", encoding="utf-8")
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        with (
+            patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
+            patch(
+                "mempalace.hooks_cli._ingest_transcript",
+                side_effect=RuntimeError("boom"),
+            ),
+            patch("mempalace.hooks_cli._output"),
+        ):
+            with pytest.raises(RuntimeError):
+                hook_session_end(
+                    {"session_id": "boom", "transcript_path": str(tmp_path / "x.jsonl")},
+                    "claude-code",
+                )
+    assert not last_save_file.exists()
+
+
+def test_session_end_clears_marker_on_parse_failure(tmp_path):
+    """A non-dict payload makes _parse_harness_input raise, but parsing now runs
+    inside the try, so the finally still clears the default-session marker
+    instead of skipping cleanup entirely."""
+    last_save_file = tmp_path / "unknown_last_save"
+    last_save_file.write_text("5", encoding="utf-8")
+    with (
+        patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
+        patch("mempalace.hooks_cli._output"),
+    ):
+        with pytest.raises(AttributeError):
+            hook_session_end(["not", "a", "dict"], "claude-code")
+    assert not last_save_file.exists()
+
+
+def test_hook_session_end_does_not_create_palace_dir_when_absent(tmp_path, monkeypatch):
+    fake_root = _redirect_palace_root(monkeypatch, tmp_path)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        hook_session_end({"session_id": "absent", "transcript_path": ""}, "claude-code")
+    assert json.loads(buf.getvalue() or "{}") == {}
+    assert not fake_root.exists()
+
+
+def test_session_end_auto_ingest_only_when_no_transcript(tmp_path):
+    """auto_save on but no transcript: project mine still fires, transcript-only
+    paths are skipped, and the marker is still cleared. Guards against wrapping
+    ``_maybe_auto_ingest`` inside the ``if transcript_path`` block by mistake."""
+    last_save_file = tmp_path / "sess_last_save"
+    last_save_file.write_text("3", encoding="utf-8")
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        with (
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+            patch("mempalace.hooks_cli._save_diary_direct") as mock_save,
+            patch("mempalace.hooks_cli._mine_sync") as mock_sync,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {"session_id": "sess", "transcript_path": ""},
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    mock_auto.assert_called_once()
+    mock_ingest.assert_not_called()
+    mock_save.assert_not_called()
+    mock_sync.assert_not_called()
+    assert not last_save_file.exists()
+
+
+def test_session_end_rejects_invalid_transcript_path(tmp_path):
+    """A traversal / wrong-suffix transcript_path is rejected by the validator:
+    no transcript ingest or diary write fires (the independent project mine
+    still runs), and the per-session marker is still cleared."""
+    last_save_file = tmp_path / "bad_last_save"
+    last_save_file.write_text("5", encoding="utf-8")
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        with (
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._save_diary_direct") as mock_save,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {"session_id": "bad", "transcript_path": "../../etc/passwd"},
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    mock_ingest.assert_not_called()
+    mock_save.assert_not_called()
+    mock_auto.assert_called_once()  # project mine is independent of the transcript
+    assert not last_save_file.exists()
+
+
+def test_session_end_accepts_full_sessionend_payload(tmp_path):
+    """The handler tolerates the real Claude Code SessionEnd stdin (reason,
+    hook_event_name, cwd) — extra keys ignored, behavior unchanged. Pins the
+    contract so a future strict-parse or reason-branching regression is caught."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(transcript, [{"message": {"role": "user", "content": "hi"}}])
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        with (
+            patch(
+                "mempalace.hooks_cli._save_diary_direct",
+                return_value={"drawers_filed": 1, "messages_folded": 1, "themes": []},
+            ),
+            patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+            patch("mempalace.hooks_cli._maybe_auto_ingest") as mock_auto,
+            patch("mempalace.hooks_cli._mine_sync") as mock_sync,
+        ):
+            result = _capture_hook_output(
+                hook_session_end,
+                {
+                    "session_id": "sess",
+                    "transcript_path": str(transcript),
+                    "hook_event_name": "SessionEnd",
+                    "reason": "logout",
+                    "cwd": str(tmp_path),
+                },
+                state_dir=tmp_path,
+            )
+    assert result == {}
+    mock_ingest.assert_called_once_with(str(transcript.resolve()))
+    mock_auto.assert_called_once()
+    mock_sync.assert_not_called()
+
+
+def test_session_end_checkpoint_visible_to_diary_read(
+    monkeypatch, config, palace_path, kg, tmp_path
+):
+    """The SessionEnd in-process diary checkpoint is real and discoverable via
+    diary_read (not mocked) — the diary half of #1341's clean-exit capture,
+    mirroring test_stop_hook_checkpoint_visible_to_diary_read."""
+    import chromadb
+
+    from mempalace import mcp_server
+    from mempalace.mcp_server import tool_diary_read
+
+    monkeypatch.setattr(mcp_server, "_config", config)
+    monkeypatch.setattr(mcp_server, "_get_kg", lambda *a, **kw: kg)
+    client = chromadb.PersistentClient(path=palace_path)
+    client.get_or_create_collection("mempalace_drawers", metadata={"hnsw:space": "cosine"})
+    del client
+
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(5)],
+    )
+
+    with patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls:
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        spawned = {}
+
+        def _fake_popen(cmd, **kwargs):
+            spawned.setdefault("cmds", []).append(list(cmd))
+
+            class _Proc:
+                pid = os.getpid()
+
+            return _Proc()
+
+        # Mines stay detached. The diary child is recorded, then filed here
+        # so the test does not wait on a second interpreter.
+        with (
+            patch("mempalace.hooks_cli._ingest_transcript"),
+            patch("mempalace.hooks_cli._maybe_auto_ingest"),
+            patch("mempalace.hooks_cli.subprocess.Popen", _fake_popen),
+        ):
+            hook_session_end(
+                {"session_id": "sessX", "transcript_path": str(transcript)},
+                "claude-code",
+            )
+    diary_cmds = [
+        cmd for cmd in spawned.get("cmds", []) if "run_detached_diary_checkpoint" in " ".join(cmd)
+    ]
+    assert diary_cmds
+    # The foreground left the mines to the child.
+    assert len(spawned["cmds"]) == 1
+    with (
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
+        hooks_cli_mod.run_detached_diary_checkpoint(diary_cmds[0][-1])
+    ingest.assert_called_once_with(str(transcript))
+
+    visible = tool_diary_read(agent_name="claude")
+    assert visible.get("total", 0) >= 1
+    assert "CHECKPOINT" in visible["entries"][0]["content"]
 
 
 def test_hook_precompact_does_not_create_palace_dir_when_absent(tmp_path, monkeypatch):
@@ -1814,6 +3088,31 @@ def test_existing_dir_proceeds_normally(tmp_path, monkeypatch):
     assert (fake_root / "hook_state" / "hook.log").is_file()
 
 
+def test_config_dir_satisfies_kill_switch_without_legacy_root(tmp_path, monkeypatch):
+    """A fresh install since #148 has its config dir but no ~/.mempalace.
+
+    Before the fix every hook short-circuited on such an install, so a fresh
+    ``mempalace init`` followed by a PreCompact hook filed nothing.
+    """
+    fake_root = _redirect_palace_root(monkeypatch, tmp_path)
+    config_root = tmp_path / "xdg" / "mempalace"
+    config_root.mkdir(parents=True)
+    monkeypatch.setattr(hooks_cli_mod, "_config_root", lambda: config_root)
+
+    assert hooks_cli_mod._palace_root_exists() is True
+    _log("test message")
+    assert (fake_root / "hook_state" / "hook.log").is_file()
+
+
+def test_kill_switch_config_root_follows_config_resolution(tmp_path, monkeypatch):
+    """``_config_root`` resolves the way ``mempalace.config`` does."""
+    config_dir = tmp_path / "explicit-config"
+    config_dir.mkdir()
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+
+    assert hooks_cli_mod._config_root() == config_dir
+
+
 def test_regular_file_at_palace_root_treated_as_absent(tmp_path, monkeypatch):
     """A regular file at ~/.mempalace must be treated the same as absent.
 
@@ -1825,6 +3124,7 @@ def test_regular_file_at_palace_root_treated_as_absent(tmp_path, monkeypatch):
     fake_root = tmp_path / "file-not-dir"
     fake_root.write_text("oops, this is a file not a directory")
     monkeypatch.setattr(hooks_cli_mod, "PALACE_ROOT", fake_root)
+    monkeypatch.setattr(hooks_cli_mod, "_config_root", lambda: tmp_path / "absent-config")
     monkeypatch.setattr(hooks_cli_mod, "STATE_DIR", fake_root / "hook_state")
     monkeypatch.setattr(hooks_cli_mod, "_state_dir_initialized", False)
 
@@ -1844,3 +3144,324 @@ def test_regular_file_at_palace_root_treated_as_absent(tmp_path, monkeypatch):
     # The stray file is left untouched; we never try to convert it.
     assert fake_root.is_file()
     assert fake_root.read_text() == "oops, this is a file not a directory"
+
+
+# --- _project_wing: hook-ingested transcripts file under the project wing ---
+
+
+def _write_transcript_with_cwd(tmp_path, cwd, name="s.jsonl"):
+    path = tmp_path / ".claude" / "projects" / "-Users-me-dev-thing" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps({"type": "queue-operation"}),
+        json.dumps({"type": "user", "cwd": cwd, "message": {"content": "hi"}}),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def test_project_wing_uses_the_project_from_cwd(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/mempalace")
+    assert _project_wing(path) == "mempalace"
+
+
+def test_project_wing_collapses_worktrees_and_hyphens(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/acme-app/.claude/worktrees/x")
+    assert _project_wing(path) == "acme_app"
+
+
+def test_project_wing_home_directory_sessions_go_to_the_workstation(tmp_path, monkeypatch):
+    from mempalace import hooks_cli
+
+    monkeypatch.setattr(hooks_cli.Path, "home", classmethod(lambda cls: Path("/Users/me")))
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/")
+    monkeypatch.setattr(hooks_cli.sys, "platform", "darwin")
+    assert hooks_cli._project_wing(path) == "mac_workstation"
+    monkeypatch.setattr(hooks_cli.sys, "platform", "win32")
+    assert hooks_cli._project_wing(path) == "windows_workstation"
+    monkeypatch.setattr(hooks_cli.sys, "platform", "linux")
+    assert hooks_cli._project_wing(path) == "linux_workstation"
+
+
+def test_project_wing_falls_back_to_the_encoded_folder_then_sessions(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    path = tmp_path / ".claude" / "projects" / "-Users-me-dev-thing" / "no-cwd.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "queue-operation"}) + "\n", encoding="utf-8")
+    assert _project_wing(str(path)) == "thing"
+    assert _project_wing("/some/random/path.jsonl") == "sessions"
+
+
+def test_ingest_transcript_passes_the_project_wing_to_mine(tmp_path, monkeypatch):
+    from mempalace import hooks_cli
+
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/mempalace")
+    Path(path).write_text(Path(path).read_text() + "x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: None)
+
+    class Routing:
+        blocked = False
+        use_daemon = False
+
+    monkeypatch.setattr(hooks_cli, "_current_hook_write_routing", lambda: Routing())
+    spawned = []
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", lambda cmd: spawned.append(cmd))
+    hooks_cli._ingest_transcript(path)
+    assert spawned and spawned[0][-2:] == ["--wing", "mempalace"]
+
+    Routing.use_daemon = True
+    jobs = []
+    monkeypatch.setattr(
+        hooks_cli, "_submit_daemon_job", lambda kind, payload, **kw: jobs.append(payload)
+    )
+    hooks_cli._ingest_transcript(path)
+    assert jobs and jobs[0]["wing"] == "mempalace"
+
+
+# --- _project_wing: linked git worktrees file under the main checkout ---
+
+
+def _make_main_repo(root):
+    """A normal checkout at ``root`` with a ``.git`` directory."""
+    (root / ".git" / "worktrees").mkdir(parents=True)
+    return root / ".git"
+
+
+def _add_linked_worktree(common_dir, wt_dir, name, relative=False, backslashes=False):
+    """A linked worktree at ``wt_dir`` whose ``.git`` file points into ``common_dir``.
+
+    Mirrors what ``git worktree add`` writes: ``<wt>/.git`` holds
+    ``gitdir: <common>/worktrees/<name>``, and that gitdir holds a
+    ``commondir`` file pointing back at the common dir (``../..``).
+    """
+    gitdir = common_dir / "worktrees" / name
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    target = os.path.relpath(gitdir, wt_dir) if relative else str(gitdir)
+    if backslashes:
+        target = target.replace("/", "\\")
+    (wt_dir / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
+    return wt_dir
+
+
+def test_project_wing_external_worktree_files_under_the_main_checkout(tmp_path):
+    # T3 Code / Conductor style: worktrees live outside the project.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "dev" / "acme-app")
+    wt = _add_linked_worktree(
+        common, tmp_path / "t3" / "worktrees" / "acme-app" / "t3-1a2b3c", "t3"
+    )
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "acme_app"
+
+
+def test_project_wing_same_branch_name_in_two_repos_stays_apart(tmp_path):
+    # Herdr style: <root>/<repo>/<branch>, where the leaf is a branch name.
+    from mempalace.hooks_cli import _project_wing
+
+    for repo in ("alpha", "beta"):
+        common = _make_main_repo(tmp_path / "src" / repo)
+        _add_linked_worktree(common, tmp_path / "herdr" / repo / "dev", "dev")
+    alpha = _write_transcript_with_cwd(
+        tmp_path, str(tmp_path / "herdr" / "alpha" / "dev"), "a.jsonl"
+    )
+    beta = _write_transcript_with_cwd(tmp_path, str(tmp_path / "herdr" / "beta" / "dev"), "b.jsonl")
+    assert _project_wing(alpha) == "alpha"
+    assert _project_wing(beta) == "beta"
+
+
+def test_project_wing_sibling_worktree_files_under_the_repo(tmp_path):
+    # Plain `git worktree add ../<repo>-<branch>`, with a relative gitdir.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "repo-feature", "repo-feature", relative=True)
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_subdirectory_of_a_worktree_files_under_the_repo(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "wt1", "wt1")
+    sub = wt / "packages" / "api"
+    sub.mkdir(parents=True)
+    path = _write_transcript_with_cwd(tmp_path, str(sub))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_worktree_of_a_bare_repo_drops_the_git_suffix(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = tmp_path / "repos" / "my-app.git"
+    (common / "worktrees").mkdir(parents=True)
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "main", "main")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "my_app"
+
+
+def test_project_wing_bare_repo_in_a_dot_folder_uses_the_enclosing_project(tmp_path):
+    # "<proj>/.bare" holds the bare repo, "<proj>/.git" points at it, and the
+    # worktrees sit beside it: the project is <proj>, not ".bare".
+    from mempalace.hooks_cli import _project_wing
+
+    proj = tmp_path / "code" / "acme-app"
+    common = proj / ".bare"
+    (common / "worktrees").mkdir(parents=True)
+    (proj / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+    wt = _add_linked_worktree(common, proj / "feature-x", "feature-x", relative=True)
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "acme_app"
+
+
+def test_project_wing_windows_style_paths_in_a_worktree(tmp_path):
+    # Backslashes in both the recorded cwd and the gitdir pointer.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(
+        common, tmp_path / "wts" / "wt1", "wt1", relative=True, backslashes=True
+    )
+    path = _write_transcript_with_cwd(tmp_path, str(wt).replace("/", "\\"))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_codex_rollout_in_a_worktree(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "wt1", "wt1")
+    path = tmp_path / "rollout.jsonl"
+    meta = {"type": "session_meta", "payload": {"cwd": str(wt)}}
+    path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    assert _project_wing(str(path)) == "repo"
+
+
+def test_project_wing_normal_checkout_and_its_subdirectory_are_unchanged(tmp_path):
+    # Wing stability (#2057): only linked worktrees change behaviour.
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "acme-app"
+    _make_main_repo(repo)
+    sub = repo / "packages" / "api"
+    sub.mkdir(parents=True)
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(repo), "a.jsonl")) == "acme_app"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(sub), "b.jsonl")) == "api"
+
+
+def test_project_wing_non_git_and_deleted_folders_keep_the_leaf(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    gone = tmp_path / "t3" / "worktrees" / "acme-app" / "t3-gone"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(notes), "a.jsonl")) == "notes"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(gone), "b.jsonl")) == "t3_gone"
+
+
+def test_project_wing_deleted_in_project_worktree_still_collapses(tmp_path):
+    # The marker-based collapse stays as the fallback once the folder is gone.
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "acme-app"
+    _make_main_repo(repo)
+    gone = repo / ".claude" / "worktrees" / "gone"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(gone))) == "acme_app"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    ["garbage", "missing_gitdir", "missing_commondir", "binary"],
+)
+def test_project_wing_broken_worktree_pointers_fall_back(tmp_path, setup):
+    from mempalace.hooks_cli import _project_wing
+
+    wt = tmp_path / "wts" / "wt-leaf"
+    wt.mkdir(parents=True)
+    common = _make_main_repo(tmp_path / "repo")
+    if setup == "garbage":
+        (wt / ".git").write_text("this is not a git pointer\n", encoding="utf-8")
+    elif setup == "missing_gitdir":
+        (wt / ".git").write_text(f"gitdir: {tmp_path / 'nowhere'}\n", encoding="utf-8")
+    elif setup == "missing_commondir":
+        # A submodule-style pointer: a gitdir with no commondir file.
+        gitdir = common / "modules" / "sub"
+        gitdir.mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    else:
+        (wt / ".git").write_bytes(b"\xff\xfe\x00gitdir: \x00\x80")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "wt_leaf"
+
+
+def test_project_wing_home_directory_wins_even_inside_a_worktree(tmp_path, monkeypatch):
+    from mempalace import hooks_cli
+
+    common = _make_main_repo(tmp_path / "dotfiles")
+    home = _add_linked_worktree(common, tmp_path / "home" / "me", "me")
+    monkeypatch.setattr(hooks_cli.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(hooks_cli.sys, "platform", "linux")
+    path = _write_transcript_with_cwd(tmp_path, str(home))
+    assert hooks_cli._project_wing(path) == "linux_workstation"
+
+
+def test_ingest_transcript_files_a_worktree_session_under_the_main_project(tmp_path, monkeypatch):
+    # The diary checkpoint and the ingest share _project_wing; check ingest end to end.
+    from mempalace import hooks_cli
+
+    common = _make_main_repo(tmp_path / "acme-app")
+    wt = _add_linked_worktree(common, tmp_path / "t3" / "acme-app" / "t3-9f8e", "t3-9f8e")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    Path(path).write_text(Path(path).read_text() + "x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: None)
+
+    class Routing:
+        blocked = False
+        use_daemon = False
+
+    monkeypatch.setattr(hooks_cli, "_current_hook_write_routing", lambda: Routing())
+    spawned = []
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", lambda cmd: spawned.append(cmd))
+    hooks_cli._ingest_transcript(path)
+    assert spawned and spawned[0][-2:] == ["--wing", "acme_app"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_project_wing_real_git_worktree(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "real-repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "init")
+    wt = tmp_path / "elsewhere" / "feature-x"
+    git("worktree", "add", "-q", "-b", "feature-x", str(wt))
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "real_repo"

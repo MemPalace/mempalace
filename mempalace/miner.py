@@ -7,23 +7,41 @@ Routes each file to the right room based on content.
 Stores verbatim chunks as drawers. No summaries. Ever.
 """
 
+import fnmatch
+import hashlib
+import logging
 import os
 import re
-import sys
 import shlex
-import hashlib
-import fnmatch
-import logging
-from pathlib import Path
-from datetime import datetime
+import stat
+import sys
 from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
-from .entity_detector import _apply_known_systems_prepass, _get_coca_filter
+from . import paths
+from ._env import env_str, parse_number
+from .entity_detector import (
+    _apply_known_systems_prepass,
+    _entity_blocklist,
+    _get_coca_filter,
+    _use_english_filters,
+)
+from .fsio import atomic_write_json, encoding_metadata, move_aside, read_source_text
+
+# Module-level import so tests can patch it as
+# ``mempalace.miner.compute_hallways_for_wing``. The integration call
+# lives at the end of _mine_impl, alongside the existing
+# ``_compute_topic_tunnels_for_wing`` post-mine block.
+from .hallways import compute_hallways_for_wing
+from .ids import ID_RECIPE, make_drawer_id_from_chunk
+from .metadata_types import is_bookkeeping
 from .palace import (
     NORMALIZE_VERSION,
     SKIP_DIRS,
     MineValidationError,
+    StaleDrawerPurgeFailed,
     _candidate_entity_words,
     _open_collection_or_explain,
     _validate_palace_fts5_after_mine,
@@ -33,17 +51,80 @@ from .palace import (
     get_collection,
     mine_lock,
     mine_palace_lock,
+    mine_yield_point,
+    open_aaak_collection,
+    palace_write_serial,
+    prefetch_complete_mtimes,
+    print_files_failed,
     purge_file_closets,
+    raise_if_files_failed,
     upsert_closet_lines,
+    write_file_drawers,
 )
 
-# Module-level import so tests can patch it as
-# ``mempalace.miner.compute_hallways_for_wing``. The integration call
-# lives at the end of _mine_impl, alongside the existing
-# ``_compute_topic_tunnels_for_wing`` post-mine block.
-from .hallways import compute_hallways_for_wing
+# Re-exported: callers and tests import these from the miner.
+from .project_config import (  # noqa: F401
+    MEMPALACE_PROJECT_FILES,
+    PROJECT_CONFIG_FILENAMES,
+    find_project_config,
+)
+from .source_identity import source_directory_identity
+from .timeutil import utc_now_iso
 
-logger = logging.getLogger("mempalace_mcp")
+logger = logging.getLogger(__name__)
+
+
+def _path_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.expanduser().resolve().relative_to(root.expanduser().resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _read_text_no_follow(filepath: Path, root: Path) -> Optional[tuple[str, float, str]]:
+    """``(content, mtime, encoding)`` for a regular file under ``root``, else None.
+
+    The mtime is from the same ``fstat`` that validated the file, so callers
+    never need a later ``os.path.getmtime()`` that could observe an append
+    (#22). See ``fsio.read_source_text`` for how the bytes are decoded.
+    """
+    if not _path_within_root(filepath, root):
+        return None
+    try:
+        content, encoding, mtime = read_source_text(filepath, max_bytes=MAX_FILE_SIZE)
+    except OSError:
+        return None
+    return content, mtime, encoding
+
+
+PHP_EXTENSIONS = {
+    # Compound Blade templates such as ``view.blade.php`` are covered by the
+    # final ``.php`` suffix.
+    ".php",
+    ".php3",
+    ".php4",
+    ".php5",
+    ".php7",
+    ".php8",
+    ".phtml",
+    ".phps",
+    ".phpt",
+    ".inc",
+    ".aw",
+    ".fcgi",
+    ".ctp",
+    ".module",
+    ".install",
+    ".profile",
+    ".theme",
+    ".engine",
+    ".twig",
+    ".blade",
+    ".tpl",
+    ".latte",
+    ".volt",
+}
 
 READABLE_EXTENSIONS = {
     ".txt",
@@ -62,19 +143,38 @@ READABLE_EXTENSIONS = {
     ".java",
     ".go",
     ".rs",
+    ".swift",
+    ".kt",
+    ".kts",
     ".rb",
     ".sh",
     ".csv",
     ".sql",
     ".toml",
-}
+    ".tex",
+    ".bib",
+    # C / C++
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".cxx",
+    ".inl",
+    # C# / .NET
+    ".cs",
+    ".csproj",
+    ".sln",
+    ".razor",
+    ".cshtml",
+    # Dynamics 365 Business Central (AL language) source.
+    ".al",
+    # PowerShell scripts, the Windows counterpart of ``.sh`` above.
+    ".ps1",
+} | PHP_EXTENSIONS
 
 SKIP_FILENAMES = {
-    "entities.json",
-    "mempalace.yaml",
-    "mempalace.yml",
-    "mempal.yaml",
-    "mempal.yml",
+    *MEMPALACE_PROJECT_FILES,
     ".gitignore",
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -86,20 +186,19 @@ SKIP_FILENAMES = {
 # ``mempalace.miner`` keep working unchanged. Single source of truth
 # lives in ``config.DEFAULT_CHUNK_*``.
 from .config import (  # noqa: E402  (kept here for the legacy alias)
-    DEFAULT_CHUNK_SIZE as CHUNK_SIZE,
     DEFAULT_CHUNK_OVERLAP as CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE as CHUNK_SIZE,
     DEFAULT_MIN_CHUNK_SIZE as MIN_CHUNK_SIZE,
 )
 
-DRAWER_UPSERT_BATCH_SIZE = 1000
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 MB — skip files larger than this.
 # A safety rail against pathological generated artifacts (lockfiles not in
 # SKIP_FILENAMES, vendored data dumps, etc.). Originally 500 to bound ONNX
-# runtime `bad allocation` errors on Windows (#1296), but at CHUNK_SIZE=800
-# that capped legitimate long-form content (#1455: full-text scholarly
+# runtime `bad allocation` errors on Windows, but at CHUNK_SIZE=800
+# that capped legitimate long-form content (full-text scholarly
 # editions, novels) at ~400 KB. The new default leaves two orders of
 # magnitude of safety margin against the original lockfile case
-# (~1124 chunks for `pnpm-lock.yaml` per #1296) while not touching
+# (~1124 chunks for a large `pnpm-lock.yaml`) while not touching
 # hand-written prose. Per-ONNX-call exposure is bounded by
 # `DRAWER_UPSERT_BATCH_SIZE` (1000 chunks/batch) regardless of this cap,
 # so the cap is a per-file admission rail, not a per-batch limit. Lower
@@ -136,22 +235,14 @@ def _resolve_max_chunks_per_file(override: Optional[int] = None) -> int:
             )
             return MAX_CHUNKS_PER_FILE
         return int(override)
-    raw = os.environ.get("MEMPALACE_MAX_CHUNKS_PER_FILE")
+    raw = env_str("MEMPALACE_MAX_CHUNKS_PER_FILE")
     if raw is None:
         return MAX_CHUNKS_PER_FILE
-    try:
-        val = int(raw)
-    except ValueError:
+    val = parse_number(raw, int)
+    if val is None or val < 0:
         print(
-            f"  ! WARNING: MEMPALACE_MAX_CHUNKS_PER_FILE={raw!r} is not an integer; "
-            f"using default {MAX_CHUNKS_PER_FILE}",
-            file=sys.stderr,
-        )
-        return MAX_CHUNKS_PER_FILE
-    if val < 0:
-        print(
-            f"  ! WARNING: MEMPALACE_MAX_CHUNKS_PER_FILE={val} is negative; "
-            f"using default {MAX_CHUNKS_PER_FILE}",
+            f"  ! WARNING: MEMPALACE_MAX_CHUNKS_PER_FILE={raw!r} is not a non-negative "
+            f"integer; using default {MAX_CHUNKS_PER_FILE}",
             file=sys.stderr,
         )
         return MAX_CHUNKS_PER_FILE
@@ -170,20 +261,16 @@ class GitignoreMatcher:
         self.base_dir = base_dir
         self.rules = rules
 
-    @classmethod
-    def from_dir(cls, dir_path: Path):
-        gitignore_path = dir_path / ".gitignore"
-        if not gitignore_path.is_file():
-            return None
+    @staticmethod
+    def _parse_rules(lines):
+        """Parse an iterable of raw pattern strings into a list of rule dicts.
 
-        try:
-            lines = gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except Exception:
-            return None
-
+        Shared by :meth:`from_dir` and :meth:`from_patterns` so both paths
+        stay in sync with the gitignore parsing semantics.
+        """
         rules = []
         for raw_line in lines:
-            line = raw_line.strip()
+            line = str(raw_line).strip()
             if not line:
                 continue
 
@@ -215,11 +302,45 @@ class GitignoreMatcher:
                     "negated": negated,
                 }
             )
+        return rules
 
-        if not rules:
+    @classmethod
+    def from_dir(cls, dir_path: Path):
+        gitignore_path = dir_path / ".gitignore"
+        if not gitignore_path.is_file():
             return None
 
+        try:
+            lines = gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            return None
+
+        rules = cls._parse_rules(lines)
+        if not rules:
+            return None
         return cls(dir_path, rules)
+
+    @classmethod
+    def from_patterns(cls, base_dir: Path, patterns):
+        """Create a matcher from an explicit list of gitignore-inspired pattern strings.
+
+        Supports a gitignore-inspired subset of pattern syntax for
+        ``exclude_patterns`` in ``mempalace.yaml``.  Patterns are parsed by
+        the same rule parser used for ``.gitignore`` files, so familiar
+        constructs (trailing ``/`` for dir-only, leading ``/`` for anchoring,
+        ``!`` negation, ``**`` globs) work as expected.  Full gitignore
+        semantics are not guaranteed for every edge case.
+
+        ``patterns`` must be a list of strings.  A single string is coerced
+        to a one-element list for convenience.  Non-string entries are
+        converted via ``str()``.
+        """
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        rules = cls._parse_rules(patterns)
+        if not rules:
+            return None
+        return cls(base_dir, rules)
 
     def matches(self, path: Path, is_dir: bool = None):
         try:
@@ -258,25 +379,41 @@ class GitignoreMatcher:
         return any(fnmatch.fnmatch(part, pattern) for part in parts)
 
     def _match_from_root(self, target_parts: list, pattern_parts: list) -> bool:
-        def matches(path_index: int, pattern_index: int) -> bool:
-            if pattern_index == len(pattern_parts):
-                return True
+        """Whether ``pattern_parts`` matches a prefix of ``target_parts``.
 
-            if path_index == len(target_parts):
-                return all(part == "**" for part in pattern_parts[pattern_index:])
+        ``**`` spans zero or more path segments. A pattern that is consumed
+        before the path is matches (an ignored directory covers everything
+        under it); a path that is consumed first matches only if what is
+        left of the pattern is all ``**``.
 
-            pattern_part = pattern_parts[pattern_index]
-            if pattern_part == "**":
-                return matches(path_index, pattern_index + 1) or matches(
-                    path_index + 1, pattern_index
-                )
-
-            if not fnmatch.fnmatch(target_parts[path_index], pattern_part):
-                return False
-
-            return matches(path_index + 1, pattern_index + 1)
-
-        return matches(0, 0)
+        Solved as a table over (path index, pattern index), so the cost is
+        the product of the two lengths. The obvious recursion branches on
+        every ``**`` and is exponential in the number of ``**`` segments: a
+        ``.gitignore`` line of a dozen of them, in a repository the user
+        only cloned, kept ``mempalace mine`` busy for minutes.
+        """
+        # Adjacent ``**`` segments mean the same as one.
+        pattern = [
+            part
+            for index, part in enumerate(pattern_parts)
+            if not (part == "**" and index and pattern_parts[index - 1] == "**")
+        ]
+        n, m = len(target_parts), len(pattern)
+        # match[i][j]: target_parts[i:] is matched by pattern[j:].
+        match = [[False] * (m + 1) for _ in range(n + 1)]
+        for i in range(n + 1):
+            match[i][m] = True
+        for j in range(m - 1, -1, -1):
+            match[n][j] = pattern[j] == "**" and match[n][j + 1]
+        for i in range(n - 1, -1, -1):
+            segment = target_parts[i]
+            for j in range(m - 1, -1, -1):
+                part = pattern[j]
+                if part == "**":
+                    match[i][j] = match[i][j + 1] or match[i + 1][j]
+                else:
+                    match[i][j] = fnmatch.fnmatch(segment, part) and match[i + 1][j + 1]
+        return match[0][0]
 
 
 def load_gitignore_matcher(dir_path: Path, cache: dict):
@@ -284,6 +421,49 @@ def load_gitignore_matcher(dir_path: Path, cache: dict):
     if dir_path not in cache:
         cache[dir_path] = GitignoreMatcher.from_dir(dir_path)
     return cache[dir_path]
+
+
+def _repo_common_dir(project_path: Path) -> Optional[Path]:
+    """Resolve the Git directory holding a checkout's shared exclude file."""
+    git_dir = project_path / ".git"
+    if git_dir.is_file():
+        marker = git_dir.read_text(encoding="utf-8", errors="surrogateescape").strip()
+        if not marker.startswith("gitdir:") or not marker[7:].strip():
+            return None
+        git_dir = project_path / marker[7:].strip()
+    elif not git_dir.is_dir():
+        return None
+    try:
+        common = (
+            (git_dir / "commondir").read_text(encoding="utf-8", errors="surrogateescape").strip()
+        )
+    except FileNotFoundError:
+        return git_dir
+    return git_dir / common if common else None
+
+
+def load_repo_exclude_matcher(project_path: Path, cache: dict):
+    """Cache common Git excludes, anchored at the checkout's project root.
+
+    Linked worktrees point to their administration directory through a
+    ``.git`` file, then to the shared Git directory through ``commondir``.
+    Its exclude patterns have lower precedence than per-directory gitignores.
+    The tuple cache key keeps these rules separate from directory matchers.
+    """
+    cache_key = (project_path, "git_info_exclude")
+    if cache_key not in cache:
+        try:
+            common = _repo_common_dir(project_path)
+            lines = (
+                (common / "info" / "exclude").read_text(encoding="utf-8", errors="surrogateescape")
+                if common is not None
+                else ""
+            )
+        except OSError:
+            cache[cache_key] = None
+        else:
+            cache[cache_key] = GitignoreMatcher.from_patterns(project_path, lines.splitlines())
+    return cache[cache_key]
 
 
 def is_gitignored(path: Path, matchers: list, is_dir: bool = False) -> bool:
@@ -296,9 +476,25 @@ def is_gitignored(path: Path, matchers: list, is_dir: bool = False) -> bool:
     return ignored
 
 
-def should_skip_dir(dirname: str) -> bool:
-    """Skip known generated/cache directories before gitignore matching."""
-    return dirname in SKIP_DIRS or dirname.endswith(".egg-info")
+def should_skip_dir(dir_path: Path) -> bool:
+    """Skip known generated/cache directories before gitignore matching.
+
+    Takes the full directory path so layout-dependent cases can be detected:
+
+    - Any directory whose basename is in ``SKIP_DIRS`` (e.g. ``.worktrees``),
+      or ends in ``.egg-info``, is skipped outright.
+    - A ``worktrees`` directory is skipped ONLY when it sits directly under a
+      ``.claude`` directory (``<project>/.claude/worktrees/``). That is the
+      Claude Code worktree layout containing duplicate checkouts. A
+      genuine ``src/worktrees`` Python package is NOT under ``.claude`` and
+      still mines.
+    """
+    dirname = dir_path.name
+    if dirname in SKIP_DIRS or dirname.endswith(".egg-info"):
+        return True
+    if dirname == "worktrees" and dir_path.parent.name == ".claude":
+        return True
+    return False
 
 
 def normalize_include_paths(include_ignored: list) -> set:
@@ -348,51 +544,117 @@ def is_force_included(path: Path, project_path: Path, include_paths: set) -> boo
     return False
 
 
+def _apply_exclude_patterns_to_prescanned_files(
+    files: list, project_path: Path, exclude_patterns: list, include_ignored: list
+) -> list:
+    """Filter a caller-provided (already-scanned) file list by exclude_patterns.
+
+    scan_project() applies exclude_patterns itself, but a caller that passes
+    its own pre-scanned ``files`` list bypasses that -- so callers reusing a
+    scan (e.g. the init double-scan) still need per-project exclusions
+    applied here. force_include paths are preserved, matching scan_project's
+    own precedence.
+    """
+    include_paths = normalize_include_paths(include_ignored)
+    exclude_matcher = GitignoreMatcher.from_patterns(project_path, exclude_patterns)
+    if exclude_matcher is None:
+        return files
+    return [
+        file_path
+        for file_path in files
+        if is_force_included(file_path, project_path, include_paths)
+        or exclude_matcher.matches(file_path, is_dir=False) is not True
+    ]
+
+
 # =============================================================================
 # CONFIG
 # =============================================================================
 
 
+def _valid_room_name(value) -> str | None:
+    """``value`` as ``sanitize_name`` returns it, or None when it is rejected."""
+    from .config import sanitize_name
+
+    try:
+        return sanitize_name(value, "room")
+    except ValueError:
+        return None
+
+
+def _clean_room_names(rooms: list, source: str) -> list:
+    """``rooms`` with names that are safe to store on drawers and print.
+
+    A project config can arrive with a cloned repository, and room names reach
+    wake-up text. A rejected name becomes its slug, as ``rooms.py`` does for
+    proposed names, and keeps its config spelling as ``match_name``, so files
+    route exactly as before and only the stored name changes. With no usable slug
+    the room is dropped and its files fall through to the other rooms or
+    ``general``. Either way the file is still mined. Only scalars are turned into
+    text, because yaml aliases can build a small value whose text form is
+    exponentially large.
+    """
+    clean = []
+    for room in rooms:
+        raw = room.get("name") if isinstance(room, dict) else None
+        name = _valid_room_name(raw)
+        if name is None:
+            from .rooms import slugify_room
+
+            text = str(raw) if isinstance(raw, (str, int, float)) else ""
+            name = _valid_room_name(slugify_room(text)) if text else None
+            outcome = f"using '{name}'" if name else "skipping that room"
+            shown = ascii(text[:80]) if text else f"of type {type(raw).__name__}"
+            print(f"  Invalid room name {shown} in {source}: {outcome}.", file=sys.stderr)
+            if name:
+                clean.append({**room, "name": name, "match_name": text})
+        else:
+            clean.append({**room, "name": name})
+    return clean
+
+
 def load_config(project_dir: str) -> dict:
-    """Load mempalace.yaml from project directory (falls back to mempal.yaml)."""
+    """Load the project config from ``project_dir``.
+
+    Resolution order is :data:`PROJECT_CONFIG_FILENAMES`: ``mempalace.yaml``,
+    ``mempalace.yml``, then the legacy ``mempal.yaml`` and ``mempal.yml``.
+    Without any of them the auto-detected defaults are returned.
+    """
     import yaml
 
     resolved_project_dir = Path(project_dir).expanduser().resolve()
-    config_path = resolved_project_dir / "mempalace.yaml"
-    if not config_path.exists():
-        # Fallback to legacy name
-        legacy_path = resolved_project_dir / "mempal.yaml"
-        if legacy_path.exists():
-            config_path = legacy_path
-        else:
-            from .config import normalize_wing_name
+    config_path = find_project_config(resolved_project_dir)
+    if config_path is None:
+        from .config import normalize_wing_name
 
-            # Normalize the dirname-derived fallback wing the same way
-            # ``cmd_init`` and ``room_detector_local`` do — otherwise a
-            # hyphenated project mined without a yaml file lands under a
-            # raw-name wing while ``topics_by_wing`` was keyed under the
-            # normalized slug, silently dropping every topic tunnel
-            # (the no-yaml branch of issue #1194).
-            wing_name = normalize_wing_name(resolved_project_dir.name)
-            print(
-                f"  No mempalace.yaml found in {resolved_project_dir} "
-                f"— using auto-detected defaults (wing='{wing_name}'). "
-                "Directories with the same basename will share a wing; "
-                "add mempalace.yaml to disambiguate.",
-                file=sys.stderr,
-            )
-            return {
-                "wing": wing_name,
-                "rooms": [
-                    {
-                        "name": "general",
-                        "description": "All project files",
-                        "keywords": ["general"],
-                    }
-                ],
-            }
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+        # Normalize the dirname-derived fallback wing the same way
+        # ``cmd_init`` and ``room_detector_local`` do — otherwise a
+        # hyphenated project mined without a yaml file lands under a
+        # raw-name wing while ``topics_by_wing`` was keyed under the
+        # normalized slug, silently dropping every topic tunnel.
+        wing_name = normalize_wing_name(resolved_project_dir.name)
+        print(
+            f"  No mempalace.yaml found in {resolved_project_dir} "
+            f"— using auto-detected defaults (wing='{wing_name}'). "
+            "Directories with the same basename will share a wing; "
+            "add mempalace.yaml to disambiguate.",
+            file=sys.stderr,
+        )
+        return {
+            "wing": wing_name,
+            "rooms": [
+                {
+                    "name": "general",
+                    "description": "All project files",
+                    "keywords": ["general"],
+                }
+            ],
+        }
+    with open(config_path, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    if isinstance(config, dict) and isinstance(config.get("rooms"), list):
+        config["rooms"] = _clean_room_names(config["rooms"], config_path.name)
+    return config
 
 
 # =============================================================================
@@ -422,6 +684,14 @@ def _name_matches(a: str, b: str) -> bool:
     return b in _tokens(a) or a in _tokens(b)
 
 
+def _match_name(room: dict) -> str:
+    """The spelling ``room`` routes by, which is never a slug made from it.
+
+    A slug can be as short as ``c``, and content scoring would count that letter.
+    """
+    return room.get("match_name", room["name"])
+
+
 def detect_room(filepath: Path, content: str, rooms: list, project_path: Path) -> str:
     """
     Route a file to the right room.
@@ -439,19 +709,19 @@ def detect_room(filepath: Path, content: str, rooms: list, project_path: Path) -
     path_parts = relative.replace("\\", "/").split("/")
     for part in path_parts[:-1]:  # skip filename itself
         for room in rooms:
-            candidates = [room["name"].lower()] + [k.lower() for k in room.get("keywords", [])]
+            candidates = [_match_name(room).lower()] + [k.lower() for k in room.get("keywords", [])]
             if any(_name_matches(part, c) for c in candidates):
                 return room["name"]
 
     # Priority 2: filename matches room name
     for room in rooms:
-        if _name_matches(filename, room["name"]):
+        if _name_matches(filename, _match_name(room)):
             return room["name"]
 
     # Priority 3: keyword scoring from room keywords + name
     scores = defaultdict(int)
     for room in rooms:
-        keywords = room.get("keywords", []) + [room["name"]]
+        keywords = room.get("keywords", []) + [_match_name(room)]
         for kw in keywords:
             count = content_lower.count(kw.lower())
             scores[room["name"]] += count
@@ -483,7 +753,7 @@ def chunk_text(
 
     ``line_start`` / ``line_end`` are 1-indexed line numbers in the stripped
     source, giving an approximate locator for where the chunk came from.
-    Closet pointers (Tier 6a) use this to emit ``YYYY-MM-DD:L42-L78`` segments
+    Closet pointers use this to emit ``YYYY-MM-DD:L42-L78`` segments
     so retrieval can jump straight to the right span without opening the
     whole drawer.
 
@@ -501,18 +771,24 @@ def chunk_text(
     # values, but ``chunk_text`` is a public function — direct callers
     # (tests, library users, future caller paths) might still pass
     # values that would loop forever. Fail fast and loud rather than
-    # hang. See review feedback on #1024.
+    # hang.
     if not isinstance(chunk_size, int) or chunk_size <= 0:
         raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
     if not isinstance(chunk_overlap, int) or chunk_overlap < 0:
         raise ValueError(f"chunk_overlap must be a non-negative int, got {chunk_overlap!r}")
-    if chunk_overlap >= chunk_size:
-        # ``start = end - chunk_overlap`` would not advance (or would go
-        # backward) when overlap >= size, producing an infinite loop on
-        # any non-empty input.
+    if chunk_overlap > chunk_size // 2:
+        # The windowing loop pulls ``end`` back to a boundary only when that
+        # boundary is past ``start + chunk_size // 2`` (the rfind guards below),
+        # so a pulled chunk always spans more than ``chunk_size // 2`` chars.
+        # ``start = end - chunk_overlap`` therefore advances only while
+        # ``chunk_overlap <= chunk_size // 2``; a larger overlap makes ``start``
+        # stall or move backward and the loop spins forever on short-line
+        # content. The largest safe value is ``chunk_size // 2`` (half,
+        # rounded down for odd sizes), which still advances and stays allowed.
         raise ValueError(
-            f"chunk_overlap ({chunk_overlap}) must be less than chunk_size "
-            f"({chunk_size}); equality or greater would loop forever"
+            f"chunk_overlap ({chunk_overlap}) must be at most chunk_size // 2 "
+            f"({chunk_size // 2}); a larger overlap can loop forever on "
+            f"short-line content"
         )
     if not isinstance(min_chunk_size, int) or min_chunk_size < 0:
         raise ValueError(f"min_chunk_size must be a non-negative int, got {min_chunk_size!r}")
@@ -525,6 +801,28 @@ def chunk_text(
     chunks = []
     start = 0
     chunk_index = 0
+
+    # Running newline tallies for the 1-indexed (line_start, line_end)
+    # locators emitted below. These replace the previous per-chunk
+    # ``content.count("\n", 0, pos)`` full-prefix rescans, which were O(pos)
+    # each and O(N*K) over K chunks: a 287 MB / ~433k-chunk file scanned
+    # ~1.2e14 bytes and ran for days, indistinguishable from a hang.
+    # ``start`` and ``end`` each advance monotonically for any
+    # ``chunk_overlap < chunk_size // 2`` (the default 800/100 config and
+    # every sane override), so counting only the newly-scanned span is O(N)
+    # total. Each position sequence keeps its own anchor; a backward step
+    # (a paragraph-boundary pull under a pathological near-``chunk_size``
+    # overlap, or a negative index) falls back to the exact full-prefix
+    # count. That fallback is defensive and does not fire on a terminating
+    # mine: the current windowing cannot send a filed chunk's ``start``
+    # backward without also entering a pre-existing infinite loop (overlap
+    # >= chunk_size // 2), so the else-branches read as uncovered. They keep
+    # every value byte-identical to the old form if the windowing ever gains
+    # a loop guard that admits backward steps.
+    _nl_before_start = 0
+    _start_anchor = 0
+    _nl_before_end = 0
+    _end_anchor = 0
 
     while start < len(content):
         end = min(start + chunk_size, len(content))
@@ -541,16 +839,27 @@ def chunk_text(
 
         chunk = content[start:end].strip()
         if len(chunk) >= min_chunk_size:
-            # Tier 6a — 1-indexed line range in the stripped source.
+            # 1-indexed line range in the stripped source.
             # Approximate locator (±1 at boundaries is fine for "jump to
             # roughly here"); exact-quote positioning is a future tier.
-            # Use the bounds form of ``str.count`` (counts on the original
-            # string with start/end limits) instead of slicing — slicing
-            # would allocate a new substring per chunk and produce O(N^2)
-            # work on a 500MB file with 50K chunks. Per PR #1579 review
-            # (gemini-code-assist, medium priority).
-            line_start = content.count("\n", 0, start) + 1
-            line_end = content.count("\n", 0, end) + 1
+            # ``str.count`` with bounds (not slicing) still avoids allocating
+            # a substring per chunk. The incremental anchors
+            # additionally avoid rescanning the whole prefix each time, the
+            # actual O(N*K) cost. Two anchors because ``start`` and
+            # ``end`` are distinct monotonic sequences; a backward step
+            # re-derives the value exactly from position 0.
+            if start >= _start_anchor:
+                _nl_before_start += content.count("\n", _start_anchor, start)
+                _start_anchor = start
+                line_start = _nl_before_start + 1
+            else:
+                line_start = content.count("\n", 0, start) + 1
+            if end >= _end_anchor:
+                _nl_before_end += content.count("\n", _end_anchor, end)
+                _end_anchor = end
+                line_end = _nl_before_end + 1
+            else:
+                line_end = content.count("\n", 0, end) + 1
             chunks.append(
                 {
                     "content": chunk,
@@ -571,7 +880,7 @@ def chunk_text(
 # =============================================================================
 
 
-_ENTITY_REGISTRY_PATH = os.path.join(os.path.expanduser("~"), ".mempalace", "known_entities.json")
+_ENTITY_REGISTRY_PATH = str(paths.state_path("known_entities.json"))
 _ENTITY_REGISTRY_CACHE: dict = {"mtime": None, "names": frozenset(), "raw": {}}
 _ENTITY_EXTRACT_WINDOW = 5000  # chars of content scanned for capitalized words
 _ENTITY_METADATA_LIMIT = 25  # max entities packed into the metadata field
@@ -681,7 +990,71 @@ def _set_wing_topics(existing: dict, wing_key: str, topics_for_wing: list, coerc
         existing.pop("topics_by_wing", None)
 
 
-def add_to_known_entities(entities_by_category: dict, wing: str = None) -> str:
+def _registry_to_merge_into(registry_path) -> Optional[dict]:
+    """The registry to merge into, or ``None`` when nothing may be written.
+
+    The merge rewrites the file whole, so folding a read that did not conclude
+    into an empty dict is what erased every category the registry held. Only
+    ``FileNotFoundError`` establishes that there is no registry here. A
+    truncated write, a byte that is not UTF-8, a hand-edit that lost a brace
+    and a file this process may not read are four different answers, and none
+    of them says the registry was empty.
+
+    A registry that reads but is not a JSON object is renamed aside first, and
+    the empty dict returned then starts a fresh one beside its bytes. A
+    registry that could not be read at all, or could not be moved aside,
+    answers ``None``: what is in memory at that point is one call's entities,
+    and writing those over a registry nobody read is how a permission bit
+    turns into a lost registry.
+
+    Printed rather than logged: the one caller is ``mempalace init``, which
+    configures no logging handler.
+    """
+    import json as _json
+
+    try:
+        raw = registry_path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        print(
+            f"  ! Not writing {registry_path}: it exists and could not be read "
+            f"({exc}), so it is not overwritten",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        # ``utf-8-sig`` rather than ``utf-8``: a BOM is what a Windows editor
+        # leaves on an otherwise valid registry, and ``json.loads`` on bytes
+        # accepts one, so decoding by hand has to accept it too.
+        loaded = _json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        # Both failures this catches are ValueErrors: JSONDecodeError for
+        # text that is not JSON, UnicodeDecodeError for bytes that are not
+        # UTF-8. Catching only the first is what let the second out of this
+        # call and into ``mempalace init`` as a traceback.
+        loaded = None
+    if isinstance(loaded, dict):
+        return loaded
+    try:
+        kept_at = move_aside(registry_path, label="unreadable")
+    except OSError as exc:
+        print(
+            f"  ! Not writing {registry_path}: it does not parse and could not be "
+            f"moved aside ({exc}), so it is not overwritten",
+            file=sys.stderr,
+        )
+        return None
+    if kept_at is not None:
+        print(
+            f"  ! Registry at {registry_path} does not parse; "
+            f"kept it as {kept_at} and started a new one",
+            file=sys.stderr,
+        )
+    return {}
+
+
+def add_to_known_entities(entities_by_category: dict, wing: str = None) -> Optional[str]:
     """Union ``entities_by_category`` into ``~/.mempalace/known_entities.json``.
 
     Accepts ``{category: [names]}`` shape as produced by ``mempalace init``
@@ -708,22 +1081,20 @@ def add_to_known_entities(entities_by_category: dict, wing: str = None) -> str:
     (notably ``cmd_init`` → ``cmd_mine`` in sequence) see the update
     immediately instead of waiting for a mtime re-check.
 
-    Returns the registry path as a string for logging.
+    Returns the registry path as a string for logging, or ``None`` when the
+    registry was left alone and nothing was written, so a caller does not
+    report an update that did not happen.
     """
-    import json as _json
     from pathlib import Path as _Path
 
     registry_path = _Path(_ENTITY_REGISTRY_PATH)
     registry_path.parent.mkdir(parents=True, exist_ok=True)
 
-    existing: dict = {}
-    if registry_path.exists():
-        try:
-            loaded = _json.loads(registry_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (_json.JSONDecodeError, OSError):
-            existing = {}
+    # A registry this call cannot merge into is kept rather than written over,
+    # and ``None`` here means nothing was written at all.
+    existing = _registry_to_merge_into(registry_path)
+    if existing is None:
+        return None
 
     def _coerce_name(value):
         if not value:
@@ -779,11 +1150,7 @@ def add_to_known_entities(entities_by_category: dict, wing: str = None) -> str:
     if topics_for_wing is not None:
         _set_wing_topics(existing, wing.strip(), topics_for_wing, _coerce_name)
 
-    registry_path.write_text(_json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
-    try:
-        registry_path.chmod(0o600)
-    except (OSError, NotImplementedError):
-        pass
+    atomic_write_json(registry_path, existing)
 
     # Invalidate in-process cache so later calls in the same run see the write.
     _ENTITY_REGISTRY_CACHE["mtime"] = None
@@ -842,6 +1209,39 @@ def detect_hall(content: str) -> str:
     return "general"
 
 
+def _is_cjk_entity_char(char: str) -> bool:
+    # Unicode 17 blocks keep newer Han characters recognized on older Python runtimes.
+    codepoint = ord(char)
+    return char in "々〆〇〻" or any(
+        start <= codepoint <= end
+        for start, end in (
+            (0x1100, 0x11FF),
+            (0x2E80, 0x2EFF),
+            (0x302E, 0x302F),
+            (0x3040, 0x30FF),
+            (0x3130, 0x318F),
+            (0x31C0, 0x31FF),
+            (0x3400, 0x4DBF),
+            (0x4E00, 0x9FFF),
+            (0xA960, 0xA97F),
+            (0xAC00, 0xD7FF),
+            (0xF900, 0xFAFF),
+            (0xFF65, 0xFF9F),
+            (0xFFA0, 0xFFDC),
+            (0x1AFF0, 0x1AFFF),
+            (0x1B000, 0x1B16F),
+            (0x20000, 0x2A6DF),
+            (0x2A700, 0x2EE5F),
+            (0x2F800, 0x2FA1F),
+            (0x30000, 0x3347F),
+        )
+    )
+
+
+def _is_variation_selector(char: str) -> bool:
+    return 0xFE00 <= ord(char) <= 0xFE0F or 0xE0100 <= ord(char) <= 0xE01EF
+
+
 def _extract_entities_for_metadata(content: str) -> str:
     """Extract entity names from content for metadata tagging.
 
@@ -866,12 +1266,23 @@ def _extract_entities_for_metadata(content: str) -> str:
         # behavior so a known entity like "Aya" tags drawers that mention
         # "aya" / "AYA" / "Aya". Without re.IGNORECASE, lowercase mentions
         # in chat transcripts and voice-typed content get silently untagged.
-        if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", content, re.IGNORECASE):
+        # CJK text can join names directly to adjacent words or particles.
+        # Keep the guard on each non-CJK edge of a mixed-script name.
+        left = "" if _is_cjk_entity_char(name[0]) else r"(?<!\w)"
+        end = len(name) - 1
+        while end > 0 and _is_variation_selector(name[end]):
+            end -= 1
+        right = "" if _is_cjk_entity_char(name[end]) else r"(?!\w)"
+        if re.search(left + re.escape(name) + right, content, re.IGNORECASE):
             matched.add(name)
 
-    coca_filter = _get_coca_filter()
+    from .config import MempalaceConfig
+
+    entity_langs = MempalaceConfig().entity_languages
+    entity_stoplist = {w.lower() for w in _ENTITY_STOPLIST} | _entity_blocklist(entity_langs)
+    coca_filter = _get_coca_filter() if _use_english_filters(entity_langs) else frozenset()
     window = content[:_ENTITY_EXTRACT_WINDOW]
-    # Tier 3 linguistics cleanup — known-systems compound pre-pass. Detects
+    # Known-systems compound pre-pass. Detects
     # multi-word product names atomically and masks them from the window so
     # the single-word extraction below doesn't decompose them into their
     # constituent tokens (which would then either get COCA-filtered or
@@ -880,9 +1291,9 @@ def _extract_entities_for_metadata(content: str) -> str:
     words = _candidate_entity_words(working_window)
     freq: dict = dict(compound_counts)
     for w in words:
-        if w in _ENTITY_STOPLIST:
+        if w.lower() in entity_stoplist:
             continue
-        # Tier 2 linguistics cleanup — drop common English content words
+        # Drop common English content words
         # ("Code", "Line", "Note", "Phase", …) from per-drawer entity
         # metadata so they don't poison hallways/tunnels/search.
         if w.lower() in coca_filter:
@@ -900,7 +1311,7 @@ def _extract_entities_for_metadata(content: str) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Tier 6a content-date extraction
+# Content-date extraction
 #
 # Hierarchy (first match wins):
 #   1. Filename — ISO regex on stem, then dateutil fuzzy parse for natural-
@@ -928,15 +1339,15 @@ _SLASH_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b")
 
 # Gate for dateutil fallback. A candidate string must match ONE of these
 # patterns to be considered a real date — otherwise dateutil's fuzzy mode
-# would hallucinate dates from any digit-bearing text (Igor's reproductions
-# on PR #1584: "tmp_random_file_5" → 2026-05-05, "Version 3.3.6" → 2006-03-03,
+# would hallucinate dates from any digit-bearing text (for example
+# "tmp_random_file_5" → 2026-05-05, "Version 3.3.6" → 2006-03-03,
 # "Tested with 1000 drawers" → 1000-05-22, etc.). The fuzzy=True flag is
 # never set — dateutil only runs in strict mode on a substring we've
 # already validated.
 #
 # Three accepted shapes (all require a 4-digit year explicitly):
-#   1. Numeric: 4-digit year + separator + 1-2 digit month + separator + 1-2 digit day
-#      ("2024-11-08", "2024 11 08", "2024/06/15", "2024.11.08")
+#   1. Numeric: 4-digit year + separator + 1-2 digit month + separator + 1-2 digit day,
+#      for example 2024-11-08, 2024 11 08, 2024/06/15 or 2024.11.08
 #   2. Month-name + day + year: "November 8 2024", "Nov 8 2024", "Apr 6 2011"
 #   3. Day + month-name + year: "8 November 2024", "8 Nov 2024", "6 April 2011"
 #
@@ -1027,7 +1438,7 @@ def _try_frontmatter_date(content: str) -> Optional[str]:
     Uses ``str.find`` to locate the closing ``\\n---`` delimiter and slices
     the frontmatter directly. The earlier implementation split the entire
     file into lines just to scan the first handful — wasteful on large
-    files. Per PR #1579 review (gemini-code-assist, medium priority).
+    files.
     """
     if not content:
         return None
@@ -1084,7 +1495,7 @@ def _try_content_body_date(content: str) -> Optional[str]:
 
     Uses ``str.find`` to skip frontmatter and bounded ``str.split(..., 10)``
     to bound the head extraction — never materializes a full line-list on a
-    large file. Per PR #1579 review (gemini-code-assist, medium priority).
+    large file.
     """
     if not content:
         return None
@@ -1166,28 +1577,37 @@ def _extract_content_date(source_file: str, content: str) -> Optional[str]:
     Returns ISO 'YYYY-MM-DD' string, or None if no date can be determined.
     See module-level comment block for the full hierarchy + design rationale.
     """
+    return _extract_content_date_with_source(source_file, content)[0]
+
+
+def _extract_content_date_with_source(source_file: str, content: str) -> tuple[Optional[str], str]:
+    """Return the inferred date and its evidence source, not verified authorship.
+
+    Preserve the existing extraction precedence. ``unknown`` means no date
+    was found; callers must not treat filing time as an extracted date.
+    """
     # 1. Filename
     result = _try_filename_date(source_file)
     if result:
-        return result
+        return result, "filename"
 
     # 2. YAML frontmatter
     result = _try_frontmatter_date(content)
     if result:
-        return result
+        return result, "frontmatter"
 
     # 3. Content body
     result = _try_content_body_date(content)
     if result:
-        return result
+        return result, "body"
 
     # 4. Filesystem mtime
     result = _try_mtime_date(source_file)
     if result:
-        return result
+        return result, "mtime"
 
     # 5. Nothing found — caller falls back to filed_at.
-    return None
+    return None, "unknown"
 
 
 def _build_drawer_metadata(
@@ -1201,6 +1621,9 @@ def _build_drawer_metadata(
     line_start: Optional[int] = None,
     line_end: Optional[int] = None,
     content_date: Optional[str] = None,
+    content_date_source: Optional[str] = None,
+    source_dir_ino: Optional[str] = None,
+    source_encoding: str = "utf-8",
 ) -> dict:
     """Build the metadata dict for one drawer without upserting.
 
@@ -1208,7 +1631,7 @@ def _build_drawer_metadata(
     of a file into a single ``collection.upsert`` — one embedding forward
     pass per batch instead of per chunk.
 
-    Tier 6a — ``line_start`` / ``line_end`` are optional 1-indexed line
+    ``line_start`` / ``line_end`` are optional 1-indexed line
     numbers in the source file. ``content_date`` is the optional ISO date
     extracted from filename / frontmatter / content body / mtime. When
     passed, they're stored in metadata so closet pointers can carry
@@ -1216,6 +1639,23 @@ def _build_drawer_metadata(
     (legacy callers, pre-Tier-6a drawers), the keys are absent from the
     returned dict and downstream code falls back to ``filed_at`` for the
     date and the 3-segment closet pointer format.
+
+    ``content_date_source`` records which extraction tier supplied the
+    date: filename, frontmatter, body, or mtime. A supplied date with no
+    recorded source is marked ``unknown``, never inferred retroactively.
+
+    ``source_dir_ino`` — the inode of the directory this file was read
+    from, as ``source_identity`` takes it. ``sync`` compares it against the
+    inode answering at the moment the verdict is formed, so a volume that is
+    away, a volume mounted in its place, and a bind mount over it all fail to
+    corroborate a removal. ``None`` when the directory could not be stat'ed,
+    and the key is then absent, which leaves that drawer exactly where it
+    was.
+
+    ``source_encoding`` is the codec the file decoded with; it is stamped
+    only when it is not UTF-8.
+
+    ``chunk_total`` (see #21) is stamped by ``write_file_drawers``, not here.
     """
     metadata = {
         "wing": wing,
@@ -1223,8 +1663,9 @@ def _build_drawer_metadata(
         "source_file": source_file,
         "chunk_index": chunk_index,
         "added_by": agent,
-        "filed_at": datetime.now().isoformat(),
+        "filed_at": utc_now_iso(),
         "normalize_version": NORMALIZE_VERSION,
+        "id_recipe": ID_RECIPE,
     }
     if source_mtime is not None:
         metadata["source_mtime"] = source_mtime
@@ -1234,6 +1675,10 @@ def _build_drawer_metadata(
         metadata["line_end"] = line_end
     if content_date:
         metadata["content_date"] = content_date
+        metadata["content_date_source"] = content_date_source or "unknown"
+    if source_dir_ino:
+        metadata["source_dir_ino"] = source_dir_ino
+    metadata.update(encoding_metadata(source_encoding))
     metadata["hall"] = detect_hall(content)
     entities = _extract_entities_for_metadata(content)
     if entities:
@@ -1250,13 +1695,23 @@ def add_drawer(
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
     """
-    drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
+    drawer_id = make_drawer_id_from_chunk(wing, room, source_file, chunk_index)
     try:
         source_mtime = os.path.getmtime(source_file)
     except OSError:
         source_mtime = None
+    # An external caller's drawer names a source file the same way a mined one
+    # does, and ``sync`` decides both by the same rule.
+    source_dir_ino = source_directory_identity(source_file)
     metadata = _build_drawer_metadata(
-        wing, room, source_file, chunk_index, agent, content, source_mtime
+        wing,
+        room,
+        source_file,
+        chunk_index,
+        agent,
+        content,
+        source_mtime,
+        source_dir_ino=source_dir_ino,
     )
     collection.upsert(
         documents=[content],
@@ -1269,6 +1724,24 @@ def add_drawer(
 # =============================================================================
 # PROCESS ONE FILE
 # =============================================================================
+
+
+def _prefetched_as_mined(source_file: str, mined_mtimes: Optional[dict]) -> bool:
+    """True when the prefetched groups prove ``file_already_mined()`` would
+    return True: a complete group's stored mtime matches the file's on-disk
+    mtime within the same 1 ms tolerance. False means "ask the palace", never
+    "not mined".
+    """
+    if not mined_mtimes:
+        return False
+    stored = mined_mtimes.get(source_file)
+    if not stored:
+        return False
+    try:
+        current_mtime = os.path.getmtime(source_file)
+    except OSError:
+        return False
+    return any(abs(mtime - current_mtime) < 0.001 for mtime in stored)
 
 
 def process_file(
@@ -1284,6 +1757,8 @@ def process_file(
     chunk_overlap: int = None,
     min_chunk_size: int = None,
     max_chunks_per_file: Optional[int] = None,
+    mined_mtimes: Optional[dict] = None,
+    aaak_col=None,
 ) -> tuple:
     """Read, chunk, route, and file one file.
 
@@ -1292,19 +1767,29 @@ def process_file(
     filed (pre- or post-lock re-check), unreadable (``OSError``), or
     too-short content (below ``min_chunk_size``). It is ``"chunk_cap"``
     when the per-file chunk cap aborted the file. Callers use the tag to
-    surface a separate counter in the mine summary (see #1455).
+    surface a separate counter in the mine summary. It is
+    ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
+    stay marked unfinished, and the mine counts it as an error rather than a
+    skip.
+
+    ``mined_mtimes`` is :func:`prefetch_complete_mtimes`'s map for this
+    mine. A file it proves already filed is skipped without querying the
+    palace; any other file goes through ``file_already_mined()``.
     """
     effective_min = min_chunk_size if min_chunk_size is not None else MIN_CHUNK_SIZE
 
     # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and file_already_mined(collection, source_file, check_mtime=True):
+    if not dry_run and (
+        _prefetched_as_mined(source_file, mined_mtimes)
+        or file_already_mined(collection, source_file, check_mtime=True, owner="project")
+    ):
         return 0, "general", None
 
-    try:
-        content = filepath.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    read_result = _read_text_no_follow(filepath, project_path)
+    if read_result is None:
         return 0, "general", None
+    content, read_mtime, source_encoding = read_result
 
     content = content.strip()
     if len(content) < effective_min:
@@ -1338,112 +1823,115 @@ def process_file(
         print(f"    [DRY RUN] {filepath.name} -> room:{room} ({len(chunks)} drawers)")
         return len(chunks), room, None
 
-    # Lock this file so concurrent agents don't interleave delete+insert.
-    # Without the lock, two agents can both pass file_already_mined(),
-    # both delete, and both insert — creating duplicates or losing data.
+    # Lock this file so concurrent agents don't interleave their writes and
+    # prunes. Without the lock, two agents can both pass file_already_mined()
+    # and both file the file — creating duplicates or losing data.
     with mine_lock(source_file):
         # Re-check after acquiring lock — another agent may have just finished
-        if file_already_mined(collection, source_file, check_mtime=True):
+        if file_already_mined(collection, source_file, check_mtime=True, owner="project"):
             return 0, room, None
 
-        # Purge stale drawers for this file before re-inserting the fresh chunks.
-        # Converts modified-file re-mines from upsert-over-existing-IDs (which hits
-        # hnswlib's thread-unsafe updatePoint path and can segfault on macOS ARM
-        # with chromadb 0.6.3) into a clean delete+insert, bypassing the update
-        # path entirely.
-        try:
-            collection.delete(where={"source_file": source_file})
-        except Exception:
-            logger.debug("Stale-drawer purge failed for %s", source_file, exc_info=True)
+        # source_mtime is the mtime paired with the content actually read
+        # above (from _read_text_no_follow's own fstat), not a fresh re-stat
+        # here -- see #22. Re-statting separately can observe a file that was
+        # appended to between the read and this point, stamping drawers with
+        # an mtime that doesn't match what was actually chunked; the next
+        # mine's freshness check then sees stored-mtime == current-disk-mtime
+        # and silently, permanently skips the appended tail.
+        source_mtime = read_mtime
 
-        # Batch chunks into bounded upserts so the embedding model sees many
-        # chunks per forward pass without building one huge Chroma/SQLite
-        # request for pathological files. A bad chunk can fail its sub-batch;
-        # that is the deliberate trade-off for amortizing embedding overhead.
-        try:
-            source_mtime = os.path.getmtime(source_file)
-        except OSError:
-            source_mtime = None
+        # Which directory this file is being read from, taken as its inode
+        # so ``sync`` can ask the same question later. Nothing is written to
+        # the source tree for this. A directory that cannot be stat'ed answers
+        # None and the drawers carry no identity, which is what every drawer
+        # filed before this looked like.
+        source_dir_ino = source_directory_identity(filepath)
 
-        # Tier 6a content-date: extract once per file (not per chunk) and
+        # Content date: extract once per file (not per chunk) and
         # share across all chunks. Reads filename / frontmatter / content /
         # mtime hierarchy. Returns None when nothing usable found → caller
         # falls back to filed_at downstream.
-        file_content_date = _extract_content_date(source_file, content)
+        file_content_date, file_content_date_source = _extract_content_date_with_source(
+            source_file, content
+        )
 
-        drawers_added = 0
-        # Accumulate drawer metadata across batches so the closet emitter
-        # below can consume it (Tier 6a date+line locators). Without this,
-        # the new ``drawer_metas`` kwarg never reaches ``build_closet_lines``
-        # in production and the 4-segment pointer form lives only in tests.
-        # Per PR #1584 review (Igor, 2026-05-22).
-        all_metas: list = []
-        for batch_start in range(0, len(chunks), DRAWER_UPSERT_BATCH_SIZE):
-            batch_docs: list = []
-            batch_ids: list = []
-            batch_metas: list = []
-            for chunk in chunks[batch_start : batch_start + DRAWER_UPSERT_BATCH_SIZE]:
-                drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk['chunk_index'])).encode()).hexdigest()[:24]}"
-                batch_docs.append(chunk["content"])
-                batch_ids.append(drawer_id)
-                batch_metas.append(
-                    _build_drawer_metadata(
-                        wing,
-                        room,
-                        source_file,
-                        chunk["chunk_index"],
-                        agent,
-                        chunk["content"],
-                        source_mtime,
-                        line_start=chunk.get("line_start"),
-                        line_end=chunk.get("line_end"),
-                        content_date=file_content_date,
-                    )
+        drawers = [
+            (
+                make_drawer_id_from_chunk(wing, room, source_file, chunk["chunk_index"]),
+                chunk["content"],
+                _build_drawer_metadata(
+                    wing,
+                    room,
+                    source_file,
+                    chunk["chunk_index"],
+                    agent,
+                    chunk["content"],
+                    source_mtime,
+                    line_start=chunk.get("line_start"),
+                    line_end=chunk.get("line_end"),
+                    content_date=file_content_date,
+                    content_date_source=file_content_date_source,
+                    source_dir_ino=source_dir_ino,
+                    source_encoding=source_encoding,
+                ),
+            )
+            for chunk in chunks
+        ]
+
+        def rebuild_closets(drawers_added):
+            # Build closet — the searchable index pointing to these drawers.
+            # Purge unconditionally: the old drawers this closet pointed at are
+            # gone, so a re-mine that ends up with zero filed drawers must still
+            # end up with zero closets, not stale ones dangling on deleted drawer
+            # IDs (see #24). Only the closet rebuild itself is conditional on
+            # there being new drawers to point at. A re-file that changed nothing
+            # keeps the closets it has, including LLM-generated ones.
+            if closets_col:
+                purge_file_closets(closets_col, source_file)
+            if closets_col and drawers_added > 0:
+                # Pass drawer_metas so build_closet_lines can emit the
+                # 4-segment pointer (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``)
+                # when line_start / line_end / content_date are present. Falls
+                # back to the legacy 3-segment form automatically when not.
+                closet_lines = build_closet_lines(
+                    source_file,
+                    [drawer_id for drawer_id, _, _ in drawers],
+                    content,
+                    wing,
+                    room,
+                    drawer_metas=[meta for _, _, meta in drawers],
                 )
-            collection.upsert(
-                documents=batch_docs,
-                ids=batch_ids,
-                metadatas=batch_metas,
-            )
-            drawers_added += len(batch_docs)
-            all_metas.extend(batch_metas)
+                closet_id_base = (
+                    f"closet_{wing}_{room}_{hashlib.sha256(source_file.encode()).hexdigest()[:24]}"
+                )
+                entities = _extract_entities_for_metadata(content)
+                closet_meta = {
+                    "wing": wing,
+                    "room": room,
+                    "source_file": source_file,
+                    "drawer_count": int(drawers_added),
+                    "filed_at": utc_now_iso(),
+                    "normalize_version": NORMALIZE_VERSION,
+                }
+                if entities:
+                    closet_meta["entities"] = entities
+                upsert_closet_lines(closets_col, closet_id_base, closet_lines, closet_meta)
 
-        # Build closet — the searchable index pointing to these drawers.
-        # Purge first: a re-mine (mtime change or normalize_version bump) must
-        # fully replace the prior closets, not append to them.
-        if closets_col and drawers_added > 0:
-            drawer_ids = [
-                f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(c['chunk_index'])).encode()).hexdigest()[:24]}"
-                for c in chunks
-            ]
-            # Pass drawer_metas so build_closet_lines can emit the Tier 6a
-            # 4-segment pointer (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``)
-            # when line_start / line_end / content_date are present. Falls
-            # back to the legacy 3-segment form automatically when not.
-            closet_lines = build_closet_lines(
+        # The project miner's own drawers for this path are replaced; a
+        # conversation, diary or manual drawer filed under the same path stays.
+        # A failed stale-drawer purge is an error the mine counts, not a skip.
+        try:
+            drawers_added = write_file_drawers(
+                collection,
                 source_file,
-                drawer_ids,
-                content,
-                wing,
-                room,
-                drawer_metas=all_metas,
+                drawers,
+                aaak_col=aaak_col,
+                owner="project",
+                before_complete=rebuild_closets,
             )
-            closet_id_base = (
-                f"closet_{wing}_{room}_{hashlib.sha256(source_file.encode()).hexdigest()[:24]}"
-            )
-            entities = _extract_entities_for_metadata(content)
-            closet_meta = {
-                "wing": wing,
-                "room": room,
-                "source_file": source_file,
-                "drawer_count": drawers_added,
-                "filed_at": datetime.now().isoformat(),
-                "normalize_version": NORMALIZE_VERSION,
-            }
-            if entities:
-                closet_meta["entities"] = entities
-            purge_file_closets(closets_col, source_file)
-            upsert_closet_lines(closets_col, closet_id_base, closet_lines, closet_meta)
+        except StaleDrawerPurgeFailed as exc:
+            print(f"  ! [error] {filepath.name[:50]:50} {exc}", file=sys.stderr)
+            return 0, room, "purge_failed"
 
     return drawers_added, room, None
 
@@ -1457,18 +1945,40 @@ def scan_project(
     project_dir: str,
     respect_gitignore: bool = True,
     include_ignored: list = None,
+    exclude_patterns: list = None,
 ) -> list:
     """Return list of all readable file paths under ``project_dir``.
 
     Skips symlinks and oversized files. Each skipped symlink is logged to
     ``sys.stderr`` with a ``  SKIP: <relative-path> (symlink)`` line so the
     caller can tell why a directory looks empty after walking.
+
+    When ``respect_gitignore`` is set, both per-directory ``.gitignore``
+    files AND the repository-level ``<project>/.git/info/exclude`` are
+    honoured (see :func:`load_repo_exclude_matcher`). The repo-level file is
+    anchored at the project root so its patterns prune the entire tree —
+    this is what keeps a git-worktree that a user excluded locally from being
+    double-mined as a duplicate wing (MemPalace/mempalace#2599).
+    In addition to gitignore, known build/cache directories and Claude Code
+    worktree locations (``.worktrees/``, ``.claude/worktrees/``) are always
+    pruned via :func:`should_skip_dir`, independent of ``respect_gitignore``.
     """
     project_path = Path(project_dir).expanduser().resolve()
     files = []
     active_matchers = []
     matcher_cache = {}
     include_paths = normalize_include_paths(include_ignored)
+    exclude_matcher = GitignoreMatcher.from_patterns(project_path, exclude_patterns or [])
+
+    # Honour the repo-level ``.git/info/exclude`` across the whole tree. It is
+    # anchored at the project root, so it survives the per-directory pruning
+    # of per-directory matchers below (those are dropped as we descend past
+    # their directory, but the root matcher stays because the root is always
+    # an ancestor). Only applies under gitignore, matching ``.gitignore``.
+    if respect_gitignore:
+        repo_exclude_matcher = load_repo_exclude_matcher(project_path, matcher_cache)
+        if repo_exclude_matcher is not None:
+            active_matchers.append(repo_exclude_matcher)
 
     for root, dirs, filenames in os.walk(project_path):
         root_path = Path(root)
@@ -1487,7 +1997,7 @@ def scan_project(
             d
             for d in dirs
             if is_force_included(root_path / d, project_path, include_paths)
-            or not should_skip_dir(d)
+            or not should_skip_dir(root_path / d)
         ]
         if respect_gitignore and active_matchers:
             dirs[:] = [
@@ -1495,6 +2005,13 @@ def scan_project(
                 for d in dirs
                 if is_force_included(root_path / d, project_path, include_paths)
                 or not is_gitignored(root_path / d, active_matchers, is_dir=True)
+            ]
+        if exclude_matcher:
+            dirs[:] = [
+                d
+                for d in dirs
+                if is_force_included(root_path / d, project_path, include_paths)
+                or exclude_matcher.matches(root_path / d, is_dir=True) is not True
             ]
 
         for filename in filenames:
@@ -1509,6 +2026,15 @@ def scan_project(
             if respect_gitignore and active_matchers and not force_include:
                 if is_gitignored(filepath, active_matchers, is_dir=False):
                     continue
+            # Skip files matching project-level exclude_patterns (mempalace.yaml).
+            # force_include paths bypass this check so callers can selectively
+            # re-include files that would otherwise be excluded.
+            if (
+                not force_include
+                and exclude_matcher
+                and exclude_matcher.matches(filepath, is_dir=False)
+            ):
+                continue
             # Skip symlinks — prevents following links to /dev/urandom, etc.
             if filepath.is_symlink():
                 rel = filepath.relative_to(project_path).as_posix()
@@ -1517,18 +2043,49 @@ def scan_project(
                 except OSError:
                     pass
                 continue
-            # Skip files exceeding size limit
+            # Skip files exceeding size limit, or those whose stat() raises
+            # (permission denied, racing delete, broken symlink that survived
+            # the earlier is_symlink check). Both branches log to stderr to
+            # match the SKIP: (symlink) line above, so no file is dropped
+            # here without a word.
             try:
-                if filepath.stat().st_size > MAX_FILE_SIZE:
+                file_stat = filepath.stat()
+                # Reject anything that is not a regular file before it can
+                # reach a reader. os.walk lists FIFOs, sockets and device
+                # nodes as plain filenames and the extension filter above
+                # decides by name, so ``notes.md`` can be a named pipe.
+                # stat() itself never blocks on one; opening it can.
+                if not stat.S_ISREG(file_stat.st_mode):
+                    print(
+                        f"  SKIP: {filepath.name} (not a regular file)",
+                        file=sys.stderr,
+                    )
                     continue
-            except OSError:
+                file_size = file_stat.st_size
+                if file_size > MAX_FILE_SIZE:
+                    print(
+                        f"  SKIP: {filepath.name} ({file_size / (1024 * 1024):.1f} MB)"
+                        f" exceeds {MAX_FILE_SIZE // (1024 * 1024)} MB limit",
+                        file=sys.stderr,
+                    )
+                    continue
+            except OSError as exc:
+                # Prefer ``exc.strerror`` so the path isn't duplicated in the
+                # output (PermissionError stringifies to
+                # ``[Errno 13] Permission denied: '<path>'`` and the path is
+                # already in the SKIP prefix). Falls back to the default repr
+                # when strerror is unset.
+                print(
+                    f"  SKIP: {filepath.name} (stat error: {exc.strerror or exc})",
+                    file=sys.stderr,
+                )
                 continue
             files.append(filepath)
     return files
 
 
 # =============================================================================
-# MAIN: MINE
+# The project mine
 # =============================================================================
 
 
@@ -1555,38 +2112,65 @@ def mine(
     ``max_chunks_per_file`` overrides the per-file chunk cap (see
     :func:`_resolve_max_chunks_per_file`). ``None`` defers to
     ``MEMPALACE_MAX_CHUNKS_PER_FILE`` or ``MAX_CHUNKS_PER_FILE``; ``0``
-    disables the cap entirely (#1455).
+    disables the cap entirely.
     """
-    if dry_run:
-        return _mine_impl(
-            project_dir,
-            palace_path,
-            wing_override=wing_override,
-            agent=agent,
-            limit=limit,
-            dry_run=dry_run,
-            respect_gitignore=respect_gitignore,
-            include_ignored=include_ignored,
-            files=files,
-            max_chunks_per_file=max_chunks_per_file,
-        )
+    try:
+        if dry_run:
+            return _mine_impl(
+                project_dir,
+                palace_path,
+                wing_override=wing_override,
+                agent=agent,
+                limit=limit,
+                dry_run=dry_run,
+                respect_gitignore=respect_gitignore,
+                include_ignored=include_ignored,
+                files=files,
+                max_chunks_per_file=max_chunks_per_file,
+            )
 
-    # MineAlreadyRunning propagates so the CLI can render a clear holder-aware
-    # message and exit non-zero. In-process callers (tests, library users) that
-    # expect to coexist with another writer should handle the exception.
-    with mine_palace_lock(palace_path):
-        return _mine_impl(
-            project_dir,
-            palace_path,
-            wing_override=wing_override,
-            agent=agent,
-            limit=limit,
-            dry_run=dry_run,
-            respect_gitignore=respect_gitignore,
-            include_ignored=include_ignored,
-            files=files,
-            max_chunks_per_file=max_chunks_per_file,
-        )
+        # MineAlreadyRunning propagates so the CLI can render a clear holder-aware
+        # message and exit non-zero. In-process callers (tests, library users) that
+        # expect to coexist with another writer should handle the exception.
+        with mine_palace_lock(palace_path):
+            return _mine_impl(
+                project_dir,
+                palace_path,
+                wing_override=wing_override,
+                agent=agent,
+                limit=limit,
+                dry_run=dry_run,
+                respect_gitignore=respect_gitignore,
+                include_ignored=include_ignored,
+                files=files,
+                max_chunks_per_file=max_chunks_per_file,
+            )
+    finally:
+        _cleanup_mine_pid_file()
+
+
+def _project_wing(raw, project_path: Path) -> str:
+    """The wing a project config names, safe to store on drawers and print.
+
+    The config can arrive with a cloned repository. A valid name is kept as
+    written. A rejected one becomes the one wing slug, and with nothing usable
+    the project falls back to the wing it has without a config. Drawers already
+    filed under the old spelling stay there. ``wing_aliases`` links the two by
+    slug, so a name with no slug (``+++``) stays reachable only by that name or an
+    unfiltered search. Only scalars are turned into text, because yaml aliases can
+    build a small value whose text form is exponentially large.
+    """
+    from .config import normalize_wing_name, sanitize_name
+
+    try:
+        return sanitize_name(raw, "wing")
+    except ValueError:
+        pass
+    text = str(raw) if isinstance(raw, (str, int, float)) else ""
+    wing = normalize_wing_name(text) or normalize_wing_name(project_path.name) or "project"
+    shown = ascii(text[:80]) if text else f"of type {type(raw).__name__}"
+    print(f"  Invalid wing {shown} in project config: using {ascii(wing)}.", file=sys.stderr)
+    return wing
 
 
 def _mine_impl(
@@ -1603,6 +2187,7 @@ def _mine_impl(
 ):
     from .config import MempalaceConfig
 
+    writes_at_start = palace_write_serial()
     project_path = Path(project_dir).expanduser().resolve()
     config = load_config(project_dir)
     palace_config = MempalaceConfig()
@@ -1611,30 +2196,38 @@ def _mine_impl(
     cfg_chunk_overlap = palace_config.chunk_overlap
     cfg_min_chunk_size = palace_config.min_chunk_size
 
-    wing = wing_override or config["wing"]
+    wing = wing_override or _project_wing(config.get("wing"), project_path)
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
+    exclude_patterns = config.get("exclude_patterns", [])
 
     if files is None:
         files = scan_project(
             project_dir,
             respect_gitignore=respect_gitignore,
             include_ignored=include_ignored,
+            exclude_patterns=exclude_patterns,
         )
-    if limit > 0:
-        files = files[:limit]
+    elif exclude_patterns:
+        files = _apply_exclude_patterns_to_prescanned_files(
+            files, project_path, exclude_patterns, include_ignored
+        )
 
     from .embedding import describe_device
 
+    # Resolved before the header: an explicit device torch cannot use warns
+    # here, so the warning is printed above the header, not inside it.
+    device = describe_device()
     print(f"\n{'=' * 55}")
     print("  MemPalace Mine")
     print(f"{'=' * 55}")
     print(f"  Wing:    {wing}")
     print(f"  Rooms:   {', '.join(r['name'] for r in rooms)}")
-    print(f"  Files:   {len(files)}")
+    limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
+    print(f"  Files:   {len(files)}{limit_suffix}")
     print(f"  Palace:  {palace_path}")
-    print(f"  Device:  {describe_device()}")
+    print(f"  Device:  {device}")
     if dry_run:
-        print("  DRY RUN — nothing will be filed")
+        print("  DRY RUN -- nothing will be filed")
     if not respect_gitignore:
         print("  .gitignore: DISABLED")
     if include_ignored:
@@ -1644,13 +2237,22 @@ def _mine_impl(
     if not dry_run:
         collection = get_collection(palace_path)
         closets_col = get_closets_collection(palace_path)
+        aaak_col = open_aaak_collection(palace_path)
+        # One sqlite pass instead of one get(where=source_file) per file,
+        # which costs ~0.1 s each on a 1M-drawer palace. None on
+        # other backends: every file then takes the per-file check.
+        mined_mtimes = prefetch_complete_mtimes(collection, [str(f) for f in files])
     else:
         collection = None
         closets_col = None
+        aaak_col = None
+        mined_mtimes = None
 
     total_drawers = 0
+    files_mined = 0
     files_skipped = 0
     files_skipped_chunk_cap = 0
+    files_failed: list = []
     files_processed = 0
     last_file = None
     room_counts = defaultdict(int)
@@ -1658,6 +2260,7 @@ def _mine_impl(
 
     try:
         for i, filepath in enumerate(files, 1):
+            collection, closets_col = _yield_and_reopen(palace_path, collection, closets_col)
             try:
                 drawers, room, skip_reason = process_file(
                     filepath=filepath,
@@ -1668,6 +2271,7 @@ def _mine_impl(
                     agent=agent,
                     dry_run=dry_run,
                     closets_col=closets_col,
+                    aaak_col=aaak_col,
                     chunk_size=cfg_chunk_size,
                     chunk_overlap=cfg_chunk_overlap,
                     min_chunk_size=cfg_min_chunk_size,
@@ -1676,6 +2280,7 @@ def _mine_impl(
                     # otherwise a malformed env var would emit its warning
                     # per file.
                     max_chunks_per_file=effective_chunk_cap,
+                    mined_mtimes=mined_mtimes,
                 )
             except KeyboardInterrupt:
                 # Re-raise so the outer handler prints the summary; we
@@ -1688,24 +2293,33 @@ def _mine_impl(
             # modes so the summary "Files processed" arithmetic and the
             # residual-skip counter stay honest under ``--dry-run`` too. The
             # chunk-cap counter is partitioned out for its dedicated
-            # summary line (see #1455 + Gemini review on PR #1554).
-            if drawers == 0:
+            # summary line. A file
+            # that failed is neither skipped nor mined.
+            if skip_reason == "purge_failed":
+                files_failed.append(str(filepath))
+            elif drawers == 0:
                 files_skipped += 1
                 if skip_reason == "chunk_cap":
                     files_skipped_chunk_cap += 1
             else:
                 total_drawers += drawers
                 room_counts[room] += 1
+                files_mined += 1
                 if not dry_run:
                     print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
+                if limit > 0 and files_mined >= limit:
+                    break
 
         if not dry_run:
+            from .config import MempalaceConfig
+
+            graph_config = MempalaceConfig(palace_path=palace_path)
             # Cross-wing topic tunnels: after every file in this wing has been
             # processed, link this wing to any other wing that shares a
             # confirmed TOPIC label. Out of scope for v1: manifest-dependency
             # overlap, per-topic allow/deny lists, search-result surfacing.
             try:
-                tunnels_added = _compute_topic_tunnels_for_wing(wing)
+                tunnels_added = _compute_topic_tunnels_for_wing(wing, config=graph_config)
                 if tunnels_added:
                     print(f"\n  Topic tunnels: +{tunnels_added} cross-wing link(s)")
             except Exception as e:
@@ -1721,7 +2335,9 @@ def _mine_impl(
             # must never fail a mine; it's a derived analytic, not load-bearing
             # for the drawer write that already committed above.
             try:
-                hallways_created = compute_hallways_for_wing(wing, col=collection)
+                hallways_created = compute_hallways_for_wing(
+                    wing, col=collection, config=graph_config
+                )
                 if hallways_created:
                     print(f"\n  Hallways: +{len(hallways_created)} within-wing entity link(s)")
             except Exception as e:
@@ -1737,7 +2353,7 @@ def _mine_impl(
             # ``kind="entity"`` / ``kind="topic"``. Same fault-tolerance
             # pattern: never fail a mine over a derived analytic.
             try:
-                entity_tunnels_added = _compute_entity_tunnels_for_wing(wing)
+                entity_tunnels_added = _compute_entity_tunnels_for_wing(wing, config=graph_config)
                 if entity_tunnels_added:
                     print(f"\n  Entity tunnels: +{entity_tunnels_added} cross-wing entity link(s)")
             except Exception as e:
@@ -1746,11 +2362,12 @@ def _mine_impl(
                     file=sys.stderr,
                 )
 
-            _validate_palace_fts5_after_mine(palace_path)
+            _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
         print(f"\n{'=' * 55}")
         print("  Done.")
-        print(f"  Files processed: {len(files) - files_skipped}")
+        print(f"  Files processed: {files_processed - files_skipped - len(files_failed)}")
+        print_files_failed(files_failed)
         # The residual skip bucket label depends on mode: dry-run bypasses
         # the already-mined check, so the only paths producing (0, room,
         # None) under dry_run are OSError / too-short / post-lock re-check
@@ -1772,9 +2389,7 @@ def _mine_impl(
                 f"set 0 to disable)"
             )
         print(f"  Drawers filed: {total_drawers}")
-        print("\n  By room:")
-        for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
-            print(f"    {room:20} {count} files")
+        _print_room_counts(room_counts)
         print('\n  Next: mempalace search "what you\'re looking for"')
         print(f"{'=' * 55}\n")
     except KeyboardInterrupt:
@@ -1793,7 +2408,7 @@ def _mine_impl(
         )
         sys.exit(130)
     except MineValidationError:
-        # End-of-mine FTS5 validation failed (#1537). The loop completed
+        # End-of-mine FTS5 validation failed. The loop completed
         # successfully; cmd_mine prints the recovery banner. Don't print a
         # "Mine aborted" partial-progress summary here: the mine didn't
         # abort mid-loop, the post-write integrity check did, and the
@@ -1803,7 +2418,7 @@ def _mine_impl(
         # Without this, an arbitrary exception (ONNX bad_alloc, chromadb HNSW
         # error, OS fault) propagates and the process exits with no completion
         # banner — the operator sees only the final progress line and assumes
-        # the mine succeeded (#1296). Print the partial-progress summary the
+        # the mine succeeded. Print the partial-progress summary the
         # way we do for KeyboardInterrupt, then re-raise so the original
         # traceback still surfaces and the exit code is non-zero.
         print("\n\n  Mine aborted by exception.")
@@ -1818,13 +2433,35 @@ def _mine_impl(
         )
         raise
     finally:
-        # Clean up the hooks-side PID lock if it points at us. Stale
-        # entries already pass _pid_alive() == False on POSIX, but
-        # actively removing the file makes the state observable
+        # Clean up the hooks-side PID lock if it points at us. A stale
+        # entry already fails _pid_alive(), but actively removing the
+        # file makes the state observable
         # (callers can stat it) and avoids accidental PID reuse on
         # short-lived test runs. Only remove if the file claims our
         # own PID — never another process's.
         _cleanup_mine_pid_file()
+
+    # After the summary, so the operator still sees what was filed.
+    raise_if_files_failed(files_failed, files_processed)
+
+
+def _print_room_counts(room_counts) -> None:
+    print("\n  By room:")
+    for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
+        print(f"    {room:20} {count} files")
+
+
+def _yield_and_reopen(palace_path, collection, closets_col):
+    """Pass a file boundary, reopening the collections if requests ran in it.
+
+    A request in the hub's handoff may close the backend under these handles
+    (a search resets the Chroma caches after a transient index error).
+    Reopening returns the cached collection when nothing closed it. A dry run
+    holds no collections and gets ``None`` back.
+    """
+    if not mine_yield_point() or collection is None:
+        return collection, closets_col
+    return get_collection(palace_path), get_closets_collection(palace_path)
 
 
 def _cleanup_mine_pid_file() -> None:
@@ -1849,8 +2486,8 @@ def _cleanup_mine_pid_file() -> None:
         if not pid_file.exists():
             return
         recorded = pid_file.read_text().strip()
-        # PID file format: "{pid} {unix_timestamp}" (timestamp added in
-        # #1552 for stale-by-age detection).  Old-format files (bare
+        # PID file format: "{pid} {unix_timestamp}" (the timestamp drives
+        # stale-by-age detection).  Old-format files (bare
         # "{pid}") are also handled: split on whitespace and take the
         # first token as the PID.
         pid_token = recorded.split()[0] if recorded else ""
@@ -1861,7 +2498,88 @@ def _cleanup_mine_pid_file() -> None:
         pass
 
 
-def _compute_topic_tunnels_for_wing(wing: str) -> int:
+_HOOK_MINE_EXIT_GRACE_SECONDS = 60.0
+_HOOK_MINE_EXIT_GRACE_ENV = "MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"
+_ACTIVE_EXIT_WATCHDOG = None
+
+
+class _HookMineExitWatchdog:
+    """Handle for an independent process waiting on interpreter shutdown."""
+
+    def __init__(self, process) -> None:
+        self.process = process
+        self._started = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        try:
+            # Unbuffered, one-byte pipe write: no stdout/stderr locks or flush.
+            os.write(self.process.stdin.fileno(), b"S")
+        except (OSError, ValueError):
+            pass
+
+    def cancel(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+        self.process.stdin.close()
+
+
+def _hook_mine_exit_grace_seconds() -> float:
+    import math
+
+    raw = os.environ.get(_HOOK_MINE_EXIT_GRACE_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if math.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+    return float(_HOOK_MINE_EXIT_GRACE_SECONDS)
+
+
+def _arm_hook_mine_exit_watchdog(exit_code: int = 0) -> Optional[_HookMineExitWatchdog]:
+    """Bound hook-mine shutdown with supervision outside this interpreter.
+
+    The helper starts its grace period at interpreter shutdown, before Python
+    joins worker threads. It survives native finalization and never writes or
+    flushes diagnostic streams. Windows preserves ``exit_code`` on forced
+    termination; POSIX reports SIGKILL (a nonzero failure status).
+
+    Manual mines without ``MEMPALACE_MINE_PID_FILE`` remain unaffected.
+    """
+    global _ACTIVE_EXIT_WATCHDOG
+
+    if not os.environ.get("MEMPALACE_MINE_PID_FILE"):
+        return None
+
+    _cleanup_mine_pid_file()
+
+    if _ACTIVE_EXIT_WATCHDOG is not None:
+        _ACTIVE_EXIT_WATCHDOG.cancel()
+
+    import atexit
+    import threading
+
+    from ._mine_exit_watchdog import start_watchdog
+
+    code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else 1
+    handle = _HookMineExitWatchdog(start_watchdog(_hook_mine_exit_grace_seconds(), code))
+    register_threading_atexit = getattr(threading, "_register_atexit", None)
+    if callable(register_threading_atexit):
+        try:
+            register_threading_atexit(handle.start)
+        except RuntimeError:
+            handle.start()
+    atexit.register(handle.start)
+    _ACTIVE_EXIT_WATCHDOG = handle
+    return handle
+
+
+def _compute_topic_tunnels_for_wing(wing: str, config=None) -> int:
     """Drop tunnels between ``wing`` and every other wing that shares
     confirmed topics, honoring the ``topic_tunnel_min_count`` config knob.
 
@@ -1874,19 +2592,20 @@ def _compute_topic_tunnels_for_wing(wing: str) -> int:
     topics_map = get_topics_by_wing()
     if not topics_map or wing not in topics_map:
         return 0
-    cfg = MempalaceConfig()
+    cfg = config or MempalaceConfig()
     min_count = cfg.topic_tunnel_min_count
-    created = topic_tunnels_for_wing(wing, topics_map, min_count=min_count)
+    created = topic_tunnels_for_wing(wing, topics_map, min_count=min_count, config=cfg)
     return len(created)
 
 
-def _compute_entity_tunnels_for_wing(wing: str) -> int:
+def _compute_entity_tunnels_for_wing(wing: str, config=None) -> int:
     """Drop tunnels between ``wing`` and every other wing that shares an
     entity via the within-wing hallway primitive.
 
-    Reads hallway records (``mempalace.hallways.list_hallways``) and
-    materializes cross-wing tunnels for any entity that has hallways in
-    this wing AND at least one other wing. Tunnels use ``kind="entity"``
+    Reads each entity's strongest hallway per wing
+    (``mempalace.hallways.entity_strength_records``) and materializes
+    cross-wing tunnels for any entity that has hallways in this wing AND at
+    least one other wing. Tunnels use ``kind="entity"``
     and the synthetic endpoint room ``entity:<name>`` so they're
     distinguishable from explicit and topic tunnels at read time but
     interchangeable with them via the standard ``list_tunnels`` /
@@ -1895,13 +2614,15 @@ def _compute_entity_tunnels_for_wing(wing: str) -> int:
     Returns the number of tunnels created or refreshed. Zero means no
     eligible entity exists in this wing yet (or no hallway records do).
     """
-    from .hallways import list_hallways
+    from .hallways import entity_strength_records
     from .palace_graph import entity_tunnels_for_wing
 
-    hallways = list_hallways()
+    # Not every hallway of the palace: the tunnels read one strength per
+    # (wing, entity), so the store hands over only that.
+    hallways = entity_strength_records(config=config)
     if not hallways:
         return 0
-    created = entity_tunnels_for_wing(wing, hallways)
+    created = entity_tunnels_for_wing(wing, hallways, config=config)
     return len(created)
 
 
@@ -1911,14 +2632,54 @@ def _compute_entity_tunnels_for_wing(wing: str) -> int:
 
 
 def status(palace_path: str):
-    """Show what's been filed in the palace."""
+    """Show what's been filed in the palace.
+
+    Tallies drawers by wing/room directly from ``chroma.sqlite3`` so a routine
+    status check never cold-loads the HNSW vector index — a load that costs
+    tens of seconds of CPU per call on large palaces. Falls back to the
+    ChromaDB client path when the sqlite read is unavailable (missing DB,
+    un-bootstrapped collection, or an unexpected schema); the fallback also
+    emits the state-specific guidance for absent/empty palaces.
+    """
+    from .backends.chroma import hnsw_capacity_status
+    from .backends.chroma_sqlite import _sqlite_wing_room_counts
+
+    counts = _sqlite_wing_room_counts(palace_path, "mempalace_drawers")
+    if counts is not None:
+        total, wing_rooms = counts
+        _print_status(total, wing_rooms)
+        return
+
     col = _open_collection_or_explain(palace_path)
     if col is None:
         return
 
+    # Preflight HNSW divergence before falling back to the ChromaDB client
+    # path: count() on a diverged segment can hit a native SIGSEGV/panic
+    # class, which a try/except around count() cannot catch. This fallback
+    # only runs when the direct sqlite read above was unavailable, so it's
+    # the one place in this function that still touches count() directly.
+    capacity_info = hnsw_capacity_status(palace_path, "mempalace_drawers")
+    if capacity_info.get("diverged"):
+        print(f"\n  HNSW index is diverged: {capacity_info.get('message', '')}")
+        print("  Run `mempalace repair --mode from-sqlite --archive-existing` first.")
+        return
+
+    # Fast path: single-pass metadata fetch for backends that expose
+    # get_all_metadata(). Avoids the O(n^2) offset loop below.
+    get_all = getattr(col, "get_all_metadata", None)
+    if callable(get_all):
+        metas = [m or {} for m in get_all() if not is_bookkeeping(m)]
+        wing_rooms: dict = defaultdict(lambda: defaultdict(int))
+        for m in metas:
+            wing_rooms[m.get("wing", "?")][m.get("room", "?")] += 1
+        _print_status(len(metas), wing_rooms)
+        return
+
     # Count by wing and room — paginate to avoid SQLite "too many SQL
-    # variables" error on large palaces (see #802, #850).
+    # variables" error on large palaces.
     total = col.count()
+    bookkeeping = 0
     wing_rooms: dict = defaultdict(lambda: defaultdict(int))
     batch_size = 5000
     offset = 0
@@ -1928,12 +2689,33 @@ def status(palace_path: str):
         if not batch:
             break
         for m in batch:
+            if is_bookkeeping(m):
+                bookkeeping += 1
+                continue
             m = m or {}
             wing_rooms[m.get("wing", "?")][m.get("room", "?")] += 1
         offset += len(batch)
 
+    _print_status(total - bookkeeping, wing_rooms)
+
+
+def _describe_device_or_none() -> Optional[str]:
+    """The embedding device label for status output, or None if it cannot be resolved."""
+    from .embedding import describe_device
+
+    try:
+        return describe_device()
+    except Exception:
+        return None
+
+
+def _print_status(total: int, wing_rooms: dict[str, dict[str, int]]) -> None:
+    """Render the wing/room histogram shared by both status code paths."""
     print(f"\n{'=' * 55}")
-    print(f"  MemPalace Status — {total} drawers")
+    print(f"  MemPalace Status -- {total} drawers")
+    device = _describe_device_or_none()
+    if device:
+        print(f"  Device:  {device}")
     print(f"{'=' * 55}\n")
     for wing, rooms in sorted(wing_rooms.items()):
         print(f"  WING: {wing}")

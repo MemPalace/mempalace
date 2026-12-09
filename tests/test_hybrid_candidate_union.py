@@ -13,8 +13,9 @@ Default behavior is unchanged ("vector") — these tests exercise opt-in
 "union" mode.
 """
 
+from mempalace.convo_miner import file_conversation_exchange
 from mempalace.palace import get_collection
-from mempalace.searcher import search_memories
+from mempalace.searcher import _merge_bm25_union_candidates, search_memories
 
 
 def _seed_drawers(palace_path):
@@ -141,11 +142,11 @@ class TestCandidateUnion:
             f"union must trim to n_results=2; got {len(result['results'])} results"
         )
 
-    def test_union_skipped_when_max_distance_set(self, tmp_path):
-        """``max_distance`` is a vector-distance threshold; BM25-only
-        candidates have ``distance=None`` and cannot satisfy it. Union
-        must not silently inject them when a strict threshold is set,
-        otherwise the existing ``max_distance`` guarantee regresses."""
+    def test_union_respects_max_distance_set(self, tmp_path):
+        """``max_distance`` remains a vector-distance threshold in union mode:
+        a lexical candidate with a computable distance joins only when that
+        distance satisfies it. One whose distance can't be computed is kept
+        and says so."""
         palace = str(tmp_path / "palace")
         _seed_drawers(palace)
         # Sanity: without max_distance, union surfaces the BM25-strong doc.
@@ -154,8 +155,8 @@ class TestCandidateUnion:
         )
         assert "brand_voice_D4.md" in {h["source_file"] for h in unfiltered["results"]}
 
-        # With a tight max_distance, union must NOT inject BM25-only hits —
-        # every returned hit must have a real (non-None) distance.
+        # With a tight max_distance, every returned hit either has a real
+        # distance that satisfies the threshold or is flagged as unscored.
         filtered = search_memories(
             _NARRATIVE_QUERY,
             palace,
@@ -164,10 +165,9 @@ class TestCandidateUnion:
             max_distance=0.5,
         )
         for h in filtered["results"]:
-            assert h.get("distance") is not None, (
-                f"union under max_distance must not inject BM25-only "
-                f"(distance=None) candidates; offending hit: {h}"
-            )
+            if h.get("distance") is None:
+                assert h.get("fallback_reason") == "distance_unavailable", h
+                continue
             assert h["distance"] <= 0.5, f"hit violates max_distance=0.5: distance={h['distance']}"
 
     def test_union_dedup_is_chunk_precise_not_basename(self, tmp_path):
@@ -212,6 +212,94 @@ class TestCandidateUnion:
             f"union must surface both README.md files from different dirs "
             f"(basename collision would drop one); got sources={sources}"
         )
+
+    def test_union_keeps_live_filed_drawers_that_share_a_source_file(self, tmp_path):
+        """``file_conversation_exchange`` writes every drawer with
+        ``chunk_index`` 0, so drawers filed under one ``source_file`` (e.g. one
+        Hermes session) looked like the same chunk to the union dedup and only
+        one of them was admitted as a lexical candidate.
+
+        The merge step is called directly: the test embedder is a bag of words
+        that finds these drawers on the vector side too, which would hide the
+        lexical-side drop.
+        """
+        token = "qzx7741"
+        palace = str(tmp_path / "palace")
+        col = get_collection(palace, create=True)
+        wanted = set()
+        for n in range(5):
+            wanted.add(
+                file_conversation_exchange(
+                    col,
+                    wing="w",
+                    room="conversations",
+                    text=f"User: update {n}\n\nAssistant: noted, the reference is {token}.",
+                    source_file="session:A",
+                    agent="test",
+                )
+            )
+        hits = []
+        _merge_bm25_union_candidates(hits, col, token, None, None, n_results=10)
+        found = {h["drawer_id"] for h in hits}
+        assert found == wanted, f"union dropped drawers sharing a source_file: {wanted - found}"
+
+    def test_union_still_surfaces_each_chunk_of_one_chunked_drawer(self, tmp_path):
+        """Chunks of one logical drawer share ``parent_drawer_id``; keying the
+        dedup on the drawer id alone would let one chunk shadow the others."""
+        palace = str(tmp_path / "palace")
+        col = get_collection(palace, create=True)
+        col.upsert(
+            ids=["P_c0", "P_c1", "other"],
+            documents=[
+                "Notes on the Frobnitz subsystem: FROBNITZ_TIMEOUT controls rotation.",
+                "Notes on the Wibble subsystem: WIBBLE_THRESHOLD controls smoothing.",
+                "Engineers occasionally chat about legacy config knobs.",
+            ],
+            metadatas=[
+                {
+                    "wing": "code",
+                    "room": "docs",
+                    "source_file": "/p/notes.md",
+                    "chunk_index": 0,
+                    "parent_drawer_id": "P",
+                },
+                {
+                    "wing": "code",
+                    "room": "docs",
+                    "source_file": "/p/notes.md",
+                    "chunk_index": 1,
+                    "parent_drawer_id": "P",
+                },
+                {"wing": "code", "room": "docs", "source_file": "/p/chat.md", "chunk_index": 0},
+            ],
+        )
+        hits = []
+        _merge_bm25_union_candidates(
+            hits, col, "FROBNITZ_TIMEOUT WIBBLE_THRESHOLD", None, None, n_results=10
+        )
+        texts = [h["text"] for h in hits]
+        assert any("FROBNITZ_TIMEOUT" in t for t in texts), texts
+        assert any("WIBBLE_THRESHOLD" in t for t in texts), texts
+
+    def test_union_respects_source_file_filter(self, tmp_path):
+        """Union pulls BM25 candidates from sqlite FTS5 directly; the
+        source_file filter must constrain that pool too, not just the vector
+        path — otherwise union silently re-injects other sources (#1815)."""
+        palace = str(tmp_path / "palace")
+        _seed_drawers(palace)
+        result = search_memories(
+            _NARRATIVE_QUERY,
+            palace,
+            n_results=5,
+            candidate_strategy="union",
+            source_file="ticket_D2.md",
+        )
+        sources = {h["source_file"] for h in result["results"]}
+        assert sources <= {"ticket_D2.md"}, (
+            f"union must honor source_file on the BM25 pool; got {sources}"
+        )
+        # The BM25-strong brand-voice doc must NOT leak past the filter.
+        assert "brand_voice_D4.md" not in sources
 
 
 class TestHybridRankTolerantOfMissingDistance:
