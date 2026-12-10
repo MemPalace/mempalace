@@ -189,6 +189,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **ONNX Runtime's telemetry is off.**
+  - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
+    and macOS wheels: a process with an embedding session open contacted
+    `mobile.events.data.microsoft.com` five times in 90 s.
+  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`
+    before anything imports `onnxruntime`. `setdefault` lets an exported value
+    win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
+  - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
+    stop these uploads.
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
     the repo's moving `main`. A palace, which records only the model name,
