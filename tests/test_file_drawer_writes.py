@@ -127,17 +127,20 @@ def test_project_remine_of_a_longer_file_files_every_chunk(tmp_path):
     assert file_already_mined(get_collection(project.palace), str(project.doc), check_mtime=True)
 
 
-def test_project_remine_of_a_file_cut_below_the_minimum_keeps_its_drawers(tmp_path):
+def test_project_remine_of_a_file_cut_below_the_minimum_drops_its_drawers(tmp_path):
+    """A project file is the authority for its text: cut below the minimum
+    chunk size it indexes nothing, so the re-mine prunes its old drawers
+    instead of leaving text the file no longer has searchable (#2608)."""
     project = _Project(tmp_path)
     project.write(_paragraphs("long", 3))
     project.mine()
-    before = sorted(doc for doc, _ in project.rows())
+    assert project.rows()
 
     project.write("tiny")
     _touch(project.doc)
     project.mine()
 
-    assert sorted(doc for doc, _ in project.rows()) == before
+    assert project.rows() == []
 
 
 @pytest.mark.parametrize(
