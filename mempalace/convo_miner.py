@@ -8,6 +8,7 @@ Normalizes format, chunks by exchange pair (Q+A = one unit), files to palace.
 Same palace as project mining. Different ingest strategy.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
+from . import palace as _palace_mod
 from ._source_state import source_fingerprint
 from .backends import PalaceNotFoundError
 from .entities import entities_metadata
@@ -38,7 +40,10 @@ from .palace import (
     MINE_ABORTS,
     NORMALIZE_VERSION,
     SKIP_DIRS,
+    _archive_prior_text,
+    _metadata_matches_extract_mode,
     _validate_palace_fts5_after_mine,
+    assert_no_collisions,
     file_already_mined,
     get_collection,
     mine_lock,
@@ -51,10 +56,22 @@ from .palace import (
     raise_if_files_failed,
     write_file_drawers,
 )
+from .retention import owns
 from .source_identity import identity_metadata, source_directory_identity
 from .timeutil import parse_timestamp, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+# Effective upsert batch size for the incremental re-mine. Kept as a module
+# global so tests can monkeypatch ``convo_miner.DRAWER_UPSERT_BATCH_SIZE``;
+# the helper also honors a patch on the palace constant (the legacy
+# ``write_file_drawers`` path reads that one), taking the smaller of the two
+# so whichever constant is overridden is picked up.
+DRAWER_UPSERT_BATCH_SIZE = _palace_mod.DRAWER_UPSERT_BATCH_SIZE
+
+
+def _upsert_batch_size() -> int:
+    return min(_palace_mod.DRAWER_UPSERT_BATCH_SIZE, DRAWER_UPSERT_BATCH_SIZE)
 
 # Cached hall keywords — avoids re-reading config per drawer
 _HALL_KEYWORDS_CACHE = None
@@ -260,6 +277,163 @@ def _register_file(
         prune=False,
         owner="convo",
     )
+
+
+def _source_file_delete_ids(collection, source_file: str, extract_mode: str) -> list[str]:
+    """Collect drawer IDs for one source file and extraction mode.
+
+    Legacy conversation drawers did not carry extract_mode; treat those as
+    exchange-mode rows so schema rebuilds can still clean them up without
+    deleting newer general-mode drawers for the same transcript.
+    """
+    ids: list[str] = []
+    offset = 0
+    while True:
+        batch = collection.get(
+            where={"source_file": source_file},
+            limit=1000,
+            offset=offset,
+            include=["metadatas"],
+        )
+        batch_ids = batch.get("ids") or []
+        metadatas = batch.get("metadatas") or []
+        for drawer_id, meta in zip(batch_ids, metadatas):
+            if _metadata_matches_extract_mode(meta or {}, extract_mode):
+                ids.append(drawer_id)
+        if not batch_ids:
+            break
+        offset += len(batch_ids)
+    return ids
+
+
+def _source_file_stored_drawers(
+    collection, source_file: str, extract_mode: str, wing: Optional[str] = None
+) -> dict:
+    """Fetch ``{drawer_id: (document, metadata)}`` for one source file + mode.
+
+    Same row scoping as ``_source_file_delete_ids`` (which decides which
+    drawers belong to this convo-miner pass), but also returns the documents
+    so an incremental re-mine can byte-compare each stored chunk against the
+    re-derived one and skip the identical ones. Raises on backend
+    errors so the caller can fall back to the legacy full-purge path.
+
+    When ``wing`` is supplied, rows filed to a *different* wing are left out
+    of the delta: re-mining a source into a new wing is additive, and the
+    original wing's active drawers must stay — the same rule as
+    ``write_file_drawers(prune_wing=...)``. Rows without a wing stamp stay
+    in scope (matching the legacy prune, which never takes unwinged rows).
+    """
+    stored: dict = {}
+    offset = 0
+    while True:
+        batch = collection.get(
+            where={"source_file": source_file},
+            limit=1000,
+            offset=offset,
+            include=["metadatas", "documents"],
+        )
+        batch_ids = batch.get("ids") or []
+        metadatas = list(batch.get("metadatas") or [])
+        documents = list(batch.get("documents") or [])
+        for idx, drawer_id in enumerate(batch_ids):
+            meta = metadatas[idx] if idx < len(metadatas) else None
+            meta = meta or {}
+            if wing is not None and meta.get("wing") not in (None, wing):
+                continue
+            if not _metadata_matches_extract_mode(meta, extract_mode):
+                continue
+            doc = documents[idx] if idx < len(documents) else None
+            stored[drawer_id] = (doc, meta)
+        if not batch_ids:
+            break
+        offset += len(batch_ids)
+    return stored
+
+
+def _plan_pass_drawers(
+    chunks,
+    wing,
+    room,
+    source_file,
+    agent,
+    extract_mode,
+    authored_at,
+    filed_at,
+    source_mtime,
+    chunk_total,
+    content_hash,
+    source_dir_ino=None,
+    source_metadata: Optional[dict] = None,
+    transforms: str = "",
+    source_encoding: str = "utf-8",
+):
+    """Build this pass's ``(docs, ids, metas)`` plus per-room counters.
+
+    Pure construction — the collection is never touched — so the legacy
+    full-purge path and the incremental path derive identical metadata from
+    the same code. The incremental path additionally byte-compares these
+    documents against the stored rows before upserting.
+    """
+    room_counts_delta: dict = defaultdict(int)
+    docs: list = []
+    ids: list = []
+    metas: list = []
+    for chunk in chunks:
+        chunk_room = chunk.get("memory_type", room) if extract_mode == "general" else room
+        if extract_mode == "general":
+            room_counts_delta[chunk_room] += 1
+        drawer_id = make_convo_drawer_id(
+            wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
+        )
+        docs.append(chunk["content"])
+        ids.append(drawer_id)
+        meta = {
+            "wing": wing,
+            "room": chunk_room,
+            "hall": _detect_hall_cached(chunk["content"]),
+            "source_file": source_file,
+            "chunk_index": chunk["chunk_index"],
+            "added_by": agent,
+            "filed_at": filed_at,
+            "entities": entities_metadata(chunk["content"]),
+            "authored_at": authored_at if authored_at is not None else filed_at,
+            "ingest_mode": "convos",
+            "extract_mode": extract_mode,
+            "normalize_version": NORMALIZE_VERSION,
+            "id_recipe": ID_RECIPE,
+            "chunk_total": chunk_total,
+        }
+        if source_mtime is not None:
+            meta["source_mtime"] = source_mtime
+        # The read's verified source snapshot (source_fingerprint + the
+        # fstat mtime) so file_already_mined / prefetch_mined_set can match
+        # this pass's rows against the source's tracked stat fields.
+        meta.update(source_metadata or {})
+        if source_dir_ino:
+            # Which directory this transcript was read from, so
+            # ``sync`` can tell a neighbour in the same directory
+            # from one on a volume mounted to that directory.
+            meta["source_dir_ino"] = source_dir_ino
+        if transforms:
+            # Every drawer of a file whose parse changed its text: the
+            # RFC 002 transformations it applied.
+            meta["transforms"] = transforms
+        meta.update(encoding_metadata(source_encoding))
+        if extract_mode in CHUNKER_VERSIONS:
+            # Conversation rows carry the chunker version so the mined-set
+            # checks treat an older/missing row as stale and rebuild it once.
+            # Stamped in the single place this pass's metadata
+            # is built, so the legacy and incremental paths stay byte-identical.
+            key, version = CHUNKER_VERSIONS[extract_mode]
+            meta[key] = version
+        # Stamp content_hash only on chunk 0 so multi-conversation
+        # privacy-export hashes are not O(N²)-duplicated across every
+        # chunk row. ``prefetch_content_hashes`` still finds them —
+        # it scans all drawers and splits comma-joined hash fields.
+        if content_hash is not None and chunk.get("chunk_index", 0) == 0:
+            meta["content_hash"] = content_hash
+        metas.append(meta)
+    return docs, ids, metas, room_counts_delta
 
 
 # =============================================================================
@@ -639,6 +813,183 @@ def _extract_authored_at(filepath):
     return latest
 
 
+# Internal marker set on the exception an incremental upsert-failure rolls
+# back with (see ``_apply_incremental_pass``). The incremental call site sits
+# inside ``_file_chunks_locked``'s outer ``try`` (the legacy rebuild handler);
+# without the marker that handler would run the source-wide partial cleanup a
+# SECOND time, deleting the byte-identical drawers the incremental path was
+# preserving — the fail-safe requirement that a crash must leave the
+# existing palace untouched.
+# We keep the attribute (rather than a sentinel type) so the operator still
+# sees the backend's real error type + message.
+_INCREMENTAL_ROLLED_BACK = "_convo_incremental_rolled_back"
+
+# Sentinel: the legacy stale-drawer purge failed, so the file was left
+# untouched (old drawers still stored) and the caller counts it as skipped
+# rather than mined — the stored mtime is unchanged, so the next mine
+# retries the rebuild instead of trusting a half-purged set.
+PURGE_FAILED = "_convo_purge_failed"
+
+
+def _apply_incremental_pass(
+    collection,
+    source_file,
+    extract_mode,
+    incremental,
+    docs,
+    ids,
+    metas,
+    room_counts_delta,
+    palace_path,
+    owner="convo",
+) -> tuple:
+    """Execute the incremental re-mine (bounded slice).
+
+    Preserves the previous complete set on failure: completed upserts
+    are kept (marked unfinished via chunk_total+1), the failed batch and
+    subsequent are not applied, and the orphan purge is not run. The
+    source-wide partial cleanup belongs to the legacy rebuild only.
+
+    Per-batch journaling (overwrite + prune) mirrors write_file_drawers:
+    - Overwrite: for each drawer this batch rewrites, journal the prior
+      text as remine_overwrite before upserting.
+    - Prune: for each orphan this pass drops, journal the prior text as
+      remine_prune before deleting.
+
+    Owner-scoped purge: orphans are scoped to the owner's rows (owns()),
+    so a conversation re-mine never deletes project or format drawers.
+
+    Returns ``(drawers_added, room_counts_delta)`` — the caller combines
+    that with ``skipped=False``.
+    """
+    # Build the complete (final) metas for each drawer, so the
+    # post-success update can restore chunk_total=total.
+    complete_meta_by_id: dict = {}
+    for drawer_id, meta in zip(ids, metas):
+        complete_meta_by_id[drawer_id] = meta
+
+    # Split into skipped (byte-identical) and changed, and build the
+    # metadata-only refresh for the skipped rows. All drawers carry
+    # chunk_total = total + 1 (unfinished) so file_already_mined /
+    # prefetch_mined_set see an incomplete group until the full pass
+    # (upsert + prune) succeeds.
+    skip_ids: list = []
+    skip_refresh_metas: dict = {}
+    upsert_docs: list = []
+    upsert_ids: list = []
+    upsert_metas: list = []
+    for doc, drawer_id, meta in zip(docs, ids, metas):
+        stored = incremental.get(drawer_id)
+        if stored is not None and stored[0] == doc:
+            skip_ids.append(drawer_id)
+            refresh = {
+                "source_mtime": meta.get("source_mtime"),
+                "chunk_total": meta["chunk_total"] + 1,  # unfinished marker
+            }
+            if meta.get("source_fingerprint") is not None:
+                refresh["source_fingerprint"] = meta["source_fingerprint"]
+            if (
+                meta.get("source_mtime") is not None
+                and stored[1].get("content_hash") is not None
+                and meta.get("content_hash") is not None
+            ):
+                refresh["content_hash"] = meta["content_hash"]
+            skip_refresh_metas[drawer_id] = refresh
+        else:
+            upsert_docs.append(doc)
+            upsert_ids.append(drawer_id)
+            upsert_metas.append({**meta, "chunk_total": meta["chunk_total"] + 1})
+
+    # Orphans: stored rows this pass does NOT rewrite, scoped to
+    # owner's rows. A conversation re-mine must never delete project
+    # or format drawers.
+    keep_ids = set(ids)
+    orphan_ids = [
+        drawer_id for drawer_id in incremental
+        if drawer_id not in keep_ids and owns(owner, incremental[drawer_id][1] or {})
+    ]
+
+    upserted_ok_ids: list = []
+    try:
+        # Upsert (changed) with journaling (overwrite) per batch.
+        if upsert_ids:
+            for batch_start in range(0, len(upsert_ids), _upsert_batch_size()):
+                slice_end = min(batch_start + _upsert_batch_size(), len(upsert_ids))
+                batch_ids = upsert_ids[batch_start:slice_end]
+                batch_docs = upsert_docs[batch_start:slice_end]
+                batch_metas = upsert_metas[batch_start:slice_end]
+                # Journal prior text for the drawers this batch overwrites
+                # (those whose stored content differs from the new content).
+                # The revision journal is a palace-level artifact, so it only
+                # exists when a palace_path was supplied; without one there is
+                # no journal to append to and no palace text to destroy.
+                prior_rows = [
+                    (drawer_id, incremental[drawer_id][0], incremental[drawer_id][1] or {})
+                    for drawer_id, new_doc in zip(batch_ids, batch_docs)
+                    if drawer_id in incremental and incremental[drawer_id][0] != new_doc
+                ]
+                if palace_path and prior_rows:
+                    _archive_prior_text(
+                        palace_path, source_file, prior_rows, "remine_overwrite"
+                    )
+                assert_no_collisions(list(zip(batch_ids, batch_metas)), collection)
+                try:
+                    collection.upsert(
+                        documents=batch_docs,
+                        ids=batch_ids,
+                        metadatas=batch_metas,
+                    )
+                except Exception as e:
+                    if "already exists" not in str(e).lower():
+                        raise
+                upserted_ok_ids.extend(batch_ids)
+
+        # Refresh skip (unchanged) metadata (chunk_total+1, unfinished).
+        if skip_ids:
+            grouped: dict = {}
+            for drawer_id in skip_ids:
+                refresh = skip_refresh_metas[drawer_id]
+                grouped.setdefault(tuple(sorted(refresh.items())), []).append(drawer_id)
+            for group_ids in grouped.values():
+                collection.update(
+                    ids=group_ids,
+                    metadatas=[skip_refresh_metas[d] for d in group_ids],
+                )
+
+        # Prune orphans (journal + delete), owner-scoped.
+        if orphan_ids:
+            orphan_rows = [
+                (drawer_id, incremental[drawer_id][0], incremental[drawer_id][1] or {})
+                for drawer_id in orphan_ids
+            ]
+            if palace_path:
+                _archive_prior_text(
+                    palace_path, source_file, orphan_rows, "remine_prune"
+                )
+            collection.delete(ids=orphan_ids)
+
+        drawers_added = len(upsert_ids)
+    except Exception as exc:
+        # Preserve the previous complete set: completed batches are kept
+        # (marked unfinished), the failed batch and subsequent are not
+        # applied, and the orphan purge is not run. No rollback — the
+        # unfinished marker (chunk_total+1) is enough for the next mine
+        # to retry.
+        setattr(exc, _INCREMENTAL_ROLLED_BACK, True)
+        raise
+
+    # Update chunk_total to total (complete) for all drawers
+    # (upserted + skipped) once the full pass succeeds.
+    complete_ids = upserted_ok_ids + skip_ids
+    if complete_ids:
+        for start in range(0, len(complete_ids), _upsert_batch_size()):
+            batch_ids = complete_ids[start : start + _upsert_batch_size()]
+            batch_metas = [complete_meta_by_id[d] for d in batch_ids]
+            collection.update(ids=batch_ids, metadatas=batch_metas)
+
+    return drawers_added, room_counts_delta
+
+
 def _file_chunks_locked(
     collection,
     source_file,
@@ -656,15 +1007,46 @@ def _file_chunks_locked(
     aaak_col=None,
     palace_path: Optional[str] = None,
 ):
-    """Lock the source file and replace its drawers in this extraction mode.
+    """Lock the source file and file this pass's drawers.
 
-    The lock stops concurrent agents from duplicating work, and
-    ``write_file_drawers`` files the fresh chunks before it drops the stale
-    ones. That rebuild fires on either a normalize-version bump or a
-    changed/grown source file (fingerprint differs from what's stored) --
-    transcripts are not assumed immutable, since a Claude Code session keeps
-    appending to its own file while active and /compact or /clear can rewrite
-    one in place.
+    Two paths share this contract:
+
+    * **Incremental** (preferred): the file was already mined at the
+      current schema, so only the delta is written. Stored drawers whose
+      re-derived document is byte-identical are left exactly as stored —
+      not re-embedded, not re-filed — and only stored ids this pass will
+      not rewrite are purged (the orphans a rewrite/compaction left
+      behind). Everything this pass does file is upserted as before. The
+      pass's bookkeeping fields (``source_mtime`` / ``chunk_total``) are
+      refreshed on the skipped rows with a metadata-only ``update()`` so
+      ``file_already_mined`` / ``prefetch_mined_set`` — which group by
+      ``(source_file, source_mtime)`` and require a group to reach
+      ``chunk_total`` — still see one complete, current group.
+
+    * **Legacy full rebuild** (fallback): any case where the incremental
+      path is not provably applicable — first mine of the file, a
+      normalize-schema bump, an interrupted prior pass, or any backend
+      error during the prefetch — purges every drawer for the source file
+      (``_source_file_delete_ids``) and upserts the whole pass, exactly as
+      before. A failed purge must abort this file's mine attempt rather
+      than fall through to upsert: proceeding on top of an unpurged (or
+      partially purged) set produces duplicate/stale drawers, with no
+      operator-visible signal beyond a debug log (the pre-existing
+      own instance of the same swallow already fixed for miner.py at
+      #23). Returning here leaves the old drawers' stored mtime
+      untouched, so the next mine still sees a mismatch and retries.
+
+    Combines the per-file serialization that prevents concurrent agents
+    from duplicating work (via mine_lock). Transcripts are not assumed
+    immutable: an interactive coding session keeps appending to its own file
+    while active, and /compact or /clear can rewrite one in place — which
+    is exactly what the incremental path absorbs and what a schema bump
+    escalates to the full rebuild.
+
+    Reliability of an interrupted re-mine (data loss between the purge
+    and the re-file of changed chunks) is tracked separately;
+    both paths retain the ``chunk_total`` completion guard so
+    a mid-file crash is still detectable on the next pass.
 
     A conversation is preserved memory: the text a rebuild overwrites or
     drops is journaled to ``palace_path``'s ``drawer_revisions.jsonl`` first,
@@ -678,7 +1060,8 @@ def _file_chunks_locked(
     room_counts_delta: dict = defaultdict(int)
     with mine_lock(source_file):
         # Re-check after lock — another agent may have just finished this file
-        # at the current schema/fingerprint.
+        # at the current schema/fingerprint. A stale hit here returns False,
+        # so we still fall through to the incremental / legacy paths below.
         if file_already_mined(
             collection,
             source_file,
@@ -689,60 +1072,137 @@ def _file_chunks_locked(
         ):
             return 0, room_counts_delta, True
 
-        # One filed_at per source file so all transcript drawers share an
-        # ingest timestamp. Prefer the mtime captured with the read: a fresh
-        # stat here can observe an append that this pass did not ingest.
+        # The write-path decision (incremental vs legacy rebuild) and the
+        # legacy purge must run in that order — purging first would destroy
+        # the stored rows the incremental path needs to byte-compare, and a
+        # "purge-then-rebuild" failure would wipe the source-wide set even
+        # though the incremental path had not touched it (crash-safety:
+        # the unchanged drawers must survive). The legacy full-rebuild
+        # path below owns the purge and returns PURGE_FAILED if it
+        # raises (the same swallow that was already fixed for miner.py).
+
+        # Batch chunks into bounded upserts so large transcripts keep most of
+        # the embedding speedup without one huge Chroma/SQLite request. Keep
+        # one filed_at per source file so all transcript drawers share an
+        # ingest timestamp.
+        #
+        # Every drawer of this pass carries ``chunk_total`` so
+        # ``file_already_mined`` / ``prefetch_mined_set`` can tell a complete
+        # multi-batch mine from one that crashed mid-file. Without it
+        # a stable mtime + any surviving drawer permanently skips the file
+        # and the missing exchanges never come back.
         filed_at = utc_now_iso()
-        drawers = []
-        for chunk in chunks:
-            chunk_room = chunk.get("memory_type", room) if extract_mode == "general" else room
-            if extract_mode == "general":
-                room_counts_delta[chunk_room] += 1
-            meta = {
-                "wing": wing,
-                "room": chunk_room,
-                "hall": _detect_hall_cached(chunk["content"]),
-                "source_file": source_file,
-                "chunk_index": chunk["chunk_index"],
-                "added_by": agent,
-                "filed_at": filed_at,
-                "entities": entities_metadata(chunk["content"]),
-                "authored_at": authored_at if authored_at is not None else filed_at,
-                "ingest_mode": "convos",
-                "extract_mode": extract_mode,
-                "normalize_version": NORMALIZE_VERSION,
-                "id_recipe": ID_RECIPE,
-            }
-            if extract_mode in CHUNKER_VERSIONS:
-                key, version = CHUNKER_VERSIONS[extract_mode]
-                meta[key] = version
-            if source_mtime is not None:
-                meta["source_mtime"] = source_mtime
-            meta.update(source_metadata or {})
-            if transforms:
-                # Every drawer of a file whose parse changed its text: the
-                # RFC 002 transformations it applied.
-                meta["transforms"] = transforms
-            meta.update(encoding_metadata(source_encoding))
-            if source_dir_ino:
-                # Which directory this transcript was read from, so ``sync``
-                # can tell a neighbour in the same directory from one on a
-                # volume mounted there since.
-                meta["source_dir_ino"] = source_dir_ino
-            drawer_id = make_convo_drawer_id(
-                wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
-            )
-            drawers.append((drawer_id, chunk["content"], meta))
-        drawers_added = write_file_drawers(
-            collection,
+        # Prefer the mtime captured with the read (fstat at open time): an
+        # interactive session can append to its own transcript between that
+        # read and the moment we stat again, so a fresh getmtime would record
+        # a time this pass did not actually ingest. Fall back to a live stat
+        # only when the read did not yield one.
+        if source_mtime is None:
+            try:
+                source_mtime = os.path.getmtime(source_file)
+            except OSError:
+                source_mtime = None
+        # Stable per-file content hash, stamped only on chunk 0 so
+        # multi-conversation files don't O(N²)-duplicate it; it lets
+        # prefetch_content_hashes and the incremental byte-compare tell a
+        # content change from a pure re-file.
+        first_content = chunks[0].get("content", "") if chunks else ""
+        content_hash = hashlib.sha256(first_content.encode("utf-8", "surrogateescape")).hexdigest()
+        chunk_total = len(chunks)
+        docs, ids, metas, room_counts_delta = _plan_pass_drawers(
+            chunks,
+            wing,
+            room,
             source_file,
-            drawers,
-            extract_mode=extract_mode,
-            aaak_col=aaak_col,
-            owner="convo",
-            palace_path=palace_path,
-            prune_wing=wing,
+            agent,
+            extract_mode,
+            authored_at,
+            filed_at,
+            source_mtime,
+            chunk_total,
+            content_hash,
+            source_dir_ino=source_dir_ino,
+            source_metadata=source_metadata,
+            transforms=transforms,
+            source_encoding=source_encoding,
         )
+
+        drawers_added = 0
+        try:
+            # Decide the write path. The incremental path is safe only when
+            # every stored row for this file was filed at the current
+            # normalize schema (otherwise rows are stale by design and a
+            # full rebuild is the only correct answer), a single
+            # mtime-group exists (several groups mean an interrupted or
+            # mixed pass — same rebuild), and the backend returned the
+            # stored documents for the comparison. Anything else — first
+            # mine, no stored rows, prefetch trouble — falls back to the
+            # legacy full rebuild below.
+            incremental = None  # type: Optional[dict]
+            if chunks:
+                try:
+                    stored = _source_file_stored_drawers(
+                        collection, source_file, extract_mode, wing=wing
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Incremental re-mine prefetch failed for %s: %r — "
+                        "falling back to full rebuild",
+                        source_file,
+                        exc,
+                    )
+                    stored = None
+                if stored:
+                    same_schema = all(
+                        (meta or {}).get("normalize_version", 1) >= NORMALIZE_VERSION
+                        for _doc, meta in stored.values()
+                    )
+                    mtime_groups = {
+                        (meta or {}).get("source_mtime") for _doc, meta in stored.values()
+                    }
+                    if same_schema and len(mtime_groups) == 1 and None not in mtime_groups:
+                        incremental = stored
+            if incremental is not None:
+                drawers_added, room_counts_delta = _apply_incremental_pass(
+                    collection,
+                    source_file,
+                    extract_mode,
+                    incremental,
+                    docs,
+                    ids,
+                    metas,
+                    room_counts_delta,
+                    palace_path,
+                    owner="convo",
+                )
+                return drawers_added, room_counts_delta, False
+
+            # Legacy full rebuild: delegate to the canonical contract so
+            # the purge order, bounded batching (read from palace globals),
+            # the one-high chunk_total marker, and the
+            # StaleDrawerPurgeFailed / partial-keep semantics all match
+            # what the rest of the palace does and what the unit tests pin.
+            # ``owner="convo"`` scopes the stale prune to convo's rows and
+            # journals the prior text it overwrites or removes; ``prune_wing``
+            # keeps a re-mine into another wing from taking the original
+            # wing's active drawers with it.
+            drawers_added = write_file_drawers(
+                collection,
+                source_file,
+                list(zip(ids, docs, metas)),
+                extract_mode=extract_mode,
+                aaak_col=aaak_col,
+                owner="convo",
+                palace_path=palace_path,
+                prune_wing=wing,
+            )
+            return drawers_added, room_counts_delta, False
+        except Exception:
+            # Self-managing write paths: write_file_drawers keeps the new
+            # drawers marked unfinished on a purge or batch failure, and
+            # the incremental pass rolls back its own partial upserts, so a
+            # plain re-raise is all that is left to do here.
+            raise
     return drawers_added, room_counts_delta, False
 
 
