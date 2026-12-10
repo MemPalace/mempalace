@@ -130,6 +130,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Performance
 
+- **A search no longer ranks the whole palace to look up its closets.**
+  Drawers and closets share one full-text table, and the closet keyword lookup
+  ranked every row in it that matched a query word before keeping the closets,
+  so a sentence with common words cost seconds on a large palace
+  ([#3130](https://github.com/MemPalace/mempalace/issues/3130)). A collection
+  of up to 5,000 rows is now matched from its own text. On a 120,000-drawer
+  test palace with 800 closets the lookup for a 20-word sentence went from
+  1.4 s to 8 ms.
 - **The post-mine integrity check is scoped to what the mine wrote and runs
   in a child process** (#2684). A mine that wrote anything used to end with a
   whole-database `PRAGMA quick_check` (7-12 s on a 1.2 GB palace) in the mining
