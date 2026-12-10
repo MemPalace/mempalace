@@ -78,6 +78,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
+  `hybrid_rank_fusion` in `config.json`, selects the unchanged
+  `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
+  weights apply only to `weighted_linear`. (#1553)
+
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:

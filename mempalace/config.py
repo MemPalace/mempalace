@@ -328,6 +328,8 @@ DEFAULT_MAX_BACKUPS = 10
 # site-packages.
 DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
 DEFAULT_HYBRID_BM25_WEIGHT = 0.4
+DEFAULT_HYBRID_RANK_FUSION = "weighted_linear"
+_HYBRID_RANK_FUSIONS = frozenset({"weighted_linear", "rrf"})
 
 
 def normalize_milvus_consistency_level(value) -> str:
@@ -1381,6 +1383,32 @@ class MempalaceConfig:
             "hybrid_rank_bm25_weight",
             DEFAULT_HYBRID_BM25_WEIGHT,
         )
+
+    @property
+    def hybrid_rank_fusion(self) -> str:
+        """Fusion strategy for the hybrid re-rank.
+
+        Read from env ``MEMPALACE_HYBRID_FUSION`` first, then
+        ``hybrid_rank_fusion`` in ``config.json``, then ``"weighted_linear"``.
+        Values are stripped and lower-cased. Invalid values warn and fall back
+        to the default rather than taking retrieval down.
+        """
+        source = "MEMPALACE_HYBRID_FUSION"
+        raw = env_str(source)
+        if raw is None:
+            source = "hybrid_rank_fusion"
+            raw = self._file_config.get(source, DEFAULT_HYBRID_RANK_FUSION)
+        value = str(raw).strip().lower()
+        if value in _HYBRID_RANK_FUSIONS:
+            return value
+        if first_time("config", "hybrid-rank-fusion", source, repr(raw)):
+            logger.warning(
+                "%s=%r is not a supported hybrid-rank fusion strategy; using %s.",
+                source,
+                raw,
+                DEFAULT_HYBRID_RANK_FUSION,
+            )
+        return DEFAULT_HYBRID_RANK_FUSION
 
     def set_embedding_model(self, model: str) -> None:
         """Persist the embedding-model choice to ``config.json``.

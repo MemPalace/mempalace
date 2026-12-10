@@ -18,6 +18,9 @@ Located at `~/.mempalace/config.json`:
 | `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
+| `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` or reciprocal-rank fusion (`rrf`, k=60) |
+| `hybrid_rank_vector_weight` | `0.6` | Vector-similarity weight for `weighted_linear`; ignored by `rrf` |
+| `hybrid_rank_bm25_weight` | `0.4` | BM25 weight for `weighted_linear`; ignored by `rrf` |
 | `max_backups` | `10` | How many timestamped palace backups to keep before the oldest are pruned. Applies to `mempalace migrate` (`<palace>.pre-migrate.*`) and `mempalace repair max-seq-id` (`chroma.sqlite3.max-seq-id-backup-*`), which each write a full copy every run. Set to `0` to keep every backup (e.g. when an external retention policy manages cleanup). |
 | `post_mine_integrity_check` | `scoped` | What a mine that wrote anything checks at its end. `scoped` scans the rows it wrote for a raw NUL or invalid UTF-8 and quick_checks the `embeddings` / `embedding_metadata` tables, in a child process; the whole-database `PRAGMA quick_check` (which checks FTS5 on SQLite 3.44+) runs on the first mine after a writer died mid-write, when the last clean full check is older than `integrity_full_check_interval_hours`, or on demand with `mempalace integrity-check`. `full` restores the whole-database check after every writing mine. |
 | `integrity_full_check_interval_hours` | `24` | How long a clean full check stays fresh before a writing mine runs another. `0` turns the interval off; a batch runner can then run `mempalace integrity-check` once at the end. |
@@ -307,6 +310,9 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS` | Override `integrity_full_check_interval_hours` (`0` disables the interval trigger) |
 | `MEMPALACE_MIN_FREE_DISK_MB` | Override `min_free_disk_mb` (`0` disables the free-space check) |
 | `MEMPALACE_HNSW_MAX_LINK_RATIO` | Override `hnsw_max_link_ratio` (`0` disables the segment-growth check) |
+| `MEMPALACE_HYBRID_FUSION` | Override `hybrid_rank_fusion` (`weighted_linear` or `rrf`; default `weighted_linear`) |
+| `MEMPALACE_HYBRID_VECTOR_WEIGHT` | Override `hybrid_rank_vector_weight` (default `0.6`; used only by `weighted_linear`) |
+| `MEMPALACE_HYBRID_BM25_WEIGHT` | Override `hybrid_rank_bm25_weight` (default `0.4`; used only by `weighted_linear`) |
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |
 | `MEMPALACE_MCP_WRITER_WAIT_SECONDS` | Seconds a writable HTTP server waits at startup for another process to release the palace writer lease before exiting with status `2` (default `120`; `0` refuses immediately). See [Remote server](/guide/remote-server#operating-notes) |
 | `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |

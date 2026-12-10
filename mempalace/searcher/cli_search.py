@@ -164,12 +164,13 @@ def _cli_ranked_hits(
     ]
     # Bookkeeping rows held slots in the fetch, so the caller widens for them too.
     skipped = len(docs) - len(hits)
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
     hits = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=metric,
         stop_words=stop_words,
     )

@@ -7,6 +7,8 @@ regex extraction on narrative content) could hide drawers that direct
 search would have found.
 """
 
+import pytest
+
 import mempalace.searcher as searcher_mod
 from mempalace.palace import (
     get_backend_for_palace,
@@ -16,6 +18,8 @@ from mempalace.palace import (
 )
 from mempalace.searcher import (
     _hybrid_rank,
+    _resolve_hybrid_rank_fusion,
+    _resolve_hybrid_rank_settings,
     _resolve_hybrid_rank_weights,
     search_memories,
 )
@@ -329,3 +333,136 @@ def test_hybrid_rank_weights_change_the_blend_and_therefore_order():
     assert custom_order[0] == "quantum entanglement", (
         "a BM25-heavy blend must favour the lexical hit"
     )
+
+
+def test_resolve_hybrid_rank_fusion_falls_back_when_config_raises(monkeypatch):
+    """A broken config must not prevent search from using the stable default."""
+
+    class _Boom:
+        def __init__(self):
+            raise RuntimeError("config dir unreadable")
+
+    monkeypatch.setattr(searcher_mod, "MempalaceConfig", _Boom)
+    assert _resolve_hybrid_rank_fusion() == "weighted_linear"
+
+
+def test_resolve_hybrid_rank_settings_uses_one_config_instance(monkeypatch):
+    instances = []
+
+    class _Config:
+        hybrid_rank_vector_weight = 0.7
+        hybrid_rank_bm25_weight = 0.3
+        hybrid_rank_fusion = "rrf"
+
+        def __init__(self):
+            instances.append(self)
+
+    monkeypatch.setattr(searcher_mod, "MempalaceConfig", _Config)
+
+    assert _resolve_hybrid_rank_settings() == (0.7, 0.3, "rrf")
+    assert len(instances) == 1
+
+
+def test_rrf_ordering_can_disagree_with_weighted_linear():
+    query = "quantum entanglement"
+    vector_hit = {"text": "zebra quark", "distance": 0.0}
+    lexical_hit = {"text": query, "distance": 1.0}
+
+    weighted = _hybrid_rank([dict(vector_hit), dict(lexical_hit)], query)
+    rrf = _hybrid_rank([dict(vector_hit), dict(lexical_hit)], query, fusion="rrf")
+    rrf_with_weights = _hybrid_rank(
+        [dict(vector_hit), dict(lexical_hit)],
+        query,
+        vector_weight=100.0,
+        bm25_weight=0.0,
+        fusion="rrf",
+    )
+
+    assert weighted[0]["text"] == "zebra quark"
+    # vector_hit = 1/(60+1); lexical_hit = 1/(60+2) + 1/(60+1).
+    assert [result["text"] for result in rrf] == [query, "zebra quark"]
+    assert [result["text"] for result in rrf_with_weights] == [query, "zebra quark"]
+
+
+def test_rrf_vector_rank_includes_closet_boost():
+    boosted = {"text": "alpha", "distance": 0.3, "closet_boost": 0.4}
+    plain = {"text": "beta", "distance": 0.2}
+
+    ranked = _hybrid_rank([plain, boosted], "unrelated", fusion="rrf")
+
+    assert ranked[0] is boosted
+
+
+def test_rrf_clamped_vector_ties_use_raw_distance():
+    farther = {"text": "a", "distance": 1.9}
+    nearer = {"text": "b", "distance": 1.1}
+
+    ranked = _hybrid_rank([farther, nearer], "zz", fusion="rrf")
+
+    assert ranked == [nearer, farther]
+
+
+def test_rrf_equal_bm25_scores_share_competition_rank(monkeypatch):
+    monkeypatch.setattr(searcher_mod, "bm25_scores", lambda *args, **kwargs: [2.0, 2.0, 1.0])
+    vector_first = {"text": "first", "distance": 0.1}
+    bm25_tied = {"text": "tied", "distance": 0.3}
+    vector_second = {"text": "second", "distance": 0.2}
+
+    ranked = _hybrid_rank(
+        [vector_first, bm25_tied, vector_second],
+        "query",
+        fusion="rrf",
+    )
+
+    # BM25 ranks are 1, 1, 3, so the second tied candidate outranks the
+    # candidate with vector rank 2 and BM25 rank 3.
+    assert ranked == [vector_first, bm25_tied, vector_second]
+
+
+def test_rrf_candidate_with_no_distance_has_no_vector_rank():
+    query = "quantum entanglement"
+    vector_only = {"text": "zebra quark", "distance": 0.0}
+    bm25_only = {"text": query, "distance": None}
+
+    ranked = _hybrid_rank([dict(vector_only), dict(bm25_only)], query, fusion="rrf")
+
+    # Each candidate receives exactly 1/(60+1); the existing distance tie-break
+    # keeps the vector candidate first. Giving distance=None a vector rank would
+    # instead put the BM25-only candidate first.
+    assert [result["text"] for result in ranked] == ["zebra quark", query]
+
+
+def test_rrf_candidate_with_zero_bm25_has_no_bm25_rank():
+    query = "quantum entanglement"
+    vector_only = {"text": "zebra quark", "distance": 0.0}
+    combined = {"text": query, "distance": 1.0}
+
+    ranked = _hybrid_rank([dict(vector_only), dict(combined)], query, fusion="rrf")
+
+    # combined = 1/(60+2) + 1/(60+1), while vector_only = 1/(60+1).
+    # Assigning a BM25 rank to the zero-score candidate would make them tie.
+    assert [result["text"] for result in ranked] == [query, "zebra quark"]
+
+
+def test_hybrid_rank_default_matches_explicit_weighted_linear():
+    results = [
+        {"text": "zebra quark", "distance": 0.0},
+        {"text": "quantum entanglement", "distance": 1.0},
+    ]
+
+    implicit = _hybrid_rank([dict(result) for result in results], "quantum entanglement")
+    explicit = _hybrid_rank(
+        [dict(result) for result in results],
+        "quantum entanglement",
+        fusion="weighted_linear",
+    )
+
+    assert implicit == explicit
+
+
+def test_hybrid_rank_normalizes_fusion_and_rejects_unknown_values():
+    result = {"text": "alpha", "distance": 0.2}
+
+    assert _hybrid_rank([result], "alpha", fusion=" RrF ") == [result]
+    with pytest.raises(ValueError, match="fusion must be one of"):
+        _hybrid_rank([result], "alpha", fusion="bogus")

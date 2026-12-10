@@ -336,12 +336,13 @@ def _finalize_candidate_hits(
             ),
         )
 
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
     ranked = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=_metric_for_collection(drawers_col),
         stop_words=stop_words,
     )
