@@ -598,6 +598,32 @@ def test_count_mismatch_against_the_source_does_not_swap(tmp_path, monkeypatch, 
     assert not list(tmp_path.glob(".mempalace_migrate_*"))
 
 
+def test_staging_directory_refused_leaves_the_palace_untouched(tmp_path, monkeypatch, capsys):
+    """A folder that refuses new entries (ACLs, antivirus, Controlled Folder
+    Access) stops the migration before it changes anything, at once."""
+    monkeypatch.setenv("MEMPALACE_MAX_BACKUPS", "4")
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    _seed_real_palace(palace)
+    calls = []
+
+    def refuse(parent, prefix, **_kw):
+        calls.append(prefix)
+        raise PermissionError(13, "Access is denied", str(parent))
+
+    monkeypatch.setattr("mempalace.migrate.make_new_temp_dir", refuse)
+    with patch("mempalace.migrate.collection_write_roundtrip_works", return_value=False):
+        assert migrate(str(palace), confirm=True) is False
+
+    out = capsys.readouterr().out
+    assert "cannot create a staging directory in " + str(tmp_path) in out
+    assert "left unchanged" in out
+    assert "Migration complete" not in out
+    assert calls == [".mempalace_migrate_"]
+    assert (palace / "sentinel.txt").read_text(encoding="utf-8") == "sentinel.txt"
+    assert not list(tmp_path.glob(".mempalace_migrate_*"))
+
+
 def test_migrate_refuses_assets_it_cannot_re_embed(tmp_path, monkeypatch, capsys):
     """Media vectors are never silently replaced by text vectors."""
     from mempalace.backends.chroma import ChromaBackend
@@ -644,3 +670,29 @@ def test_migrate_reports_a_held_palace_lock(tmp_path, capsys):
     assert "Another writer already holds this palace" in out
     assert "nothing changed" in out
     assert (palace / "chroma.sqlite3").read_bytes() == b"db"
+
+
+def test_cmd_migrate_exits_nonzero_when_migration_returns_false(tmp_path):
+    """CLI ``mempalace migrate`` must propagate migrate() == False to exit code 1."""
+    from types import SimpleNamespace
+
+    from mempalace.cli import cmd_migrate
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    args = SimpleNamespace(palace=str(palace), dry_run=False, yes=True)
+
+    with (
+        patch("mempalace.cli._maintenance_requires_chroma", return_value=True),
+        patch("mempalace.migrate.migrate", return_value=False),
+        pytest.raises(SystemExit) as caught,
+    ):
+        cmd_migrate(args)
+
+    assert caught.value.code == 1
+
+    with (
+        patch("mempalace.cli._maintenance_requires_chroma", return_value=True),
+        patch("mempalace.migrate.migrate", return_value=True),
+    ):
+        cmd_migrate(args)
