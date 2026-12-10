@@ -102,8 +102,16 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
 
     hallway_calls = []
 
-    def fake_compute(wing, col=None, min_count=2, config=None):
-        hallway_calls.append({"wing": wing, "col": col, "min_count": min_count, "config": config})
+    def fake_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
+        hallway_calls.append(
+            {
+                "wing": wing,
+                "col": col,
+                "min_count": min_count,
+                "config": config,
+                "max_wing_drawers": max_wing_drawers,
+            }
+        )
         return []  # no hallways materialized — that's not what we're testing
 
     # Patch at the call site (mempalace.miner.compute_hallways_for_wing) so
@@ -142,6 +150,8 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
             "must pass the live collection so hallways can query drawers"
         )
         assert call["config"].palace_path == str(palace_path)
+        # A mine's recompute is capped by wing size (see test_hallways_auto_cap).
+        assert call["max_wing_drawers"] == call["config"].hallway_auto_max_wing_drawers
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

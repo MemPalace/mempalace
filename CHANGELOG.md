@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- **A mine no longer recomputes hallways for a wing with more than 100,000
+  drawers.** That recompute reads the whole wing however little was filed, so
+  each auto-save hook into a large wing paid for all of it (19 s and 2.5 GB RSS
+  for a 242k-drawer wing on Qdrant). Such a wing keeps the hallways it has, and
+  the mine prints the command to rebuild them:
+  `mempalace hallways --rebuild --wing <wing>`, which is not capped. Set
+  `hallway_auto_max_wing_drawers` in `config.json` or
+  `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to change the cap; `0` removes it.
+
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
   differently spelled wing are not moved automatically. Re-mining the same

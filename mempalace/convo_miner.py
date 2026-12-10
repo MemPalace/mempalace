@@ -889,9 +889,15 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     if drawers_filed <= 0:
         return
     try:
+        from .config import MempalaceConfig
         from .hallways import compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+        compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=config,
+            max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+        )
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 

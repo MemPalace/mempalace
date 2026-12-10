@@ -2336,7 +2336,10 @@ def _mine_impl(
             # for the drawer write that already committed above.
             try:
                 hallways_created = compute_hallways_for_wing(
-                    wing, col=collection, config=graph_config
+                    wing,
+                    col=collection,
+                    config=graph_config,
+                    max_wing_drawers=graph_config.hallway_auto_max_wing_drawers,
                 )
                 if hallways_created:
                     print(f"\n  Hallways: +{len(hallways_created)} within-wing entity link(s)")
