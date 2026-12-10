@@ -1,0 +1,139 @@
+"""Every credential accepts ``<NAME>_FILE`` at the place MemPalace reads it.
+
+``read_secret_env`` itself is covered in ``test_secret_env.py``; these tests
+check that each credential in ``SECRET_ENV_VARS`` actually goes through it,
+that no read site bypasses it, and that sync peers can keep their token out of
+``peers.json``.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+import mempalace
+from mempalace.closet_llm import LLMConfig
+from mempalace.config import MempalaceConfig
+from mempalace.hub_client import SEARCH_OVERRIDE_ENV_VARS
+from mempalace.llm_client import AnthropicProvider, OpenAICompatProvider
+from mempalace.secret_env import SECRET_ENV_VARS, SecretEnvError, read_secret_env, secret_file_env
+from mempalace.transport import load_peers, peer_token
+
+SECRET = "from-file-7a1c"
+
+# How each credential is read in practice. A new entry in SECRET_ENV_VARS
+# without a reader here fails test_every_secret_has_a_reader.
+READERS = {
+    "MEMPALACE_MCP_HTTP_TOKEN": lambda: read_secret_env("MEMPALACE_MCP_HTTP_TOKEN"),
+    "MEMPALACE_QDRANT_API_KEY": lambda: MempalaceConfig().qdrant_api_key,
+    "MEMPALACE_MILVUS_TOKEN": lambda: MempalaceConfig().milvus_token,
+    "MEMPALACE_PGVECTOR_DSN": lambda: MempalaceConfig().pgvector_dsn,
+    "MEMPALACE_EMBEDDING_API_KEY": lambda: MempalaceConfig().embedding_api_key,
+    "MEMPALACE_LLM_KEY": lambda: LLMConfig().key,
+    "OPENAI_API_KEY": lambda: (
+        OpenAICompatProvider(model="m", endpoint="http://127.0.0.1:9").api_key
+    ),
+    "ANTHROPIC_API_KEY": lambda: AnthropicProvider(model="m").api_key,
+}
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for name in SECRET_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(secret_file_env(name), raising=False)
+
+
+def _secret_file(tmp_path, value=SECRET):
+    path = tmp_path / "secret"
+    path.write_text(value + "\n", encoding="utf-8")
+    return path
+
+
+def test_every_secret_has_a_reader():
+    assert set(READERS) == set(SECRET_ENV_VARS)
+
+
+@pytest.mark.parametrize("name", SECRET_ENV_VARS)
+def test_file_is_read_where_the_secret_is_used(name, monkeypatch, tmp_path):
+    monkeypatch.setenv(secret_file_env(name), str(_secret_file(tmp_path)))
+    assert READERS[name]() == SECRET
+
+
+@pytest.mark.parametrize("name", SECRET_ENV_VARS)
+def test_env_value_still_works(name, monkeypatch):
+    monkeypatch.setenv(name, SECRET)
+    assert READERS[name]() == SECRET
+
+
+@pytest.mark.parametrize("name", SECRET_ENV_VARS)
+def test_both_set_is_refused_where_the_secret_is_used(name, monkeypatch, tmp_path):
+    monkeypatch.setenv(name, "from-env")
+    monkeypatch.setenv(secret_file_env(name), str(_secret_file(tmp_path)))
+    with pytest.raises(SecretEnvError, match="set only one"):
+        READERS[name]()
+
+
+def test_pgvector_dsn_file_is_not_replaced_by_the_default(monkeypatch, tmp_path):
+    dsn = "postgresql://mp:pw@db.internal:5432/mempalace"
+    monkeypatch.setenv("MEMPALACE_PGVECTOR_DSN_FILE", str(_secret_file(tmp_path, dsn)))
+    assert MempalaceConfig().pgvector_dsn == dsn
+
+
+def test_no_read_site_bypasses_read_secret_env():
+    """A plain ``os.environ`` read of a credential would ignore its ``_FILE``."""
+    names = "|".join(re.escape(n) for n in SECRET_ENV_VARS)
+    pattern = re.compile(rf"""environ(?:\.get\(|\[)\s*["']({names})["']""")
+    package = Path(mempalace.__file__).parent
+    offenders = [
+        f"{path.relative_to(package)}: {m.group(1)}"
+        for path in package.rglob("*.py")
+        for m in pattern.finditer(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
+
+
+@pytest.mark.parametrize(
+    "name", ["MEMPALACE_EMBEDDING_API_KEY", "MEMPALACE_MILVUS_TOKEN", "MEMPALACE_PGVECTOR_DSN"]
+)
+def test_a_file_setting_keeps_search_local_like_the_env_var(name):
+    assert name in SEARCH_OVERRIDE_ENV_VARS
+    assert secret_file_env(name) in SEARCH_OVERRIDE_ENV_VARS
+
+
+def _write_peers(tmp_path, peer):
+    (tmp_path / "peers.json").write_text(json.dumps({"peers": [peer]}), encoding="utf-8")
+
+
+def test_peer_token_file_keeps_the_token_out_of_peers_json(tmp_path):
+    _write_peers(
+        tmp_path, {"url": "https://peer.invalid", "token_file": str(_secret_file(tmp_path))}
+    )
+    (peer,) = load_peers(str(tmp_path))
+    assert "token" not in peer
+    assert peer_token(peer) == SECRET
+
+
+def test_peer_inline_token_still_works(tmp_path):
+    _write_peers(tmp_path, {"url": "https://peer.invalid", "token": SECRET})
+    (peer,) = load_peers(str(tmp_path))
+    assert peer_token(peer) == SECRET
+
+
+def test_peer_with_token_and_token_file_is_refused(tmp_path):
+    peer = {"url": "https://peer.invalid", "token": "x", "token_file": str(_secret_file(tmp_path))}
+    _write_peers(tmp_path, peer)
+    with pytest.raises(ValueError, match="both 'token' and 'token_file'"):
+        load_peers(str(tmp_path))
+
+
+def test_peer_token_file_errors_never_quote_the_file(tmp_path):
+    empty = tmp_path / "empty"
+    empty.write_text("\n", encoding="utf-8")
+    with pytest.raises(SecretEnvError, match="token_file=.* is empty"):
+        peer_token({"url": "https://peer.invalid", "token_file": str(empty)})
+    with pytest.raises(SecretEnvError, match="could not be read"):
+        peer_token({"url": "https://peer.invalid", "token_file": str(tmp_path / "missing")})

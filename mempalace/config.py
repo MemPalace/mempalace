@@ -867,8 +867,12 @@ class MempalaceConfig:
 
     @property
     def milvus_token(self):
-        """Token for the opt-in ``milvus`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_MILVUS_TOKEN")
+        """Token for the opt-in ``milvus`` backend, if configured.
+
+        ``MEMPALACE_MILVUS_TOKEN_FILE`` names a file holding the token, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_MILVUS_TOKEN")
         if env_val:
             return env_val
         value = self._file_config.get("milvus_token")
@@ -907,9 +911,11 @@ class MempalaceConfig:
 
         Defaults to a localhost DSN so selecting pgvector never silently sends
         memory to a remote database. Point at a LAN or cloud Postgres via config
-        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen.
+        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen. The DSN can
+        carry a password, so ``MEMPALACE_PGVECTOR_DSN_FILE`` may name a file
+        holding it instead (see :mod:`mempalace.secret_env`).
         """
-        env_val = os.environ.get("MEMPALACE_PGVECTOR_DSN")
+        env_val = read_secret_env("MEMPALACE_PGVECTOR_DSN")
         if env_val:
             return env_val.strip()
         return str(
@@ -1468,11 +1474,18 @@ class MempalaceConfig:
     def embedding_api_key(self):
         """Optional bearer token / API key for the embeddings endpoint.
 
-        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` first, then
+        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` (or the file
+        ``MEMPALACE_EMBEDDING_API_KEY_FILE`` names) first, then
         ``embedding_api_key`` in ``config.json``; ``None`` when unset (for
         local endpoints that need no auth).
         """
-        return self._resolve_str_setting("MEMPALACE_EMBEDDING_API_KEY", "embedding_api_key")
+        env_val = read_secret_env("MEMPALACE_EMBEDDING_API_KEY")
+        if env_val and env_val.strip():
+            return env_val.strip()
+        cfg_val = self._file_config.get("embedding_api_key")
+        if isinstance(cfg_val, str) and cfg_val.strip():
+            return cfg_val.strip()
+        return None
 
     @property
     def topic_tunnel_min_count(self):

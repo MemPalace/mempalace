@@ -551,6 +551,10 @@ Two steps per machine:
    }
    ```
 
+   To keep the token out of `peers.json`, give `token_file` instead of
+   `token`: the path of a file holding it, read on every sync, so a rotated
+   file takes effect without a restart. Setting both is refused.
+
    The hub's background loop picks up `peers.json` changes within one sync
    cycle — events and artifacts converge every `MEMPALACE_SYNC_INTERVAL`
    seconds (default 15) with no further action. Sync is multi-master and

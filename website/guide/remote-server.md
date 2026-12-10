@@ -349,14 +349,23 @@ the palace however many sessions are open.
 
 ## Secrets from files
 
-The bearer token and the Qdrant API key can be read from a file rather than
-from the environment, so they do not appear in `docker inspect`,
+Every credential MemPalace reads from the environment can be read from a
+file instead, so it does not appear in `docker inspect`,
 `docker compose config`, or the process environment:
 
 | Variable | Instead of |
 |---|---|
 | `MEMPALACE_MCP_HTTP_TOKEN_FILE` | `MEMPALACE_MCP_HTTP_TOKEN` |
 | `MEMPALACE_QDRANT_API_KEY_FILE` | `MEMPALACE_QDRANT_API_KEY` |
+| `MEMPALACE_MILVUS_TOKEN_FILE` | `MEMPALACE_MILVUS_TOKEN` |
+| `MEMPALACE_PGVECTOR_DSN_FILE` | `MEMPALACE_PGVECTOR_DSN` (the DSN can carry a password) |
+| `MEMPALACE_EMBEDDING_API_KEY_FILE` | `MEMPALACE_EMBEDDING_API_KEY` |
+| `MEMPALACE_LLM_KEY_FILE` | `MEMPALACE_LLM_KEY` |
+| `OPENAI_API_KEY_FILE` | `OPENAI_API_KEY` |
+| `ANTHROPIC_API_KEY_FILE` | `ANTHROPIC_API_KEY` |
+
+Sync peers take `token_file` in `peers.json` in place of `token`
+([Shared brain](/guide/shared-brain)).
 
 Each names a file whose contents are the secret; a trailing newline is
 ignored. This is the `_FILE` convention of the official postgres and mysql
