@@ -30,17 +30,15 @@ def test_as_text_batch_treats_a_bare_string_as_one_document(value, expected):
 
 
 def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
-    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
-
     seen = []
 
-    def fake_forward(self, documents, batch_size=32):
+    def fake_forward(ef, documents, batch_size=32):
         import numpy as np
 
         seen.append(list(documents))
         return np.zeros((len(documents), 384), dtype=np.float32)
 
-    monkeypatch.setattr(ONNXMiniLM_L6_V2, "_forward", fake_forward)
+    monkeypatch.setattr(embedding, "_minilm_forward", fake_forward)
     ef = embedding._build_ef_class()()
 
     assert len(ef("hello")) == 1
