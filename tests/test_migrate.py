@@ -670,3 +670,29 @@ def test_migrate_reports_a_held_palace_lock(tmp_path, capsys):
     assert "Another writer already holds this palace" in out
     assert "nothing changed" in out
     assert (palace / "chroma.sqlite3").read_bytes() == b"db"
+
+
+def test_cmd_migrate_exits_nonzero_when_migration_returns_false(tmp_path):
+    """CLI ``mempalace migrate`` must propagate migrate() == False to exit code 1."""
+    from types import SimpleNamespace
+
+    from mempalace.cli import cmd_migrate
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    args = SimpleNamespace(palace=str(palace), dry_run=False, yes=True)
+
+    with (
+        patch("mempalace.cli._maintenance_requires_chroma", return_value=True),
+        patch("mempalace.migrate.migrate", return_value=False),
+        pytest.raises(SystemExit) as caught,
+    ):
+        cmd_migrate(args)
+
+    assert caught.value.code == 1
+
+    with (
+        patch("mempalace.cli._maintenance_requires_chroma", return_value=True),
+        patch("mempalace.migrate.migrate", return_value=True),
+    ):
+        cmd_migrate(args)
