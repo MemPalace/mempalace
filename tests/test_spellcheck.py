@@ -1,6 +1,9 @@
 """Tests for mempalace.spellcheck — spell-correction utilities."""
 
+import re
 from unittest.mock import patch
+
+import pytest
 
 from mempalace.spellcheck import (
     _edit_distance,
@@ -119,3 +122,19 @@ def test_spellcheck_preserves_technical_terms():
             assert "ChromaDB" in result
             assert "bge-large" in result
             assert "WRONG" not in result
+
+
+@pytest.mark.parametrize("opening, closing", [("(", ")"), ('"', '"'), ("'", "'"), ("“", "”")])
+def test_spellcheck_user_text_reads_a_word_past_its_opening_punctuation(opening, closing):
+    """A quoted or bracketed name is protected like a bare one; a typo is still fixed."""
+    fixes = {"Niamh": "Name", "mempalace": "palace", "knoe": "know"}
+
+    def speller(word):
+        # autocorrect looks past punctuation and corrects the word inside it
+        return re.sub(r"\w+", lambda m: fixes.get(m.group(0), m.group(0)), word)
+
+    with patch("mempalace.spellcheck._get_speller", return_value=speller):
+        with patch("mempalace.spellcheck._get_system_words", return_value=set()):
+            text = f"{opening}Niamh{closing} {opening}mempalace{closing} {opening}knoe{closing}"
+            result = spellcheck_user_text(text, known_names={"mempalace"})
+            assert result == text.replace("knoe", "know")
