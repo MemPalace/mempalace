@@ -1270,6 +1270,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
         _spelling_clusters,
         canonical_spelling,
         entity_spelling_key,
+        hallway_count,
         is_generic_entity,
     )
 
@@ -1298,7 +1299,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
             continue
         wing_norm = normalize_wing_name(h_wing.strip())
         # A record without a count is hand-made or legacy; it passes the bar.
-        count = int(h["co_occurrence_count"]) if "co_occurrence_count" in h else min_count
+        count = hallway_count(h) if h.get("co_occurrence_count") is not None else min_count
         for ent_key in ("entity_a", "entity_b"):
             ent = h.get(ent_key)
             if not usable(ent):

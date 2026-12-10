@@ -375,6 +375,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   erase; deleting a source erases its re-mine history in
   `drawer_revisions.jsonl` too. Deleting a single drawer keeps the re-mine
   history of its position until its source is deleted.
+- **A hand-edited `hallways.json` no longer breaks hallway reads.** Until a
+  palace's first hallway write imports the file, reads parse it directly,
+  and a `null` or other non-object entry made `list_hallways(wing=...)`,
+  the MCP `mempalace_list_hallways` page and `mempalace hallways` raise
+  `AttributeError`. Those reads now skip the entries the import skips, read
+  a document that is not a hallway list, undecodable bytes or a decoder
+  limit as empty, and accept a byte-order mark as the import does. A
+  `co_occurrence_count` stored as text (`"7"`, `"many"`), which the store
+  keeps verbatim, no longer crashes the CLI sort, `--prune-spellings`,
+  `mempalace audit` or entity tunnels; it is read as the store's SQL reads
+  it, 0 when it is not a number. The file and the stored records are not
+  changed. A wing re-key that would merge such a count still stops and
+  rolls back. ([#2270](https://github.com/MemPalace/mempalace/issues/2270))
 
 ---
 
