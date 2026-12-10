@@ -75,7 +75,7 @@ def _query_drawers_with_filter_fallback(
         )
         raw = drawers_col.query(
             query_texts=[query],
-            n_results=min(n_results * 15, 500),
+            n_results=max(min(n_results * 15, 500), _MIN_RERANK_POOL),
             include=["documents", "metadatas", "distances"],
         )
         raw_docs = _first_or_empty(raw, "documents")
@@ -116,6 +116,12 @@ def _backend_capabilities(col) -> frozenset:
     return caps if isinstance(caps, (set, frozenset)) else frozenset()
 
 
+# Only the first five closet rows can carry a rank boost, so fetching fewer
+# than that at a small ``n_results`` would boost fewer sources than the same
+# query does at a larger one.
+_MIN_CLOSET_HITS = 5
+
+
 def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> dict:
     """Best-per-source closet hits used as a rank boost, never a gate.
 
@@ -154,7 +160,7 @@ def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> d
             )
         ]
 
-    n_hits = max(1, n_results * 2)
+    n_hits = max(_MIN_CLOSET_HITS, n_results * 2)
     rows = fetch(n_hits)
     closets = [row for row in rows if not is_aaak_row(row[1])]
     if len(closets) < len(rows) and len(rows) >= n_hits:
@@ -332,13 +338,15 @@ def search_memories(
             load.
         candidate_strategy: How candidates for the hybrid re-rank are gathered.
 
-            * ``"vector"`` (default) — preserves historical behavior: top
-              ``n_results * 4`` rows from the vector index are the rerank pool.
-              Cheap; works well when query and target docs agree in the
-              embedding space.
-            * ``"union"`` — also pull top ``n_results * 3`` lexical candidates
-              through the backend's ``lexical_search`` capability and merge
-              them into the rerank pool (deduped by source_file). Catches docs
+            * ``"vector"`` (default) — the top rows from the vector index
+              are the rerank pool: ``n_results * 4`` of them, and never
+              fewer than ``_MIN_RERANK_POOL``, so the result set does not
+              change with a small ``n_results``. Cheap; works well when
+              query and target docs agree in the embedding space.
+            * ``"union"`` — also pull the top lexical candidates
+              (``n_results * 3``, with the same floor) through the backend's
+              ``lexical_search`` capability and merge them into the whole
+              vector pool (deduped by stored chunk). Catches docs
               with strong BM25 signal that are vector-distant from the query.
               Perf depends on the selected backend; opt in until the cost is
               characterized.
@@ -553,15 +561,13 @@ def search_memories(
     scored.sort(key=lambda h: h["_sort_key"])
     hits = scored[:pre_enrichment_limit]
 
-    hits = _enrich_closet_hits(hits, drawers_col)
-
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K
     # backend lexical candidates. See `_apply_candidate_strategy`.
     # ``max_distance`` is forwarded so union mode checks its BM25-only
     # candidates against the same cutoff where their distance is computable.
-    # The helper also runs the final BM25 hybrid re-rank and strips internal
-    # dedup fields before returning.
+    # The helper also runs the final BM25 hybrid re-rank, attaches closet
+    # neighbor context to the returned hits and strips internal dedup fields.
     hits, strategy_error = _finalize_candidate_hits(
         candidate_strategy=candidate_strategy,
         hits=hits,
