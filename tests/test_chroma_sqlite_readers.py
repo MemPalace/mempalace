@@ -6,13 +6,14 @@ drawer, a registry row and a sentinel, so a change to how these readers open
 the database, build their SQL or decode stored text shows up here.
 """
 
+import json
 import os
 import sqlite3
 from contextlib import closing
 
 import pytest
 
-from mempalace.backends import PalaceRef, chroma, chroma_sqlite
+from mempalace.backends import DrawerCount, PalaceRef, chroma, chroma_sqlite
 
 _NAME = "mempalace_drawers"
 
@@ -189,6 +190,117 @@ def _bm25_hits(palace_path, **filters):
 def test_every_sqlite_reader_returns_what_it_did(palace):
     palace_path, col = palace
     assert _outputs(palace_path, col) == EXPECTED
+
+
+def test_client_tally_matches_the_sqlite_tally(palace):
+    """The client fallback and the raw-SQLite path agree on one real palace."""
+    from mempalace import mcp_server
+
+    palace_path, col = palace
+    _total, wing_rooms = chroma_sqlite._sqlite_wing_room_counts(palace_path, _NAME)
+    assert mcp_server._client_taxonomy(col) == dict(wing_rooms)
+
+
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "\tFALSE\n",
+        "\u2003false\u2003",
+        "\n0\t",
+        *[
+            f"{chr(codepoint)}false{chr(codepoint)}"
+            for codepoint in (
+                9,
+                10,
+                11,
+                12,
+                13,
+                28,
+                29,
+                30,
+                31,
+                32,
+                133,
+                160,
+                5760,
+                8192,
+                8193,
+                8194,
+                8195,
+                8196,
+                8197,
+                8198,
+                8199,
+                8200,
+                8201,
+                8202,
+                8232,
+                8233,
+                8239,
+                8287,
+                12288,
+            )
+        ],
+        None,
+        False,
+        0,
+        0.0,
+        "",
+        "false",
+        "0",
+        "legacy",
+        " \t\n",
+        "\u2003",
+        True,
+        2,
+        -1,
+        2.5,
+    ],
+)
+def test_raw_sql_sentinel_truthiness_matches_python(tmp_path, backend, flag):
+    from mempalace.backends.sqlite_exact import sqlite_wing_room_counts
+    from mempalace.metadata_types import is_sentinel
+
+    visible = not is_sentinel({"is_sentinel": flag})
+    if backend == "chroma":
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute(
+                "CREATE TABLE embedding_metadata"
+                "(id INTEGER, key TEXT, string_value TEXT, int_value INTEGER,"
+                " float_value REAL, bool_value INTEGER)"
+            )
+            # Insert raw legacy scalars, bypassing backend write coercion.
+            conn.execute(
+                "INSERT INTO embedding_metadata VALUES (1, 'is_sentinel', ?, ?, ?, ?)",
+                (
+                    flag if isinstance(flag, str) else None,
+                    flag if type(flag) is int else None,
+                    flag if isinstance(flag, float) else None,
+                    flag if isinstance(flag, bool) else None,
+                ),
+            )
+            predicate = chroma_sqlite.not_bookkeeping_sql(conn)
+            assert (
+                bool(conn.execute(f"SELECT {predicate} FROM (SELECT 1 AS id) e").fetchone()[0])
+                == visible
+            )
+    else:
+        with closing(sqlite3.connect(tmp_path / "sqlite_exact.sqlite3")) as conn:
+            conn.execute("CREATE TABLE collections(id INTEGER, name TEXT)")
+            conn.execute("INSERT INTO collections VALUES (1, ?)", (_NAME,))
+            conn.execute(
+                "CREATE TABLE documents(collection_id INTEGER, id TEXT, metadata_json TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO documents VALUES (1, 'drawer', ?)",
+                (json.dumps({"wing": "w", "room": "r", "is_sentinel": flag}),),
+            )
+            conn.commit()
+        total, wing_rooms = sqlite_wing_room_counts(str(tmp_path), _NAME)
+        expected = DrawerCount(drawers=int(visible), chunks=0, rows=int(visible))
+        assert total == expected
+        assert wing_rooms == ({"w": {"r": expected}} if visible else {})
 
 
 def test_missing_database_reads_as_none(tmp_path):
@@ -614,12 +726,24 @@ EXPECTED = {
     ],
     "wing_names": ["my-app", "my_app", "other", "wing_my_app"],
     "wing_rooms": (
-        8,
+        DrawerCount(drawers=7, chunks=2, rows=8),
         [
-            ("my-app", [("notes", 1)]),
-            ("my_app", [("diary", 1), ("notes", 1)]),
-            ("other", [("code", 3)]),
-            ("wing_my_app", [("diary", 1), ("ideas", 1)]),
+            ("my-app", [("notes", DrawerCount(drawers=1, chunks=0, rows=1))]),
+            (
+                "my_app",
+                [
+                    ("diary", DrawerCount(drawers=1, chunks=0, rows=1)),
+                    ("notes", DrawerCount(drawers=1, chunks=0, rows=1)),
+                ],
+            ),
+            ("other", [("code", DrawerCount(drawers=2, chunks=2, rows=3))]),
+            (
+                "wing_my_app",
+                [
+                    ("diary", DrawerCount(drawers=1, chunks=0, rows=1)),
+                    ("ideas", DrawerCount(drawers=1, chunks=0, rows=1)),
+                ],
+            ),
         ],
     ),
 }

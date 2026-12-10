@@ -1708,6 +1708,24 @@ class TestDeleteBySource:
         assert result["revision_match_count"] == 1
         assert "1 earlier text revision" in result["hint"]
 
+        from mempalace.mcp_server import tool_add_drawer
+
+        added = tool_add_drawer(
+            wing="bench", room="general", content="X" * 4000, source_file="chunked.md"
+        )
+        assert added["success"] is True
+        assert added["chunks"] > 1
+        preview = tool_delete_by_source("chunked.md")
+        assert preview["match_count"] == 1
+        assert preview["match_chunks"] == added["chunks"]
+        assert preview["match_rows"] == added["chunks"]
+        assert preview["by_class"] == {"preserve": 1, "index_current": 0, "unknown": 0}
+        assert "1 of them are conversation" in preview["hint"]
+        deleted = tool_delete_by_source("chunked.md", dry_run=False)
+        assert deleted["deleted"] == 1
+        assert deleted["deleted_rows"] == added["chunks"]
+        assert deleted["by_class"] == preview["by_class"]
+
     def _seed_closets(self, palace_path):
         """Seed the AAAK index (closets) directly.
 
