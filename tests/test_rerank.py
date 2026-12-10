@@ -6,7 +6,7 @@ import json
 import math
 import sys
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pytest
@@ -26,6 +26,7 @@ class _FakeEncoding:
     ids: list[int]
     attention_mask: list[int]
     type_ids: list[int]
+    overflowing: list = field(default_factory=list)
 
 
 class _FakeTokenizer:

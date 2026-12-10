@@ -56,6 +56,10 @@ _CACHE: dict[tuple, CrossEncoderReranker] = {}
 _CACHE_LOCK = threading.Lock()
 
 
+class RerankInputTruncatedError(ValueError):
+    """A pair exceeds the token budget; preserve the incoming hybrid ranking."""
+
+
 def resolve_rerank_model(model: str) -> tuple[str, Optional[str], Optional[str]]:
     """Resolve a preset name or HuggingFace repo ID to ``(repo, revision, onnx_file)``.
 
@@ -198,7 +202,11 @@ class CrossEncoderReranker:
             self._session = session
 
     def score(self, query: str, docs: Sequence[str]) -> list[float]:
-        """Return relevance logits for each ``(query, doc)`` pair. Higher is better."""
+        """Return one relevance score per complete pair. Higher is better.
+
+        Refuse truncated pairs so callers can fall back to hybrid ranking instead
+        of silently ranking a passage without its later corrections or context.
+        """
         if not docs:
             return []
         self._lazy_load()
@@ -212,6 +220,12 @@ class CrossEncoderReranker:
                 batch = docs[start : start + self.batch_size]
                 pairs = [(query_text, d if isinstance(d, str) else "") for d in batch]
                 encoded = self._tokenizer.encode_batch(pairs)
+                if any(e.overflowing for e in encoded):
+                    # No query/source contents in the error: search logs it.
+                    # Rerank attaches scores only after every batch succeeds.
+                    raise RerankInputTruncatedError(
+                        f"At least one query/document pair exceeds {self.max_length} tokens"
+                    )
                 feeds = {
                     "input_ids": np.array([e.ids for e in encoded], dtype=np.int64),
                     "attention_mask": np.array([e.attention_mask for e in encoded], dtype=np.int64),
