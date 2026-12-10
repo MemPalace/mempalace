@@ -144,7 +144,14 @@ def cmd_mine(args):
             llm_provider=None,
         )
 
+    lock_stack = contextlib.ExitStack()
     try:
+        if not args.dry_run:
+            # A mine spawned by a hook waits a bounded time for a held palace
+            # lock instead of failing fast; a manual mine is unaffected.
+            from ..hooks_cli import hold_palace_lock_for_hook_mine
+
+            hold_palace_lock_for_hook_mine(lock_stack, palace_path, args.dir, mode)
         if mode == "convos":
             from ..convo_miner import mine_convos
 
@@ -231,6 +238,8 @@ def cmd_mine(args):
             file=sys.stderr,
         )
         sys.exit(1)
+    finally:
+        lock_stack.close()
 
 
 class UnknownSourceAdapterError(ValueError):

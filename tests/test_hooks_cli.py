@@ -3457,3 +3457,218 @@ def test_project_wing_real_git_worktree(tmp_path):
     git("worktree", "add", "-q", "-b", "feature-x", str(wt))
     path = _write_transcript_with_cwd(tmp_path, str(wt))
     assert _project_wing(path) == "real_repo"
+
+
+# --- #3124: a hook ingest that loses the palace lock ---
+
+
+def _refusing_palace_lock(refusals, holder_pid=4242):
+    """Stand-in for ``mine_palace_lock`` that refuses ``refusals`` times."""
+    from mempalace.palace import MineAlreadyRunning
+
+    state = {"left": refusals, "calls": 0, "held": False}
+
+    @contextlib.contextmanager
+    def _lock(palace_path):
+        state["calls"] += 1
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise MineAlreadyRunning("palace is held by PID", holder_pid=holder_pid)
+        state["held"] = True
+        try:
+            yield
+        finally:
+            state["held"] = False
+
+    return _lock, state
+
+
+def _hook_log(tmp_path) -> str:
+    return (tmp_path / ".mempalace" / "hook_state" / "hook.log").read_text()
+
+
+def test_hook_mine_waits_for_a_held_palace_lock(tmp_path, monkeypatch):
+    lock, state = _refusing_palace_lock(2)
+    sleeps = []
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(hooks_cli_mod.time, "sleep", sleeps.append)
+
+    with contextlib.ExitStack() as stack:
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+        assert state["held"] is True
+    assert state["held"] is False
+    assert state["calls"] == 3
+    assert sleeps == [1.0, 2.0]
+    log = _hook_log(tmp_path)
+    assert (
+        "Transcript ingest waiting for the palace lock (lock held by PID 4242): sess-a.jsonl" in log
+    )
+    assert "Transcript ingest got the palace lock after" in log
+    assert "refused" not in log
+
+
+def test_hook_mine_refusal_is_timestamped_and_names_the_transcript(tmp_path, monkeypatch):
+    import re
+
+    from mempalace.palace import MineAlreadyRunning
+
+    lock, state = _refusing_palace_lock(99)
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(
+        hooks_cli_mod.time, "sleep", lambda s: pytest.fail("a zero wait must not sleep")
+    )
+
+    with contextlib.ExitStack() as stack, pytest.raises(MineAlreadyRunning):
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert state["calls"] == 1
+    assert re.search(
+        r"^\[\d\d:\d\d:\d\d\] Transcript ingest refused "
+        r"\(lock held by PID 4242, waited 0s\): sess-a\.jsonl$",
+        _hook_log(tmp_path),
+        re.MULTILINE,
+    )
+
+
+def test_hook_mine_wait_is_bounded(tmp_path, monkeypatch):
+    from mempalace.palace import MineAlreadyRunning
+
+    lock, state = _refusing_palace_lock(10_000)
+    clock = {"now": 1000.0}
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.delenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", raising=False)
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(hooks_cli_mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        hooks_cli_mod.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s)
+    )
+
+    with contextlib.ExitStack() as stack, pytest.raises(MineAlreadyRunning):
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert clock["now"] - 1000.0 == hooks_cli_mod._MINE_LOCK_WAIT_DEFAULT
+    assert state["calls"] < 40
+    assert "Transcript ingest refused (lock held by PID 4242, waited 300s): sess-a.jsonl" in (
+        _hook_log(tmp_path)
+    )
+
+
+def test_manual_mine_does_not_wait_for_the_palace_lock(tmp_path, monkeypatch):
+    lock, state = _refusing_palace_lock(99)
+    monkeypatch.delenv("MEMPALACE_MINE_PID_FILE", raising=False)
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+
+    with contextlib.ExitStack() as stack:
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert state["calls"] == 0
+
+
+def test_cmd_mine_from_a_hook_logs_the_refusal_and_exits_nonzero(tmp_path, monkeypatch):
+    import argparse
+
+    from mempalace.cli import cmd_mine
+
+    lock, _state = _refusing_palace_lock(99)
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    routing = MagicMock(use_daemon=False)
+    args = argparse.Namespace(
+        dir=str(tmp_path / "sess-b.jsonl"),
+        palace=str(tmp_path / "palace"),
+        mode="convos",
+        wing="w",
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+        include_subagents=False,
+    )
+    with (
+        patch("mempalace.cli._resolve_cli_write_routing_or_exit", return_value=routing),
+        patch("mempalace.cli._exit_on_misspelled_embedding_model"),
+        patch("mempalace.cli._forward_mine_to_hub", return_value=False),
+        patch("mempalace.convo_miner.mine_convos") as mine_convos,
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        cmd_mine(args)
+    assert exit_info.value.code == 1
+    mine_convos.assert_not_called()
+    assert "Transcript ingest refused (lock held by PID 4242, waited 0s): sess-b.jsonl" in (
+        _hook_log(tmp_path)
+    )
+
+
+def test_stop_leaves_the_ingest_to_an_in_flight_checkpoint(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    with (
+        patch("mempalace.hooks_cli._queue_diary_checkpoint", return_value=False),
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest") as auto_ingest,
+    ):
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "q", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    ingest.assert_not_called()
+    auto_ingest.assert_not_called()
+    assert "Transcript ingest left to the in-flight checkpoint: t.jsonl" in (
+        (tmp_path / "hook.log").read_text()
+    )
+
+
+def test_stop_still_ingests_when_the_checkpoint_errors(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    with (
+        patch("mempalace.hooks_cli._queue_diary_checkpoint", side_effect=OSError("no spawn")),
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest") as auto_ingest,
+    ):
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "q", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    ingest.assert_called_once_with(str(transcript))
+    auto_ingest.assert_called_once()
+
+
+def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monkeypatch):
+    transcript = tmp_path / "sess-c.jsonl"
+    transcript.write_text("x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli_mod, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(hooks_cli_mod, "MempalaceConfig", lambda: None)
+    monkeypatch.setattr(hooks_cli_mod, "_project_wing", lambda p: "w")
+    monkeypatch.setattr(
+        hooks_cli_mod,
+        "_current_hook_write_routing",
+        lambda: MagicMock(blocked=False, use_daemon=False),
+    )
+
+    monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: False)
+    hooks_cli_mod._ingest_transcript(str(transcript))
+    assert not (tmp_path / ".mempalace" / "hook_state" / "hook.log").exists()
+
+    monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: True)
+    hooks_cli_mod._ingest_transcript(str(transcript))
+    assert "Transcript ingest started: sess-c.jsonl -> w" in _hook_log(tmp_path)

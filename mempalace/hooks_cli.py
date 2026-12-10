@@ -652,6 +652,67 @@ def _spawn_mine(cmd: list) -> bool:
     return True
 
 
+# How long a hook-spawned mine waits for a palace lock another writer holds
+# before it gives up. The wait happens only in the detached child, never in
+# the hook process. ``MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS=0`` restores the
+# fail-fast behaviour.
+_MINE_LOCK_WAIT_ENV = "MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS"
+_MINE_LOCK_WAIT_DEFAULT = 300.0
+_MINE_LOCK_POLL_MAX_SECONDS = 15.0
+
+
+def _mine_lock_wait_secs() -> float:
+    """Return the configured lock wait for a hook-spawned mine, in seconds."""
+    return max(0.0, env_float(_MINE_LOCK_WAIT_ENV, _MINE_LOCK_WAIT_DEFAULT))
+
+
+def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: str) -> None:
+    """Take the palace lock for a hook-spawned mine, waiting a bounded time.
+
+    A manual mine (no ``MEMPALACE_MINE_PID_FILE``) is left alone: it takes the
+    lock itself and fails fast. A hook-spawned mine has nobody to retry it, so
+    it polls here until the holder exits. The lock is entered on ``stack`` and
+    is re-entrant, so the miner's own acquisition passes through. The per-target
+    PID slot stays claimed during the wait, so later hook fires for the same
+    source skip instead of queueing more waiters; the source is read only
+    after the lock is held, so the waiter mines whatever those fires added.
+
+    When the wait runs out, the refusal is written to ``hook.log`` with a
+    timestamp and the source file name, and ``MineAlreadyRunning`` propagates.
+    """
+    if not os.environ.get(_MINE_PID_FILE_ENV):
+        return
+    from .palace import MineAlreadyRunning, mine_palace_lock
+
+    label = "Transcript ingest" if mode == "convos" else "Mine"
+    name = Path(source).name
+    started = time.monotonic()
+    deadline = started + _mine_lock_wait_secs()
+    delay = 1.0
+    waited = False
+    while True:
+        try:
+            stack.enter_context(mine_palace_lock(palace_path))
+        except MineAlreadyRunning as exc:
+            pid = getattr(exc, "holder_pid", None)
+            holder = f"lock held by PID {pid}" if pid is not None else "lock held"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                elapsed = int(time.monotonic() - started)
+                _log(f"{label} refused ({holder}, waited {elapsed}s): {name}")
+                raise
+            if not waited:
+                _log(f"{label} waiting for the palace lock ({holder}): {name}")
+                waited = True
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _MINE_LOCK_POLL_MAX_SECONDS)
+            continue
+        if waited:
+            elapsed = int(time.monotonic() - started)
+            _log(f"{label} got the palace lock after {elapsed}s: {name}")
+        return
+
+
 def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
     try:
         source_key = str(Path(source).expanduser().resolve())
@@ -1433,6 +1494,10 @@ def _save_diary_direct(
                 "themes": themes,
                 "checkpoint_queued": True,
             }
+        # Not queued and no error: an earlier checkpoint child for this
+        # session is still running. It mines the transcript after its diary
+        # write, so the caller need not start a second ingest.
+        return {"drawers_filed": 0, "messages_folded": 0, "checkpoint_in_flight": True}
     except Exception as e:
         _log(f"Diary checkpoint error: {type(e).__name__}")
     return {"drawers_filed": 0, "messages_folded": 0}
@@ -1483,8 +1548,10 @@ def _ingest_transcript(transcript_path: str):
         # Route through ``_spawn_mine`` so the per-target PID guard kicks
         # in here too — repeated Stop/PreCompact fires for the same
         # transcript should not stack up parallel ingest mines.
-        _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing))
-        _log(f"Transcript ingest started: {path.name} -> {wing}")
+        # ``_spawn_mine`` logs its own line when it skips a target that is
+        # already being mined, so "started" is only claimed for a real spawn.
+        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+            _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
     except Exception as exc:
@@ -1867,7 +1934,15 @@ def hook_stop(data: dict, harness: str):
                         exchange_count=exchange_count,
                     )
                 queued = result.get("checkpoint_queued", False)
-                if not queued:
+                if result.get("checkpoint_in_flight"):
+                    # That child runs the transcript and project mines itself
+                    # once its diary write is done. A second ingest spawned
+                    # here would only contend with it for the palace lock.
+                    _log(
+                        "Transcript ingest left to the in-flight checkpoint: "
+                        f"{Path(transcript_path).name}"
+                    )
+                elif not queued:
                     if transcript_path:
                         _ingest_transcript(transcript_path)
                     _maybe_auto_ingest()
