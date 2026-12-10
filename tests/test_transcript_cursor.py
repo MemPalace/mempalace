@@ -19,7 +19,9 @@ from mempalace.transcript_cursor import Cursor, advance, load_cursor, save_curso
 def _legacy_count(transcript_path: str) -> int:
     """``_count_human_messages`` as it was before the cursor, kept as the oracle.
 
-    Validation is done by the caller; this is the parsing loop verbatim.
+    Validation is done by the caller; this is the parsing loop verbatim, plus
+    the later rule that tool-result-only and empty content lists are not
+    human messages.
     """
     path = Path(transcript_path)
     count = 0
@@ -37,6 +39,12 @@ def _legacy_count(transcript_path: str) -> int:
                             if "<command-message>" in content:
                                 continue
                         elif isinstance(content, list):
+                            # Tool output and empty lists are not typed input.
+                            if not content or all(
+                                isinstance(b, dict) and b.get("type") == "tool_result"
+                                for b in content
+                            ):
+                                continue
                             text = " ".join(
                                 b.get("text", "") for b in content if isinstance(b, dict)
                             )
@@ -85,6 +93,15 @@ LINE_POOL = [
     _j({"message": {"role": "user", "content": [{"type": "text", "text": "list"}]}}),
     _j({"message": {"role": "user", "content": [{"type": "text", "text": "<command-message>"}]}}),
     _j({"message": {"role": "user", "content": [{"type": "tool_result", "content": "\x1b[0m"}]}}),
+    _j(
+        {
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "content": "x"}, {"type": "text", "text": "t"}],
+            }
+        }
+    ),
+    _j({"message": {"role": "user", "content": []}}),
     _j({"message": {"role": "user", "content": None}}),
     _j({"type": "event_msg", "payload": {"type": "user_message", "message": "codex"}}),
     _j({"type": "event_msg", "payload": {"type": "user_message", "message": "<command-message>"}}),

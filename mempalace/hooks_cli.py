@@ -192,7 +192,7 @@ def _validate_transcript_path(transcript_path: str) -> Path:
 
 
 # Bump when the counting rules below change, so stored cursors are recounted.
-_COUNT_RECIPE = "human-messages/1"
+_COUNT_RECIPE = "human-messages/2"
 _CURSOR_SUBDIR = "transcript_cursors"
 
 # A counted line always holds the exact string "user" (a role) or
@@ -220,6 +220,13 @@ def _count_entry(state: dict, entry) -> None:
                 if "<command-message>" in content:
                     return
             elif isinstance(content, list):
+                # Claude Code records each tool's output as a role "user"
+                # message of tool_result blocks; nobody typed it. An empty
+                # list holds no input either (all() of it would be True).
+                if not content or all(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+                ):
+                    return
                 text = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
                 if "<command-message>" in text:
                     return
@@ -1829,6 +1836,16 @@ def hook_stop(data: dict, harness: str):
             last_save = int(last_save_file.read_text().strip())
         except (ValueError, OSError):
             last_save = 0
+    if 0 < exchange_count < last_save:
+        # The marker was written under an older, higher count (tool results
+        # used to count as messages). Rebase it, or this session would not
+        # save again until the real count caught up with the inflated one.
+        _log(f"Session {session_id}: save marker {last_save} > {exchange_count}; rebased")
+        last_save = exchange_count
+        try:
+            last_save_file.write_text(str(exchange_count), encoding="utf-8")
+        except OSError:
+            pass
 
     since_last = exchange_count - last_save
 
