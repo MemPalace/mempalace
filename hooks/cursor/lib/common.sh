@@ -57,6 +57,20 @@ mempal_resolve_python() {
 }
 MEMPAL_PYTHON_BIN="$(mempal_resolve_python)"
 
+# ── Running Python from an untrusted workspace ────────────────────────
+#
+# Cursor starts the hooks in the user's workspace, which may be a
+# repository the user has only just cloned. `python -c` puts that
+# directory first on sys.path, so a workspace `json.py` would run
+# instead of the standard library, as the user, on every hook fire.
+# PYTHONSAFEPATH stops that on Python 3.11+ for every interpreter the
+# hooks start, the `mempalace` CLI included. Python 3.10 ignores the
+# variable, so every `-c` helper in these hooks also starts by dropping
+# the empty sys.path entry before its first other import. The working
+# directory itself stays put. Same guard as hooks/mempal_hook_run.sh
+# and hooks/antigravity/lib/common.sh.
+export PYTHONSAFEPATH=1
+
 # ── Logging ───────────────────────────────────────────────────────────
 #
 # Lines are `[ISO8601Z] [event=...] [conv=...] message`. ISO8601 keeps
@@ -97,7 +111,9 @@ mempal_is_disabled() {
         # bug (macOS /bin/bash default) — gh-PR review caught this.
         # The -c form is also consistent with mempal_parse_stdin below.
         result="$("$MEMPAL_PYTHON_BIN" -c '
-import json, sys
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import json
 try:
     with open(sys.argv[1]) as f:
         cfg = json.load(f)
@@ -395,7 +411,10 @@ mempal_gc_stale_state() {
     local marker="$MEMPAL_STATE_DIR/cursor_last_sweep"
     if [ -f "$marker" ]; then
         local mtime now
-        if mtime=$("$MEMPAL_PYTHON_BIN" -c 'import os, sys; print(int(os.path.getmtime(sys.argv[1])))' "$marker" 2>/dev/null) \
+        if mtime=$("$MEMPAL_PYTHON_BIN" -c 'import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import os
+print(int(os.path.getmtime(sys.argv[1])))' "$marker" 2>/dev/null) \
            && now=$(date '+%s' 2>/dev/null) \
            && [ -n "$mtime" ] \
            && [ "$((now - mtime))" -lt 86400 ]; then

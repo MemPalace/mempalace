@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.error
 
 from ._blas_threads import cap_server_blas_threads
@@ -202,6 +203,18 @@ class _LocalServer:
         self._module = None
         self._load_error: BaseException | None = None
 
+    def note_forwarded_request(self) -> None:
+        """Count a request the hub answers as activity for the idle-exit watchdog.
+
+        ``load`` starts that watchdog, and it reads a clock only the local
+        server's own request handling refreshes. Without this, a session that
+        served one request locally and then went back to the hub would look
+        idle however busy it is. A session that never loaded the local server
+        has no watchdog to feed, and must not import the server to find out.
+        """
+        if self._module is not None:
+            self._module._last_request_time = time.monotonic()
+
     def load(self):
         if self._load_error is not None:
             raise self._load_error
@@ -304,6 +317,7 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
         return module.handle_request(request)
     hub = HubClient.discover(palace_path)
     if hub is not None:
+        local.note_forwarded_request()
         base_url = hub.base_url
         try:
             return _annotate_forwarded_update_status(request, hub.post(request))
