@@ -386,6 +386,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+### Security
+
+- **The Cursor hooks no longer run Python code from the workspace.** Cursor
+  starts the hooks in the open project, and `python -c` puts that directory
+  first on `sys.path`, so a `json.py` in a cloned repository ran as the user
+  whenever a hook fired. The hooks now export `PYTHONSAFEPATH=1`, and every
+  inline helper drops the working-directory entry before its first import,
+  which also covers Python 3.10, where the variable is ignored. Run
+  `hooks/cursor/install.sh` again to copy the fixed scripts into place.
+
 ## [3.12.0] — 2026-11-12
 
 Mining keeps every byte of your sources, never leaves a file without its
