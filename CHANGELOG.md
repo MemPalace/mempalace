@@ -88,6 +88,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Entity tunnels can now be switched off: set `entity_tunnels: false` in
+  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
+  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
+  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
+  (#2950)
+
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
