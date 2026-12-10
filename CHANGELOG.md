@@ -78,6 +78,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`kg_query` and `KnowledgeGraph.query_entity` return each fact's triple `id` and
+  its `source_file`.** The `id` is the one `add_triple`, `kg_add` and `kg_supersede`
+  return, so a caller can match a fact it reads back to the id a write returned for
+  it, including when several rows share a subject, predicate and object and two of
+  them carry identical dates. `source_file` was stored on write but dropped on read.
+  On `kg_query` facts both keys are present on outgoing and incoming facts, including
+  those found through the candidate-name fallback, and no existing key changes.
+  `kg_timeline` and `query_relationship` facts gain the `id`. (#2184)
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
