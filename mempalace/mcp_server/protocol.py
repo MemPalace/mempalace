@@ -726,20 +726,26 @@ def _normalize_envelope(request: dict) -> "tuple[str, dict]":
 
 
 def _tool_catalog_entry(name: str, tool: dict) -> dict:
-    """Build one tools/list row, including MCP ToolAnnotations when set.
+    """Build one tools/list row with its MCP ToolAnnotations.
 
     Plan modes, read-only subagents, and schema-pruning harnesses use
     ``annotations.readOnlyHint`` to admit inspection tools without a
-    host-side allowlist.
+    host-side allowlist. The MCP defaults for the other hints are
+    ``destructiveHint: true`` and ``openWorldHint: true``, so every tool says
+    ``openWorldHint: false`` (a memory store is the spec's own example of a
+    closed world) and the additive writers say ``destructiveHint: false``.
     """
-    entry = {
+    annotations = {"openWorldHint": False}
+    if _tool_capabilities.classify_tool(name) == "read":
+        annotations["readOnlyHint"] = True
+    elif name in _tool_capabilities.ADDITIVE_TOOLS:
+        annotations["destructiveHint"] = False
+    return {
         "name": name,
         "description": tool["description"],
         "inputSchema": tool["input_schema"],
+        "annotations": annotations,
     }
-    if _tool_capabilities.classify_tool(name) == "read":
-        entry["annotations"] = {"readOnlyHint": True}
-    return entry
 
 
 class ToolArgumentError(ValueError):
