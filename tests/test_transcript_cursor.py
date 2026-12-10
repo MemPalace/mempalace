@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, assume, example, given, settings, strategies as st
 
 from mempalace import hooks_cli, transcript_cursor
 from mempalace.normalize import codex_response_message
@@ -446,6 +446,15 @@ def _apply(path: Path, edit, rng_term):
     max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
 @given(edits=st.lists(_edit, min_size=1, max_size=12))
+@example(  # #3136: same-size rewrite that keeps the tiny anchor window
+    edits=[
+        ("replace", [1, 1, 1, 13, 13, 13], 0),
+        ("replace", [], 0),
+        ("rewrite", 0.625, [0, 0, 2, 23]),
+        ("replace", [0, 0, 11, 13, 0, 15], 0),
+        ("rewrite", 0.60546875, [0, 0, 5, 15]),
+    ]
+)
 def test_incremental_count_equals_full_recount(edits, anchor, parser, monkeypatch):
     monkeypatch.setattr(transcript_cursor, "ANCHOR_BYTES", anchor[0])
     monkeypatch.setattr(transcript_cursor, "MAX_ANCHOR_BYTES", anchor[1])
@@ -456,7 +465,20 @@ def test_incremental_count_equals_full_recount(edits, anchor, parser, monkeypatc
         path = Path(d) / "t.jsonl"
         path.write_bytes(b"")
         for edit in edits:
+            before = path.read_bytes()
+            cursor = load_cursor(hooks_cli._cursor_sidecar(path.resolve()))
             _apply(path, edit, None)
+            if cursor is not None:
+                # The cursor only verifies its anchor, so an edit that changes the
+                # committed prefix but keeps the anchor bytes is undetectable by
+                # design. Only the tiny anchor makes that reachable here (#3136).
+                after = path.read_bytes()
+                end, start = cursor.offset, cursor.offset - cursor.anchor_len
+                assume(
+                    len(after) < end
+                    or after[:end] == before[:end]
+                    or after[start:end] != before[start:end]
+                )
             assert hooks_cli._count_human_messages(str(path)) == _legacy_count(str(path))
 
 
