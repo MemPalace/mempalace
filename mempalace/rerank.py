@@ -118,11 +118,21 @@ def _extract_relevance_logits(raw_output, count: int) -> list[float]:
     """Convert raw ONNX classifier logits to one scalar relevance score per pair."""
     import numpy as np
 
-    arr = np.asarray(raw_output, dtype=np.float64).reshape(count, -1)
-    # Single-logit cross-encoders (ms-marco-MiniLM) emit shape (N, 1);
-    # binary-classification cross-encoders emit (N, 2) where column 1 is relevant.
-    col = 1 if arr.shape[1] == 2 else 0
-    return [float(v) for v in arr[:, col]]
+    arr = np.asarray(raw_output, dtype=np.float64)
+    # Validate before reshaping: hidden states or an incorrect batch dimension
+    # must not become plausible-looking relevance scores.
+    if count <= 0 or arr.ndim not in (1, 2) or arr.shape[0] != count:
+        raise ValueError(f"Expected {count} classifier rows; got shape {arr.shape}")
+    if arr.ndim == 1:
+        return arr.tolist()
+    if arr.shape[1] == 1:
+        return arr[:, 0].tolist()
+    if arr.shape[1] == 2:
+        # Columns are [irrelevant, relevant]. The margin has the same ordering
+        # as positive-class softmax, without overflow-prone exponentiation.
+        # Taking column 1 alone wrongly depends on each row's shared offset.
+        return (arr[:, 1] - arr[:, 0]).tolist()
+    raise ValueError(f"Expected one or two classifier logits per row; got shape {arr.shape}")
 
 
 class CrossEncoderReranker:
@@ -232,6 +242,8 @@ class CrossEncoderReranker:
         items = list(candidates)
         docs = [c.get(text_key) or "" for c in items]
         raw_scores = self.score(query, docs)
+        if len(raw_scores) != len(items):
+            raise ValueError("Reranker must return exactly one score per candidate")
 
         ranked = []
         for idx, (candidate, raw_score) in enumerate(zip(items, raw_scores)):

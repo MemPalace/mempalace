@@ -305,8 +305,8 @@ def test_cross_encoder_custom_repo_fallback_and_missing_error(monkeypatch):
     )
     r = rerank.CrossEncoderReranker(model="acme/custom-ce", batch_size=2)
     scores = r.score("query", ["d1", "d2", "d3"])
-    # Binary 2-column logits take column 1; batch_size=2 produces two session runs.
-    assert scores == [1.0, 2.0, 1.0]
+    # Binary logits use relevant-minus-irrelevant; batch_size=2 gives two runs.
+    assert scores == [2.0, 4.0, 2.0]
     assert len(sessions[0].run_calls) == 2
     assert "token_type_ids" not in sessions[0].run_calls[0]
 
