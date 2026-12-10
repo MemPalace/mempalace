@@ -257,9 +257,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted
     `mobile.events.data.microsoft.com` five times in 90 s.
-  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`
-    before anything imports `onnxruntime`. `setdefault` lets an exported value
-    win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
+  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`.
+    It applies to the ONNX-backed embedders (`minilm`, `embeddinggemma`) when
+    `mempalace` is imported before `onnxruntime`, as every MemPalace entry
+    point does; a host application that loaded ONNX Runtime first has already
+    started its telemetry. `embeddinggemma2` runs on PyTorch and
+    `openai-compat` on an endpoint. `setdefault` lets an exported value,
+    including `0`, win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
   - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
     stop these uploads.
 - **A stdio MCP session that fell back to local serving once no longer exits
