@@ -509,7 +509,7 @@ def tool_add_drawer(
     try:
         wing = canonical_wing(wing, "wing")
         room = sanitize_name(room, "room")
-        content = sanitize_content(content)
+        content = redact_private_text(sanitize_content(content), config=_config)
         if source_file:
             source_file = strip_lone_surrogates(source_file)
         added_by = strip_lone_surrogates(added_by)
@@ -1623,7 +1623,7 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
         new_doc = old_doc
         if content is not None:
             try:
-                new_doc = sanitize_content(content)
+                new_doc = redact_private_text(sanitize_content(content), config=_config)
             except ValueError as e:
                 return {"success": False, "error": str(e)}
 

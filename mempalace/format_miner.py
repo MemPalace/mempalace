@@ -96,6 +96,7 @@ from .palace import (
     raise_if_files_failed,
     write_file_drawers,
 )
+from .privacy import redact_private_spans
 from .source_identity import identity_metadata, source_directory_identity
 from .timeutil import utc_now_iso
 
@@ -894,6 +895,10 @@ def _mine_formats_impl(
                         )
                     print(f"  - [{i:4}/{len(files)}] {filepath.name[:50]:50} {status.name}")
                     continue
+
+                text = redact_private_spans(
+                    text, enabled=bool(getattr(palace_config, "redact_private_spans", True))
+                )
 
                 # Thread the user's MempalaceConfig chunk parameters through
                 # so format-mode mining honors their tuning.

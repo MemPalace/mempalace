@@ -30,7 +30,7 @@ def tool_diary_write(
 
     try:
         agent_name = sanitize_name(agent_name, "agent_name").lower()
-        entry = sanitize_content(entry)
+        entry = redact_private_text(sanitize_content(entry), config=_config)
         topic = sanitize_name(topic, "topic")
         if wing:
             wing = canonical_wing(wing, "wing")
