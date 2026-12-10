@@ -123,6 +123,28 @@ def open_new_temp_file(directory: PathLike, prefix: str, suffix: str = "", *, mo
     )
 
 
+def make_new_temp_dir(parent: PathLike, prefix: str, *, mode: int = 0o700) -> str:
+    """Create one new directory under ``parent`` and return its path.
+
+    The directory counterpart of :func:`open_new_temp_file`, in place of
+    ``tempfile.mkdtemp``, which retries a ``PermissionError`` as if it were a
+    name collision. Only ``FileExistsError`` is retried, ``TEMP_NAME_ATTEMPTS``
+    times; ``EPERM``, ``EACCES`` and ``EROFS`` propagate at once.
+    """
+    parent = str(parent)
+    for _ in range(TEMP_NAME_ATTEMPTS):
+        candidate = os.path.join(parent, f"{prefix}{os.urandom(6).hex()}")
+        try:
+            os.mkdir(candidate, mode)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        errno.EEXIST,
+        f"no usable temporary directory name found in {parent} after {TEMP_NAME_ATTEMPTS} attempts",
+    )
+
+
 def _chmod_quiet(path: PathLike, mode: int) -> None:
     try:
         os.chmod(path, mode)

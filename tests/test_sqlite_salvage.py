@@ -149,7 +149,7 @@ def test_dry_run_never_writes_or_launches_subprocess(tmp_path, monkeypatch):
     source = _palace(tmp_path / "source")
     before = _hashes(source)
     monkeypatch.setattr(salvage.subprocess, "run", lambda *a, **k: pytest.fail("subprocess"))
-    monkeypatch.setattr(salvage.tempfile, "mkdtemp", lambda *a, **k: pytest.fail("staging"))
+    monkeypatch.setattr("mempalace.fsio.make_new_temp_dir", lambda *a, **k: pytest.fail("staging"))
     result = salvage.salvage_sqlite(str(source), str(tmp_path / "dest"), dry_run=True)
     assert result["dry_run"]
     assert _hashes(source) == before

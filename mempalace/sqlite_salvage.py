@@ -13,7 +13,6 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -326,6 +325,7 @@ def salvage_sqlite(source_palace, dest_palace, *, dry_run=False, timeout=300, pr
             "Local sqlite3 CLI was not found; salvage needs sqlite3 with .recover support. "
             "No files were copied or changed."
         )
+    from .fsio import make_new_temp_dir
     from .palace import MineAlreadyRunning, mine_palace_lock
 
     stage = None
@@ -334,7 +334,7 @@ def salvage_sqlite(source_palace, dest_palace, *, dry_run=False, timeout=300, pr
             # Recheck after the lease, before making any output. Do not copy an
             # online palace whose cooperating owner holds its writer lease.
             source, dest = _paths(str(source), str(dest))
-            stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.salvage-", dir=dest.parent))
+            stage = Path(make_new_temp_dir(dest.parent, f".{dest.name}.salvage-"))
             snapshot = stage / "source-snapshot"
             snapshot.mkdir(mode=0o700)
             inputs = _snapshot(source, snapshot)
