@@ -206,6 +206,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
   - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
     stop these uploads.
+- **A stdio MCP session that fell back to local serving once no longer exits
+  while it is still in use.** The proxy starts the idle-exit watchdog the
+  first time it has to answer a request itself, for example during a short
+  hub restart, and the watchdog's clock was refreshed only by requests this
+  process handled. Once the hub was back, every request went to the hub and
+  none of them counted, so the session exited with code 0
+  `MEMPALACE_MCP_IDLE_HOURS` (default 8 h) after its last local request, no
+  matter how busy it was. Requests forwarded to the hub, notifications
+  included, now count as activity. A session that never served locally still
+  does not load the local server.
+  ([#3094](https://github.com/MemPalace/mempalace/issues/3094))
+
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
     the repo's moving `main`. A palace, which records only the model name,
