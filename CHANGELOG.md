@@ -64,12 +64,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `success: false` when no active fact matches**, with `matched: 0` and an
   `error`, and adds `matched` to a successful response. It had the same
   always-successful answer as the MCP tool above.
-
-### Added
-  the reader's size limit.
-
-### Behaviour changes
-
+  ([#3075](https://github.com/MemPalace/mempalace/pull/3075))
+- **Behavior change: `mempalace search` stops instead of searching locally
+  when the palace's hub is unhealthy or refuses its token.** When a running
+  hub serves the same palace with matching search settings, a failed health
+  probe or a `401` used to send the CLI to a local search, which loads a
+  second copy of the vector index beside the hub's. The command now says why
+  and exits `1`. That includes a hub started with a token that is not in the
+  palace's token file. Fix the hub or the token, or set
+  `MEMPALACE_HUB_FORWARD=0` to search locally on purpose.
+  ([#2975](https://github.com/MemPalace/mempalace/pull/2975))
+- **Behavior change: `mempalace mine <file>` in `projects` or `extract` mode
+  exits `1`.** Those modes walk a directory, so a single file mined nothing
+  and still printed `Done` with exit `0`. The command now says the mode mines
+  directories and exits `1`; `--mode convos` still takes a single
+  conversation file. The `mempalace_mine` MCP tool gives the same message
+  instead of `source not found`. ([#3076](https://github.com/MemPalace/mempalace/pull/3076), [#3018](https://github.com/MemPalace/mempalace/issues/3018))
 - **Diary checkpoints the daemon files get a new id shape,
   `diary_<wing>_checkpoint_<sha>`.** The id is derived from the entry and an
   idempotency key, so a checkpoint job replayed after a crashed worker finds
@@ -88,9 +98,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   FTS5 `integrity-check` status before and after, succeeds only when both are
   clean, and refuses without writing when quick_check reports damage outside
   the index. `--dry-run` shows the status and writes nothing. A resolution
-  comment on #1599 described this mode, but it had never landed; until now the
+  comment on [#1599](https://github.com/MemPalace/mempalace/issues/1599) described this mode, but it had never landed; until now the
   only way to reach the heal on purpose was an empty `mine --mode convos`.
   See [CLI reference](website/reference/cli.md#rebuilding-only-the-full-text-index).
+  ([#3113](https://github.com/MemPalace/mempalace/pull/3113))
 - **Every credential accepts `<NAME>_FILE`, and sync peers accept `token_file`.**
   - **Before:** only the hub token and the Qdrant API key could come from a
     file. The Milvus token, the pgvector DSN, the embedding API key,
@@ -103,12 +114,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Peers:** an entry in `peers.json` can name `token_file` instead of
     carrying `token`.
   - A test fails when a new credential is read without the reader.
+  ([#3131](https://github.com/MemPalace/mempalace/pull/3131))
 - **Windows autostart for the hub.** `deploy/windows/install-hub-task.ps1`
   registers a per-user scheduled task that runs `mempalace serve` on loopback
   at logon with no console window, through a runner that restarts it after any
-  exit and logs to `~/.mempalace/hub.log`; `-Uninstall` removes it. It joins
-  the systemd and launchd templates in `deploy/`. See
+  exit and logs to `~/.mempalace/hub.log`; `-Uninstall` removes it. The task
+  runs the hub at normal priority, not Task Scheduler's default of below
+  normal. It joins the systemd and launchd templates in `deploy/`. See
   [Remote / Team Server](website/guide/remote-server.md#one-command-deployments).
+  ([#3108](https://github.com/MemPalace/mempalace/pull/3108), [#3117](https://github.com/MemPalace/mempalace/pull/3117))
+- **macOS LaunchAgent template for `mempalace serve`, and why `ProcessType`
+  matters.** Adds `deploy/com.mempalace.server.plist` alongside the systemd
+  unit. A LaunchAgent with no `ProcessType` is CPU and I/O throttled by
+  launchd, which presents as a slow server rather than as a launchd policy.
+  ([#2507](https://github.com/MemPalace/mempalace/pull/2507))
 - **The HTTP hub serves the three-tool lightweight catalog at `/mcp/light`.**
   HTTP-capable clients connect to the running hub (`mempalace serve`)
   directly instead of starting a `mempalace-light-mcp` stdio process per
@@ -125,7 +144,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the hub advertises it as the `search_lexical` capability. The light
   `palace_query` passes it through.
   ([#3021](https://github.com/MemPalace/mempalace/pull/3021))
-
 - **The bearer token and the Qdrant API key can come from a file.**
   `MEMPALACE_MCP_HTTP_TOKEN_FILE` and `MEMPALACE_QDRANT_API_KEY_FILE` name a
   file holding the secret, the `_FILE` convention of the postgres and mysql
@@ -138,12 +156,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   stays out of the server's environment too. `deploy/docker-compose.server.yml`
   now passes the token as a Compose secret sourced from the same
   `MEMPALACE_MCP_HTTP_TOKEN` in `deploy/.env`, so an existing deployment needs no
-  change and its token leaves the container's metadata. (#2626)
+  change and its token leaves the container's metadata. ([#3081](https://github.com/MemPalace/mempalace/pull/3081), [#2626](https://github.com/MemPalace/mempalace/issues/2626))
+- **Aider chat histories mine as conversations.** `mempalace mine --mode
+  convos` reads `.aider.chat.history.md` files: each `#### ` prompt is a user
+  turn and the text up to the next prompt is the reply. Aider writes every
+  line of a multi-line prompt with its own `#### `, so consecutive prompt
+  lines form one turn. Only files with that name are read this way; other
+  Markdown files mine as before. ([#172](https://github.com/MemPalace/mempalace/pull/172), part of [#59](https://github.com/MemPalace/mempalace/issues/59))
+- **A Devin hook that checks MCP tool arguments before the call.**
+  `hooks/devin/mcp_validate.py` is a `PreToolUse` hook that validates
+  `mcp_call_tool` arguments against the target server's declared JSON
+  Schema. A missing or misspelled field is reported as such, instead of
+  Devin's misleading `Failed to connect to MCP server`. Tool schemas are
+  cached for five minutes, and a call the hook cannot validate goes through,
+  so real connection errors still show. Setup is in `hooks/devin/README.md`.
+  ([#2261](https://github.com/MemPalace/mempalace/pull/2261))
 
 ### Performance
 
+- **A search no longer ranks the whole palace to look up its closets.**
+  Drawers and closets share one full-text table, and the closet keyword lookup
+  ranked every row in it that matched a query word before keeping the closets,
+  so a sentence with common words cost seconds on a large palace
+  ([#3130](https://github.com/MemPalace/mempalace/issues/3130)). A collection
+  of up to 5,000 rows is now matched from its own text. On a 120,000-drawer
+  test palace with 800 closets the lookup for a 20-word sentence went from
+  1.4 s to 8 ms.
 - **The post-mine integrity check is scoped to what the mine wrote and runs
-  in a child process** (#2684). A mine that wrote anything used to end with a
+  in a child process.** A mine that wrote anything used to end with a
   whole-database `PRAGMA quick_check` (7-12 s on a 1.2 GB palace) in the mining
   process, beside Chroma's own SQLite. It now scans the rows it wrote for a raw
   NUL or invalid UTF-8 and quick_checks `embeddings` / `embedding_metadata`
@@ -152,7 +192,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (`integrity_full_check_interval_hours`), with
   `post_mine_integrity_check = "full"`, or on demand with the new
   `mempalace integrity-check`. FTS5 inverted-index damage is now found by that
-  full check rather than by every mine.
+  full check rather than by every mine. ([#2684](https://github.com/MemPalace/mempalace/issues/2684))
 
 - **The Antigravity sidecar no longer loads a second copy of the palace.**
   Its Python bridge starts on first use instead of with every IDE window
@@ -179,7 +219,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `mempalace-mcp`, `mempalace-light-mcp`, `python -m mempalace.mcp_server`,
   the `mempalace serve` hub and the Antigravity sidecar bridge default
   `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` and `MKL_NUM_THREADS` to `1`;
-  a value you export wins.
+  a value you export wins. Only those entry points set it: CLI commands such
+  as `mempalace mine`, and applications that import mempalace as a library,
+  keep every core.
   ([#3022](https://github.com/MemPalace/mempalace/pull/3022))
 - **Looking up a drawer by an ID that is not stored no longer scans a
   `sqlite_exact` palace.** The fallback filter on `parent_drawer_id` or the
@@ -198,8 +240,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   built on first use instead of at import. `mempalace --version` went from
   about 340 ms to 180 ms on a busy machine, which every hook run pays.
   ([#3038](https://github.com/MemPalace/mempalace/pull/3038))
+- **The Stop hook counts only what a transcript gained since the last
+  turn.** It parsed the whole transcript on every turn to count human
+  messages: over a second on a 100 MB session, past the 500 ms hook budget,
+  and longer as the session grew. A cursor per transcript, kept under
+  `hook_state/transcript_cursors/`, records where the last complete line
+  ends and a hash of the text before that point. Each turn checks the hash
+  and parses only the bytes after it; a file that shrank or was rewritten
+  is recounted once from the start. The count is the same as before, and
+  the cursor is deleted when the session ends.
+- **The `sqlite_exact` backend loads its vectors in about a third of the
+  memory.** The full load behind the first search, and behind the next
+  search after every write, held the fetched rows, a list of per-row arrays,
+  the stacked matrix and its norms at once: about 3.5 times the final
+  matrix. It now fills one preallocated `float32` matrix 4,096 rows at a
+  time and computes norms per chunk. For 100,000 vectors of 384 dimensions
+  (a 154 MB matrix), the first search's peak memory above baseline fell from
+  542 MB to 196 MB in the same time, with identical results. ([#3086](https://github.com/MemPalace/mempalace/pull/3086))
+- **EmbeddingGemma sessions no longer hold on to the memory of their largest
+  batch.** The default MiniLM session already turned off ONNX Runtime's CPU
+  memory arena, which grows to the largest batch a mine embedded and never
+  shrinks. None of the three ways an EmbeddingGemma session is built did,
+  so a long-running hub using it kept that peak. All three now turn the
+  arena off. ([#3085](https://github.com/MemPalace/mempalace/pull/3085))
 
 ### Bug Fixes
+
+- **ONNX Runtime's telemetry is off.**
+  - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
+    and macOS wheels: a process with an embedding session open contacted
+    `mobile.events.data.microsoft.com` five times in 90 s.
+  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`
+    before anything imports `onnxruntime`. `setdefault` lets an exported value
+    win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
+  - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
+    stop these uploads.
+- **A stdio MCP session that fell back to local serving once no longer exits
+  while it is still in use.** The proxy starts the idle-exit watchdog the
+  first time it has to answer a request itself, for example during a short
+  hub restart, and the watchdog's clock was refreshed only by requests this
+  process handled. Once the hub was back, every request went to the hub and
+  none of them counted, so the session exited with code 0
+  `MEMPALACE_MCP_IDLE_HOURS` (default 8 h) after its last local request, no
+  matter how busy it was. Requests forwarded to the hub, notifications
+  included, now count as activity. A session that never served locally still
+  does not load the local server.
+  ([#3094](https://github.com/MemPalace/mempalace/issues/3094))
 
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
@@ -211,12 +297,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Now:** all three files come from commit `5090578d`, which has been
     `main` since 2025-09-04, so existing caches keep working. A cached load
     makes no network request.
-- HNSW staleness is baselined against each segment's own last write: embeddings rows are keyed to the collection's METADATA segment (never the HNSW dir's VECTOR segment id), so the staleness scan resolves the collection two-hop instead of silently falling back to the shared sqlite mtime for every production segment (#2891)
-- A flush newer than a segment's own-write baseline (the delete/update signature — those mutations do not advance `MAX(embeddings.created_at)`) no longer suppresses the HNSW integrity gate: the segment's pickle gets one sniff per flush version, bounded so flushed-idle wings do not log on every scan (#2891, review P2)
+  ([#3101](https://github.com/MemPalace/mempalace/pull/3101))
+- **The HNSW staleness check measures each index against its own
+  collection's last write.** The scan looked up a collection's embeddings
+  under the vector segment's id, which never matches, so every index fell
+  back to the shared `chroma.sqlite3` modification time. It now finds the
+  collection through its metadata segment. A delete or update does not
+  advance the newest embedding time, so the flush after it looked newer
+  than the index's last write, and that switched the HNSW integrity check
+  off. Such a flush now gets the check once per flush, so idle wings do not
+  log on every scan. ([#2891](https://github.com/MemPalace/mempalace/pull/2891))
 - Add opt-in offline SQLite salvage for palaces whose damaged database header
-  cannot be opened (#585). Recovery runs only on a stable private snapshot,
+  cannot be opened. Recovery runs only on a stable private snapshot,
   preserves original files, validates recovered schema and stored text, and
   writes a forensic manifest into a fresh directory without activating it.
+  ([#2735](https://github.com/MemPalace/mempalace/pull/2735), [#585](https://github.com/MemPalace/mempalace/issues/585))
 - **A quarantined HNSW segment no longer leaves a short vector index
   reported as healthy.** Chroma rebuilds a renamed segment by replaying its
   write-ahead queue, but purges that queue up to the flushed watermark, so
@@ -229,7 +324,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `hnsw_capacity_status` reports the index as diverged, which routes reads
   to the SQLite fallback and points at `mempalace repair`. A rebuild gives
   the collection a new segment and the record stops applying. Drawers and
-  the quarantined index directory are untouched. (#2510)
+  the quarantined index directory are untouched. ([#3109](https://github.com/MemPalace/mempalace/pull/3109), [#2510](https://github.com/MemPalace/mempalace/issues/2510))
 - **A runaway HNSW index can no longer fill the disk unchecked.** Every
   ChromaDB add, upsert and update (mining, repair rebuilds, migrate, MCP
   writes) now runs a cheap guard first and refuses the write with an
@@ -242,14 +337,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   / `hnsw_max_link_ratio` and `MEMPALACE_MIN_FREE_DISK_MB` / `min_free_disk_mb`;
   `0` turns either check off. The guard cannot interrupt a Chroma write that is
   already running; it stops further batches.
-  ([#1091](https://github.com/MemPalace/mempalace/issues/1091))
+  ([#3112](https://github.com/MemPalace/mempalace/pull/3112), [#1091](https://github.com/MemPalace/mempalace/issues/1091))
 - **The HTTP hub answers `GET` and `DELETE` on `/mcp` with `405 Allow: POST`.**
   The hub replies to POST with JSON and has no SSE stream or sessions.
   `GET /mcp` returned 404 and `DELETE` returned 501, so streamable-HTTP
   clients that probe for a stream or end their session could read the
   endpoint as missing or the transport as unsupported. `/mcp/light` already
   answered `GET` with 405; both endpoints now do the same for `DELETE`, after
-  the usual auth check. `DELETE` on any other path is 404.
+  the usual auth check. `DELETE` on any other path is 404. ([#3095](https://github.com/MemPalace/mempalace/pull/3095))
 - **An MCP server beside a running daemon can write again.** The daemon holds
   the palace writer lease for its whole life, so every mutating tool on a
   stdio MCP server answered `Peer MCP writer active`
@@ -265,10 +360,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `-32000`) with its job id instead of a refusal, so a client does not retry
   a write that may still land. The refusal's `data` now also names
   `holder_pid`. `MEMPALACE_HUB_FORWARD=0` turns the forwarding off.
-  ([#1888](https://github.com/MemPalace/mempalace/issues/1888))
+  ([#3114](https://github.com/MemPalace/mempalace/pull/3114), [#1888](https://github.com/MemPalace/mempalace/issues/1888))
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
+  ([#3044](https://github.com/MemPalace/mempalace/pull/3044), [#3033](https://github.com/MemPalace/mempalace/issues/3033))
 - **A conversation file the miner cannot open is reported, not dropped or
   counted as filed.** `stat` needs no read permission, so a transcript the
   miner may not read (mode `000`, or another user's `0600` file) passed the
@@ -322,6 +418,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   In an 80,000-drawer palace on a busy machine, `mempalace wake-up --wing`
   for a 50,000-drawer wing went from 2.1–2.3 s, usually without its
   memories, to about 0.55 s with them; the text it prints is unchanged.
+  ([#3037](https://github.com/MemPalace/mempalace/pull/3037))
 - The hooks now file a session run from any linked git worktree under the
   main checkout's project wing, wherever the worktree lives (for example
   `~/.t3/worktrees/<project>/<wt>`, `~/.herdr/worktrees/<repo>/<branch>` or
@@ -330,7 +427,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   own wing. The main checkout is found by reading the worktree's `.git` and
   `commondir` pointer files, with no `git` subprocess; a bare main repo is
   named without its `.git` suffix. Normal checkouts, non-git folders and
-  worktrees that no longer exist keep the wing they got before. Refs #2939.
+  worktrees that no longer exist keep the wing they got before.
+  ([#3035](https://github.com/MemPalace/mempalace/pull/3035), refs [#2939](https://github.com/MemPalace/mempalace/issues/2939))
 - **Repair rebuilds keep the re-mine journal and `.mempalace/` and create
   the rebuilt palace owner-only (`0700`).** `repair rebuild-index` and
   `repair --mode from-sqlite` used to leave the new palace at umask
@@ -345,14 +443,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `<project>/.worktrees/<wt>` checkout to `<project>`, as the hooks have
   done since [#2586](https://github.com/MemPalace/mempalace/pull/2586),
   instead of planning one wing per worktree. `mempalace audit` uses the
-  same resolution.
-- **Importing `mempalace` no longer caps the thread pools of the process.**
-  The cap from [#3022](https://github.com/MemPalace/mempalace/pull/3022) was
-  set at package import, so CPU embedding (EmbeddingGemma through torch) ran
-  on one thread, `sqlite_exact` exact scans ran on one BLAS thread, and any
-  application that imports mempalace as a library (Hermes, notebooks) lost
-  its threads as well. The cap now lives only in the server entry points
-  listed above; `mempalace mine` and other CLI commands use every core again.
+  same resolution. ([#3040](https://github.com/MemPalace/mempalace/pull/3040))
 - Re-mining a conversation transcript or a diary that was rewritten,
   compacted or shortened no longer destroys the text mined from the earlier
   version. Drawer ids are positional, so a re-mine wrote the new text over
@@ -378,8 +469,108 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   erase; deleting a source erases its re-mine history in
   `drawer_revisions.jsonl` too. Deleting a single drawer keeps the re-mine
   history of its position until its source is deleted.
+- **A mine killed after writing a file's drawers no longer leaves the file
+  without a closet.** The project miner marked a file's drawers complete and
+  then rebuilt its closet, so a mine stopped in between left complete
+  drawers with no closet, and the next mine skipped the file as done. The
+  closet is now rebuilt before the drawers are marked complete.
+- **Union search keeps every live-filed drawer of a conversation as a
+  lexical candidate.** The union candidate strategy dropped duplicates by
+  source file and chunk index. Drawers filed one exchange at a time (every
+  turn of one Hermes session, for example) all carry chunk index 0, so only
+  the first drawer of each source could enter from the lexical side.
+  Duplicates are now matched by drawer id and chunk index. ([#3087](https://github.com/MemPalace/mempalace/pull/3087),
+  [#3051](https://github.com/MemPalace/mempalace/issues/3051))
+- **Lexical search matches Chinese and Japanese queries.** The tokenizer kept
+  a run of CJK characters as one token, so a short query such as `完工入库`
+  never matched the longer sentence it appears in, and BM25 scored every
+  Chinese query zero. CJK runs are now split into overlapping two-character
+  tokens; a run of three or more characters is also kept whole for the
+  SQLite full-text fallback. In a candidate pool that holds CJK text, every
+  document's BM25 score shifts a little, because the average document length
+  changes. ([#3079](https://github.com/MemPalace/mempalace/pull/3079))
+- **`mempalace migrate-wings` moves hallways and tunnels with the drawers.**
+  Normalizing wing names re-keyed drawers, closets and topics but left
+  hallways and entity and topic tunnels under the old names, so the graph
+  lost track of the renamed wings. The same rename map now applies to their
+  wings, endpoints and ids, in the SQLite store and in a `hallways.json` not
+  yet imported. Records that collide are merged (counts and rooms combined,
+  the stronger dynamics and the latest activation kept), and a tunnel that
+  would link a wing to itself is removed. A recovery map survives a failure
+  part-way, so a retry finishes the job. Dry runs and confirmation behave as
+  before. ([#1939](https://github.com/MemPalace/mempalace/pull/1939), [#1938](https://github.com/MemPalace/mempalace/issues/1938))
+- **Adding a fact that already exists fills in what the first add did not
+  know.** `add_triple` for an open fact with the same subject, predicate and
+  object returned the existing id and dropped every new value. It now fills
+  fields that are empty (`valid_from`, `source_closet`, `source_file`,
+  `source_drawer_id`, `adapter_name`, `confidence`), and a higher
+  `confidence` replaces a lower one. Fields that are already set are never
+  overwritten; `invalidate` is still the way to change them. The returned id
+  is unchanged. ([#1139](https://github.com/MemPalace/mempalace/pull/1139))
+- **The knowledge graph holds up under several processes.** Two MCP
+  servers, or a CLI mine beside a server, sharing one
+  `knowledge_graph.sqlite3` could fail a write with `database is locked`. A
+  check-then-write such as `invalidate` or `supersede` could also interleave
+  with another process and leave a fact ending before it started, which no
+  query then shows. Writes now take the write lock before their first read
+  (`BEGIN IMMEDIATE`), the busy timeout is 60 seconds instead of 10, the
+  write-ahead log is checkpointed and capped in size, and a lock error that
+  outlasts the timeout is retried with bounded backoff. Other errors, such
+  as a full disk, still fail at once. ([#948](https://github.com/MemPalace/mempalace/pull/948))
+- **Searches answer while a hub mine derives hallways.** A `mempalace_mine`
+  through the hub ends by deriving hallways from the wing's metadata, which
+  takes a while on a large wing, under the hub's write lock, so queued
+  searches waited although nothing was being written. Every 256 records of
+  that work, and before its hallway write, the hub now lets the reads
+  already queued run; writers, and reads that arrive during the handoff,
+  still wait. ([#2979](https://github.com/MemPalace/mempalace/pull/2979))
+- **pgvector no longer retries a cancelled statement as a lost connection.**
+  A `statement_timeout` or `pg_cancel_backend()` cancel (SQLSTATE `57014`)
+  was treated as a dropped connection: the backend reconnected and ran the
+  statement again, doubling the wait, then reported the timeout as `failed
+  after reconnect`. Only the `57P` codes, which end the session, count as a
+  lost connection now. ([#3100](https://github.com/MemPalace/mempalace/pull/3100), [#3099](https://github.com/MemPalace/mempalace/issues/3099))
+- **A refused read-only `quick_check` is no longer reported as corruption.**
+  `PRAGMA quick_check` on the read-only probe connection can be refused with
+  `attempt to write a readonly database` when SQLite needs a write it cannot
+  make there. That refusal was reported as a failed check, followed by a
+  corruption banner and a `.recover` recipe. The check now runs once more on
+  a writable connection; if that fails too, the message says the check could
+  not run, with no corruption banner. ([#2628](https://github.com/MemPalace/mempalace/pull/2628), [#2627](https://github.com/MemPalace/mempalace/issues/2627))
+- **`repair --mode from-sqlite` into a new directory keeps the palace's
+  peers.** The rebuild carried the logstream and the replica id over but not
+  `peers.json`, so the rebuilt replica had no peers to sync with.
+  ([#3071](https://github.com/MemPalace/mempalace/pull/3071))
+- **Spellcheck leaves registered people and projects alone.** It read the
+  entity registry from a key that does not exist, so no registered name was
+  protected from autocorrection, and it never read projects, so a lower-case
+  project name (`deploy quillo`) could be changed into another word. It now
+  reads the registry's people, their canonical names and its projects.
+  ([#3042](https://github.com/MemPalace/mempalace/pull/3042), [#3067](https://github.com/MemPalace/mempalace/pull/3067))
+- **LLM closet regeneration stops on a cut-off reply and counts every
+  request's tokens.** A reply that ended with `finish_reason: "length"` was
+  sent again unchanged, and a partial reply whose JSON still parsed could
+  replace the regex closets. Regeneration now stops after a cut-off reply and
+  keeps the existing closets. Token totals add up every attempt, including
+  those of a file whose regeneration failed; they used to count only the
+  reply that parsed. ([#3104](https://github.com/MemPalace/mempalace/pull/3104), [#3105](https://github.com/MemPalace/mempalace/pull/3105), [#3103](https://github.com/MemPalace/mempalace/issues/3103))
+- **`rooms propose` and `kg normalize` work with vLLM.** vLLM answers HTTP
+  400 to `response_format: {"type": "json_object"}` sent without a JSON
+  schema. The OpenAI-compatible provider now drops `response_format` when a
+  400 names it, and leaves it out of later calls, as it already did for
+  `temperature` and `reasoning_effort`.
 
 ---
+
+### Security
+
+- **The Cursor hooks no longer run Python code from the workspace.** Cursor
+  starts the hooks in the open project, and `python -c` puts that directory
+  first on `sys.path`, so a `json.py` in a cloned repository ran as the user
+  whenever a hook fired. The hooks now export `PYTHONSAFEPATH=1`, and every
+  inline helper drops the working-directory entry before its first import,
+  which also covers Python 3.10, where the variable is ignored. Run
+  `hooks/cursor/install.sh` again to copy the fixed scripts into place.
 
 ## [3.12.0] — 2026-11-12
 
@@ -2331,7 +2522,6 @@ Agents get lighter ways in: a 3-tool MCP server with Palace Query Language, shar
 
 ### Documentation
 
-- **macOS LaunchAgent template for `mempalace serve`, and why `ProcessType` matters.** Adds `deploy/com.mempalace.server.plist` alongside the systemd unit. A LaunchAgent with no `ProcessType` is CPU and I/O throttled by launchd, which presents as a slow server rather than as a launchd policy. (#2507)
 - **Codex plugin install instructions use the built-in marketplace.** (#2372)
 ---
 

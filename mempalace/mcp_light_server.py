@@ -450,7 +450,10 @@ LIGHT_TOOLS = {
                 "query": {
                     "type": "string",
                     "maxLength": 250,
-                    "description": "PQL query DSL string (e.g. 'FIND auth IN backend/auth LIMIT 5' or 'STATUS')",
+                    "description": (
+                        "Literal search text with target='search', or a PQL command such as "
+                        "'FIND auth IN backend/auth LIMIT 5' or 'STATUS' without a target."
+                    ),
                 },
                 "target": {
                     "type": "string",
