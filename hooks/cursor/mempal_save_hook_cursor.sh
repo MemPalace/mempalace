@@ -160,7 +160,9 @@ WING="$(mempal_infer_wing "$MEMPAL_WORKSPACE")"
 # need shell quoting.
 _mempal_build_followup() {
     "$MEMPAL_PYTHON_BIN" -c '
-import json, sys
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import json
 wing = sys.argv[1] if len(sys.argv) > 1 else "cursor_session"
 msg = (
     "MemPalace save checkpoint. Call mempalace_checkpoint ONCE with: "
