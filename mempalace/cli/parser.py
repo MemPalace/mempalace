@@ -669,6 +669,40 @@ def main():
         "migrate-wings",
         help="Normalize legacy wing names (strip leading/trailing separators) so palaces filed under older wing names stay discoverable",
     )
+
+    # migrate-backend
+    p_migrate_backend = sub.add_parser(
+        "migrate-backend",
+        help="Migrate a palace between RFC 001 storage backends (e.g. chroma/sqlite_exact -> wormdb) without re-embedding",
+    )
+    p_migrate_backend.add_argument(
+        "--to",
+        dest="to_backend",
+        required=True,
+        help="Target storage backend (e.g. wormdb, sqlite_exact, chroma)",
+    )
+    p_migrate_backend.add_argument(
+        "--from",
+        dest="from_backend",
+        default=None,
+        help="Source storage backend (default: auto-detected from palace directory)",
+    )
+    p_migrate_backend.add_argument(
+        "--batch-size",
+        type=int,
+        default=2048,
+        help="Rows per transfer batch (default: 2048)",
+    )
+    p_migrate_backend.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be migrated without modifying the palace",
+    )
+    p_migrate_backend.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt",
+    )
     p_migrate_wings.add_argument(
         "--dry-run",
         action="store_true",
@@ -1229,6 +1263,7 @@ def main():
         "integrity-check": cmd_integrity_check,
         "migrate": cmd_migrate,
         "migrate-wings": cmd_migrate_wings,
+        "migrate-backend": cmd_migrate_backend,
         "hallways": cmd_hallways,
         "audit": cmd_audit,
         "rooms": cmd_rooms,

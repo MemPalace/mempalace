@@ -122,6 +122,7 @@ non-default backend is opt-in.
 | `milvus` | Local (Lite) · Server opt-in | `mempalace[milvus]` | ✓ | ✓ | `MEMPALACE_MILVUS_URI` |
 | `qdrant` | Server (REST) | bundled | ✓ | ✓ | `MEMPALACE_QDRANT_URL` |
 | `pgvector` | Server (Postgres) | `mempalace[pgvector]` | ✓ | ✓ | `MEMPALACE_PGVECTOR_DSN` |
+| `wormdb` | Local managed server (exact) | `mempalace[wormdb]` | – | ✓ | `MEMPALACE_WORMDB_URL` _(optional)_ |
 <!-- New backends add one row here and one `### <Backend>` subsection (with its connection variables) below; keep README's compatibility table in sync. -->
 
 Select a backend with `--backend <name>` on any `mempalace` / `mempalace-mcp`
@@ -223,6 +224,23 @@ drops out of the table name and every node resolves the same tables.
 
 For an end-to-end deployment that puts a server-mode backend behind the MCP
 server, see [Remote / Team Server](/guide/remote-server).
+
+### WormDB
+
+High-performance local exact-cosine + BM25 storage backend powered by [mempalace-wormdb](https://github.com/domiscd/mempalace-wormdb) (a Zig WormDB domain server over WormWire). Install the optional plugin wheel with `pip install "mempalace[wormdb]"` — no Zig compiler is required on supported platforms.
+
+Select with `--backend wormdb` (or `MEMPALACE_BACKEND=wormdb`; `wormwire` is accepted as an alias). To migrate an existing ChromaDB or SQLite exact palace without re-embedding:
+
+```bash
+mempalace migrate-backend --to wormdb --dry-run
+mempalace migrate-backend --to wormdb
+```
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MEMPALACE_WORMDB_URL` | _(managed per-palace server)_ | Optional `host:port` of a shared `mempalace-wormdb` server |
+| `MEMPALACE_WORMDB_SERVER` | _(bundled binary)_ | Override path to the `mempalace-wormdb` server binary |
+| `MEMPALACE_WORMDB_SCAN_THREADS` | _(auto)_ | Worker threads for large exact vector scans |
 
 ## Project Config
 
