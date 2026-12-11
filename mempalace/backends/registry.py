@@ -42,14 +42,24 @@ def _config_file_hint() -> str:
         return "config.json in the MemPalace config directory"
 
 
+_OPTIONAL_BACKEND_INSTALL_HINTS: dict[str, str] = {
+    "wormdb": 'pip install "mempalace[wormdb]"',
+    "wormwire": 'pip install "mempalace[wormdb]"',
+    "pgvector": 'pip install "mempalace[pgvector]"',
+    "milvus": 'pip install "mempalace[milvus]"',
+}
+
+
 class BackendUnavailableError(KeyError):
     """A selected backend is not registered in this Python process."""
 
     def __init__(self, name: str, available: list[str]):
         self.name = name
         self.available = available
+        hint = _OPTIONAL_BACKEND_INSTALL_HINTS.get(str(name).strip().lower())
+        install_note = f" Install it with: {hint}." if hint else ""
         super().__init__(
-            f"unknown backend {name!r}; available: {available}. "
+            f"unknown backend {name!r}; available: {available}.{install_note} "
             f"Check --backend, the backend setting in {_config_file_hint()}, and "
             "MEMPALACE_BACKEND. Select the backend matching the existing storage "
             "or install its backend package into the MCP server's Python environment "
@@ -159,11 +169,15 @@ def detect_backends_for_path(path: str) -> list[str]:
     """
     _discover_entry_points()
     detected = []
+    seen_classes: set[Type[BaseBackend]] = set()
     for name in sorted(_registry):
         cls = _registry[name]
+        if cls in seen_classes:
+            continue
         try:
             if cls.detect(path):
                 detected.append(name)
+                seen_classes.add(cls)
         except Exception:
             logger.exception("detect() raised on backend %r", name)
     return detected

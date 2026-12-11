@@ -117,6 +117,10 @@ milvus = [
 # MEMPALACE_BACKEND=pgvector / --backend pgvector; never required for the
 # default (Chroma) install.
 pgvector = ["psycopg[binary]>=3.1"]
+# Opt-in WormDB storage backend plugin (Zig exact-cosine + BM25 server over
+# WormWire). Ships prebuilt platform wheels bundling the server binary;
+# selected via --backend wormdb / MEMPALACE_BACKEND=wormdb.
+wormdb = ["mempalace-wormdb>=0.2.0"]
 # Hardware acceleration for the ONNX embedding model. Install exactly one:
 #   pip install mempalace[gpu]       — NVIDIA CUDA
 #   pip install mempalace[dml]       — DirectML (Windows AMD/Intel/NVIDIA)
