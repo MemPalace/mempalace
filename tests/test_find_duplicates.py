@@ -212,6 +212,33 @@ def test_find_duplicate_clusters_excludes_self_matches():
     assert result["clusters"] == []
 
 
+@pytest.mark.parametrize("metric", ["cosine", "l2"])
+def test_find_duplicate_clusters_uses_cosine_distances_through_backend_wrapper(tmp_path, metric):
+    import chromadb
+
+    from mempalace.backends.chroma import ChromaCollection
+    from mempalace.backends.embedding_wrapper import EmbeddingCollection
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    client = chromadb.PersistentClient(path=str(tmp_path / "palace"))
+    try:
+        raw = client.create_collection("duplicates", metadata={"hnsw:space": metric})
+        col = EmbeddingCollection(ChromaCollection(raw))
+        col.add(ids=["a", "b"], documents=["alpha beta", "alpha beta gamma"])
+        before = col.get(include=["documents", "metadatas"])
+
+        result = find_duplicate_clusters(col, threshold=0.25)
+
+        assert_cluster_ids(result, [{"a", "b"}])
+        assert result["clusters"][0]["pairs"][0]["distance"] == pytest.approx(0.1835034, abs=1e-6)
+        assert col.get(include=["documents", "metadatas"]) == before
+        serialized = json.dumps(result)
+        assert "alpha beta" not in serialized
+        assert "embeddings" not in serialized
+    finally:
+        client.close()
+
+
 def test_find_duplicate_clusters_connects_bridge_components_without_inventing_pairs():
     from mempalace.duplicate_clusters import find_duplicate_clusters
 
@@ -404,6 +431,25 @@ def test_find_duplicate_clusters_adapts_k_while_boundary_neighbor_is_below_thres
     assert_cluster_ids(result, [{"a", "b", "c"}])
     assert [call["n_results"] for call in col.query_calls if call["query_id"] == "a"] == [2, 3]
     assert result["params"]["neighbor_bound"] == 3
+
+
+def test_find_duplicate_clusters_expands_l2_neighbors_on_cosine_boundary():
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    col = FakeDuplicateCollection(
+        [row("a"), row("b"), row("c")],
+        {"a": [("a", 0.0), ("b", 0.2), ("c", 0.24)]},
+    )
+    col.distance_metric = "l2"
+
+    result = find_duplicate_clusters(col, threshold=0.15, initial_k=2, max_neighbors=3)
+
+    assert_cluster_ids(result, [{"a", "b", "c"}])
+    assert result["clusters"][0]["pairs"] == [
+        {"a": "a", "b": "b", "distance": 0.1},
+        {"a": "a", "b": "c", "distance": 0.12},
+    ]
+    assert [call["n_results"] for call in col.query_calls if call["query_id"] == "a"] == [2, 3]
 
 
 def test_tool_find_duplicates_returns_vector_disabled_response(monkeypatch):

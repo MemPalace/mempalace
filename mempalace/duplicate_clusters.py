@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from .search_util import _cosine_scale_distance, _metric_for_collection
+
 DEFAULT_THRESHOLD = 0.15
 FIND_DUPLICATES_INITIAL_K = 32
 FIND_DUPLICATES_MAX_NEIGHBORS = 512
@@ -106,6 +108,7 @@ def find_duplicate_clusters(
     bound are intentionally capped to keep the read-only tool predictable.
     """
     threshold = float(threshold)
+    metric = _metric_for_collection(col)
     if max_clusters is not None:
         max_clusters = int(max_clusters)
     where = _scope_where(wing=wing, room=room)
@@ -143,7 +146,10 @@ def find_duplicate_clusters(
                 where=where,
             )
             result_ids = (results.get("ids") or [[]])[0] or []
-            distances = (results.get("distances") or [[]])[0] or []
+            distances = [
+                _cosine_scale_distance(float(distance), metric)
+                for distance in ((results.get("distances") or [[]])[0] or [])
+            ]
             for neighbor_row_id, distance in zip(result_ids, distances):
                 if neighbor_row_id not in row_to_logical:
                     continue
