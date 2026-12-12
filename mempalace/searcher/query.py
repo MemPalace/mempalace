@@ -110,7 +110,7 @@ def _query_drawers_with_filter_fallback(
             candidate_widths = (min(n_results * 15, 500),)
         last_err = filter_err
         wings = set(palace_wing_aliases(wing, drawers_col)) if wing else None
-        # The CLI's working query (issue #1082) is the *filtered* one at
+        # The CLI's working query is the *filtered* one at
         # ``n_results`` (cli_search.py), so the narrow last-resort mirrors it:
         # keep the wing scope inside the index (``where``) rather than
         # post-filtering an unfiltered pool. The wide recall stays unfiltered
