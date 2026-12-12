@@ -424,3 +424,198 @@ def test_allow_narrow_false_wide_success_with_survivors_still_returns():
     assert col.query.call_count == 2
     assert [m["wing"] for m in (result["metadatas"][0] or [{}])] == [convos_wing]
     assert len(result["ids"][0]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Real-Chroma repro (issue #1082, igorls point 3)
+#
+# The tests above drive ``_query_drawers_with_filter_fallback`` through a
+# ``MagicMock`` that *assumes* the width hypothesis.  These go one level down:
+# a genuine Chroma collection (native ONNX embeddings, real HNSW query) where
+# the *filtered* query is forced to raise the #1082 "Error finding id" and the
+# *unfiltered* query is let through to real Chroma I/O.  The Python-side
+# wing/room/source_file post-filter and the progressive ``allow_narrow`` gate
+# are then exercised against a real pool instead of a mocked one.
+# ---------------------------------------------------------------------------
+
+
+class _ForcedFilteredFailure:
+    """Wrap a real Chroma ``Collection.query`` so the *filtered* call (the one
+    carrying a ``where`` clause) raises the #1082 stale-pointer error while the
+    *unfiltered* call is delegated to the real collection.
+
+    This mirrors the production failure mode: the wing-filtered query trips a
+    stale HNSW pointer and Chroma raises, but the same vectors queried without
+    a ``where`` clause resolve fine.  Only the filtered path is forced to fail;
+    the recovery pool is real.
+    """
+
+    def __init__(self, col):
+        self._col = col
+        self._real = col.query
+        self.calls = []
+
+    def __call__(self, query_texts=None, n_results=None, where=None, include=None, **kwargs):
+        self.calls.append((n_results, where is not None))
+        if where is not None:
+            raise ValueError("Search error: Error executing plan: Internal error: Error finding id")
+        return self._real(query_texts=query_texts, n_results=n_results, include=include, **kwargs)
+
+
+def test_real_chroma_filtered_failure_recovers_wing_scoped(collection):
+    """#1082 end-to-end on a *real* Chroma collection.
+
+    Seed a mixed-wing pool.  Force the wing-filtered query to raise the
+    stale-pointer error; let the unfiltered query run through real Chroma.
+    The Python post-filter must keep only the requested wing's rows from the
+    real pool and return them — proving the wing scope survives the fallback
+    path without any mocking of the pool itself.
+    """
+    convos_wing = "chats_general"
+    other_wing = "sample_repo"
+    collection.add(
+        ids=[
+            "drawer_chats_general_decision_0001",
+            "drawer_chats_general_decision_0002",
+            "drawer_sample_repo_planning_0003",
+            "drawer_sample_repo_planning_0004",
+        ],
+        documents=[
+            "decisions on the async refactor",
+            "follow-up decisions on the async refactor",
+            "planning a launch for the sample repo",
+            "roadmap notes for the sample repo",
+        ],
+        metadatas=[
+            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 0, "filed_at": "2026-01-01T00:00:00"},
+            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 1, "filed_at": "2026-01-01T00:00:00"},
+            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 0, "filed_at": "2026-01-02T00:00:00"},
+            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 1, "filed_at": "2026-01-02T00:00:00"},
+        ],
+    )
+
+    wrapper = _ForcedFilteredFailure(collection)
+    collection.query = wrapper
+
+    # Sanity: the *unfiltered* real query genuinely returns all 4 wings-mixed rows.
+    pool = wrapper._real(
+        query_texts=["decisions async refactor"],
+        n_results=4,
+        include=["documents", "metadatas", "distances"],
+    )
+    assert {m["wing"] for m in pool["metadatas"][0]} == {convos_wing, other_wing}
+
+    try:
+        result = _query_drawers_with_filter_fallback(
+            drawers_col=collection,
+            dkwargs={
+                "query_texts": ["decisions"],
+                "n_results": 5,
+                "include": ["documents", "metadatas", "distances"],
+                "where": {"wing": {"$in": [convos_wing]}},
+            },
+            query="decisions",
+            n_results=5,
+            wing=convos_wing,
+            room=None,
+            source_file=None,
+        )
+    finally:
+        # Restore the bound method so teardown (delete_collection) is clean.
+        del collection.query
+
+    survivors = result["metadatas"][0]
+    assert all(m["wing"] == convos_wing for m in survivors), survivors
+    assert len(survivors) == 2, survivors
+    # Every survivor is a convos-wing drawer; no sample_repo row leaked in.
+    assert {m["wing"] for m in survivors} == {convos_wing}
+
+
+def test_real_chroma_allow_narrow_false_raises_when_wide_also_fails(collection):
+    """The partial-survivor case, on a *real* Chroma collection.
+
+    Both the filtered query AND the wide unfiltered retry raise "Error
+    finding id"; the narrow unfiltered top-N would succeed with convos-wing
+    survivors.  With ``allow_narrow=False`` (the MCP *initial* call) the helper
+    must RAISE the captured index error so ``tool_search``'s transient-index
+    reset + retry engages — not return a thin partial survivor set that would
+    short-circuit recovery and hand the caller a result without
+    ``index_recovered``.
+    """
+    convos_wing = "chats_general"
+    other_wing = "sample_repo"
+    collection.add(
+        ids=[
+            "drawer_chats_general_decision_0001",
+            "drawer_sample_repo_planning_0003",
+        ],
+        documents=[
+            "decisions on the async refactor",
+            "planning a launch for the sample repo",
+        ],
+        metadatas=[
+            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 0, "filed_at": "2026-01-01T00:00:00"},
+            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 0, "filed_at": "2026-01-02T00:00:00"},
+        ],
+    )
+
+    real = collection.query
+    wide_width = min(5 * 15, 500)  # the unfiltered wide candidate (75)
+    narrow_width = 5  # the unfiltered narrow candidate
+
+    def flaky(query_texts=None, n_results=None, where=None, include=None, **kwargs):
+        # Filtered call: always the stale-pointer error.
+        if where is not None:
+            raise ValueError("Search error: Error executing plan: Internal error: Error finding id")
+        # Wide unfiltered retry: also trips the stale pointer (the convos
+        # cluster sits inside the wide pool at this breadth).
+        if n_results == wide_width:
+            raise ValueError("Search error: Error executing plan: Internal error: Error finding id")
+        # Narrow unfiltered (5): resolves fine, and would carry the convos-wing
+        # survivor — exactly the set that must NOT short-circuit MCP recovery.
+        return real(query_texts=query_texts, n_results=n_results, include=include, **kwargs)
+
+    collection.query = flaky
+    try:
+        with pytest.raises(Exception, match="Error finding id"):
+            _query_drawers_with_filter_fallback(
+                drawers_col=collection,
+                dkwargs={
+                    "query_texts": ["decisions"],
+                    "n_results": 5,
+                    "include": ["documents", "metadatas", "distances"],
+                    "where": {"wing": {"$in": [convos_wing]}},
+                },
+                query="decisions",
+                n_results=5,
+                wing=convos_wing,
+                room=None,
+                source_file=None,
+                allow_narrow=False,
+            )
+    finally:
+        del collection.query
+
+    # Control: the *same* real collection with the narrow gate open returns the
+    # convos-wing survivor.  This is the CLI/post-reset MCP path — it keeps the
+    # narrow fallback, so recovery yields usable matches there.
+    collection.query = _ForcedFilteredFailure(collection)
+    try:
+        result = _query_drawers_with_filter_fallback(
+            drawers_col=collection,
+            dkwargs={
+                "query_texts": ["decisions"],
+                "n_results": 5,
+                "include": ["documents", "metadatas", "distances"],
+                "where": {"wing": {"$in": [convos_wing]}},
+            },
+            query="decisions",
+            n_results=5,
+            wing=convos_wing,
+            room=None,
+            source_file=None,
+            allow_narrow=True,
+        )
+    finally:
+        del collection.query
+    assert {m["wing"] for m in result["metadatas"][0]} == {convos_wing}
