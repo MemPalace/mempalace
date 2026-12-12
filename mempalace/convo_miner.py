@@ -73,6 +73,7 @@ DRAWER_UPSERT_BATCH_SIZE = _palace_mod.DRAWER_UPSERT_BATCH_SIZE
 def _upsert_batch_size() -> int:
     return min(_palace_mod.DRAWER_UPSERT_BATCH_SIZE, DRAWER_UPSERT_BATCH_SIZE)
 
+
 # Cached hall keywords — avoids re-reading config per drawer
 _HALL_KEYWORDS_CACHE = None
 
@@ -905,7 +906,8 @@ def _apply_incremental_pass(
     # or format drawers.
     keep_ids = set(ids)
     orphan_ids = [
-        drawer_id for drawer_id in incremental
+        drawer_id
+        for drawer_id in incremental
         if drawer_id not in keep_ids and owns(owner, incremental[drawer_id][1] or {})
     ]
 
@@ -929,9 +931,7 @@ def _apply_incremental_pass(
                     if drawer_id in incremental and incremental[drawer_id][0] != new_doc
                 ]
                 if palace_path and prior_rows:
-                    _archive_prior_text(
-                        palace_path, source_file, prior_rows, "remine_overwrite"
-                    )
+                    _archive_prior_text(palace_path, source_file, prior_rows, "remine_overwrite")
                 assert_no_collisions(list(zip(batch_ids, batch_metas)), collection)
                 try:
                     collection.upsert(
@@ -963,9 +963,7 @@ def _apply_incremental_pass(
                 for drawer_id in orphan_ids
             ]
             if palace_path:
-                _archive_prior_text(
-                    palace_path, source_file, orphan_rows, "remine_prune"
-                )
+                _archive_prior_text(palace_path, source_file, orphan_rows, "remine_prune")
             collection.delete(ids=orphan_ids)
 
         drawers_added = len(upsert_ids)
