@@ -74,9 +74,9 @@ def _query_drawers_with_filter_fallback(
 
     ``allow_narrow`` gates the last-resort narrow retry. The MCP *initial* call
     passes ``allow_narrow=False``: on a transient (flush-window) index the
-    narrow unfiltered top-N is dominated by other wings, so even a partial
-    survivor set there would short-circuit ``tool_search``'s cache-reset +
-    retry and hand the caller a thin result without ``index_recovered``. With
+    narrow last-resort can return a partial in-scope survivor set, and that
+    success-without-``error`` would short-circuit ``tool_search``'s cache-reset
+    + retry and hand the caller a thin result without ``index_recovered``. With
     the narrow width blocked the helper raises the captured index error,
     ``_is_transient_index_error()`` engages the transient-index reset, and the
     post-reset attempt (``allow_narrow=True``) runs last. The CLI path and the
