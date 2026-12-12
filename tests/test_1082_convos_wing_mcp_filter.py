@@ -210,8 +210,9 @@ def test_last_resort_fallback_empty_post_filter_raises_for_transient_recovery(ca
     """
     convos_wing = "chats_general"
     other_wing = "sample_repo"
-    # filtered (pool) fails, wide unfiltered fails, narrow unfiltered succeeds
-    # with TWO rows that both live in a *different* wing → post-filter = 0.
+    # filtered (pool) fails, wide unfiltered fails, narrow (filtered,
+    # CLI-mirroring) succeeds with TWO rows that both live in a *different*
+    # wing → the Python-side post-filter keeps 0 rows.
     col = MagicMock()
     col.query.side_effect = [
         Exception("Error finding id"),  # filtered (pool)
@@ -252,21 +253,21 @@ def test_last_resort_fallback_empty_post_filter_raises_for_transient_recovery(ca
     assert "error finding id" in str(exc.value).lower()
 
     # A WARNING was still emitted for the degraded last-resort fallback,
-    # reporting both the unfiltered pool size (2 rows) and the
+    # reporting both the recovery pool size (2 rows) and the
     # post-filter survivor count (0 rows).
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert warnings, "expected a WARNING for the degraded last-resort fallback"
     degraded = [r for r in warnings if "Filter-fallback" in r.getMessage()]
     assert degraded, "expected the degraded-recovery WARNING (pool-vs-survivors)"
     msg = degraded[0].getMessage()
-    assert "unfiltered pool=2 row(s)" in msg
+    assert "recovery pool=2 row(s)" in msg
     assert "0 row(s) survived" in msg
 
 
 def test_last_resort_fallback_nonempty_post_filter_still_emits_warning(caplog):
     """The same WARNING is emitted even when the post-filter keeps at least
     one row: the whole point is to log that recovery ran via the degraded
-    (unfiltered) path, regardless of whether it was thin or empty.
+    path, regardless of whether it was thin or empty.
     """
     convos_wing = "chats_general"
     other_wing = "sample_repo"
@@ -310,7 +311,7 @@ def test_last_resort_fallback_nonempty_post_filter_still_emits_warning(caplog):
     degraded = [r for r in warnings if "Filter-fallback" in r.getMessage()]
     assert degraded, "expected the degraded-recovery WARNING (pool-vs-survivors)"
     msg = degraded[0].getMessage()
-    assert "unfiltered pool=2 row(s)" in msg
+    assert "recovery pool=2 row(s)" in msg
     assert "1 row(s) survived" in msg
 
 
@@ -426,6 +427,48 @@ def test_allow_narrow_false_wide_success_with_survivors_still_returns():
     assert len(result["ids"][0]) == 1
 
 
+def test_narrow_last_resort_mirrors_cli_filtered_query():
+    """Point 3 (igorls #2462): the narrow last-resort must be the *filtered*
+    query at ``n_results`` (mirrors the CLI — keeps the wing scope inside the
+    index), not an unfiltered pool query. The wide recall stays unfiltered
+    (it over-fetches across all wings to build a recovery pool).
+    """
+    convos_wing = "chats_general"
+    col = MagicMock()
+    col.query.side_effect = [
+        Exception("Error finding id"),  # 1: filtered (pool width) fails
+        Exception("Error finding id"),  # 2: wide unfiltered recall fails
+        {
+            "ids": [["drawer_chats_general_decision_abc123def4567890123456"]],
+            "documents": [["decisions on the async refactor"]],
+            "metadatas": [[{"wing": convos_wing, "room": "decision"}]],
+            "distances": [[0.3]],
+        },  # 3: narrow (filtered, CLI-mirroring) succeeds
+    ]
+
+    _query_drawers_with_filter_fallback(
+        drawers_col=col,
+        dkwargs=_dkwargs(pool_n=20, wing=convos_wing),
+        query="decisions",
+        n_results=5,
+        wing=convos_wing,
+        room=None,
+        source_file=None,
+        allow_narrow=True,
+    )
+
+    assert col.query.call_count == 3
+    calls = col.query.call_args_list
+    # Call 1: the original filtered query (pool width) — where present.
+    assert calls[0].kwargs.get("where") == {"wing": convos_wing}
+    # Call 2: wide unfiltered recall — NO where (over-fetching across wings).
+    assert "where" not in calls[1].kwargs
+    # Call 3: narrow last-resort — filtered at n_results (CLI-mirroring),
+    # wing scope kept inside the index.
+    assert calls[2].kwargs.get("n_results") == 5
+    assert calls[2].kwargs.get("where") == {"wing": convos_wing}
+
+
 # ---------------------------------------------------------------------------
 # Real-Chroma repro (issue #1082, igorls point 3)
 #
@@ -487,10 +530,34 @@ def test_real_chroma_filtered_failure_recovers_wing_scoped(collection):
             "roadmap notes for the sample repo",
         ],
         metadatas=[
-            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 0, "filed_at": "2026-01-01T00:00:00"},
-            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 1, "filed_at": "2026-01-01T00:00:00"},
-            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 0, "filed_at": "2026-01-02T00:00:00"},
-            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 1, "filed_at": "2026-01-02T00:00:00"},
+            {
+                "wing": convos_wing,
+                "room": "decision",
+                "source_file": "convos.md",
+                "chunk_index": 0,
+                "filed_at": "2026-01-01T00:00:00",
+            },
+            {
+                "wing": convos_wing,
+                "room": "decision",
+                "source_file": "convos.md",
+                "chunk_index": 1,
+                "filed_at": "2026-01-01T00:00:00",
+            },
+            {
+                "wing": other_wing,
+                "room": "planning",
+                "source_file": "roadmap.md",
+                "chunk_index": 0,
+                "filed_at": "2026-01-02T00:00:00",
+            },
+            {
+                "wing": other_wing,
+                "room": "planning",
+                "source_file": "roadmap.md",
+                "chunk_index": 1,
+                "filed_at": "2026-01-02T00:00:00",
+            },
         ],
     )
 
@@ -554,25 +621,37 @@ def test_real_chroma_allow_narrow_false_raises_when_wide_also_fails(collection):
             "planning a launch for the sample repo",
         ],
         metadatas=[
-            {"wing": convos_wing, "room": "decision", "source_file": "convos.md", "chunk_index": 0, "filed_at": "2026-01-01T00:00:00"},
-            {"wing": other_wing, "room": "planning", "source_file": "roadmap.md", "chunk_index": 0, "filed_at": "2026-01-02T00:00:00"},
+            {
+                "wing": convos_wing,
+                "room": "decision",
+                "source_file": "convos.md",
+                "chunk_index": 0,
+                "filed_at": "2026-01-01T00:00:00",
+            },
+            {
+                "wing": other_wing,
+                "room": "planning",
+                "source_file": "roadmap.md",
+                "chunk_index": 0,
+                "filed_at": "2026-01-02T00:00:00",
+            },
         ],
     )
 
     real = collection.query
     wide_width = min(5 * 15, 500)  # the unfiltered wide candidate (75)
-    narrow_width = 5  # the unfiltered narrow candidate
 
     def flaky(query_texts=None, n_results=None, where=None, include=None, **kwargs):
-        # Filtered call: always the stale-pointer error.
+        # Filtered call — the pool width AND the narrow last-resort (which is
+        # now CLI-mirroring, i.e. filtered) — always the stale-pointer error.
         if where is not None:
             raise ValueError("Search error: Error executing plan: Internal error: Error finding id")
         # Wide unfiltered retry: also trips the stale pointer (the convos
         # cluster sits inside the wide pool at this breadth).
         if n_results == wide_width:
             raise ValueError("Search error: Error executing plan: Internal error: Error finding id")
-        # Narrow unfiltered (5): resolves fine, and would carry the convos-wing
-        # survivor — exactly the set that must NOT short-circuit MCP recovery.
+        # Unreachable in this test: allow_narrow=False blocks the narrow
+        # candidate — that gate is exactly what this case is asserting.
         return real(query_texts=query_texts, n_results=n_results, include=include, **kwargs)
 
     collection.query = flaky

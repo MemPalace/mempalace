@@ -61,11 +61,16 @@ def _query_drawers_with_filter_fallback(
     "Error finding id" even when unfiltered search works fine — it happens when
     drawers are ingested via two different paths (e.g. bulk import vs MCP tool
     calls), leaving the vector index inconsistent with the metadata store. We
-    retry unfiltered (over-fetching) and re-apply the wing/room/source_file filter in Python.
-    The unfiltered retry is progressive — wide recall width first, then the
-    narrow ``n_results`` width (``allow_narrow``) — because on convos-mined
-    wings the wide pool can re-hit the same stale pointer, while the
-    narrow width stays out of the stale region the CLI's filtered query uses.
+    retry and re-apply the wing/room/source_file filter in Python.
+
+    The retry is progressive — a wide unfiltered recall width first (over-
+    fetching across all wings to build a recovery pool), then a narrow
+    ``n_results`` width (``allow_narrow``) that mirrors the CLI by keeping the
+    wing scope inside the index (``where``) rather than post-filtering an
+    unfiltered pool. On convos-mined wings the wide pool can re-hit the same
+    stale pointer, while the narrow filtered width is the exact shape the
+    CLI's working query uses and stays out of the stale region the wing's
+    cluster sits in.
 
     ``allow_narrow`` gates the last-resort narrow retry. The MCP *initial* call
     passes ``allow_narrow=False``: on a transient (flush-window) index the
@@ -105,13 +110,22 @@ def _query_drawers_with_filter_fallback(
             candidate_widths = (min(n_results * 15, 500),)
         last_err = filter_err
         wings = set(palace_wing_aliases(wing, drawers_col)) if wing else None
+        # The CLI's working query (issue #1082) is the *filtered* one at
+        # ``n_results`` (cli_search.py), so the narrow last-resort mirrors it:
+        # keep the wing scope inside the index (``where``) rather than
+        # post-filtering an unfiltered pool. The wide recall stays unfiltered
+        # — it is over-fetching across all wings to build a recovery pool.
         for candidate_n in candidate_widths:
+            candidate_where = where if candidate_n == n_results else None
+            query_kwargs = {
+                "query_texts": [query],
+                "n_results": candidate_n,
+                "include": ["documents", "metadatas", "distances"],
+            }
+            if candidate_where is not None:
+                query_kwargs["where"] = candidate_where
             try:
-                raw = drawers_col.query(
-                    query_texts=[query],
-                    n_results=candidate_n,
-                    include=["documents", "metadatas", "distances"],
-                )
+                raw = drawers_col.query(**query_kwargs)
             except Exception as candidate_err:
                 last_err = candidate_err
                 continue
@@ -143,10 +157,10 @@ def _query_drawers_with_filter_fallback(
             # signal; without it the user sees "no results" with no
             # indication that a fallback path executed at all.
             logger.warning(
-                "Filter-fallback (unfiltered + post-filter) after a filtered "
-                "failure at width=%d: unfiltered pool=%d row(s), %d row(s) "
+                "Filter-fallback (recovery + post-filter) after a filtered "
+                "failure at width=%d: recovery pool=%d row(s), %d row(s) "
                 "survived the wing/room/source_file post-filter (wing=%r "
-                "room=%r source_file=%r); the unfiltered pool spans all "
+                "room=%r source_file=%r); the recovery pool spans all "
                 "wings, so recovered results may be thin or empty.",
                 candidate_n,
                 len(raw_docs),
