@@ -488,13 +488,30 @@ def should_skip_dir(dir_path: Path) -> bool:
       Claude Code worktree layout containing duplicate checkouts. A
       genuine ``src/worktrees`` Python package is NOT under ``.claude`` and
       still mines.
+    - Python environments are recognised by their contents, not their name:
+      a directory holding ``pyvenv.cfg`` (PEP 405 virtualenv) or
+      ``conda-meta/`` (conda env) is skipped whatever it is called, while
+      ``env/`` or ``venv/`` without them (e.g. ``env/prod/`` Terraform) still
+      mines.
     """
     dirname = dir_path.name
+    if dirname in _CONTENT_CHECKED_ENV_DIRS:
+        return _is_python_environment(dir_path)
     if dirname in SKIP_DIRS or dirname.endswith(".egg-info"):
         return True
     if dirname == "worktrees" and dir_path.parent.name == ".claude":
         return True
-    return False
+    return _is_python_environment(dir_path)
+
+
+# Names in ``SKIP_DIRS`` that are common for real content too, so the miner
+# skips them only when they hold a Python environment.
+_CONTENT_CHECKED_ENV_DIRS = frozenset({"env", "venv"})
+
+
+def _is_python_environment(dir_path: Path) -> bool:
+    """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``)."""
+    return (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir()
 
 
 def normalize_include_paths(include_ignored: list) -> set:

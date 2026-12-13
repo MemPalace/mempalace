@@ -4244,3 +4244,32 @@ def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, 
     after = get_collection(palace).get(include=["documents"])
     assert sorted(after.ids) == sorted(original.ids)
     assert get_closets_collection(palace).count() > 0
+
+
+def test_scan_project_mines_content_dirs_named_env_or_venv(tmp_path):
+    # #3163: env/<stage>/ is a common Terraform/Ansible layout and venv/ can be
+    # an ordinary folder. Without a pyvenv.cfg or conda-meta/ they are content.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    write_file(project_root / "env" / "prod" / "README.md", "# prod stage\n" * 20)
+    write_file(project_root / "venv" / "scripts" / "deploy.sh", "echo deploy\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "env/prod/README.md",
+        "venv/scripts/deploy.sh",
+    ]
+
+
+def test_scan_project_skips_python_environments_by_content(tmp_path):
+    # #3163: a virtualenv (PEP 405 pyvenv.cfg) or conda env (conda-meta/) is
+    # skipped whatever its name, including the default env/venv names.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", ".venv", "env2", ".env-py312"):
+        write_file(project_root / name / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(project_root / name / "lib" / "site.py", "print('site')\n" * 20)
+    write_file(project_root / "condaenv" / "conda-meta" / "history", "==> init <==\n")
+    write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
