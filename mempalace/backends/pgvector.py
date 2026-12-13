@@ -45,12 +45,11 @@ from hashlib import sha256
 from typing import Any, Optional
 from urllib import parse as urlparse
 
-import numpy as np
-
 from ..lexical import bm25_scores
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
+from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
     as_vector_array,
@@ -496,8 +495,11 @@ class _PgVectorClient:
         Two signals, both required to be about the *connection* rather than the
         statement:
 
-        * SQLSTATE class ``57`` (operator intervention) — ``57P01`` admin
-          shutdown, ``57P02`` crash shutdown, ``57P03`` cannot connect now.
+        * SQLSTATE ``57P*`` — ``57P01`` admin shutdown, ``57P02`` crash
+          shutdown, ``57P03`` cannot connect now. The rest of class ``57`` is
+          statement-level: ``57014`` (``statement_timeout`` or
+          ``pg_cancel_backend()``) cancels one query and keeps the session, so
+          retrying it would run the cancelled statement a second time.
         * A driver error raised on a handle psycopg has already marked closed
           or broken, which is how a mid-query TCP drop arrives (no SQLSTATE,
           because no server response came back to carry one).
@@ -509,7 +511,7 @@ class _PgVectorClient:
         sqlstate = getattr(exc, "sqlstate", None) or getattr(
             getattr(exc, "diag", None), "sqlstate", None
         )
-        if isinstance(sqlstate, str) and sqlstate.startswith("57"):
+        if isinstance(sqlstate, str) and sqlstate.startswith("57P"):
             return True
         # ``closed``/``broken`` are psycopg's own view of the handle; consult
         # them only when no SQLSTATE arrived, so a live connection that merely

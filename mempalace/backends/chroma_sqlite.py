@@ -10,6 +10,7 @@ their stored form in :func:`_decoded_rows`.
 """
 
 import contextlib
+import math
 import os
 import sqlite3
 from collections import defaultdict
@@ -24,6 +25,10 @@ from ._inproc_sqlite import open_reader as open_palace_reader
 
 class MetadataRecoveryPending(sqlite3.OperationalError):
     """The persisted metadata projection needs the normal Chroma recovery path."""
+
+
+class RecentReadUnavailable(sqlite3.OperationalError):
+    """``chroma.sqlite3`` alone cannot answer this recent read; open the collection."""
 
 
 # Embeddings of one collection. A VECTOR-segment row (HNSW bookkeeping, or a
@@ -68,6 +73,11 @@ def _has_collection(conn, collection_name: str) -> bool:
         conn.execute("SELECT 1 FROM collections WHERE name = ?", (collection_name,)).fetchone()
         is not None
     )
+
+
+def _sqlite_has_collection(palace_path: str, collection_name: str) -> Optional[bool]:
+    """Whether the palace database holds ``collection_name``; ``None`` if unreadable."""
+    return _read_db(palace_path, lambda conn: _has_collection(conn, collection_name))
 
 
 def _marks(values) -> str:
@@ -163,16 +173,26 @@ def _metadata_value_columns(conn) -> list[str]:
     return [c for c in ("string_value", "int_value", "float_value", "bool_value") if c in present]
 
 
-def _decoded_rows(conn, row_ids, where: Optional[dict] = None) -> list[tuple]:
+def _decoded_rows(
+    conn, row_ids, where: Optional[dict] = None, keys: Optional[Iterable[str]] = None
+) -> list[tuple]:
     """``(drawer_id, document, metadata)`` for ``row_ids``, in that order, decoded.
 
     The shape Chroma's ``get`` returns: a missing document is ``None``, as is
     the metadata of a drawer that has none. A key whose value cells are all
     NULL reads as ``None`` (see :func:`_scalar_rows`). ``where`` is tested
     against the stored metadata first, the way Chroma evaluates it.
+
+    ``keys`` reads those metadata keys and nothing else: no document, and one
+    primary-key seek per drawer and key instead of every cell of the drawer.
     """
     if not row_ids:
         return []
+    only_sql, only = "", []
+    if keys is not None:
+        # The escape flag says how to decode the values that are read.
+        only = list(dict.fromkeys([*keys, FLAG]))
+        only_sql = f" AND key IN ({_marks(only)})"
     columns = _metadata_value_columns(conn)
     cells_at = [
         columns.index(c) if c in columns else None
@@ -187,8 +207,8 @@ def _decoded_rows(conn, row_ids, where: Optional[dict] = None) -> list[tuple]:
             records[row_id] = [drawer_id, None, None]
         for row_id, key, *cells in conn.execute(
             f"SELECT id, key, {', '.join(columns)} FROM embedding_metadata"
-            f" WHERE id IN ({_marks(chunk)})",
-            chunk,
+            f" WHERE id IN ({_marks(chunk)}){only_sql}",
+            [*chunk, *only],
         ):
             record = records.get(row_id)
             if record is None:
@@ -444,6 +464,70 @@ def _newest_row_ids(
         return newest("e.id DESC")
 
 
+# A collection of at most this many rows is matched by reading its own text
+# instead of ranking the full-text index, which every collection shares.
+_LEXICAL_DIRECT_MAX = 5_000
+
+
+def _small_collection_matches(
+    conn, collection_name: str, tokens: list[str], limit: Optional[int]
+) -> Optional[list[int]]:
+    """Row ids of a small collection that the full-text index would match.
+
+    The full-text table holds every collection's text, and a ``MATCH`` ranks
+    all of its hits before the collection join can discard the others: a
+    lookup in a few hundred closets ranked every drawer that shares a word
+    with the query. A collection of at most ``_LEXICAL_DIRECT_MAX`` rows is
+    read directly instead. A row matches the way the trigram index matches
+    it, on any term as a case-insensitive substring. Rows matching rarer
+    terms go first, newest first among equals, so a ``limit`` keeps the rows
+    the BM25 re-rank would score highest. ``None`` when the collection is
+    larger than that.
+    """
+    row_ids = [
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT e.id
+            FROM collections c
+            JOIN segments s ON s.collection = c.id
+            CROSS JOIN embeddings e ON e.segment_id = s.id
+            WHERE c.name = ?
+            LIMIT ?
+            """,
+            (collection_name, _LEXICAL_DIRECT_MAX + 1),
+        )
+    ]
+    if len(row_ids) > _LEXICAL_DIRECT_MAX:
+        return None
+    row_ids.sort(reverse=True)
+    terms = list(dict.fromkeys(tokens))
+    matched: list[tuple[int, list[int]]] = []
+    seen_in = [0] * len(terms)
+    for start in range(0, len(row_ids), 500):
+        chunk = row_ids[start : start + 500]
+        texts = dict(
+            conn.execute(
+                "SELECT id, string_value FROM embedding_metadata"
+                f" WHERE key = 'chroma:document' AND id IN ({_marks(chunk)})",
+                chunk,
+            ).fetchall()
+        )
+        for row_id in chunk:
+            lowered = (texts.get(row_id) or "").lower()
+            hits = [at for at, term in enumerate(terms) if term in lowered]
+            if hits:
+                matched.append((row_id, hits))
+                for at in hits:
+                    seen_in[at] += 1
+    total = len(row_ids)
+    weight = [math.log(1.0 + total / count) if count else 0.0 for count in seen_in]
+    # A stable sort keeps the newest-first order among equal scores.
+    matched.sort(key=lambda item: sum(weight[at] for at in item[1]), reverse=True)
+    picked = [row_id for row_id, _ in matched]
+    return picked if limit is None else picked[:limit]
+
+
 def sqlite_lexical_rows(
     palace_path: str,
     collection_name: str,
@@ -458,15 +542,24 @@ def sqlite_lexical_rows(
     ``where``, which is applied to the stored metadata afterwards: a cap
     before filtering could fill with wrong-scope rows. The newest ``limit``
     rows stand in when no query term is three characters long or the
-    full-text query fails; a clean miss stays empty. ``[]`` when the database
-    is missing or unreadable.
+    full-text query fails; a clean miss stays empty. A small collection is
+    matched from its own text (:func:`_small_collection_matches`), so the
+    lookup costs what that collection holds, not what the palace holds.
+    ``[]`` when the database is missing or unreadable.
     """
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
     def read(conn):
         row_ids: list[int] = []
         recency = not tokens
+        direct = None
         if tokens:
+            direct = _small_collection_matches(
+                conn, collection_name, tokens, None if where else limit
+            )
+        if direct is not None:
+            row_ids = direct
+        elif tokens:
             limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
             try:
                 row_ids = [
@@ -619,16 +712,88 @@ def _sqlite_collection_has_rows(palace_path: str, collection_name: str) -> Optio
 # (see _sqlite_recent_records); larger ones walk the order_field index.
 _RECENT_FILTER_DRIVEN_MAX = 200_000
 
+
+def _filter_is_dense(conn, order_field: str, size: int) -> bool:
+    """Whether a filter matching ``size`` rows covers at least half the dated rows.
+
+    Counts dated rows off the index and stops at ``2 * size``, so the check
+    never reads more than twice what the filter itself matches.
+    """
+    dated = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM embedding_metadata"
+        " WHERE key = ? AND string_value > '' LIMIT ?)",
+        (order_field, 2 * size + 1),
+    ).fetchone()[0]
+    return dated <= 2 * size
+
+
 # Timestamps carrying a UTC suffix; the rest are naive local or other forms.
 _UTC_FORM_SQL = (
     "(substr(o.string_value, -6) = '+00:00' OR substr(o.string_value, -1) IN ('Z', 'z'))"
 )
 
 
+def _is_utc_form(value) -> bool:
+    """:data:`_UTC_FORM_SQL` for one value."""
+    return isinstance(value, str) and (value.endswith("+00:00") or value[-1:] in ("Z", "z"))
+
+
+# Most distinct timestamps :func:`_forms_from` steps through before it gives
+# up; a read of fewer rows than this stops at its own ``limit``.
+_FORM_PROBE_MAX = 512
+
+
+def _forms_from(conn, order_field: str, floor: str, most: int = _FORM_PROBE_MAX) -> Optional[set]:
+    """Which forms (UTC: ``True``, any other: ``False``) the stored
+    ``order_field`` values from ``floor`` up take, or ``None`` if unknown.
+
+    One index seek per distinct value, where reading a form's rows walks every
+    row from the floor up: a mined file stamps all its drawers alike, so
+    thousands of rows often share a handful of values. Gives up after
+    ``most`` values, when stepping costs more than walking.
+    Counts every collection in the database, so a form it does not report is
+    absent from this one too.
+    """
+    values = [
+        row[0]
+        for row in conn.execute(
+            """
+            WITH RECURSIVE step(value, n) AS (
+                SELECT (SELECT MAX(string_value) FROM embedding_metadata
+                    WHERE key = :key AND string_value >= :floor AND string_value > ''), 1
+                UNION ALL
+                SELECT (SELECT MAX(string_value) FROM embedding_metadata
+                    WHERE key = :key AND string_value >= :floor AND string_value > ''
+                    AND string_value < step.value), n + 1
+                FROM step WHERE step.value IS NOT NULL AND n <= :most
+            )
+            SELECT value FROM step WHERE value IS NOT NULL
+            """,
+            {"key": order_field, "floor": floor, "most": most},
+        )
+    ]
+    if len(values) > most:
+        return None
+    return {_is_utc_form(value) for value in values}
+
+
 def _newest_first(rows: list) -> list:
     """``(id, timestamp, ...)`` rows by instant, newest first; ties and undated by id."""
+    # Drawers filed in one batch share a timestamp (a mined file stamps all
+    # its drawers alike), so each distinct value is parsed once.
+    keys: dict = {}
+
+    def instant(row):
+        try:
+            return keys[row[1]]
+        except KeyError:
+            key = keys[row[1]] = recency_key(row[1])
+            return key
+        except TypeError:  # an unhashable value: not a timestamp
+            return recency_key(row[1])
+
     rows = sorted(rows, key=lambda r: r[0])
-    return sorted(rows, key=lambda r: recency_key(r[1]), reverse=True)
+    return sorted(rows, key=instant, reverse=True)
 
 
 def _sqlite_recent_records(
@@ -639,6 +804,7 @@ def _sqlite_recent_records(
     equalities: list[tuple[str, tuple]],
     order_field: str,
     ids_only: bool = False,
+    metadata_keys: Optional[Iterable[str]] = None,
 ) -> Optional[list[tuple[str, str, Optional[dict]]]]:
     """Decoded ``(id, document, metadata)`` for the newest ``limit`` records.
 
@@ -648,6 +814,7 @@ def _sqlite_recent_records(
     its values. A missing document reads as ``""``. ``None`` when the database
     is missing or the read fails, so the caller can fall back to Chroma.
     ``ids_only`` skips document/metadata hydration and returns empty placeholders.
+    ``metadata_keys`` hydrates those metadata keys alone, with no documents.
     """
     filter_sql, filter_params = _match_sql(equalities, "e.id")
 
@@ -659,6 +826,13 @@ def _sqlite_recent_records(
         # matching rows and order them here.
         sizes = _equality_sizes(conn, equalities)
         filter_driven = bool(sizes) and min(sizes) <= _RECENT_FILTER_DRIVEN_MAX
+        # A single filter holding at least half the dated rows (one project
+        # wing that is most of the palace) is not sparse: reading it whole
+        # grows with the wing, while the index walk passes at most the other
+        # half before it has `limit` matches. With several filters the rows
+        # matching all of them may still be few, so those stay filter-driven.
+        if filter_driven and len(sizes) == 1 and sizes[0] > limit:
+            filter_driven = not _filter_is_dense(conn, order_field, sizes[0])
         if filter_driven:
             drive = sizes.index(min(sizes))
             drive_key, drive_values = equalities[drive]
@@ -699,7 +873,16 @@ def _sqlite_recent_records(
             rows = newest()
             if len(rows) == limit:
                 floor = recency_floor(r[1] for r in rows)
-                for form in (_UTC_FORM_SQL, f"NOT ({_UTC_FORM_SQL})"):
+                # When every row so far carries one form, they already are
+                # that form's newest, and the other form is read only if some
+                # value from the floor up carries it.
+                seen = {_is_utc_form(r[1]) for r in rows}
+                stored = None
+                if len(seen) == 1:
+                    stored = _forms_from(conn, order_field, floor, min(limit, _FORM_PROBE_MAX))
+                for utc, form in ((True, _UTC_FORM_SQL), (False, f"NOT ({_UTC_FORM_SQL})")):
+                    if seen == {utc} or (stored is not None and utc not in stored):
+                        continue
                     rows += newest(f" AND o.string_value >= ? AND {form}", (floor,))
             row_ids = list(dict.fromkeys(r[0] for r in _newest_first(rows)))[:limit]
         # The filter-driven branch already ordered the undated rows.
@@ -730,7 +913,43 @@ def _sqlite_recent_records(
                     )
                 )
             return [(drawer_ids[i], "", None) for i in row_ids if i in drawer_ids]
-        return [(i, doc or "", meta) for i, doc, meta in _decoded_rows(conn, row_ids)]
+        return [
+            (i, doc or "", meta)
+            for i, doc, meta in _decoded_rows(conn, row_ids, keys=metadata_keys)
+        ]
+
+    return _read_db(palace_path, read)
+
+
+def sqlite_records_for_ids(
+    palace_path: str, collection_name: str, ids: Iterable[str]
+) -> Optional[list[tuple[str, Optional[str], Optional[dict]]]]:
+    """Decoded ``(id, document, metadata)`` for the drawers ``ids`` names.
+
+    In storage order; an id the collection does not hold is left out. Each id
+    is one seek on ``UNIQUE (segment_id, embedding_id)``. ``None`` when the
+    database is missing or the read fails.
+    """
+    wanted = list(dict.fromkeys(ids))
+
+    def read(conn):
+        row_ids: list[int] = []
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            row_ids += [
+                r[0]
+                for r in conn.execute(
+                    f"""
+                    SELECT e.id
+                    FROM collections c
+                    JOIN segments s ON s.collection = c.id AND s.scope = 'METADATA'
+                    CROSS JOIN embeddings e ON e.segment_id = s.id
+                    WHERE c.name = ? AND e.embedding_id IN ({_marks(chunk)})
+                    """,
+                    (collection_name, *chunk),
+                )
+            ]
+        return _decoded_rows(conn, sorted(row_ids))
 
     return _read_db(palace_path, read)
 
@@ -748,7 +967,9 @@ def sqlite_wing_names(palace_path: str, limit: int = 10_000) -> Optional[list[st
 
     def read(conn):
         names: list[str] = []
-        row = conn.execute(sql).fetchone()
+        # The (key, string_value) index is partial on string_value IS NOT
+        # NULL: without that term the first step scans every metadata row.
+        row = conn.execute(sql + " AND string_value IS NOT NULL").fetchone()
         while row and row[0] is not None and len(names) < limit:
             names.append(row[0])
             row = conn.execute(sql + " AND string_value > ?", (row[0],)).fetchone()
