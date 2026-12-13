@@ -20,8 +20,6 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-import numpy as np
-
 from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     decode_record,
@@ -33,6 +31,7 @@ from ..stored_text import (
 from ..timeutil import recency_floor, recency_key, utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
 from ._magic import has_sqlite_magic, read_header_fields
+from ._numpy import np
 from .base import (
     BackendClosedError,
     BackendError,
@@ -60,6 +59,9 @@ _DB_FILENAME = "sqlite_exact.sqlite3"
 # stamp the checkpoint with the same mtime as the previous one.
 _WRITE_GENERATION_KEY = "write_generation"
 _WRITE_GENERATION_SQL = "SELECT value FROM meta WHERE key = ?"
+
+# Rows per fetchmany() block when streaming a full vector load.
+_LOAD_CHUNK_ROWS = 4096
 
 
 def _bump_write_generation(executor) -> None:
@@ -1208,7 +1210,12 @@ class SQLiteExactCollection(BaseCollection):
     ) -> tuple[list[str], np.ndarray, np.ndarray, list[dict]]:
         wing_expr = _json_field_sql("wing", locus_columns=self._handle.has_locus_columns)
         room_expr = _json_field_sql("room", locus_columns=self._handle.has_locus_columns)
-        rows = cur.execute(
+        # Stream rows into one preallocated matrix. ``fetchall()`` plus a list of
+        # per-row arrays plus ``np.stack`` held roughly three copies of the matrix at once.
+        total = cur.execute(
+            "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+        ).fetchone()[0]
+        stream = cur.execute(
             f"""
             SELECT id, embedding, {wing_expr}, {room_expr},
                    json_extract(metadata_json, '$.source_file')
@@ -1217,36 +1224,50 @@ class SQLiteExactCollection(BaseCollection):
             ORDER BY rowid
             """,
             (collection_id,),
-        ).fetchall()
+        )
         ids: list[str] = []
-        vecs: list[np.ndarray] = []
         metas: list[dict] = []
-        for doc_id, blob, wing, room, source_file in rows:
-            vec = _decode_array(blob)
-            if vec is None:
-                continue
-            if expected is not None and vec.size != expected:
-                continue
-            ids.append(doc_id)
-            vecs.append(vec)
-            meta = {}
-            if wing is not None:
-                meta["wing"] = decode_value(wing)
-            if room is not None:
-                meta["room"] = decode_value(room)
-            if source_file is not None:
-                meta["source_file"] = decode_value(source_file)
-            metas.append(meta)
-        if not vecs:
+        buffer: Optional[np.ndarray] = None
+        norm_buffer: Optional[np.ndarray] = None
+        normed = 0
+        while chunk := stream.fetchmany(_LOAD_CHUNK_ROWS):
+            for doc_id, blob, wing, room, source_file in chunk:
+                vec = _decode_array(blob)
+                if vec is None:
+                    continue
+                if expected is not None and vec.size != expected:
+                    continue
+                n = len(ids)
+                if buffer is None:
+                    buffer = np.empty((total, vec.size), dtype=np.float32)
+                    norm_buffer = np.empty(total, dtype=np.float32)
+                elif n == len(buffer):  # rows were added after COUNT(*)
+                    buffer = np.concatenate([buffer, np.empty_like(buffer)])
+                    norm_buffer = np.concatenate([norm_buffer, np.empty_like(norm_buffer)])
+                if vec.size != buffer.shape[1]:
+                    raise ValueError("all input arrays must have same shape")
+                buffer[n] = vec
+                ids.append(doc_id)
+                meta = {}
+                if wing is not None:
+                    meta["wing"] = decode_value(wing)
+                if room is not None:
+                    meta["room"] = decode_value(room)
+                if source_file is not None:
+                    meta["source_file"] = decode_value(source_file)
+                metas.append(meta)
+            if buffer is not None and len(ids) > normed:
+                # Per chunk: one whole-matrix np.linalg.norm allocates a matrix-sized temporary.
+                norm_buffer[normed : len(ids)] = np.linalg.norm(buffer[normed : len(ids)], axis=1)
+                normed = len(ids)
+        if buffer is None:
             return (
                 ids,
                 np.zeros((0, expected or 0), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
                 metas,
             )
-        mat = np.stack(vecs)
-        norms = np.linalg.norm(mat, axis=1)
-        return ids, mat, norms, metas
+        return ids, buffer[: len(ids)], norm_buffer[: len(ids)], metas
 
     def _hydrate(self, cur, collection_id: int, ids: list[str], spec) -> tuple[dict, dict]:
         docs: dict[str, str] = {}
