@@ -33,12 +33,14 @@ from ._filters import matches_where, matches_where_document, validate_where
 from ._magic import has_sqlite_magic, read_header_fields
 from ._numpy import np
 from .base import (
+    DRAWER_COUNT_ZERO,
     BackendClosedError,
     BackendError,
     BaseBackend,
     BaseCollection,
     CollectionNotInitializedError,
     DimensionMismatchError,
+    DrawerCount,
     GetResult,
     HealthStatus,
     LexicalHit,
@@ -315,10 +317,10 @@ def _cosine_distances(
 
 def sqlite_wing_room_counts(
     palace_path: str, collection_name: str
-) -> Optional[tuple[int, dict[str, dict[str, int]]]]:
+) -> Optional[tuple[DrawerCount, dict[str, dict[str, DrawerCount]]]]:
     """Tally drawers by wing/room from ``sqlite_exact.sqlite3`` without paging.
 
-    Returns ``(total, {wing: {room: count}})`` or ``None`` when the read
+    Returns ``(total, {wing: {room: DrawerCount}})`` or ``None`` when the read
     cannot be trusted. ``None``/missing wing-or-room values are stored as
     ``"?"`` so ``mcp_server._sqlite_taxonomy`` can map them to ``"unknown"``.
     """
@@ -338,23 +340,35 @@ def sqlite_wing_room_counts(
                 return None
             collection_id = int(row[0])
             # Registry rows and sentinels track sources; they are not drawers.
+            # Match Python str.strip, not SQLite's space-only default TRIM.
             not_bookkeeping = (
                 "COALESCE(json_extract(metadata_json, '$.ingest_mode'), '') != 'registry'"
-                " AND COALESCE(json_extract(metadata_json, '$.is_sentinel'), 0)"
-                " NOT IN (1, 'true', 'True', '1')"
+                " AND (COALESCE(json_extract(metadata_json, '$.is_sentinel'), 0) IN (0, '')"
+                " OR (json_type(metadata_json, '$.is_sentinel') = 'text'"
+                " AND LOWER(TRIM(json_extract(metadata_json, '$.is_sentinel'),"
+                " CHAR(9,10,11,12,13,28,29,30,31,32,133,160,5760,"
+                "8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,"
+                "8232,8233,8239,8287,12288))) IN ('false', '0')))"
+                " AND id NOT GLOB '_reg_*' AND id NOT GLOB 'sentinel_*'"
             )
-            total_row = conn.execute(
-                f"SELECT COUNT(*) FROM documents WHERE collection_id = ? AND {not_bookkeeping}",
-                (collection_id,),
-            ).fetchone()
-            total = int(total_row[0]) if total_row and total_row[0] is not None else 0
-            wing_rooms: dict[str, dict[str, int]] = {}
+            wing_rooms: dict[str, dict[str, DrawerCount]] = {}
             locus = _documents_has_locus_columns(conn)
             wing_expr = "wing" if locus else "json_extract(metadata_json, '$.wing')"
             room_expr = "room" if locus else "json_extract(metadata_json, '$.room')"
-            for wing, room, n in conn.execute(
+            # A row's logical drawer is its parent when it has one, else the row
+            # itself. Counting DISTINCT logical ids keeps a chunked drawer from
+            # being counted once per chunk, which is what the chroma fast path
+            # does too — otherwise the two backends disagree on the same palace.
+            parent_id = (
+                "COALESCE(NULLIF(json_extract(metadata_json, '$.parent_drawer_id'), ''),"
+                " NULLIF(json_extract(metadata_json, '$.parent_entry_id'), ''))"
+            )
+            for wing, room, drawers, chunks, row_count in conn.execute(
                 f"""
-                SELECT {wing_expr}, {room_expr}, COUNT(*)
+                SELECT {wing_expr}, {room_expr},
+                       COUNT(DISTINCT COALESCE({parent_id}, id)),
+                       COUNT({parent_id}),
+                       COUNT(*)
                 FROM documents
                 WHERE collection_id = ? AND {not_bookkeeping}
                 GROUP BY 1, 2
@@ -363,8 +377,13 @@ def sqlite_wing_room_counts(
             ):
                 wkey = "?" if wing is None else str(decode_value(wing))
                 rkey = "?" if room is None else str(decode_value(room))
+                count = DrawerCount(drawers=int(drawers), chunks=int(chunks), rows=int(row_count))
                 dest = wing_rooms.setdefault(wkey, {})
-                dest[rkey] = dest.get(rkey, 0) + int(n)
+                dest[rkey] = dest.get(rkey, DRAWER_COUNT_ZERO) + count
+            total = DRAWER_COUNT_ZERO
+            for room_counts in wing_rooms.values():
+                for count in room_counts.values():
+                    total = total + count
             return total, wing_rooms
         finally:
             conn.close()

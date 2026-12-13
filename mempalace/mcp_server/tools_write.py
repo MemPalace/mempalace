@@ -459,6 +459,58 @@ def _collapse_drawer_rows(ids, documents, metadatas):
     return drawers
 
 
+def count_drawer_rows(ids, documents, metadatas) -> DrawerCount:
+    """Count one fetched row set as logical drawers plus physical rows.
+
+    A missing ``chunks`` key counts as 0: ``_collapse_drawer_rows`` only sets it
+    on grouped drawers, so an unchunked single carries none.
+    """
+    collapsed = _collapse_drawer_rows(ids, documents, metadatas)
+    chunks = 0
+    for drawer in collapsed:
+        chunks += int(drawer.get("chunks") or 0)
+    return DrawerCount(drawers=len(collapsed), chunks=chunks, rows=len(ids))
+
+
+def tally_drawer_rows(ids, metadatas):
+    """Group a fetched row set by wing/room, counted in logical drawers and rows.
+
+    The client-side counterpart of the sqlite fast path, and deliberately the same
+    rule: a row's logical drawer is its parent when it has one, else the row
+    itself, so a chunked drawer counts once however many chunks it occupies. A row
+    is grouped under its own wing/room, which chunk rows inherit from their parent
+    when they are written.
+
+    Wing/room normalization matches the fast path: a missing key reads as
+    ``"unknown"``, while an explicitly empty value stays empty. Registry rows and
+    sentinels are left out, as the fast path's SQL leaves them out.
+    """
+    groups: dict = {}
+    for idx, drawer_id in enumerate(ids):
+        meta = _safe_meta(metadatas[idx] if idx < len(metadatas) else {})
+        if is_bookkeeping(meta):
+            continue
+        parent = _logical_parent_id(meta)
+        wing = meta.get("wing")
+        room = meta.get("room")
+        key = (
+            "unknown" if wing in (None, "?") else str(wing),
+            "unknown" if room in (None, "?") else str(room),
+        )
+        entry = groups.setdefault(key, {"logical": set(), "chunks": 0, "rows": 0})
+        entry["logical"].add(parent or drawer_id)
+        entry["rows"] += 1
+        if parent:
+            entry["chunks"] += 1
+
+    tally: dict = {}
+    for (wing, room), entry in groups.items():
+        tally.setdefault(wing, {})[room] = DrawerCount(
+            drawers=len(entry["logical"]), chunks=entry["chunks"], rows=entry["rows"]
+        )
+    return tally
+
+
 def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int):
     chunk_size = max(1, int(chunk_size or 1))
 
@@ -1098,19 +1150,23 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
     where = {"source_file": source_file}
     try:
         # Paginated to survive palaces larger than the 10k get() truncation.
-        metas = _fetch_all_metadata(col, where=where)
+        # Ids are fetched alongside the metadata so the match can be counted in
+        # logical drawers: a chunked drawer is one drawer however many rows it
+        # occupies, so this agrees with list_drawers for the same source.
+        ids, _documents, metas = _fetch_drawer_rows(col, where=where, include=["metadatas"])
     except Exception as e:
         return {"success": False, "error": str(e)}
 
-    match_count = len(metas)
+    count = count_drawer_rows(ids, [], metas)
+    match_count = count.drawers
     # One path can hold a project file's index and conversation, diary or
     # manual memory filed under the same path; say how much of each the
     # delete would take.
     from ..retention import retention_class
 
     by_class = {"preserve": 0, "index_current": 0, "unknown": 0}
-    for meta in metas:
-        by_class[retention_class(_safe_meta(meta)) or "unknown"] += 1
+    for drawer in _collapse_drawer_rows(ids, [], metas):
+        by_class[retention_class(drawer["metadata"]) or "unknown"] += 1
     # Distinct (wing, room) pairs so the caller sees where the hits live.
     sample = []
     seen = set()
@@ -1162,6 +1218,8 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             "match_count": match_count,
             "by_class": by_class,
             "revision_match_count": revision_match_count,
+            "match_chunks": count.chunks,
+            "match_rows": count.rows,
             "closet_match_count": closet_match_count,
             "sample": sample,
             "hint": hint,
@@ -1206,6 +1264,8 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             "source_file": source_file,
             "deleted": match_count,
             "by_class": by_class,
+            "deleted_chunks": count.chunks,
+            "deleted_rows": count.rows,
             "closets_deleted": closets_deleted,
             **purged,
         }
@@ -1416,21 +1476,28 @@ def _recent_collection_page(col, *, where, limit: int, offset: int):
     )
 
 
-def _estimate_locus_total(wing: str = None, room: str = None) -> int | None:
+def _estimate_locus_total(physical_rows: int, wing: str = None, room: str = None) -> int | None:
+    """Use indexed totals only for bookkeeping-free collections and unchunked loci."""
     fast = _sqlite_taxonomy()
     if fast is None:
         return None
-    total_all, tax_map = fast
-    if wing and room:
-        return sum(int((tax_map.get(w) or {}).get(room) or 0) for w in wing_aliases(wing, tax_map))
-    if wing:
-        return sum(
-            sum(int(n or 0) for n in (tax_map.get(w) or {}).values())
-            for w in wing_aliases(wing, tax_map)
+    total, tax_map = fast
+    # Check the whole collection before narrowing the locus: indexed pages
+    # apply offsets before bookkeeping is removed.
+    if physical_rows != total.rows:
+        return None
+    if wing or room:
+        total = sum(
+            (
+                count
+                for w in (wing_aliases(wing, tax_map) if wing else tax_map)
+                for r, count in tax_map.get(w, {}).items()
+                if not room or r == room
+            ),
+            DRAWER_COUNT_ZERO,
         )
-    if room:
-        return sum(int((rooms or {}).get(room) or 0) for rooms in tax_map.values())
-    return int(total_all or 0)
+    # Indexed pages slice physical rows; chunked loci need logical collapse first.
+    return None if total.chunks else total.drawers
 
 
 def tool_list_drawers(
@@ -1524,11 +1591,11 @@ def tool_list_drawers(
         if not col:
             return _collection_error_or_no_palace()
 
-        # On large loci (>1,500 rows) without date bounds, use indexed reads when
-        # sort='recent' (or include_content=True) so 400k+ palaces never scan all
-        # metadata rows in Python under the hub lock.
+        # In bookkeeping-free collections, large unchunked loci (>1,500 drawers)
+        # without date bounds can use indexed reads when sort='recent' (or
+        # include_content=True), avoiding a full metadata scan under the hub lock.
         if since_dt is None and before_dt is None and (sort_order == "recent" or include_content):
-            est_total = _estimate_locus_total(wing=wing, room=room)
+            est_total = _estimate_locus_total(col.count(), wing=wing, room=room)
             if est_total is not None and est_total > _LARGE_LIST_LOCUS_THRESHOLD:
                 try:
                     if sort_order == "recent" and hasattr(col, "get_recent"):
@@ -1549,7 +1616,7 @@ def tool_list_drawers(
                         if is_bookkeeping(meta, doc_id):
                             continue
                         doc = (r_docs[i] if i < len(r_docs) else "") or ""
-                        pub_meta = _public_drawer_metadata(meta)
+                        pub_meta = _response_safe_meta(meta)
                         chunk_count = int(meta.get("chunk_count") or meta.get("total_chunks") or 1)
                         item = {
                             "drawer_id": doc_id,
