@@ -123,6 +123,8 @@ mempal_set_pending "$MEMPAL_CONV_ID" || \
 # happen and we've already captured the verbatim text. user_message
 # is the only output field Cursor's preCompact accepts.
 "$MEMPAL_PYTHON_BIN" -c '
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
 import json
 print(json.dumps({
     "user_message": (

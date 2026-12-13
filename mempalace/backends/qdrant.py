@@ -19,14 +19,14 @@ from hashlib import sha256
 from typing import Any, Optional
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-import numpy as np
-
 from .. import _net
 from ..lexical import bm25_scores, tokenize
+from ..secret_env import read_secret_env
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ..version import __version__
 from ._filters import matches_where, matches_where_document, validate_where
+from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
     as_vector_array,
@@ -159,7 +159,7 @@ class _QdrantConfig:
         )
         api_key = (
             options.get("api_key")
-            or os.environ.get("MEMPALACE_QDRANT_API_KEY")
+            or read_secret_env("MEMPALACE_QDRANT_API_KEY")
             or getattr(cfg, "qdrant_api_key", None)
         )
         namespace = (

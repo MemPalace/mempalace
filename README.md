@@ -186,6 +186,33 @@ Note that a build from a clone uses whatever branch you checked out; `develop`
 is the default branch, so pull the published image if you want the released
 version.
 
+#### Remote stdio over SSH
+
+If the MemPalace container is already running on another host, use a command
+like this as your MCP client's stdio launcher.
+
+```bash
+ssh -T user@host docker exec -i mempalace python -m mempalace.mcp_server
+```
+
+SSH's `-T` disables terminal allocation. Docker's `-i` keeps stdin attached
+for JSON-RPC. Replace `user@host` and `mempalace` with your SSH destination and
+container name.
+
+Each stdio connection starts its own MemPalace server process inside the
+container. The processes can share the same palace files, and each can load
+its own database and embedding model state. Total memory usage can grow with
+more open sessions. Memory per process depends on the workload.
+
+To disconnect, let outstanding requests finish, then have the client or
+bridge close stdin and wait for the command to exit. MemPalace shuts down
+when it reads end-of-file on stdin. If the bridge keeps the connection open
+after a chat ends, the server can stay alive. Run `docker top mempalace` on
+the Docker host to check whether the process exited.
+
+For many long-lived clients, use a single shared MCP server over HTTP. See
+the [remote server guide](website/guide/remote-server.md).
+
 ## Storage backends
 
 ChromaDB is the default and needs no configuration. MemPalace also ships a
@@ -280,7 +307,7 @@ own research page for their published numbers.
 git clone https://github.com/MemPalace/mempalace.git
 cd mempalace
 uv sync --extra dev   # or: pip install -e ".[dev]"
-# see benchmarks/README.md for dataset download commands
+# see benchmarks/BENCHMARKS.md for dataset download commands
 uv run python benchmarks/longmemeval_bench.py /path/to/longmemeval_s_cleaned.json
 ```
 
