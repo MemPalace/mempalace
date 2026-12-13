@@ -1316,6 +1316,264 @@ def sqlite_metadata_snapshot(palace_path: str, collection_name: str):
         yield None if snapshot is None else snapshot[0]
 
 
+def _decode_id_metadata_rows(rows, value_columns) -> list[tuple[str, dict]]:
+    def _cell(name):
+        return value_columns.index(name) + 2 if name in value_columns else None
+
+    s_at, i_at, f_at, b_at = (
+        _cell(c) for c in ("string_value", "int_value", "float_value", "bool_value")
+    )
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    for row in rows:
+        doc_id = row[0]
+        meta = by_id.get(doc_id)
+        if meta is None:
+            meta = by_id[doc_id] = {}
+            order.append(doc_id)
+        key = row[1]
+        if not key:
+            continue
+        value = _cell_value(
+            row[s_at] if s_at is not None else None,
+            row[i_at] if i_at is not None else None,
+            row[f_at] if f_at is not None else None,
+            row[b_at] if b_at is not None else None,
+        )
+        if value is None:
+            continue
+        meta[key] = value
+
+    return [(doc_id, decode_record(None, by_id[doc_id])[1]) for doc_id in order]
+
+
+_list_special_rows_cache: dict = {}
+_list_total_cache: dict = {}
+
+
+def _list_segment(conn, collection_name: str):
+    return conn.execute(
+        """
+        SELECT s.id, COALESCE(w.seq_id, 0)
+        FROM segments s
+        JOIN collections c ON s.collection = c.id
+        LEFT JOIN max_seq_id w ON w.segment_id = s.id
+        WHERE c.name = ? AND s.scope = 'METADATA'
+        """,
+        (collection_name,),
+    ).fetchone()
+
+
+def _list_has_grouped_or_bookkeeping(conn, palace_path: str, collection_name: str) -> bool:
+    segment = _list_segment(conn, collection_name)
+    if segment is None:
+        return True
+    segment_id, watermark = segment
+    key = (palace_path, segment_id)
+    cached = _list_special_rows_cache.get(key)
+    if cached is not None and cached[0] == watermark:
+        return cached[1]
+    found = (
+        conn.execute(
+            """
+            SELECT 1 FROM embedding_metadata sm
+            JOIN embeddings se ON se.id = sm.id AND se.segment_id = ?
+            WHERE sm.key IN ('parent_drawer_id', 'parent_entry_id', 'is_sentinel')
+               OR (sm.key = 'ingest_mode' AND sm.string_value = 'registry')
+            LIMIT 1
+            """,
+            (segment_id,),
+        ).fetchone()
+        is not None
+    )
+    _list_special_rows_cache[key] = (watermark, found)
+    return found
+
+
+def _list_total(conn, palace_path: str, collection_name: str, filters, read) -> int:
+    segment = _list_segment(conn, collection_name)
+    if segment is None:
+        return read()
+    segment_id, watermark = segment
+    key = (palace_path, segment_id, filters)
+    cached = _list_total_cache.get(key)
+    if cached is not None and cached[0] == watermark:
+        return cached[1]
+    total = read()
+    _list_total_cache[key] = (watermark, total)
+    return total
+
+
+def sqlite_list_drawer_page(
+    palace_path: str,
+    collection_name: str,
+    where: Optional[dict] = None,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    _connection=None,
+) -> Optional[tuple[int, list[str], list[dict]]]:
+    """Return one storage-ordered logical page and its total without decoding other pages."""
+    if _db_file(palace_path) is None:
+        return None
+    pairs = _where_pairs(where)
+    if pairs is None or any(key not in ("wing", "room") for key, _ in pairs):
+        return None
+    filters = dict(pairs)
+    if any(
+        not values or not all(isinstance(v, str) for v in values) for values in filters.values()
+    ):
+        return None
+
+    joins = []
+    params: list = []
+    for idx, (key, values) in enumerate(sorted(filters.items())):
+        alias = f"f{idx}"
+        joins.append(
+            f"JOIN embedding_metadata {alias} ON {alias}.id = e.id "
+            f"AND {alias}.key = ? AND {alias}.string_value IN ({_marks(values)})"
+        )
+        params.extend([key, *(encode_filter(v) for v in values)])
+    params.append(collection_name)
+
+    reader = (
+        contextlib.nullcontext(_connection)
+        if _connection is not None
+        else sqlite_metadata_snapshot(palace_path, collection_name)
+    )
+    try:
+        with reader as conn:
+            if conn is None:
+                return None
+            value_columns = _metadata_value_columns(conn)
+            if not value_columns:
+                return None
+            if not _list_has_grouped_or_bookkeeping(conn, palace_path, collection_name):
+                total = _list_total(
+                    conn,
+                    palace_path,
+                    collection_name,
+                    tuple(sorted(filters.items())),
+                    lambda: conn.execute(
+                        f"""
+                        SELECT COUNT(*) {_DRAWERS_SQL}
+                        {" ".join(joins)}
+                        WHERE c.name = ?
+                          AND e.embedding_id NOT GLOB '_reg_*'
+                          AND e.embedding_id NOT GLOB 'sentinel_*'
+                        """,
+                        params,
+                    ).fetchone()[0],
+                )
+                page_params = params
+                if joins:
+                    unfiltered = _list_total(
+                        conn,
+                        palace_path,
+                        collection_name,
+                        (),
+                        lambda: conn.execute(
+                            f"""
+                            SELECT COUNT(*) {_DRAWERS_SQL}
+                            WHERE c.name = ?
+                              AND e.embedding_id NOT GLOB '_reg_*'
+                              AND e.embedding_id NOT GLOB 'sentinel_*'
+                            """,
+                            (collection_name,),
+                        ).fetchone()[0],
+                    )
+                else:
+                    unfiltered = total
+                ordered_joins = []
+                if total != unfiltered:
+                    # Force the embeddings index to supply storage order instead of
+                    # sorting every matching metadata row for each page.
+                    ordered_joins = [join.replace("JOIN", "CROSS JOIN", 1) for join in joins]
+                else:
+                    page_params = [collection_name]
+                rows = conn.execute(
+                    f"""
+                    WITH page AS (
+                        SELECT e.id, e.embedding_id {_DRAWERS_SQL}
+                        {" ".join(ordered_joins)}
+                        WHERE c.name = ?
+                          AND e.embedding_id NOT GLOB '_reg_*'
+                          AND e.embedding_id NOT GLOB 'sentinel_*'
+                        ORDER BY e.segment_id, e.embedding_id LIMIT ? OFFSET ?
+                    )
+                    SELECT page.embedding_id, m.key,
+                           {", ".join("m." + c for c in value_columns)}
+                    FROM page
+                    LEFT JOIN embedding_metadata m
+                        ON m.id = page.id AND substr(m.key, 1, 7) != 'chroma:'
+                    ORDER BY page.id
+                    """,
+                    [*page_params, limit, offset],
+                ).fetchall()
+                decoded = _decode_id_metadata_rows(rows, value_columns)
+                return total, [doc_id for doc_id, _ in decoded], [meta for _, meta in decoded]
+            filtered_sql = f"""
+                WITH filtered AS (
+                    SELECT e.id AS row_id, e.embedding_id,
+                           COALESCE(NULLIF(pd.string_value, ''), NULLIF(pe.string_value, ''),
+                                    e.embedding_id) AS logical_id
+                    {_DRAWERS_SQL}
+                    {" ".join(joins)}
+                    LEFT JOIN embedding_metadata pd
+                        ON pd.id = e.id AND pd.key = 'parent_drawer_id'
+                    LEFT JOIN embedding_metadata pe
+                        ON pe.id = e.id AND pe.key = 'parent_entry_id'
+                    WHERE c.name = ? AND {not_bookkeeping_sql(conn)}
+                      AND e.embedding_id NOT GLOB '_reg_*'
+                      AND e.embedding_id NOT GLOB 'sentinel_*'
+                )
+            """
+            logical_sql = (
+                filtered_sql
+                + """
+                , logical AS (
+                    SELECT logical_id, GROUP_CONCAT(row_id) AS row_ids,
+                           COUNT(*) OVER () AS total
+                    FROM filtered
+                    GROUP BY logical_id
+                )
+            """
+            )
+            page = conn.execute(
+                logical_sql
+                + " SELECT logical_id, row_ids, total FROM logical ORDER BY logical_id LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            if not page:
+                total = conn.execute(
+                    logical_sql + " SELECT COUNT(*) FROM logical", params
+                ).fetchone()[0]
+                return total, [], []
+            row_ids = [int(row_id) for row in page for row_id in row[1].split(",")]
+            rows = []
+            for start in range(0, len(row_ids), 500):
+                chunk = row_ids[start : start + 500]
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT e.embedding_id, m.key,
+                               {", ".join("m." + c for c in value_columns)}
+                        FROM embeddings e
+                        LEFT JOIN embedding_metadata m
+                            ON m.id = e.id AND substr(m.key, 1, 7) != 'chroma:'
+                        WHERE e.id IN ({_marks(chunk)})
+                        ORDER BY e.id
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+    except sqlite3.Error:
+        return None
+
+    decoded = _decode_id_metadata_rows(rows, value_columns)
+    return page[0][2], [doc_id for doc_id, _ in decoded], [meta for _, meta in decoded]
+
+
 def sqlite_list_id_metadata(
     palace_path: str,
     collection_name: str,
@@ -1384,40 +1642,9 @@ def sqlite_list_id_metadata(
     except sqlite3.Error:
         return None
 
-    # Column positions are resolved once: this loop runs per metadata row —
-    # millions of them on a large palace — so per-row dict building there is
-    # the difference between one second and several.
-    def _cell(name):
-        return value_columns.index(name) + 2 if name in value_columns else None
-
-    s_at, i_at, f_at, b_at = (
-        _cell(c) for c in ("string_value", "int_value", "float_value", "bool_value")
-    )
-    by_id: dict[str, dict] = {}
-    order: list[str] = []
-    for row in rows:
-        doc_id = row[0]
-        meta = by_id.get(doc_id)
-        if meta is None:
-            meta = by_id[doc_id] = {}
-            order.append(doc_id)
-        key = row[1]
-        if not key:
-            continue
-        value = _cell_value(
-            row[s_at] if s_at is not None else None,
-            row[i_at] if i_at is not None else None,
-            row[f_at] if f_at is not None else None,
-            row[b_at] if b_at is not None else None,
-        )
-        if value is None:
-            continue
-        meta[key] = value
-
     ids: list[str] = []
     metas: list[dict] = []
-    for doc_id in order:
-        meta = decode_record(None, by_id[doc_id])[1]
+    for doc_id, meta in _decode_id_metadata_rows(rows, value_columns):
         if any(meta.get(key) not in values for key, values in filters.items()):
             continue
         ids.append(doc_id)
