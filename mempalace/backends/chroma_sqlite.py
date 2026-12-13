@@ -10,6 +10,7 @@ their stored form in :func:`_decoded_rows`.
 """
 
 import contextlib
+import math
 import os
 import sqlite3
 from collections import defaultdict
@@ -463,6 +464,70 @@ def _newest_row_ids(
         return newest("e.id DESC")
 
 
+# A collection of at most this many rows is matched by reading its own text
+# instead of ranking the full-text index, which every collection shares.
+_LEXICAL_DIRECT_MAX = 5_000
+
+
+def _small_collection_matches(
+    conn, collection_name: str, tokens: list[str], limit: Optional[int]
+) -> Optional[list[int]]:
+    """Row ids of a small collection that the full-text index would match.
+
+    The full-text table holds every collection's text, and a ``MATCH`` ranks
+    all of its hits before the collection join can discard the others: a
+    lookup in a few hundred closets ranked every drawer that shares a word
+    with the query. A collection of at most ``_LEXICAL_DIRECT_MAX`` rows is
+    read directly instead. A row matches the way the trigram index matches
+    it, on any term as a case-insensitive substring. Rows matching rarer
+    terms go first, newest first among equals, so a ``limit`` keeps the rows
+    the BM25 re-rank would score highest. ``None`` when the collection is
+    larger than that.
+    """
+    row_ids = [
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT e.id
+            FROM collections c
+            JOIN segments s ON s.collection = c.id
+            CROSS JOIN embeddings e ON e.segment_id = s.id
+            WHERE c.name = ?
+            LIMIT ?
+            """,
+            (collection_name, _LEXICAL_DIRECT_MAX + 1),
+        )
+    ]
+    if len(row_ids) > _LEXICAL_DIRECT_MAX:
+        return None
+    row_ids.sort(reverse=True)
+    terms = list(dict.fromkeys(tokens))
+    matched: list[tuple[int, list[int]]] = []
+    seen_in = [0] * len(terms)
+    for start in range(0, len(row_ids), 500):
+        chunk = row_ids[start : start + 500]
+        texts = dict(
+            conn.execute(
+                "SELECT id, string_value FROM embedding_metadata"
+                f" WHERE key = 'chroma:document' AND id IN ({_marks(chunk)})",
+                chunk,
+            ).fetchall()
+        )
+        for row_id in chunk:
+            lowered = (texts.get(row_id) or "").lower()
+            hits = [at for at, term in enumerate(terms) if term in lowered]
+            if hits:
+                matched.append((row_id, hits))
+                for at in hits:
+                    seen_in[at] += 1
+    total = len(row_ids)
+    weight = [math.log(1.0 + total / count) if count else 0.0 for count in seen_in]
+    # A stable sort keeps the newest-first order among equal scores.
+    matched.sort(key=lambda item: sum(weight[at] for at in item[1]), reverse=True)
+    picked = [row_id for row_id, _ in matched]
+    return picked if limit is None else picked[:limit]
+
+
 def sqlite_lexical_rows(
     palace_path: str,
     collection_name: str,
@@ -477,15 +542,24 @@ def sqlite_lexical_rows(
     ``where``, which is applied to the stored metadata afterwards: a cap
     before filtering could fill with wrong-scope rows. The newest ``limit``
     rows stand in when no query term is three characters long or the
-    full-text query fails; a clean miss stays empty. ``[]`` when the database
-    is missing or unreadable.
+    full-text query fails; a clean miss stays empty. A small collection is
+    matched from its own text (:func:`_small_collection_matches`), so the
+    lookup costs what that collection holds, not what the palace holds.
+    ``[]`` when the database is missing or unreadable.
     """
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
     def read(conn):
         row_ids: list[int] = []
         recency = not tokens
+        direct = None
         if tokens:
+            direct = _small_collection_matches(
+                conn, collection_name, tokens, None if where else limit
+            )
+        if direct is not None:
+            row_ids = direct
+        elif tokens:
             limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
             try:
                 row_ids = [
