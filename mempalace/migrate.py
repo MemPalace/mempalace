@@ -22,13 +22,12 @@ import glob
 import json
 import os
 import shutil
-import tempfile
 import uuid
 from collections import defaultdict
 
 from .backups import _uncopyable_reason, copy_palace_dir, prune_backups
 from .config import MempalaceConfig
-from .fsio import atomic_write_json
+from .fsio import atomic_write_json, make_new_temp_dir
 from .timeutil import filename_stamp
 
 
@@ -373,7 +372,17 @@ def _migrate_locked(palace_path: str, dry_run: bool = False, confirm: bool = Fal
         rebuild_from_sqlite,
     )
 
-    work_dir = tempfile.mkdtemp(prefix=".mempalace_migrate_", dir=os.path.dirname(palace_path))
+    staging_parent = os.path.dirname(palace_path)
+    try:
+        work_dir = make_new_temp_dir(staging_parent, ".mempalace_migrate_")
+    except OSError as exc:
+        print(
+            f"  ERROR: cannot create a staging directory in {staging_parent} "
+            f"({exc.strerror or exc}).\n"
+            "  Check that the folder accepts new entries (permissions, antivirus or "
+            "Controlled Folder Access). The palace was left unchanged."
+        )
+        return False
     temp_palace = os.path.join(work_dir, "palace")
     try:
         try:
