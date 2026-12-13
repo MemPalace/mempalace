@@ -1507,6 +1507,51 @@ def test_layer1_falls_back_to_the_collection_when_the_reader_cannot_answer(tmp_p
         assert Layer1(palace_path=path).generate() == expected
 
 
+def test_layer1_falls_back_when_retry_sleep_exhausts_reader_budget(tmp_path):
+    from mempalace import layers
+
+    path = _real_palace(tmp_path)
+    reader = MagicMock(_palace_path=path)
+    reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+
+    with (
+        patch("mempalace.layers._open_recent_reader", return_value=reader),
+        patch("mempalace.layers.fetch_recent_window", wraps=layers.fetch_recent_window) as fetch,
+        patch("mempalace.layers.time") as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def oversleep(delay):
+            clock.monotonic.return_value += delay * 4
+
+        clock.sleep.side_effect = oversleep
+        text = Layer1(palace_path=path).generate()
+
+    assert "memory number" in text
+    assert reader.get_recent.call_count == 2
+    assert fetch.call_args.kwargs["budget"] == pytest.approx(0.1)
+
+
+def test_layer1_reports_reader_error_when_no_time_remains_for_fallback():
+    reader = MagicMock(_palace_path="/fake")
+    reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+    with (
+        patch("mempalace.layers._open_recent_reader", return_value=reader),
+        patch("mempalace.layers._open_for_read") as open_collection,
+        patch("mempalace.layers.time") as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def oversleep(delay):
+            clock.monotonic.return_value = 0.5
+
+        clock.sleep.side_effect = oversleep
+        text = Layer1(palace_path="/fake").generate()
+
+    assert "(OperationalError)" in text
+    open_collection.assert_not_called()
+
+
 def test_layer1_does_not_read_twice_when_the_reader_times_out(tmp_path):
     path = _real_palace(tmp_path)
 
