@@ -161,7 +161,7 @@ class GenericONNXEmbedding:
                     "Reinstall with: pip install --upgrade --force-reinstall mempalace"
                 ) from e
 
-            from .embedding import _intra_op_session_options
+            from .embedding import _intra_op_session_options, _preload_cuda_dlls
 
             def dl(filename):
                 kwargs = {"filename": filename}
@@ -196,6 +196,7 @@ class GenericONNXEmbedding:
             options = _intra_op_session_options(self._intra_op_num_threads) or ort.SessionOptions()
             # Avoid retaining the largest batch's CPU allocation for the session lifetime.
             options.enable_cpu_mem_arena = False
+            _preload_cuda_dlls(ort, self._providers)
             session = ort.InferenceSession(
                 model_path,
                 sess_options=options,

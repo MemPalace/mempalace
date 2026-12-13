@@ -108,6 +108,45 @@ def _make_ef(**overrides):
     return GenericONNXEmbedding(**kwargs)
 
 
+_CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+@pytest.fixture
+def session_events(offline_model, monkeypatch):
+    session, _ = offline_model
+    events = []
+
+    def create_session(*args, **kwargs):
+        events.append("session")
+        return session
+
+    monkeypatch.setattr(embedding, "_CUDA_PRELOAD_DONE", False)
+    monkeypatch.setattr("onnxruntime.preload_dlls", lambda: events.append("preload"), raising=False)
+    monkeypatch.setattr("onnxruntime.InferenceSession", create_session)
+    return events
+
+
+@pytest.mark.parametrize("factory", [_make_ef, e5_small_ef], ids=["generic", "e5-small"])
+def test_cuda_preloads_before_session(session_events, factory):
+    factory(preferred_providers=_CUDA_PROVIDERS)(["text"])
+    assert session_events == ["preload", "session"]
+
+
+@pytest.mark.parametrize("factory", [_make_ef, e5_small_ef], ids=["generic", "e5-small"])
+def test_cpu_session_skips_cuda_preload(session_events, factory):
+    factory(preferred_providers=["CPUExecutionProvider"])(["text"])
+    assert session_events == ["session"]
+
+
+def test_cuda_preload_is_shared_with_embeddinggemma(session_events):
+    import onnxruntime as ort
+
+    _make_ef(preferred_providers=_CUDA_PROVIDERS)(["text"])
+    e5_small_ef(preferred_providers=_CUDA_PROVIDERS)(["text"])
+    embedding._new_embeddinggemma_session(ort, "model.onnx", None, 0, _CUDA_PROVIDERS)
+    assert session_events == ["preload", "session", "session", "session"]
+
+
 # --- construction-time validation (no model load needed) ---
 
 
