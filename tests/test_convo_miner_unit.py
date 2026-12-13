@@ -496,6 +496,20 @@ class TestDetectConvoRoom:
         deploy_dump = "Deploy ID: 0Af8c000001\nDeploying Metadata...\n[==========          ] 50%\n"
         assert detect_convo_room(deploy_dump) == "logs"
 
+    def test_single_colored_phrase_does_not_misroute_discussion_to_logs(self):
+        colored = (
+            "Let's review the \x1b[32marchitecture\x1b[0m and schema design for the module.\n"
+            "We want a clean component interface across the service layer."
+        )
+        assert detect_convo_room(colored) == "architecture"
+
+    def test_hyphenated_compounds_match_component_keywords_and_trade_off(self):
+        assert (
+            detect_convo_room("Discuss architecture-level design-pattern and module-interface.")
+            == "architecture"
+        )
+        assert detect_convo_room("We weighed the trade-off before making this call.") == "decisions"
+
     def test_multiword_custom_keyword_uses_word_boundaries(self, monkeypatch):
         import mempalace.convo_miner as cm
 
@@ -580,9 +594,10 @@ class TestScanConvos:
         (session_dir / "auto-mode-classifier-error.txt").write_text("dump", encoding="utf-8")
         (tmp_path / "workflows").mkdir()
         (tmp_path / "workflows" / "chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
+        (tmp_path / "workflows" / "wf_chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
         (tmp_path / "session.jsonl").write_text('{"type": "user"}', encoding="utf-8")
         files = scan_convos(str(tmp_path))
-        assert sorted(f.name for f in files) == ["chat.md", "session.jsonl"]
+        assert sorted(f.name for f in files) == ["chat.md", "session.jsonl", "wf_chat.md"]
 
     @pytest.mark.skipif(
         sys.platform == "win32",

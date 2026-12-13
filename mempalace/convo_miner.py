@@ -528,11 +528,30 @@ _DEPLOY_PROGRESS_RE = re.compile(
 
 def _is_terminal_noise(sample: str) -> bool:
     """Return True when a chunk is dominated by raw terminal or deploy log output."""
-    if len(_ANSI_CSI_RE.findall(sample)) >= 2:
+    lines = [line for line in sample.splitlines() if line.strip()]
+    if not lines:
+        return False
+    ansi_lines = 0
+    ls_lines = 0
+    deploy_lines = 0
+    noise_lines = 0
+    for line in lines:
+        has_ansi = bool(_ANSI_CSI_RE.search(line))
+        has_ls = bool(_LS_LONG_LINE_RE.search(line))
+        has_deploy = bool(_DEPLOY_PROGRESS_RE.search(line))
+        if has_ansi:
+            ansi_lines += 1
+        if has_ls:
+            ls_lines += 1
+        if has_deploy:
+            deploy_lines += 1
+        if has_ansi or has_ls or has_deploy:
+            noise_lines += 1
+    if noise_lines < 2:
+        return False
+    if noise_lines / len(lines) >= 0.4:
         return True
-    if len(_LS_LONG_LINE_RE.findall(sample)) >= 2:
-        return True
-    return len(_DEPLOY_PROGRESS_RE.findall(sample)) >= 2
+    return max(ansi_lines, ls_lines, deploy_lines) >= 4
 
 
 def _keyword_matches(kw: str, tokens: set[str], sample_lower: str) -> bool:
@@ -557,7 +576,11 @@ def detect_convo_room(content: str) -> str:
         return "logs"
 
     sample_lower = sample.lower()
-    tokens = set(_WORD_TOKEN_RE.findall(sample_lower))
+    raw_tokens = _WORD_TOKEN_RE.findall(sample_lower)
+    tokens = set(raw_tokens)
+    for tok in raw_tokens:
+        if "-" in tok:
+            tokens.update(tok.split("-"))
 
     specific_scores: dict[str, int] = {}
     for room, keywords in TOPIC_KEYWORDS.items():
@@ -631,7 +654,9 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
                 continue
             # Claude Code session artifacts, not conversations (workflow state, classifier dumps)
             if filename == "auto-mode-classifier-error.txt" or (
-                filename.startswith("wf_") and os.path.basename(root) == "workflows"
+                filename.startswith("wf_")
+                and filename.endswith(".json")
+                and os.path.basename(root) == "workflows"
             ):
                 continue
             filepath = Path(root) / filename
