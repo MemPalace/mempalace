@@ -315,6 +315,38 @@ One more launchd difference: the job gets the minimal
 `/usr/bin:/bin:/usr/sbin:/sbin` PATH rather than your shell's, so
 `ProgramArguments` needs the absolute path to `mempalace` (`which mempalace`
 prints it).
+
+**Windows (scheduled task):**
+
+`deploy/windows/install-hub-task.ps1` registers a per-user scheduled task that
+runs `mempalace serve` on loopback at logon, with no console window and no
+administrator prompt:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-hub-task.ps1
+# remove it again:
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-hub-task.ps1 -Uninstall
+```
+
+It finds `mempalace.exe` on `PATH` (or takes `-Mempalace <path>`), copies
+`deploy/windows/mempalace-hub-runner.ps1` to `~/.mempalace/hub-runner.ps1` so
+the task does not depend on the checkout, starts the task, and waits for
+`/healthz`. Server output goes to `~/.mempalace/hub.log`. `-Port` and
+`-BindHost` change the bind; a non-loopback bind needs a token as above.
+
+The runner, not Task Scheduler, restarts the server: Task Scheduler restarts
+only a task that fails, and `serve` exits `0` on a clean stop. It turns the
+idle watchdog off (`MEMPALACE_MCP_IDLE_HOURS=0`) and starts the server again
+after any exit. Status `2`, the writer-lease refusal, is retried every 60 s
+rather than treated as final as the systemd template does: on a workstation
+the holder is usually an agent session's stdio server that started before the
+hub, and it lets go when that session closes. Close those sessions, or end
+their `mempalace-mcp` processes, to let the hub start at once.
+
+Once the hub is up, the `mempalace-mcp` servers that agent sessions start
+forward to it without any client configuration change, so one process holds
+the palace however many sessions are open.
+
 ## Secrets from files
 
 The bearer token and the Qdrant API key can be read from a file rather than

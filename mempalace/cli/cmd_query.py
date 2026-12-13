@@ -85,11 +85,13 @@ def cmd_migrate(args):
         raise SystemExit(2)
     from ..migrate import migrate
 
-    migrate(
+    ok = migrate(
         palace_path=palace_path,
         dry_run=args.dry_run,
         confirm=getattr(args, "yes", False),
     )
+    if not ok:
+        sys.exit(1)
 
 
 def cmd_migrate_wings(args):

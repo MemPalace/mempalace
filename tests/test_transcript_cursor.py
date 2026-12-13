@@ -143,6 +143,41 @@ def _collect(path, cursor, recipe="r/1"):
     return scan, b"".join(fed)
 
 
+def test_save_cursor_never_uses_the_tempfile_name_sweep(tmp_path, monkeypatch):
+    """Runs on every Stop hook; ``tempfile.mkstemp`` spins on Windows when the
+    folder refuses new files (24,372 attempts in 10 s, measured there)."""
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("tempfile.mkstemp is the Windows name sweep")
+
+    monkeypatch.setattr(tempfile, "mkstemp", forbidden)
+    sidecar = tmp_path / "cursors" / "c.json"
+    cursor = Cursor(recipe="r", offset=3, anchor_sha256="a" * 64, anchor_len=3, state={"k": 1})
+    save_cursor(sidecar, cursor)
+    assert load_cursor(sidecar) == cursor
+    assert [p.name for p in sidecar.parent.iterdir()] == ["c.json"]
+
+
+def test_save_cursor_does_not_retry_when_the_folder_refuses_new_files(tmp_path, monkeypatch):
+    """One refused temporary name, then fsio's in-place write: no name sweep."""
+    sidecar = tmp_path / "cursors" / "c.json"
+    sidecar.parent.mkdir()
+    attempts = {"n": 0}
+    real_open = os.open
+
+    def refuse_new_names(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            attempts["n"] += 1
+            raise PermissionError(13, "Access is denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", refuse_new_names)
+    cursor = Cursor(recipe="r", offset=0, anchor_sha256="")
+    save_cursor(sidecar, cursor)
+    assert attempts["n"] == 1
+    assert load_cursor(sidecar) == cursor
+
+
 def test_first_scan_commits_complete_lines_and_returns_partial_tail(tmp_path):
     f = tmp_path / "t.jsonl"
     f.write_bytes(b"one\ntwo\nthr")

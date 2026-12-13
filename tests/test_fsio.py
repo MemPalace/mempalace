@@ -54,6 +54,69 @@ def test_open_new_temp_file_retries_only_collisions(tmp_path, monkeypatch):
     assert calls["n"] == fsio.TEMP_NAME_ATTEMPTS
 
 
+def test_make_new_temp_dir_does_not_retry_permission_error(tmp_path, monkeypatch):
+    """``tempfile.mkdtemp`` retries this on Windows; measured there, 22,652
+    attempts in 10 s in a folder whose ACL denies new subfolders."""
+    attempts = {"n": 0}
+
+    def not_permitted(path, mode=0o777, *args, **kwargs):
+        attempts["n"] += 1
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    monkeypatch.setattr(os, "mkdir", not_permitted)
+
+    with pytest.raises(PermissionError):
+        fsio.make_new_temp_dir(tmp_path, ".stage.")
+
+    assert attempts["n"] == 1
+
+
+def test_make_new_temp_dir_retries_only_collisions(tmp_path, monkeypatch):
+    real_mkdir = os.mkdir
+    calls = {"n": 0}
+
+    def always_exists(path, mode=0o777, *args, **kwargs):
+        if os.path.basename(str(path)).startswith("probe."):
+            calls["n"] += 1
+            raise FileExistsError(errno.EEXIST, "File exists")
+        return real_mkdir(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", always_exists)
+
+    with pytest.raises(FileExistsError):
+        fsio.make_new_temp_dir(tmp_path, "probe.")
+
+    assert calls["n"] == fsio.TEMP_NAME_ATTEMPTS
+
+
+def test_make_new_temp_dir_creates_a_private_directory(tmp_path):
+    made = fsio.make_new_temp_dir(tmp_path, ".stage.")
+    assert os.path.isdir(made)
+    assert os.path.dirname(made) == str(tmp_path)
+    assert os.path.basename(made).startswith(".stage.")
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(made).st_mode) & 0o077 == 0
+
+
+def test_package_uses_no_tempfile_name_sweep():
+    """``tempfile.mkstemp``/``mkdtemp`` retry ``PermissionError`` on Windows
+    as if it were a taken name; the bounded allocators here replace them."""
+    import re
+    from pathlib import Path
+
+    import mempalace
+
+    call = re.compile(r"\btempfile\.(mkstemp|mkdtemp|NamedTemporaryFile|TemporaryDirectory)\(")
+    root = Path(mempalace.__file__).parent
+    offenders = [
+        f"{path.relative_to(root)}:{n}"
+        for path in root.rglob("*.py")
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if call.search(line)
+    ]
+    assert offenders == []
+
+
 def test_windows_mkstemp_would_sweep_but_config_publish_does_not(tmp_path, monkeypatch, capsys):
     """The old config publisher called ``mkstemp`` after the pid name failed.
 

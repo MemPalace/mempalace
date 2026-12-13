@@ -149,9 +149,10 @@ class LLMConfig:
 
 
 def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: str):
-    """Single LLM call via OpenAI-compatible /chat/completions.
+    """Request a closet object via OpenAI-compatible /chat/completions.
 
-    Returns (parsed_json_dict_or_None, usage_dict_or_None).
+    Returns the parsed closet object and cumulative reported token usage.
+    Either can be None independently of the other.
     A non-local endpoint is not contacted unless consent was set on ``cfg``.
     """
     if cfg.egress_error():
@@ -179,15 +180,28 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
     }
     headers = {"Authorization": f"Bearer {cfg.key}"} if cfg.key else {}
     url = f"{cfg.endpoint}/chat/completions"
+    usage_totals = None
 
     for attempt in range(3):
         try:
             payload = post_json(url, body, headers, timeout=HTTP_TIMEOUT_S)
-            parsed = parse_json_reply(payload["choices"][0]["message"]["content"], expect=dict)
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                if usage_totals is None:
+                    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0}
+                for field in usage_totals:
+                    count = usage.get(field)
+                    if type(count) is int and count >= 0:
+                        usage_totals[field] += count
+
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") == "length":
+                return None, usage_totals
+            parsed = parse_json_reply(choice["message"]["content"], expect=dict)
             if not isinstance(parsed.get("topics"), list):
                 # The wrong object would purge the regex closets for nothing.
                 raise ValueError("LLM reply is not a closet object")
-            return parsed, payload.get("usage")
+            return parsed, usage_totals
         except Exception as e:
             # OpenAI's reasoning models reject max_tokens and name its
             # replacement. Keep it for the rest of the run.
@@ -210,8 +224,8 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
             if retry and attempt < 2:
                 time.sleep(2**attempt)
                 continue
-            return None, None
-    return None, None
+            return None, usage_totals
+    return None, usage_totals
 
 
 def _parsed_to_closet_lines(parsed, drawer_ids, entities_str):
@@ -349,14 +363,14 @@ def _regenerate_closets_owned(
             continue
 
         parsed, usage = _call_llm(cfg, source, w, r, content)
+        if usage:
+            total_input += usage.get("prompt_tokens", 0)
+            total_output += usage.get("completion_tokens", 0)
+
         if not parsed:
             failed += 1
             print(f"  [{i}/{len(sources)}] [FAIL] {os.path.basename(source)} - LLM failed")
             continue
-
-        if usage:
-            total_input += usage.get("prompt_tokens", 0)
-            total_output += usage.get("completion_tokens", 0)
 
         lines = _parsed_to_closet_lines(parsed, data["drawer_ids"], entities)
         # Use os.path.basename so Windows-style paths survive unchanged;
