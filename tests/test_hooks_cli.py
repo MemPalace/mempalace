@@ -1973,6 +1973,73 @@ def test_ingest_transcript_uses_detached_kwargs(tmp_path):
                 assert kwargs.get("close_fds") is True
 
 
+def test_spawn_mine_retries_without_breakaway_when_job_refuses(tmp_path, monkeypatch):
+    """A job object without breakaway makes CreateProcess fail with WinError 5.
+
+    _spawn_mine must retry once without CREATE_BREAKAWAY_FROM_JOB and log it.
+    """
+    breakaway = 0x01000000
+    monkeypatch.setattr(
+        "mempalace.hooks_cli.subprocess.CREATE_BREAKAWAY_FROM_JOB", breakaway, raising=False
+    )
+    monkeypatch.setattr(
+        "mempalace.hooks_cli._detached_popen_kwargs",
+        lambda: {"creationflags": breakaway | 0x08000000},
+    )
+    proc = MagicMock(pid=4242)
+    logs = []
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._log", side_effect=logs.append):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen",
+                    side_effect=[PermissionError(5, "Access is denied"), proc],
+                ) as mock_popen:
+                    from mempalace.hooks_cli import _spawn_mine
+
+                    assert _spawn_mine(["mempalace", "mine", "/tmp/x"]) is True
+    assert mock_popen.call_count == 2
+    first, second = (c.kwargs["creationflags"] for c in mock_popen.call_args_list)
+    assert first & breakaway
+    assert not (second & breakaway)
+    assert second & 0x08000000
+    assert any("retrying without CREATE_BREAKAWAY_FROM_JOB" in m for m in logs)
+
+
+def test_spawn_mine_reraises_when_no_breakaway_flag_to_drop(tmp_path):
+    """An OSError with nothing to retry still releases the slot and propagates."""
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._detached_popen_kwargs", return_value={}):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen", side_effect=PermissionError("denied")
+                ) as mock_popen:
+                    from mempalace.hooks_cli import _spawn_mine
+
+                    with pytest.raises(PermissionError):
+                        _spawn_mine(["mempalace", "mine", "/tmp/x"])
+    assert mock_popen.call_count == 1
+    assert not list((tmp_path / "mine_pids").glob("*"))
+
+
+def test_ingest_transcript_logs_spawn_failure(tmp_path):
+    """A refused spawn is logged instead of silently dropped."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("x" * 200)
+    logs = []
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._log", side_effect=logs.append):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen",
+                    side_effect=PermissionError(5, "Access is denied"),
+                ):
+                    from mempalace.hooks_cli import _ingest_transcript
+
+                    _ingest_transcript(str(transcript))
+    assert any("Transcript ingest spawn failed: session.jsonl" in m for m in logs)
+
+
 def test_ingest_transcript_daemon_opt_in_submits_job(tmp_path):
     transcript = tmp_path / "session.jsonl"
     palace_dir = tmp_path / "palace"
