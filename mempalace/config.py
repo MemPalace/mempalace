@@ -20,6 +20,7 @@ from pathlib import Path
 from . import fsio, paths
 from ._env import env_flag, env_float, env_int, env_str, parse_bool, parse_number
 from ._once import first_time
+from .secret_env import read_secret_env
 from .write_routing import (
     ResolvedWriteRoutingPolicy,
     RoutingPolicyCandidate,
@@ -822,8 +823,12 @@ class MempalaceConfig:
 
     @property
     def qdrant_api_key(self):
-        """API key for the opt-in ``qdrant`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_QDRANT_API_KEY")
+        """API key for the opt-in ``qdrant`` backend, if configured.
+
+        ``MEMPALACE_QDRANT_API_KEY_FILE`` names a file holding the key, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_QDRANT_API_KEY")
         if env_val:
             return env_val
         value = self._file_config.get("qdrant_api_key")
@@ -1633,6 +1638,37 @@ class MempalaceConfig:
             if value >= 0 and value == value and value != float("inf"):
                 return value
         return 24.0
+
+    @property
+    def min_free_disk_mb(self) -> float:
+        """Free space (MiB) the palace volume must keep for a Chroma write to proceed.
+
+        Reads ``MEMPALACE_MIN_FREE_DISK_MB`` env first, then
+        ``min_free_disk_mb`` in ``config.json``, then 1024. ``0`` turns the
+        check off. Negative or non-numeric values fall back to the default.
+        See :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_MIN_FREE_DISK_MB
+
+        return self._resolve_float_setting(
+            "MEMPALACE_MIN_FREE_DISK_MB", "min_free_disk_mb", DEFAULT_MIN_FREE_DISK_MB
+        )
+
+    @property
+    def hnsw_max_link_ratio(self) -> float:
+        """Largest ``link_lists.bin`` / ``data_level0.bin`` ratio a Chroma write accepts.
+
+        Reads ``MEMPALACE_HNSW_MAX_LINK_RATIO`` env first, then
+        ``hnsw_max_link_ratio`` in ``config.json``, then 10 (the same limit
+        the open-time segment quarantine uses). ``0`` turns the check off.
+        Negative or non-numeric values fall back to the default. See
+        :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_HNSW_MAX_LINK_RATIO
+
+        return self._resolve_float_setting(
+            "MEMPALACE_HNSW_MAX_LINK_RATIO", "hnsw_max_link_ratio", DEFAULT_HNSW_MAX_LINK_RATIO
+        )
 
     @property
     def max_backups(self) -> int:
