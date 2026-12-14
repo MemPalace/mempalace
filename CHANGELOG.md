@@ -253,6 +253,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **`mempalace_add_drawer` no longer forks wings from misspelled names
+  (#3157).**
+  - **The problem:** `add_drawer(wing="myproject")` accepted any wing name
+    and created unknown wings silently. A typo'd name then passed
+    `get_drawer` on the misfiled drawer, and searches on the intended wing
+    silently missed it — no signal anywhere in the write path.
+  - **The fix:** a drawer is now rejected when its wing (under any
+    spelling search would match) is not a wing in this palace and the
+    palace already holds drawers. Pass `create_wing=true` to file into a
+    new wing anyway. The response always carries `created_wing`
+    (true/false/absent when undeterminable), so a caller never files
+    blind. An empty palace's first filing still creates its first wing,
+    and `mempalace_checkpoint` passes `create_wing` itself, so both flows
+    are unchanged.
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted

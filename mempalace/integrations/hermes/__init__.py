@@ -394,7 +394,22 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "wing": {"type": "string", "description": "Wing name."},
+                "wing": {
+                    "type": "string",
+                    "description": (
+                        "Wing name. A wing this palace does not hold is "
+                        "rejected unless you also set create_wing=true "
+                        "(#3157: a misspelled name used to fork a wing "
+                        "silently)."
+                    ),
+                },
+                "create_wing": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true to file into a wing this palace does not "
+                        "hold, creating it. Default false."
+                    ),
+                },
                 "room": {"type": "string", "description": "Room within the wing."},
                 "content": {"type": "string", "description": "Verbatim drawer content."},
                 "source_file": {
