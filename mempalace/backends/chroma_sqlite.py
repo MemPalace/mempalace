@@ -242,7 +242,8 @@ def not_bookkeeping_sql(conn, row_id: str = "e.id") -> str:
     """SQL predicate: the row is no registry row or sentinel (``is_bookkeeping``)."""
     columns = _metadata_value_columns(conn)
     flag = [
-        "(b.string_value IS NOT NULL AND LOWER(TRIM(b.string_value)) NOT IN ('', 'false', '0'))"
+        "(b.string_value IS NOT NULL AND b.string_value != '' "
+        "AND LOWER(TRIM(b.string_value, ' ' || CHAR(9, 10, 11, 12, 13))) NOT IN ('false', '0'))"
     ]
     flag += [f"b.{c} != 0" for c in ("int_value", "bool_value", "float_value") if c in columns]
     return (

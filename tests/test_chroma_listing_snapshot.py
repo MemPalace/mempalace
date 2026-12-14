@@ -424,3 +424,39 @@ def test_mixed_case_metadata_survives_both_fast_readers(tmp_path):
         assert listed == streamed, {"list": listed, "stream": streamed}
     finally:
         release(str(db))
+
+
+def test_not_bookkeeping_sql_matches_python_legacy_sentinel_semantics():
+    from mempalace.backends.chroma_sqlite import not_bookkeeping_sql
+    from mempalace.metadata_types import is_bookkeeping
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE embedding_metadata ("
+            "id INTEGER, key TEXT, string_value TEXT, int_value INTEGER, "
+            "float_value REAL, bool_value INTEGER)"
+        )
+        cases = [
+            (1, {"is_sentinel": ""}, ("", None, None, None)),
+            (2, {"is_sentinel": "   "}, ("   ", None, None, None)),
+            (3, {"is_sentinel": "\tfalse\t"}, ("\tfalse\t", None, None, None)),
+            (4, {"is_sentinel": "\t0\n"}, ("\t0\n", None, None, None)),
+            (5, {"is_sentinel": "TRUE"}, ("TRUE", None, None, None)),
+            (6, {"is_sentinel": 2}, (None, 2, None, None)),
+            (7, {"is_sentinel": 0}, (None, 0, None, None)),
+        ]
+        for row_id, _meta, vals in cases:
+            conn.execute("INSERT INTO embeddings(id) VALUES (?)", (row_id,))
+            conn.execute(
+                "INSERT INTO embedding_metadata(id, key, string_value, int_value, float_value, bool_value) "
+                "VALUES (?, 'is_sentinel', ?, ?, ?, ?)",
+                (row_id, *vals),
+            )
+        sql = f"SELECT e.id FROM embeddings e WHERE {not_bookkeeping_sql(conn)} ORDER BY e.id"
+        kept_ids = {row[0] for row in conn.execute(sql).fetchall()}
+        expected_ids = {row_id for row_id, meta, _ in cases if not is_bookkeeping(meta)}
+        assert kept_ids == expected_ids == {1, 3, 4, 7}
+    finally:
+        conn.close()
