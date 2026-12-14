@@ -502,6 +502,18 @@ def test_scan_formats_skips_hidden_dirs(tmp_path: Path):
     assert "hidden.pdf" not in found
 
 
+def test_scan_formats_decides_python_environments_by_contents(tmp_path: Path):
+    """Same rule as the project miner: env/ without a virtualenv is mined."""
+    (tmp_path / "env" / "prod").mkdir(parents=True)
+    (tmp_path / "env" / "prod" / "runbook.pdf").write_bytes(b"pdf")
+    (tmp_path / "env2").mkdir()
+    (tmp_path / "env2" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (tmp_path / "env2" / "vendored.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert "runbook.pdf" in found
+    assert "vendored.pdf" not in found
+
+
 def test_scan_formats_skips_ds_store(tmp_path: Path):
     (tmp_path / ".DS_Store").write_bytes(b"")
     (tmp_path / "real.pdf").write_bytes(b"pdf")
