@@ -241,8 +241,10 @@ def _scalar_rows(rows) -> list[tuple]:
 def not_bookkeeping_sql(conn, row_id: str = "e.id") -> str:
     """SQL predicate: the row is no registry row or sentinel (``is_bookkeeping``)."""
     columns = _metadata_value_columns(conn)
-    flag = ["b.string_value IN ('true', 'True', '1')"]
-    flag += [f"b.{c} = 1" for c in ("int_value", "bool_value") if c in columns]
+    flag = [
+        "(b.string_value IS NOT NULL AND LOWER(TRIM(b.string_value)) NOT IN ('', 'false', '0'))"
+    ]
+    flag += [f"b.{c} != 0" for c in ("int_value", "bool_value", "float_value") if c in columns]
     return (
         "NOT EXISTS (SELECT 1 FROM embedding_metadata b"
         f" WHERE b.id = {row_id} AND ("

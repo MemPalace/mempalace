@@ -484,12 +484,19 @@ def _hf_hub_root(real_blob_path: str) -> Optional[str]:
 
 def _link_or_copy(src: str, dst: str) -> None:
     """Hardlink src onto dst, copying if this filesystem refuses the link."""
-    tmp = dst + ".tmp"
+    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     try:
-        os.link(src, tmp)
-    except OSError:
-        shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _co_locate_external_data(model_path: str, data_path: str) -> str:

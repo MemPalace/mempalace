@@ -235,13 +235,28 @@ def test_lazy_load_builds_the_session_from_the_colocated_path(tmp_path, monkeypa
         def enable_truncation(self, max_length=None):
             return None
 
+    class _FakeSessionOptions:
+        def __init__(self):
+            self.enable_cpu_mem_arena = True
+            self.intra_op_num_threads = 0
+            self.config_entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.config_entries[key] = value
+
     class _FakeHub:
         @staticmethod
-        def hf_hub_download(repo, filename=None, subfolder=None):
+        def hf_hub_download(repo, filename=None, subfolder=None, revision=None, **_kwargs):
             return str(snapshot / filename)
 
     monkeypatch.setitem(
-        sys.modules, "onnxruntime", type("ort", (), {"InferenceSession": _FakeSession})
+        sys.modules,
+        "onnxruntime",
+        type(
+            "ort",
+            (),
+            {"InferenceSession": _FakeSession, "SessionOptions": _FakeSessionOptions},
+        ),
     )
     monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub)
     monkeypatch.setitem(sys.modules, "tokenizers", type("tok", (), {"Tokenizer": _FakeTokenizer}))

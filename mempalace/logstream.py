@@ -1136,8 +1136,18 @@ class Logstream:
             if to_agent is None or to_agent == "*":
                 rows = fetch_rows(to_agent)
             else:
-                direct_rows = fetch_rows(to_agent)
-                broadcast_rows = fetch_rows("*")
+                # Keep both bounded scans in a single SQLite read transaction so a
+                # concurrent append between them cannot skip a direct event on
+                # ascending pagination.
+                started_tx = not conn.in_transaction
+                if started_tx:
+                    conn.execute("BEGIN")
+                try:
+                    direct_rows = fetch_rows(to_agent)
+                    broadcast_rows = fetch_rows("*")
+                finally:
+                    if started_tx and conn.in_transaction:
+                        conn.execute("ROLLBACK")
                 # Each arm is capped, so the merged page sorts at most 2 * limit rows.
                 rows = sorted(
                     [*direct_rows, *broadcast_rows],
