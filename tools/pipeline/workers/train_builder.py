@@ -416,7 +416,7 @@ class TrainBuilder:
                     )
                     continue
 
-                # 3. Layer 0b (Docs cited-path & stale-base prose check) + Layer 1/3 (System One veto)
+                # 3. Layer 0b (Docs hygiene + structural hazard flags) + Layer 1/3 (System One veto)
                 s1_decision = "SKIPPED"
                 s1_quality = -1.0
                 flags: list[str] = []
@@ -425,7 +425,11 @@ class TrainBuilder:
                 doc_flags = self._check_docs_hygiene(
                     worktree_path, staged_files, staged_diff, pr_ref, wave.target_branch
                 )
+                structural_flags = self.ast_auditor.audit_structural_hazards(
+                    staged_diff, staged_files
+                )
                 flags.extend(doc_flags)
+                flags.extend(structural_flags)
 
                 if run_systemone_gate and self.defect_gate is not None:
                     gate_res = self.defect_gate.inspect_diff(
@@ -450,7 +454,7 @@ class TrainBuilder:
                             )
                         )
                         continue
-                elif doc_flags:
+                elif doc_flags or structural_flags:
                     s1_decision = GateDecision.FLAG_FOR_NEON.value
 
                 # 4. Commit atomically preserving true non-merge content authors (never merge commits)

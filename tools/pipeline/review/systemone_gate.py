@@ -130,6 +130,10 @@ class SystemOneDefectGate:
                 "type": "noul",
                 "instructions": "Does this diff silently swallow storage exceptions hiding data loss, OR game a test by mocking out the exact function under test?",
             },
+            "concurrency_or_state_hazard": {
+                "type": "noul",
+                "instructions": "Does this diff introduce a concrete crash-order/TOCTOU bug (mutating DB after rename, validating then re-reading a file), two SQLite SELECTs without a shared transaction, or a SQL predicate drifting from Python helper semantics?",
+            },
             "quality_score": {
                 "type": "score",
                 "instructions": "Rate diff engineering hygiene from 0 (clear defect/violation/gamed test) to 4 (clean, minimal, honest).",
@@ -147,12 +151,13 @@ class SystemOneDefectGate:
         ans = resp["answers"]
 
         noul_scores = {
-            key: round(float(ans[key]["noul"]), 4)
+            key: round(float(ans.get(key, {}).get("noul", 0.0)), 4)
             for key in (
                 "violates_verbatim",
                 "violates_local_first",
                 "security_or_windows_bug",
                 "silent_swallow_or_gamed_test",
+                "concurrency_or_state_hazard",
             )
         }
         quality = round(float(ans["quality_score"]["score"]), 2)

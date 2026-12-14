@@ -62,6 +62,13 @@ LEGACY_DECOMPOSED_FILES = {
     "mempalace/palace.py": "mempalace/palace/",
 }
 
+# Structural hazard patterns learned from Copilot multi-round reviews (advisory flags for Neon)
+WIN32_SKIPIF_RE = re.compile(r"skipif\s*\([^)]*win32", re.IGNORECASE)
+FIXED_TMP_SUFFIX_RE = re.compile(r"""(?:\+\s*["']\.tmp["']|f["'][^"']*\.tmp["'])""")
+UNIQUE_TMP_TOKEN_RE = re.compile(r"(?:getpid|urandom|uuid|mkstemp|token_hex|get_ident)")
+LEGACY_HALLWAY_JSON_RE = re.compile(r"(?:hallways\.json|hallway_file)")
+SQLITE_HALLWAY_RE = re.compile(r"(?:hallways\.sqlite3|_load_hallways|sqlite)")
+
 
 class ASTInvariantAuditor:
     """Zero-token static AST auditor for security and MemPalace design invariants."""
@@ -227,6 +234,79 @@ class ASTInvariantAuditor:
             passed=len(findings) == 0,
             findings=findings,
         )
+
+    @staticmethod
+    def audit_structural_hazards(diff_text: str, changed_files: list[str]) -> list[str]:
+        """0-token advisory flags for structural hazards surfaced across train reviews.
+
+        Returns human/Neon-facing warning strings (never hard-blocks on its own).
+        """
+        if not diff_text:
+            return []
+        flags: list[str] = []
+        added_by_file: dict[str, list[str]] = {}
+        current_file = ""
+        for line in diff_text.splitlines():
+            if line.startswith("+++ b/"):
+                current_file = line[6:].strip().replace("\\", "/")
+                added_by_file.setdefault(current_file, [])
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                added_by_file.setdefault(current_file, []).append(line[1:])
+
+        for rel, added_lines in added_by_file.items():
+            if not added_lines:
+                continue
+            joined = "\n".join(added_lines)
+
+            # 1. Windows-skipped tests (blind spot on Windows local pre-flight)
+            if rel.startswith("tests/") and WIN32_SKIPIF_RE.search(joined):
+                flags.append(
+                    f"Windows-skipped test added in `{rel}` — local Windows pytest will skip it; "
+                    "audit test stubs and kwargs manually for Linux/macOS CI"
+                )
+
+            if not rel.startswith("mempalace/"):
+                continue
+
+            # 2a. Fixed `.tmp` staging filename without PID/random uniqueness
+            for ln in added_lines:
+                if FIXED_TMP_SUFFIX_RE.search(ln) and not UNIQUE_TMP_TOKEN_RE.search(ln):
+                    flags.append(
+                        f"Fixed `.tmp` path in `{rel}` — use a unique per-invocation staging name "
+                        "(PID/tid/urandom) with error cleanup to prevent concurrent link/replace races"
+                    )
+                    break
+
+            # 2b. Age-only temp file deletion without owner PID liveness check
+            if "st_mtime" in joined and ".unlink(" in joined and "pid" not in joined.lower():
+                flags.append(
+                    f"Age-only temp unlink loop in `{rel}` — verify owner PID liveness before "
+                    "deleting `.tmp` files so paused live publishers are not broken"
+                )
+
+            # 3. Legacy migrated-store probe (hallways.json after hallways.sqlite3 migration)
+            if LEGACY_HALLWAY_JSON_RE.search(joined) and not SQLITE_HALLWAY_RE.search(joined):
+                flags.append(
+                    f"Legacy migrated-store reference in `{rel}` (`hallways.json`/`hallway_file`) — "
+                    "verify authoritative `hallways.sqlite3` store is checked first"
+                )
+
+            # 4. TOCTOU seek-and-reread after pickletools validation
+            if "pickletools.genops" in joined and ".seek(0)" in joined:
+                flags.append(
+                    f"TOCTOU hazard in `{rel}`: `pickletools.genops` followed by `.seek(0)` — "
+                    "read once into an immutable `bytes` buffer and validate/unpickle that same buffer"
+                )
+
+            # 5. Crash-window DB mutation after os.rename()
+            if "os.rename(" in joined and ("DELETE FROM" in joined or "UPDATE " in joined):
+                flags.append(
+                    f"Crash-window hazard in `{rel}`: SQLite state mutation paired with `os.rename()` — "
+                    "persist pending reset state before renaming and do not swallow SQLite errors"
+                )
+
+        return flags
 
     @staticmethod
     def _check_pr_history_commentary(

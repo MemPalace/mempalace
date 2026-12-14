@@ -461,3 +461,51 @@ def test_parse_failed_pytest_nodes_extracts_exact_node_ids():
         "tests/test_hook_resolver.py::test_codex_hook[mempalace]",
         "tests/test_hook_resolver.py::test_resolver_replies_empty",
     }
+
+
+def test_audit_structural_hazards_catches_all_five_review_patterns():
+    diff = (
+        "diff --git a/tests/test_ext.py b/tests/test_ext.py\n"
+        "+++ b/tests/test_ext.py\n"
+        "+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX')\n"
+        "+def test_posix_only(): pass\n"
+        "diff --git a/mempalace/staging.py b/mempalace/staging.py\n"
+        "+++ b/mempalace/staging.py\n"
+        "+tmp = dst + '.tmp'\n"
+        "+if candidate.stat().st_mtime < cutoff: candidate.unlink()\n"
+        "diff --git a/mempalace/status.py b/mempalace/status.py\n"
+        "+++ b/mempalace/status.py\n"
+        "+state = probe(_config.hallway_file)\n"
+        "diff --git a/mempalace/chroma_guard.py b/mempalace/chroma_guard.py\n"
+        "+++ b/mempalace/chroma_guard.py\n"
+        "+for op, arg, _ in pickletools.genops(f): pass\n"
+        "+f.seek(0)\n"
+        "+os.rename(a, b)\n"
+        "+conn.execute('DELETE FROM max_seq_id WHERE segment_id = ?')\n"
+    )
+    flags = ASTInvariantAuditor.audit_structural_hazards(
+        diff,
+        [
+            "tests/test_ext.py",
+            "mempalace/staging.py",
+            "mempalace/status.py",
+            "mempalace/chroma_guard.py",
+        ],
+    )
+    joined = "\n".join(flags)
+    assert "Windows-skipped test" in joined
+    assert "Fixed `.tmp` path" in joined
+    assert "Age-only temp unlink" in joined
+    assert "Legacy migrated-store" in joined
+    assert "TOCTOU hazard" in joined
+    assert "Crash-window hazard" in joined
+
+    # Clean unique temp + immutable bytes buffer should produce zero flags
+    clean_diff = (
+        "diff --git a/mempalace/clean.py b/mempalace/clean.py\n"
+        "+++ b/mempalace/clean.py\n"
+        "+tmp = f'{dst}.{os.getpid()}.{os.urandom(6).hex()}.tmp'\n"
+        "+data = f.read()\n"
+        "+for op, arg, _ in pickletools.genops(io.BytesIO(data)): pass\n"
+    )
+    assert ASTInvariantAuditor.audit_structural_hazards(clean_diff, ["mempalace/clean.py"]) == []
