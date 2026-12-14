@@ -540,7 +540,11 @@ def _add_drawer_wing_guard(col, wing: str, create_wing: bool):
 
 
 def tool_add_drawer(
-    wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp",
+    wing: str,
+    room: str,
+    content: str,
+    source_file: str = None,
+    added_by: str = "mcp",
     create_wing: bool = False,
 ):
     """File verbatim content into a wing/room. Checks for duplicates first.

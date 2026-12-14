@@ -2027,9 +2027,7 @@ class TestAddDrawerWingGuard:
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_add_drawer
 
-        result = tool_add_drawer(
-            wing="myproject", room="general", content="first filing"
-        )
+        result = tool_add_drawer(wing="myproject", room="general", content="first filing")
         assert result["success"] is True
         assert result["created_wing"] is True
 
@@ -2045,14 +2043,10 @@ class TestAddDrawerWingGuard:
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_add_drawer, tool_status
 
-        assert tool_add_drawer(
-            wing="myproject", room="general", content="seed"
-        )["success"] is True
+        assert tool_add_drawer(wing="myproject", room="general", content="seed")["success"] is True
 
         # The repro from #3157: a typo'd wing name used to succeed silently.
-        typo = tool_add_drawer(
-            wing="myprojet", room="general", content="typo'd wing filing"
-        )
+        typo = tool_add_drawer(wing="myprojet", room="general", content="typo'd wing filing")
         assert typo["success"] is False
         assert "create_wing" in typo["error"]
         assert typo["rejected_wing"] == "myprojet"
@@ -2067,12 +2061,12 @@ class TestAddDrawerWingGuard:
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_add_drawer
 
-        assert tool_add_drawer(
-            wing="myproject", room="general", content="seed"
-        )["success"] is True
+        assert tool_add_drawer(wing="myproject", room="general", content="seed")["success"] is True
 
         result = tool_add_drawer(
-            wing="otherproject", room="general", content="new wing filing",
+            wing="otherproject",
+            room="general",
+            content="new wing filing",
             create_wing=True,
         )
         assert result["success"] is True
@@ -2087,9 +2081,7 @@ class TestAddDrawerWingGuard:
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_add_drawer
 
-        assert tool_add_drawer(
-            wing="my-project", room="general", content="seed"
-        )["success"] is True
+        assert tool_add_drawer(wing="my-project", room="general", content="seed")["success"] is True
 
         result = tool_add_drawer(
             wing="My-Project", room="general", content="same wing, other spelling"
@@ -2097,7 +2089,9 @@ class TestAddDrawerWingGuard:
         assert result["success"] is True
         assert result["created_wing"] is False
 
-    def test_rejected_filing_leaves_no_wal_intent(self, monkeypatch, config, palace_path, kg, tmp_path):
+    def test_rejected_filing_leaves_no_wal_intent(
+        self, monkeypatch, config, palace_path, kg, tmp_path
+    ):
         """A rejection is a no-op: it must not leave a WAL intent behind, the
         way a pre-sanitization name rejection does."""
         import json
@@ -2110,12 +2104,11 @@ class TestAddDrawerWingGuard:
 
         _patch_mcp_server(monkeypatch, config, kg)
 
-        assert mcp_server.tool_add_drawer(
-            wing="myproject", room="general", content="seed"
-        )["success"] is True
-        mcp_server.tool_add_drawer(
-            wing="myprojet", room="general", content="typo'd wing filing"
+        assert (
+            mcp_server.tool_add_drawer(wing="myproject", room="general", content="seed")["success"]
+            is True
         )
+        mcp_server.tool_add_drawer(wing="myprojet", room="general", content="typo'd wing filing")
 
         entries = [json.loads(line) for line in wal_file.read_text().splitlines()]
         add_drawer_entries = [e for e in entries if e.get("operation") == "add_drawer"]
