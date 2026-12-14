@@ -2337,3 +2337,24 @@ def test_misconfigured_token_file_fails_before_bind(monkeypatch, tmp_path, both_
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
     with pytest.raises(ValueError, match="MEMPALACE_MCP_HTTP_TOKEN_FILE"):
         mcp._build_http_server("127.0.0.1", 0)
+
+
+def test_server_discover_skips_the_palace_request_lock():
+    """MCP 2026-07-28 clients probe server/discover before falling back to
+    initialize. While a palace write holds the exclusive request lock the probe
+    must still answer at once; it used to queue until client startup timeouts."""
+    mcp._HTTP_REQUEST_LOCK.acquire_write()
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(
+            mcp._http_dispatch({"jsonrpc": "2.0", "id": 1, "method": "server/discover"})
+        )
+    )
+    try:
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive(), "server/discover queued behind the palace write lock"
+    finally:
+        mcp._HTTP_REQUEST_LOCK.release_write()
+        worker.join(timeout=5)
+    assert result["error"]["code"] == -32601

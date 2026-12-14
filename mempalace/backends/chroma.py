@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import pickle
+import pickletools
 import shlex
 import sqlite3
 import struct
@@ -222,6 +223,47 @@ def _hnsw_link_to_data_ratio(seg_dir: str) -> Optional[float]:
     return link_size / data_size
 
 
+_MEMO_WRITE_OPCODES = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
+
+
+def _hnsw_metadata_pickle_intact(path: str, *, strict: bool = True) -> bool:
+    """Return True when ``path`` is a complete, structurally sane pickle stream.
+
+    ChromaDB writes ``index_metadata.pickle`` last during a persist, so an
+    intact pickle envelope — protocol marker ``0x80`` at the head, ``STOP``
+    byte ``0x2e`` at the tail — proves the flush finished. A damaged pickle
+    can still bear that envelope while carrying a memo index far beyond the
+    file size, which makes ``pickle.Unpickler.load`` allocate gigabytes before
+    it fails. Walk the opcode stream without constructing objects and reject
+    such memo writes before any unpickler gets a chance to size its memo.
+    With ``strict=False`` the envelope remains sufficient when the opcode
+    walk cannot parse a synthetic or legacy payload.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size < 16:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(1)
+            f.seek(-1, 2)
+            tail = f.read(1)
+            f.seek(0)
+            if head != b"\x80" or tail != b"\x2e":
+                return False
+            for opcode, arg, _pos in pickletools.genops(f):
+                if opcode.name == "STOP":
+                    return True
+                if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                    return False
+    except OSError:
+        return False
+    except (Exception, MemoryError):
+        # The envelope check above is the persist-completion marker; strict
+        # callers additionally require the whole opcode stream to parse.
+        return not strict
+    return not strict
+
+
 def _hnsw_metadata_marker_intact(seg_dir: str) -> bool:
     """Return True when ``index_metadata.pickle`` bears a complete envelope.
 
@@ -232,21 +274,13 @@ def _hnsw_metadata_marker_intact(seg_dir: str) -> bool:
     (including an all-layer-0 index with an empty ``link_lists.bin``) is the
     one chromadb intentionally serialized, not a half-written one.
 
-    Deliberately byte-sniffs only; never deserializes. Deserialization can
-    execute arbitrary code, and the byte-sniff is enough to tell a complete
-    write from truncation or zero-fill. Assumes pickle protocol >= 2.
+    Never constructs objects: it checks the envelope and walks the memo
+    opcodes, which is enough to tell a complete write from truncation,
+    zero-fill, or an impossible memo index. Assumes pickle protocol >= 2.
     """
-    meta_path = os.path.join(seg_dir, "index_metadata.pickle")
-    try:
-        if not os.path.isfile(meta_path) or os.path.getsize(meta_path) < 16:
-            return False
-        with open(meta_path, "rb") as f:
-            head = f.read(2)
-            f.seek(-1, 2)  # last byte
-            tail = f.read(1)
-    except OSError:
-        return False
-    return len(head) == 2 and head[0] == 0x80 and tail == b"\x2e"
+    return _hnsw_metadata_pickle_intact(
+        os.path.join(seg_dir, "index_metadata.pickle"), strict=False
+    )
 
 
 def _hnsw_link_lists_is_usable_for_payload(seg_dir: str) -> bool:
@@ -1217,6 +1251,7 @@ class _SafePersistentDataUnpickler:
 
     @classmethod
     def load(cls, path: str):
+        import io
         import pickle
 
         class _Restricted(pickle.Unpickler):
@@ -1225,8 +1260,28 @@ class _SafePersistentDataUnpickler:
                     return _PersistentDataStub
                 raise pickle.UnpicklingError(f"disallowed class: {module}.{name}")
 
+        # Read once into an immutable bytes buffer so an in-place rewrite
+        # cannot occur between the opcode scan and unpickling. Let open()/read()
+        # propagate OSError naturally so callers keep transient read-access
+        # handling intact, and only short-circuit when the opcode walk proves
+        # an impossible memo index. Truncated streams fall through to
+        # _Restricted.load() and raise EOFError as before.
         with open(path, "rb") as f:
-            return _Restricted(f).load()
+            data = f.read()
+        size = len(data)
+        try:
+            for opcode, arg, _pos in pickletools.genops(io.BytesIO(data)):
+                if opcode.name == "STOP":
+                    break
+                if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                    raise pickle.UnpicklingError(
+                        "corrupt or unsafe index_metadata pickle: impossible memo index"
+                    )
+        except pickle.UnpicklingError:
+            raise
+        except (ValueError, KeyError, IndexError, EOFError):
+            pass
+        return _Restricted(io.BytesIO(data)).load()
 
 
 def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
