@@ -1251,6 +1251,7 @@ class _SafePersistentDataUnpickler:
 
     @classmethod
     def load(cls, path: str):
+        import io
         import pickle
 
         class _Restricted(pickle.Unpickler):
@@ -1259,26 +1260,28 @@ class _SafePersistentDataUnpickler:
                     return _PersistentDataStub
                 raise pickle.UnpicklingError(f"disallowed class: {module}.{name}")
 
-        # Let open()/fstat() propagate OSError naturally so callers keep
-        # transient read-access handling intact, and only short-circuit when
-        # the opcode walk proves an impossible memo index. Truncated streams
-        # fall through to _Restricted.load() and raise EOFError as before.
+        # Read once into an immutable bytes buffer so an in-place rewrite
+        # cannot occur between the opcode scan and unpickling. Let open()/read()
+        # propagate OSError naturally so callers keep transient read-access
+        # handling intact, and only short-circuit when the opcode walk proves
+        # an impossible memo index. Truncated streams fall through to
+        # _Restricted.load() and raise EOFError as before.
         with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            try:
-                for opcode, arg, _pos in pickletools.genops(f):
-                    if opcode.name == "STOP":
-                        break
-                    if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
-                        raise pickle.UnpicklingError(
-                            "corrupt or unsafe index_metadata pickle: impossible memo index"
-                        )
-            except pickle.UnpicklingError:
-                raise
-            except (ValueError, KeyError, IndexError, EOFError):
-                pass
-            f.seek(0)
-            return _Restricted(f).load()
+            data = f.read()
+        size = len(data)
+        try:
+            for opcode, arg, _pos in pickletools.genops(io.BytesIO(data)):
+                if opcode.name == "STOP":
+                    break
+                if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                    raise pickle.UnpicklingError(
+                        "corrupt or unsafe index_metadata pickle: impossible memo index"
+                    )
+        except pickle.UnpicklingError:
+            raise
+        except (ValueError, KeyError, IndexError, EOFError):
+            pass
+        return _Restricted(io.BytesIO(data)).load()
 
 
 def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
