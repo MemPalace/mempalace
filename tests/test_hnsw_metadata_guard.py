@@ -7,6 +7,7 @@ import pytest
 
 from mempalace.backends.chroma import (
     _hnsw_metadata_marker_intact,
+    _load_hnsw_metadata_stable,
     _SafePersistentDataUnpickler,
 )
 
@@ -41,3 +42,24 @@ def test_marker_accepts_a_valid_pickle(tmp_path):
     path.write_bytes(pickle.dumps({"id_to_label": {"drawer_1": 1}}, protocol=3))
 
     assert _hnsw_metadata_marker_intact(str(tmp_path)) is True
+
+
+def test_stable_loader_treats_truncated_pickle_as_transient_not_corrupt(tmp_path):
+    path = tmp_path / "index_metadata.pickle"
+    full = pickle.dumps({"id_to_label": {"drawer_1": 1}}, protocol=3)
+    # Strip the trailing STOP byte to simulate an in-flight / truncated persist.
+    path.write_bytes(full[:-1])
+
+    outcome, value = _load_hnsw_metadata_stable(str(path), sleep=lambda _s: None)
+    assert outcome == "transient"
+    assert value is None
+
+
+def test_stable_loader_still_marks_impossible_memo_index_as_corrupt(tmp_path):
+    path = tmp_path / "index_metadata.pickle"
+    data_size = _corrupt_pickle(path, 0)
+    _corrupt_pickle(path, data_size + 1024)
+
+    outcome, reason = _load_hnsw_metadata_stable(str(path), sleep=lambda _s: None)
+    assert outcome == "corrupt"
+    assert reason is not None

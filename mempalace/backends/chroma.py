@@ -1253,16 +1253,31 @@ class _SafePersistentDataUnpickler:
     def load(cls, path: str):
         import pickle
 
-        if not _hnsw_metadata_pickle_intact(path):
-            raise pickle.UnpicklingError("corrupt or unsafe index_metadata pickle")
-
         class _Restricted(pickle.Unpickler):
             def find_class(self, module: str, name: str):
                 if (module, name) in cls._ALLOWED:
                     return _PersistentDataStub
                 raise pickle.UnpicklingError(f"disallowed class: {module}.{name}")
 
+        # Let open()/fstat() propagate OSError naturally so callers keep
+        # transient read-access handling intact, and only short-circuit when
+        # the opcode walk proves an impossible memo index. Truncated streams
+        # fall through to _Restricted.load() and raise EOFError as before.
         with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            try:
+                for opcode, arg, _pos in pickletools.genops(f):
+                    if opcode.name == "STOP":
+                        break
+                    if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                        raise pickle.UnpicklingError(
+                            "corrupt or unsafe index_metadata pickle: impossible memo index"
+                        )
+            except pickle.UnpicklingError:
+                raise
+            except (ValueError, KeyError, IndexError, EOFError):
+                pass
+            f.seek(0)
             return _Restricted(f).load()
 
 
