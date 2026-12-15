@@ -3494,3 +3494,57 @@ def test_project_wing_real_git_worktree(tmp_path):
     git("worktree", "add", "-q", "-b", "feature-x", str(wt))
     path = _write_transcript_with_cwd(tmp_path, str(wt))
     assert _project_wing(path) == "real_repo"
+
+
+# --- _project_wing: clone_aliases.json pools separate clones ---
+
+
+def _write_clone_aliases(aliases):
+    (hooks_cli_mod.PALACE_ROOT / "clone_aliases.json").write_text(
+        json.dumps({"aliases": aliases}), encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "leaf, expected",
+    [
+        ("joy-web", "joy_web"),
+        ("joy-web-3", "joy_web"),
+        ("joy-web_staging", "joy_web"),
+        ("joy-website", "joy_website"),
+        ("legacy-api", "api"),
+        ("other", "other"),
+    ],
+)
+def test_project_wing_clone_aliases(tmp_path, leaf, expected):
+    from mempalace.hooks_cli import _project_wing
+
+    _write_clone_aliases({"joy-web*": "wing_joy_web", "legacy-api": "api"})
+    path = _write_transcript_with_cwd(tmp_path, f"/Users/me/dev/{leaf}")
+    assert _project_wing(path) == expected
+
+
+def test_project_wing_exact_clone_alias_beats_prefix(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    _write_clone_aliases({"joy-web*": "joy_web", "joy-web-lab": "lab"})
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/joy-web-lab")
+    assert _project_wing(path) == "lab"
+
+
+def test_project_wing_worktree_of_a_clone_uses_the_clone_alias(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    _write_clone_aliases({"joy-web*": "joy_web"})
+    common = _make_main_repo(tmp_path / "dev" / "joy-web-3")
+    wt = _add_linked_worktree(common, tmp_path / "t3" / "worktrees" / "feature-x", "feature-x")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "joy_web"
+
+
+def test_project_wing_ignores_malformed_clone_aliases(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    (hooks_cli_mod.PALACE_ROOT / "clone_aliases.json").write_text("{not json", encoding="utf-8")
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/joy-web-3")
+    assert _project_wing(path) == "joy_web_3"
