@@ -1017,11 +1017,38 @@ class QdrantCollection(BaseCollection):
         - ``require_key`` limits the scan to drawers holding a string value
           under that key.
         - ``equals`` limits the scan to drawers whose string value under each
-          key equals the given one (pushed into Qdrant's scroll filter).
+          key equals the given one (pushed into Qdrant's scroll filter). A
+          collection value (list/tuple/set) matches any value in the set and
+          is pushed down as Qdrant's ``match.any``.
         """
         key_tuple = tuple(keys) if keys is not None else None
         equals_dict = dict(equals) if equals else None
-        q_filter = _qdrant_filter(equals_dict) if equals_dict else None
+        # A collection value (list/tuple/set) means "value is in this set" and
+        # is pushed down as Qdrant's match.any instead of filtering a full
+        # collection scan client-side.
+        q_filter = None
+        if equals_dict:
+            must = []
+            for k, v in equals_dict.items():
+                if isinstance(v, (list, tuple, set, frozenset)):
+                    must.append(
+                        {
+                            "key": f"{_PAYLOAD_METADATA}.{k}",
+                            "match": {
+                                "any": sorted(
+                                    (encode_filter(x) for x in v if isinstance(x, str)), key=str
+                                )
+                            },
+                        }
+                    )
+                else:
+                    must.append(
+                        {
+                            "key": f"{_PAYLOAD_METADATA}.{k}",
+                            "match": {"value": encode_filter(v)},
+                        }
+                    )
+            q_filter = {"must": must} if must else None
 
         def rows():
             self._ensure_open()
@@ -1045,7 +1072,11 @@ class QdrantCollection(BaseCollection):
                     if require_key is not None and not isinstance(meta.get(require_key), str):
                         continue
                     if equals_dict and not all(
-                        isinstance(meta.get(k), str) and meta.get(k) == v
+                        (
+                            isinstance(meta.get(k), str) and meta.get(k) in v
+                            if isinstance(v, (list, tuple, set, frozenset))
+                            else isinstance(meta.get(k), str) and meta.get(k) == v
+                        )
                         for k, v in equals_dict.items()
                     ):
                         continue

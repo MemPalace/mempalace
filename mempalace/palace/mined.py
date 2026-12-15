@@ -453,16 +453,20 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     the per-file check for every file.
     """
     wanted = set(source_files)
+    from ..backends.qdrant import QdrantCollection
     from ..backends.sqlite_exact import SQLiteExactCollection
 
     inner = collection._inner if isinstance(collection, EmbeddingCollection) else collection
-    scope = (
-        {"source_file": wanted}
-        if isinstance(inner, SQLiteExactCollection)
-        and 1 <= len(wanted) <= 5000
-        and all(isinstance(x, str) for x in wanted)
-        else None
-    )
+    if not wanted or not all(isinstance(x, str) for x in wanted):
+        scope = None
+    elif isinstance(inner, SQLiteExactCollection):
+        scope = {"source_file": wanted} if len(wanted) <= 5000 else None
+    elif isinstance(inner, QdrantCollection):
+        # Pushed down as match.any on the indexed metadata.source_file field;
+        # without this every mine streams every drawer of the palace.
+        scope = {"source_file": wanted} if len(wanted) <= 200000 else None
+    else:
+        scope = None
     rows = _fast_collection_metadata(
         collection, _PROJECT_MINED_KEYS, require_key="source_file", equals=scope
     )

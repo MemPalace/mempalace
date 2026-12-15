@@ -714,3 +714,60 @@ class TestFetchAllMetadataDelegation:
         fetch_all(col, where={"wing": "a"})
 
         assert col.captured_where == {"wing": "a"}
+
+
+# ---------------------------------------------------------------------------
+# 5. iter_metadata: set-valued equals pushed down as Qdrant match.any
+# ---------------------------------------------------------------------------
+
+
+def _fake_point_with_meta(doc_id: str, metadata: dict) -> dict:
+    return {
+        "id": f"point-{doc_id}",
+        "payload": {
+            qdrant_mod._PAYLOAD_ID: doc_id,
+            qdrant_mod._PAYLOAD_DOCUMENT: f"content for {doc_id}",
+            qdrant_mod._PAYLOAD_METADATA: metadata,
+        },
+        "vector": None,
+    }
+
+
+class TestQdrantIterMetadataSetScope:
+    def test_set_equals_is_pushed_down_as_match_any(self, monkeypatch):
+        points = [
+            _fake_point_with_meta("d0", {"source_file": "/p/a"}),
+            _fake_point_with_meta("d1", {"source_file": "/p/b"}),
+            _fake_point_with_meta("d2", {"source_file": "/p/c"}),
+        ]
+        col, call_log = _make_qdrant_collection(monkeypatch, [(points, None)])
+
+        rows = list(
+            col.iter_metadata(
+                ("source_file",),
+                require_key="source_file",
+                equals={"source_file": {"/p/a", "/p/b"}},
+            )
+        )
+
+        assert len(call_log) == 1
+        assert call_log[0]["filter"] == {
+            "must": [
+                {
+                    "key": "metadata.source_file",
+                    "match": {"any": ["/p/a", "/p/b"]},
+                }
+            ]
+        }
+        assert rows == [{"source_file": "/p/a"}, {"source_file": "/p/b"}]
+
+    def test_scalar_equals_still_uses_match_value(self, monkeypatch):
+        points = [_fake_point_with_meta("d0", {"source_file": "/p/a"})]
+        col, call_log = _make_qdrant_collection(monkeypatch, [(points, None)])
+
+        rows = list(col.iter_metadata(("source_file",), equals={"source_file": "/p/a"}))
+
+        assert call_log[0]["filter"] == {
+            "must": [{"key": "metadata.source_file", "match": {"value": "/p/a"}}]
+        }
+        assert rows == [{"source_file": "/p/a"}]

@@ -4028,6 +4028,24 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
     assert file_already_mined(col, paths["complete"], check_mtime=True) is False
 
 
+def test_prefetch_complete_mtimes_scopes_qdrant_metadata_scan(monkeypatch):
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+
+    assert prefetch_complete_mtimes(col, ["/p/a", "/p/b"]) == {}
+    assert captured["equals"] == {"source_file": {"/p/a", "/p/b"}}
+
+
 def test_prefetch_complete_mtimes_gives_up_without_a_complete_sqlite_scan(tmp_path, monkeypatch):
     import sqlite3
 
