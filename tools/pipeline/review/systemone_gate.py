@@ -12,6 +12,7 @@ STRICT SAFETY CONTRACT:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -68,6 +69,15 @@ class SystemOneDefectGate:
         max_diff_chars: int = 10000,
     ) -> SystemOneGateResult:
         """Run surgical Layer 3 defect screening on a PR or compiled patch diff."""
+        if len(diff_text) > max_diff_chars:
+            reason = f"Diff exceeds screening limit ({len(diff_text)} > {max_diff_chars} chars)"
+            return SystemOneGateResult(
+                item_label=item_label,
+                decision=GateDecision.FLAG_FOR_NEON,
+                quality_score=-1.0,
+                flags=[reason + "; full diff requires manual review"],
+                skipped_reason=reason,
+            )
         similar_helpers: list[HelperMatch] = []
         if self.semantic_index is not None:
             similar_helpers = self.semantic_index.find_similar_helpers_for_diff(
@@ -110,7 +120,7 @@ class SystemOneDefectGate:
             "(3) Windows safe — never delete/rename open SQLite/Chroma files or split paths on '/'. "
             "(4) Honest tests — tests must not mock away the exact function under test.\n"
             f"{helper_hint}\n"
-            f"### Diff ({item_label})\n```diff\n{diff_text[:max_diff_chars]}\n```"
+            f"### Diff ({item_label})\n```diff\n{diff_text}\n```"
         )
 
         questions = {
@@ -148,19 +158,33 @@ class SystemOneDefectGate:
         }
 
         resp = self.ninfer.system_one(state, questions, policy={"readout": "single"})
-        ans = resp["answers"]
-
-        noul_scores = {
-            key: round(float(ans.get(key, {}).get("noul", 0.0)), 4)
+        try:
+            ans = resp["answers"]
+            noul_scores = {}
             for key in (
                 "violates_verbatim",
                 "violates_local_first",
                 "security_or_windows_bug",
                 "silent_swallow_or_gamed_test",
                 "concurrency_or_state_hazard",
+            ):
+                value = float(ans[key]["noul"])
+                if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                    raise ValueError(f"Invalid probability for {key}")
+                noul_scores[key] = round(value, 4)
+            quality = float(ans["quality_score"]["score"])
+            if not math.isfinite(quality) or not 0.0 <= quality <= 4.0:
+                raise ValueError("Invalid quality score")
+            quality = round(quality, 2)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            return SystemOneGateResult(
+                item_label=item_label,
+                decision=GateDecision.FLAG_FOR_NEON,
+                quality_score=-1.0,
+                flags=[f"Incomplete or invalid SystemOne response; manual review required: {exc}"],
+                similar_helpers=similar_helpers,
+                skipped_reason="Invalid SystemOne response",
             )
-        }
-        quality = round(float(ans["quality_score"]["score"]), 2)
 
         hard_flags: list[str] = []
         warn_flags: list[str] = []

@@ -178,7 +178,7 @@ class RepoASTIndex:
         self._built = False
 
     def build(self) -> RepoASTIndex:
-        """Scan `mempalace/`, `tests/`, and `crates/` using stdlib `ast`."""
+        """Scan production code, maintainer tools, tests, and Rust sources."""
         self.module_to_file.clear()
         self.file_to_module.clear()
         self.file_symbols.clear()
@@ -189,7 +189,7 @@ class RepoASTIndex:
         self.rust_files.clear()
 
         py_files: list[Path] = []
-        for top in ("mempalace", "tests"):
+        for top in ("mempalace", "tools/pipeline", "tests"):
             base = self.repo_root / top
             if not base.is_dir():
                 continue
@@ -234,7 +234,30 @@ class RepoASTIndex:
             return
 
         symbols = self._extract_file_symbols(tree, rel)
-        imported_files = self._extract_file_imports(tree, self.file_to_module.get(rel, ""))
+        imported_files = self._extract_file_imports(
+            tree, self.file_to_module.get(rel, ""), is_package=p.name == "__init__.py"
+        )
+        # Palace packages load declared fragments into the package namespace
+        # instead of importing them. Record those edges without executing code.
+        if p.name == "__init__.py":
+            for node in tree.body:
+                if not isinstance(node, ast.Assign) or not any(
+                    isinstance(target, ast.Name) and target.id == "_FRAGMENTS"
+                    for target in node.targets
+                ):
+                    continue
+                try:
+                    fragments = ast.literal_eval(node.value)
+                except (ValueError, TypeError, SyntaxError):
+                    continue
+                if not isinstance(fragments, (tuple, list)):
+                    continue
+                for name in fragments:
+                    if not isinstance(name, str) or Path(name).name != name:
+                        continue
+                    fragment = (Path(rel).parent / name).as_posix()
+                    if fragment in self.file_to_module:
+                        imported_files.add(fragment)
         self.file_symbols[rel] = symbols
         self.imports[rel] = imported_files
         for target in imported_files:
@@ -285,7 +308,9 @@ class RepoASTIndex:
                         self.symbol_to_files.setdefault(qname, []).append(rel)
         return symbols
 
-    def _extract_file_imports(self, tree: ast.Module, current_mod: str) -> set[str]:
+    def _extract_file_imports(
+        self, tree: ast.Module, current_mod: str, *, is_package: bool = False
+    ) -> set[str]:
         imported_files: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -294,7 +319,9 @@ class RepoASTIndex:
                     if resolved:
                         imported_files.add(resolved)
             elif isinstance(node, ast.ImportFrom):
-                mod_name = self._resolve_relative_import(current_mod, node.module, node.level)
+                mod_name = self._resolve_relative_import(
+                    current_mod, node.module, node.level, is_package=is_package
+                )
                 if not mod_name:
                     continue
                 resolved = self._resolve_module(mod_name)
@@ -340,50 +367,48 @@ class RepoASTIndex:
         return ""
 
     @staticmethod
-    def _resolve_relative_import(current_mod: str, module: str | None, level: int) -> str:
+    def _resolve_relative_import(
+        current_mod: str, module: str | None, level: int, *, is_package: bool = False
+    ) -> str:
         if level == 0:
             return module or ""
-        parts = current_mod.split(".")
-        if level <= len(parts):
-            base = parts[: len(parts) - level]
-        else:
-            base = []
+        package = current_mod if is_package else current_mod.rpartition(".")[0]
+        parts = package.split(".") if package else []
+        if level > len(parts):
+            return ""
+        base = parts[: len(parts) - level + 1]
         if module:
             base.append(module)
         return ".".join(base)
 
-    def impacted_tests_for_files(self, files: list[str], max_tests: int = 25) -> list[str]:
-        """Map touched repo files to minimal impacted pytest files via AST imports + stem match."""
+    def impacted_tests_for_files(self, files: list[str], max_tests: int | None = None) -> list[str]:
+        """Follow all known reverse dependencies; only explicit previews are capped.
+
+        This is conservative static selection, not proof of complete runtime
+        coverage. Dynamic imports outside declared Palace fragments need review.
+        """
         self.ensure_built()
         selected: set[str] = set()
 
         for raw in files:
             f = raw.replace("\\", "/")
+            if f.startswith("tests/benchmarks/"):
+                continue
             if f.startswith("tests/") and Path(f).name.startswith("test_") and f.endswith(".py"):
                 if (self.repo_root / f).is_file():
                     selected.add(f)
                 continue
 
-            # Direct reverse importers that are test files
-            direct_importers = self.reverse_importers.get(f, set())
-            for imp in direct_importers:
-                if (
-                    imp.startswith("tests/")
-                    and not imp.startswith("tests/benchmarks/")
-                    and Path(imp).name.startswith("test_")
-                ):
-                    selected.add(imp)
-
-            # 1-hop transitive importers (for thin wrapper packages like mempalace/mcp_server/*)
-            for imp in direct_importers:
-                if imp.startswith("mempalace/"):
-                    for hop2 in self.reverse_importers.get(imp, set()):
-                        if (
-                            hop2.startswith("tests/")
-                            and not hop2.startswith("tests/benchmarks/")
-                            and Path(hop2).name.startswith("test_")
-                        ):
-                            selected.add(hop2)
+            pending = [f]
+            visited = {f}
+            while pending:
+                for imp in self.reverse_importers.get(pending.pop(), set()):
+                    if imp in visited or imp.startswith("tests/benchmarks/"):
+                        continue
+                    visited.add(imp)
+                    if imp in self.test_files:
+                        selected.add(imp)
+                    pending.append(imp)
 
             # Filename stem heuristic (e.g., mempalace/repair.py -> tests/test_repair.py)
             stem = Path(f).stem
@@ -393,7 +418,8 @@ class RepoASTIndex:
                     if tf_stem == f"test_{stem}" or f"_{stem}" in tf_stem:
                         selected.add(tf)
 
-        return sorted(selected)[:max_tests]
+        result = sorted(selected)
+        return result if max_tests is None else result[:max_tests]
 
     def extract_candidate_files_from_text(self, text: str, limit: int = 8) -> list[str]:
         """Zero-token extraction of repo file paths and known symbols mentioned in issue text."""
@@ -448,7 +474,8 @@ class RepoASTIndex:
         self.ensure_built()
         valid_files = [f.replace("\\", "/") for f in target_files if (self.repo_root / f).is_file()]
         subsystem = classify_files_subsystem(valid_files)
-        test_files = self.impacted_tests_for_files(valid_files, max_tests=6)
+        # The prompt below has a short preview; execution keeps the full target list.
+        test_files = self.impacted_tests_for_files(valid_files)
 
         callers: set[str] = set()
         for f in valid_files:

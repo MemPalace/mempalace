@@ -15,7 +15,7 @@ import logging
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Optional
 
 from tools.pipeline.core.ast_index import RepoASTIndex
@@ -106,15 +106,24 @@ class ASTPatchCompiler:
 
     @staticmethod
     def _apply_edits(worktree: Path, patch_spec: dict[str, Any]) -> tuple[bool, list[str], str]:
+        root = worktree.resolve()
+
+        def contained_path(rel: str) -> Path | None:
+            path = Path(rel)
+            if path.is_absolute() or PureWindowsPath(rel).drive or ".." in path.parts:
+                return None
+            resolved = (root / path).resolve()
+            return resolved if resolved.is_relative_to(root) else None
+
         touched: list[str] = []
         edits = patch_spec.get("edits") or []
         if not edits:
             return False, [], "Model returned empty edits list"
 
         for edit in edits:
-            rel = str(edit["file"]).replace("\\", "/").lstrip("/")
-            target_path = (worktree / rel).resolve()
-            if not str(target_path).startswith(str(worktree.resolve())):
+            rel = str(edit["file"]).replace("\\", "/")
+            target_path = contained_path(rel)
+            if target_path is None:
                 return False, [], f"Path traversal rejected: {rel}"
             if not target_path.is_file():
                 return False, [], f"Target file does not exist: {rel}"
@@ -130,13 +139,18 @@ class ASTPatchCompiler:
 
         new_test_file = str(patch_spec.get("new_test_file") or "").strip().replace("\\", "/")
         new_test_content = str(patch_spec.get("new_test_content") or "").strip()
-        if new_test_file and new_test_content and new_test_file.startswith("tests/"):
-            tpath = (worktree / new_test_file).resolve()
-            if str(tpath).startswith(str(worktree.resolve())):
-                tpath.parent.mkdir(parents=True, exist_ok=True)
-                tpath.write_text(new_test_content + "\n", encoding="utf-8")
-                if new_test_file not in touched:
-                    touched.append(new_test_file)
+        if new_test_file and new_test_content:
+            tpath = contained_path(new_test_file)
+            if (
+                tpath is None
+                or not new_test_file.startswith("tests/")
+                or not tpath.is_relative_to(root / "tests")
+            ):
+                return False, [], f"Test path traversal rejected: {new_test_file}"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_text(new_test_content + "\n", encoding="utf-8")
+            if new_test_file not in touched:
+                touched.append(new_test_file)
 
         return True, touched, ""
 

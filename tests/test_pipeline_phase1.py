@@ -1,4 +1,4 @@
-"""Unit tests for Phase 1 Static Engine, AST Invariants, NInfer Client, Dedupe Linker, and Wave Planner."""
+"""Unit tests for Static Engine, AST Invariants, NInfer Client, Dedupe Linker, and Wave Planner."""
 
 from __future__ import annotations
 

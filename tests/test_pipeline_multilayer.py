@@ -91,6 +91,7 @@ def test_systemone_defect_gate_never_approves_and_enforces_veto():
                     "violates_local_first": {"type": "noul", "noul": 0.001},
                     "security_or_windows_bug": {"type": "noul", "noul": 0.001},
                     "silent_swallow_or_gamed_test": {"type": "noul", "noul": 0.001},
+                    "concurrency_or_state_hazard": {"type": "noul", "noul": 0.001},
                     "quality_score": {"type": "score", "score": self.quality},
                 }
             }
