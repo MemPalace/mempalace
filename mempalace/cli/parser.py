@@ -327,6 +327,16 @@ def main():
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
     p_search.add_argument(
+        "--max-distance",
+        type=float,
+        default=None,
+        help=(
+            "Drop results further than this distance on the cosine scale "
+            "(0=identical, 2=opposite); lower = stricter, may return no results. "
+            "Default: no cutoff"
+        ),
+    )
+    p_search.add_argument(
         "--include-media",
         action="store_true",
         help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",

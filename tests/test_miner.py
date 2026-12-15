@@ -2791,6 +2791,64 @@ def test_mine_summary_separates_chunk_cap_skips(tmp_path, monkeypatch, capsys):
     assert "--max-chunks-per-file" in out
 
 
+def test_process_file_tags_too_short_content(tmp_path):
+    """A file below ``min_chunk_size`` returns the ``"too_short"`` tag so the
+    mine summary can name it."""
+    from unittest.mock import MagicMock
+
+    from mempalace import miner
+
+    source = tmp_path / "tiny.txt"
+    source.write_text("one short line", encoding="utf-8")
+    col = MagicMock()
+    col.get.return_value = {"ids": []}
+
+    drawers, _room, skip_reason = miner.process_file(
+        source,
+        tmp_path,
+        col,
+        "wing",
+        [{"name": "general", "description": "General"}],
+        "agent",
+        True,
+        min_chunk_size=50,
+    )
+
+    assert drawers == 0
+    assert skip_reason == "too_short"
+
+
+def test_mine_summary_names_too_short_files_and_the_minimum(tmp_path, monkeypatch, capsys):
+    """Files too short to file are listed by name with the minimum size,
+    not folded into the residual skip count."""
+    from unittest.mock import patch
+
+    from mempalace import miner
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    _make_minable_project(project_root, n_files=3)
+    palace_path = project_root / "palace"
+    monkeypatch.setattr(miner, "_TOO_SHORT_NAMES_SHOWN", 1)
+
+    seq = iter([(5, "general", None), (0, "general", "too_short"), (0, "general", "too_short")])
+
+    def fake_process_file(*args, **kwargs):
+        return next(seq)
+
+    with patch("mempalace.miner.process_file", side_effect=fake_process_file):
+        mine(str(project_root), str(palace_path))
+
+    out = capsys.readouterr().out
+    assert "Files skipped (already filed or other): 0" in out
+    assert "Files skipped (under 50 chars, the minimum to file): 2" in out
+    assert "min_chunk_size" in out
+    listed = [line for line in out.splitlines() if line.startswith("    - ")]
+    assert len(listed) == 1
+    assert listed[0].strip().removeprefix("- ").endswith(".py")
+    assert "... and 1 more" in out
+
+
 def test_mine_summary_omits_chunk_cap_line_when_zero(tmp_path, monkeypatch, capsys):
     """When no file hits the chunk cap, the chunk-cap summary line is not
     printed at all, which keeps the happy-path output unchanged."""

@@ -808,6 +808,10 @@ class TestForwardSearchToHub:
         cli.cmd_search(args)
         assert len(fake_hub.requests) == 1
 
+    def test_max_distance_is_not_forwardable(self):
+        # The hub's cli-compatible search rejects max_distance.
+        assert cli._search_args_forwardable(_search_args(max_distance=0.5)) is False
+
     def test_explicit_backend_is_not_forwardable(self):
         assert cli._search_args_forwardable(_search_args()) is True
         assert cli._search_args_forwardable(_search_args(backend="sqlite_exact")) is False
