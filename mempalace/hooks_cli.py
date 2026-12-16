@@ -1557,6 +1557,65 @@ def _wing_slug(name: str) -> str:
     return normalize_wing_name(name) or "sessions"
 
 
+# Separate clones of one repo (``joy-web``, ``joy-web-3``) share no git common
+# dir, so worktree resolution can't pool them; this user map can.
+_CLONE_ALIASES_CACHE: dict = {}
+
+
+def _load_clone_aliases() -> dict:
+    """Parse ``<palace root>/clone_aliases.json`` into exact and prefix maps.
+
+    ``{"aliases": {"joy-web*": "joy_web", "legacy-api": "api"}}``: a key
+    ending in ``*`` matches the stem or the stem followed by ``-``/``_``.
+    Unreadable or malformed files yield no aliases.
+    """
+    path = PALACE_ROOT / "clone_aliases.json"
+    empty = {"exact": {}, "prefix": []}
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        return empty
+    cached = _CLONE_ALIASES_CACHE.get(str(path))
+    if cached and cached[0] == mtime_ns:
+        return cached[1]
+
+    parsed = empty
+    try:
+        with path.open(encoding="utf-8") as fh:
+            raw = json.load(fh).get("aliases")
+        if not isinstance(raw, dict):
+            raise ValueError("'aliases' must be an object")
+        exact: dict = {}
+        prefix: list = []
+        for key, val in raw.items():
+            if not isinstance(key, str) or not isinstance(val, str):
+                continue
+            wing = normalize_wing_name(val.removeprefix("wing_"))
+            if not wing:
+                continue
+            if key.endswith("*"):
+                if key[:-1]:
+                    prefix.append((key[:-1], wing))
+            else:
+                exact[key] = wing
+        prefix.sort(key=lambda kv: len(kv[0]), reverse=True)
+        parsed = {"exact": exact, "prefix": prefix}
+    except (OSError, ValueError, AttributeError) as exc:
+        _log(f"clone_aliases: ignoring {path}: {exc}")
+    _CLONE_ALIASES_CACHE[str(path)] = (mtime_ns, parsed)
+    return parsed
+
+
+def _clone_alias(project: str) -> Optional[str]:
+    aliases = _load_clone_aliases()
+    if project in aliases["exact"]:
+        return aliases["exact"][project]
+    for stem, wing in aliases["prefix"]:
+        if project == stem or (project.startswith(stem) and project[len(stem)] in "-_"):
+            return wing
+    return None
+
+
 # Bounds for the linked-worktree lookup: how far up from the cwd to look for
 # ``.git``, and how much of each pointer file to read. Both keep the Stop hook
 # to a handful of small reads, with no ``git`` subprocess.
@@ -1692,7 +1751,8 @@ def _wing_from_jsonl_cwd(transcript_path: str) -> Optional[str]:
         return None
     project = cwd_norm.rsplit("/", 1)[-1]
     if project:
-        return _wing_slug(project)
+        # After worktree resolution, so a worktree aliases via its main checkout.
+        return _clone_alias(project) or _wing_slug(project)
     return None
 
 
