@@ -40,7 +40,11 @@ class ConflictGraphEngine:
         ast_index: Optional[RepoASTIndex] = None,
         ast_auditor: Optional[ASTInvariantAuditor] = None,
         surface_router: Optional[PublicSurfaceRouter] = None,
+        target_branch: str = "develop",
     ):
+        # Branch the trains land on; a PR opened against any other base must not
+        # be stacked onto it (it would be closed as landed without reaching its base).
+        self.target_branch = target_branch.removeprefix("origin/")
         self.repo_root = Path(repo_root)
         self.ast_index = ast_index or RepoASTIndex(repo_root=self.repo_root)
         self.ast_auditor = ast_auditor or ASTInvariantAuditor()
@@ -202,9 +206,11 @@ class ConflictGraphEngine:
         if pr.is_draft:
             gate_status = GateStatus.DRAFT
             gate_reasons.append("PR is marked as Draft")
-        elif pr.base_ref not in ("develop", "main"):
+        elif pr.base_ref != self.target_branch:
             gate_status = GateStatus.WRONG_BASE
-            gate_reasons.append(f"PR targets non-default base branch '{pr.base_ref}'")
+            gate_reasons.append(
+                f"PR targets base branch '{pr.base_ref}', not the train target '{self.target_branch}'"
+            )
         elif pr.review_decision == "CHANGES_REQUESTED" or external_cr:
             gate_status = GateStatus.CHANGES_REQUESTED
             reviewers = sorted({r.get("author", "maintainer") for r in external_cr})

@@ -97,6 +97,32 @@ def _run_gh(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _landed_commits(run_gh: Any, repo: str, merge_oid: str) -> dict[int, str]:
+    """Map each source PR to the commit carrying its trailer in the merged history.
+
+    Walks the first page of history from the Train PR's merge commit. Returns an
+    empty map when the lookup fails, so callers fall back to the merge commit.
+    """
+    if not merge_oid:
+        return {}
+    proc = run_gh(["api", f"repos/{repo}/commits?sha={merge_oid}&per_page=100"])
+    if proc.returncode != 0:
+        logger.warning("Could not list history from %s: %s", merge_oid[:8], proc.stderr.strip())
+        return {}
+    try:
+        history = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    landed: dict[int, str] = {}
+    for entry in history if isinstance(history, list) else []:
+        sha = str(entry.get("sha") or "").strip()
+        message = str((entry.get("commit") or {}).get("message") or "")
+        # A squash commit carries every trailer; it is the merge commit itself.
+        for match in SOURCE_PR_RE.finditer(message):
+            landed.setdefault(int(match.group(1)), sha)
+    return landed
+
+
 def close_subsumed_prs(
     train_pr: int,
     *,
@@ -132,6 +158,12 @@ def close_subsumed_prs(
         )
 
     pairs = extract_subsumed_commits(data.get("commits") or [])
+    if state == "MERGED":
+        merge_oid = str((data.get("mergeCommit") or {}).get("oid") or "").strip()
+        landed = _landed_commits(run_gh, repo, merge_oid)
+        # A rebase merge rewrites every SHA and a squash merge folds them into one
+        # commit, so cite what is reachable from the base branch, not the PR branch.
+        pairs = [(pr_num, landed.get(pr_num) or merge_oid or sha) for pr_num, sha in pairs]
     report = CloseSubsumedReport(
         train_pr=train_pr,
         train_state=state,

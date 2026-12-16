@@ -839,6 +839,44 @@ class BacklogSyncer:
                         failed += 1
         return fetched, skipped, failed
 
+    def complete_truncated_file_lists(self, prs: list[BacklogPR], base_sha: str) -> int:
+        """Replace file lists the GraphQL page cut short with the full list from git.
+
+        The bulk query returns only the first page of `files`. Routing, lint,
+        conflict and scope checks all read that list, so a large PR would be judged
+        on part of its diff. Returns how many PRs were completed; a PR whose head
+        ref is not available locally keeps its partial list.
+        """
+        completed = 0
+        for pr in prs:
+            if pr.changed_files_count <= len(pr.files):
+                continue
+            proc = subprocess.run(
+                [
+                    "git",
+                    "diff",
+                    "--name-only",
+                    f"{base_sha}...refs/remotes/pr/{pr.number}",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(self.repo_root),
+            )
+            names = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if proc.returncode != 0 or not names:
+                logger.warning(
+                    "PR #%d lists %d of %d changed files and its head ref is unavailable",
+                    pr.number,
+                    len(pr.files),
+                    pr.changed_files_count,
+                )
+                continue
+            pr.files = names
+            completed += 1
+        return completed
+
     def resolve_develop_sha(self, ref: str = "origin/develop") -> str:
         if ref.startswith(f"{self.remote}/"):
             branch = ref.removeprefix(f"{self.remote}/")
@@ -879,18 +917,20 @@ class BacklogSyncer:
         for issue in issues:
             issue.linked_prs = sorted(set(issue_to_prs.get(issue.number, [])))
 
-        self.store.replace_prs(prs)
-        self.store.replace_issues(issues)
-
         develop_sha = self.resolve_develop_sha(base_ref)
-        synced_at = datetime.now(timezone.utc).isoformat()
-        self.store.set_meta("repo", self.repo)
-        self.store.set_meta("develop_sha", develop_sha)
-        self.store.set_meta("synced_at", synced_at)
 
         fetched = skipped = failed = 0
         if fetch_refs and prs:
             fetched, skipped, failed = self.fetch_pr_refs(prs)
+        self.complete_truncated_file_lists(prs, develop_sha)
+
+        self.store.replace_prs(prs)
+        self.store.replace_issues(issues)
+
+        synced_at = datetime.now(timezone.utc).isoformat()
+        self.store.set_meta("repo", self.repo)
+        self.store.set_meta("develop_sha", develop_sha)
+        self.store.set_meta("synced_at", synced_at)
 
         return SyncSummary(
             repo=self.repo,

@@ -21,6 +21,7 @@ from typing import Any, Optional
 from tools.pipeline.core.ast_index import RepoASTIndex
 from tools.pipeline.core.models import BacklogIssue, ContextBundle
 from tools.pipeline.core.ninfer_client import NInferClient
+from tools.pipeline.core.textio import read_text_lf, write_text_newline
 from tools.pipeline.review.ast_invariants import ASTInvariantAuditor
 from tools.pipeline.review.systemone_gate import GateDecision, SystemOneDefectGate
 
@@ -127,13 +128,13 @@ class ASTPatchCompiler:
                 return False, [], f"Path traversal rejected: {rel}"
             if not target_path.is_file():
                 return False, [], f"Target file does not exist: {rel}"
-            content = target_path.read_text(encoding="utf-8", errors="replace")
-            search = str(edit["search"])
-            replace = str(edit["replace"])
+            content, newline = read_text_lf(target_path)
+            search = str(edit["search"]).replace("\r\n", "\n")
+            replace = str(edit["replace"]).replace("\r\n", "\n")
             if not search or search not in content:
                 return False, [], f"Search block not found in {rel}"
             updated = content.replace(search, replace, 1)
-            target_path.write_text(updated, encoding="utf-8")
+            write_text_newline(target_path, updated, newline)
             if rel not in touched:
                 touched.append(rel)
 
@@ -148,7 +149,7 @@ class ASTPatchCompiler:
             ):
                 return False, [], f"Test path traversal rejected: {new_test_file}"
             tpath.parent.mkdir(parents=True, exist_ok=True)
-            tpath.write_text(new_test_content + "\n", encoding="utf-8")
+            write_text_newline(tpath, new_test_content + "\n")
             if new_test_file not in touched:
                 touched.append(new_test_file)
 
@@ -285,6 +286,8 @@ class ASTPatchCompiler:
                         f"Issue#{issue.number}", diff_text, touched
                     )
                     s1_flags = list(gate_res.flags)
+                    if gate_res.skipped_reason:
+                        s1_flags.append(f"SystemOne screen did not run: {gate_res.skipped_reason}")
                     if gate_res.decision == GateDecision.VETO_HARD_DEFECT:
                         last_feedback = (
                             "Layer 3 SystemOne VETO (anti-reward-hacking / invariant breach): "

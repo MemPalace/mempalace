@@ -200,7 +200,17 @@ class TrainBuilder:
         fallback_co_author: str,
     ) -> list[str]:
         """Extract `Co-authored-by:` trailers from non-merge content commits (never merge commits)."""
-        proc = self._git(["log", "--no-merges", "--format=%an <%ae>", f"{base_ref}..{pr_ref}"])
+        # One line per commit author, then one per `Co-authored-by:` trailer the
+        # contributor wrote: the squash drops the original messages, so trailers
+        # not copied here would lose their credit.
+        proc = self._git(
+            [
+                "log",
+                "--no-merges",
+                "--format=%an <%ae>%n%(trailers:key=Co-authored-by,valueonly,unfold)",
+                f"{base_ref}..{pr_ref}",
+            ]
+        )
         seen: set[str] = set()
         trailers: list[str] = []
         if proc.returncode == 0:
@@ -438,6 +448,12 @@ class TrainBuilder:
                     s1_decision = gate_res.decision.value
                     s1_quality = gate_res.quality_score
                     flags.extend(gate_res.flags)
+                    if gate_res.skipped_reason:
+                        # "No defect flagged" must not read as "screened clean"
+                        # when the screen never ran.
+                        if gate_res.decision == GateDecision.NO_DEFECT_FLAGGED:
+                            s1_decision = "SKIPPED"
+                        flags.append(f"SystemOne screen did not run: {gate_res.skipped_reason}")
                     helper_overlaps = [
                         f"`{h.added_symbol}` ~ `{h.existing_file}::{h.existing_symbol}` (cos={h.similarity:.2f})"
                         for h in gate_res.similar_helpers

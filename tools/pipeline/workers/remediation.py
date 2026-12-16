@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from tools.pipeline.core.models import PRReviewAudit
+from tools.pipeline.core.textio import rewrite_text
 
 logger = logging.getLogger("tools.pipeline.remediation")
 
@@ -52,14 +53,15 @@ class RemediationWorker:
         # 1. pyproject.toml
         pyproj = self.repo_root / "pyproject.toml"
         if pyproj.is_file():
-            p_text = pyproj.read_text(encoding="utf-8")
-            p_text = re.sub(
-                r'version\s*=\s*["\'][^"\']+["\']',
-                f'version = "{canonical_version}"',
-                p_text,
-                count=1,
+            rewrite_text(
+                pyproj,
+                lambda text: re.sub(
+                    r'version\s*=\s*["\'][^"\']+["\']',
+                    f'version = "{canonical_version}"',
+                    text,
+                    count=1,
+                ),
             )
-            pyproj.write_text(p_text, encoding="utf-8")
 
         # 2. .claude-plugin/marketplace.json
         cp_market = self.repo_root / ".claude-plugin" / "marketplace.json"
@@ -98,14 +100,15 @@ class RemediationWorker:
         # 5. integrations/openclaw/SKILL.md
         openclaw = self.repo_root / "integrations" / "openclaw" / "SKILL.md"
         if openclaw.is_file():
-            oc_text = openclaw.read_text(encoding="utf-8")
-            oc_text = re.sub(
-                r'version:\s*["\']?[^"\'\n]+["\']?',
-                f"version: {canonical_version}",
-                oc_text,
-                count=1,
+            rewrite_text(
+                openclaw,
+                lambda text: re.sub(
+                    r'version:\s*["\']?[^"\'\n]+["\']?',
+                    f"version: {canonical_version}",
+                    text,
+                    count=1,
+                ),
             )
-            openclaw.write_text(oc_text, encoding="utf-8")
 
         return True
 

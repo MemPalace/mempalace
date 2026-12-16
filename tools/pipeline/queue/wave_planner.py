@@ -412,7 +412,7 @@ def build_backlog_report(
             f"| `CHANGES_REQUESTED` | **{pr_gate_counts['CHANGES_REQUESTED']}** | Blocked awaiting contributor or maintainer follow-up |",
             f"| `DUPLICATE` | **{pr_gate_counts['DUPLICATE']}** | Superseded by a stronger competing PR targeting the same issue/files |",
             f"| `DRAFT` | **{pr_gate_counts['DRAFT']}** | Marked Draft by author |",
-            f"| `WRONG_BASE` | **{pr_gate_counts['WRONG_BASE']}** | Targets a branch other than `develop`/`main` |",
+            f"| `WRONG_BASE` | **{pr_gate_counts['WRONG_BASE']}** | Targets a branch other than the train target |",
             "",
             "### PR Risk Distribution",
             f"- **LOW**: {pr_risk_counts['LOW']} | **MEDIUM**: {pr_risk_counts['MEDIUM']} | **HIGH** (Neon audit required): {pr_risk_counts['HIGH']}",

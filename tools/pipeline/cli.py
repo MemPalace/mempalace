@@ -261,7 +261,7 @@ def _run_analysis_and_waves(args: argparse.Namespace) -> None:
         f"[2/4] Running 0-token git merge-tree + AST invariants + ruff ({not args.no_ruff}) across {len(prs)} PRs ..."
     )
     t_mt = time.perf_counter()
-    conflict_engine = ConflictGraphEngine(ast_index=ast_index)
+    conflict_engine = ConflictGraphEngine(ast_index=ast_index, target_branch=args.base_ref)
     analyses = conflict_engine.analyze_all_prs(
         prs,
         develop_sha,

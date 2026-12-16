@@ -41,24 +41,90 @@ class ReviewPanel:
         self.guardian = RebaseGuardian(github_client=self.github)
         self.scribe = CommunityFeedbackSynthesizer()
 
-    def _run_stage_b_tests(self, head_oid: str, test_files: list[str]) -> tuple[bool, str]:
-        """Run tests in a throwaway worktree at head_oid."""
+    @staticmethod
+    def _classify_status_checks(status_checks: list[dict]) -> tuple[list[str], list[str]]:
+        """Split a status rollup into `(failed, unfinished)` check descriptions.
+
+        Only a completed SUCCESS / NEUTRAL / SKIPPED counts as passing: a run that
+        is queued, in progress, cancelled or timed out has not verified the head.
+        """
+        failed: list[str] = []
+        unfinished: list[str] = []
+        for check in status_checks:
+            if not check:
+                continue
+            if "context" in check or check.get("__typename") == "StatusContext":
+                name = check.get("context") or "status"
+                url = check.get("targetUrl") or ""
+                state = str(check.get("state") or "").upper()
+                if state == "SUCCESS":
+                    continue
+                target = unfinished if state in ("PENDING", "EXPECTED", "") else failed
+                target.append(f"'{name}' is {state or 'UNKNOWN'} {url}".rstrip())
+                continue
+            name = check.get("name") or "check"
+            url = check.get("detailsUrl") or ""
+            status = str(check.get("status") or "").upper()
+            conclusion = str(check.get("conclusion") or "").upper()
+            if status and status != "COMPLETED":
+                unfinished.append(f"'{name}' is {status} {url}".rstrip())
+            elif conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                continue
+            elif conclusion:
+                failed.append(f"'{name}' concluded {conclusion} {url}".rstrip())
+            else:
+                unfinished.append(f"'{name}' has no conclusion {url}".rstrip())
+        return failed, unfinished
+
+    def _run_stage_b_tests(
+        self,
+        head_oid: str,
+        test_files: list[str],
+        pr_id: Optional[int] = None,
+    ) -> tuple[bool, str]:
+        """Run tests in a throwaway worktree at head_oid.
+
+        Anything that stops the tests from running is reported as not passed, so
+        a merge verdict always rests on a real run.
+        """
         if not test_files:
             return True, "No test files modified; non-test PR."
         if not head_oid:
-            return True, "No head OID; skipped worktree tests."
+            return False, "Tests not run: the PR reports no head commit."
 
         worktree_path = REPO_ROOT / ".worktrees" / f"audit-{head_oid[:7]}"
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            add_proc = subprocess.run(
+
+        def _add_worktree() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
                 ["git", "worktree", "add", "--detach", str(worktree_path), head_oid],
                 capture_output=True,
                 text=True,
                 cwd=str(REPO_ROOT),
             )
+
+        try:
+            if worktree_path.exists():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(worktree_path)],
+                    capture_output=True,
+                    cwd=str(REPO_ROOT),
+                )
+            add_proc = _add_worktree()
+            if add_proc.returncode != 0 and pr_id is not None:
+                # A fork PR's head commit is not local until its pull ref is fetched.
+                subprocess.run(
+                    ["git", "fetch", "origin", "--no-tags", "--quiet", f"refs/pull/{pr_id}/head"],
+                    capture_output=True,
+                    cwd=str(REPO_ROOT),
+                )
+                add_proc = _add_worktree()
             if add_proc.returncode != 0:
-                return True, f"Worktree add skipped for {head_oid[:7]}: {add_proc.stderr.strip()}"
+                return (
+                    False,
+                    f"Tests not run: could not check out {head_oid[:7]} "
+                    f"({add_proc.stderr.strip()[:200]})",
+                )
 
             target_tests = [
                 str(worktree_path / t) for t in test_files if (worktree_path / t).is_file()
@@ -241,14 +307,21 @@ class ReviewPanel:
             return audit
 
         # 3. Status Check Rollup Gate
-        failed_checks = [c for c in status_checks if c.get("conclusion") == "FAILURE"]
-        if failed_checks:
-            for fc in failed_checks:
-                c_name = fc.get("name", "check")
-                c_url = fc.get("detailsUrl", "")
-                blocking_reasons.append(
-                    f"CI check '{c_name}' failed on head {head_oid[:7]}: {c_url}"
+        failed_checks, unfinished_checks = self._classify_status_checks(status_checks)
+        if failed_checks or unfinished_checks or not status_checks:
+            for desc in failed_checks:
+                blocking_reasons.append(f"CI check {desc} on head {head_oid[:7]}")
+            for desc in unfinished_checks:
+                blocking_reasons.append(f"CI check {desc} on head {head_oid[:7]}")
+            if failed_checks:
+                ci_summary = (
+                    f"{len(failed_checks)} CI check(s) did not pass on head {head_oid[:7]}."
                 )
+            elif unfinished_checks:
+                ci_summary = f"{len(unfinished_checks)} CI check(s) have not finished on head {head_oid[:7]}."
+            else:
+                ci_summary = f"No CI checks reported for head {head_oid[:7]}."
+                blocking_reasons.append(ci_summary)
 
             audit = PRReviewAudit(
                 pr_id=pr_id,
@@ -260,11 +333,11 @@ class ReviewPanel:
                 is_internal=is_internal,
                 files=files,
                 verdict=ReviewVerdict.NOT_READY,
-                summary=f"CI check(s) in FAILURE state on head {head_oid[:7]}.",
+                summary=ci_summary,
                 blocking_reasons=blocking_reasons,
                 gates_executed=gates_executed,
                 gates_skipped=["tests"],
-                test_proof=f"Stage A Gate: {len(failed_checks)} CI check(s) failed.",
+                test_proof=f"Stage A Gate: {ci_summary}",
             )
             self.logstream.publish_review_verdict(audit)
             return audit
@@ -317,7 +390,7 @@ class ReviewPanel:
         # 6. Test Execution in Throwaway Worktree
         test_files = [f for f in files if f.startswith("tests/") and f.endswith(".py")]
         gates_executed.append(f"tests@{head_oid[:7]}")
-        tests_passed, test_summary = self._run_stage_b_tests(head_oid, test_files)
+        tests_passed, test_summary = self._run_stage_b_tests(head_oid, test_files, pr_id=pr_id)
         test_proof = test_summary
 
         if not tests_passed:
