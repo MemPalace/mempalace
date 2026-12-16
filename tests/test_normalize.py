@@ -1582,6 +1582,37 @@ def test_continue_json_valid_multi_turn():
     assert "Use your package manager." in result
 
 
+def _continue_item(role, content, **extra):
+    return {"message": {"role": role, "content": content, **extra}, "contextItems": []}
+
+
+def test_continue_json_saved_session_file(tmp_path):
+    """Continue saves each history item as {"message": {...}, "contextItems": [...]}."""
+    session = {
+        "sessionId": "abc-123",
+        "title": "Build failure",
+        "workspaceDirectory": "file:///workspace",
+        "history": [
+            _continue_item("user", [{"type": "text", "text": "Why does the build fail?"}]),
+            _continue_item("thinking", "private reasoning"),
+            _continue_item("assistant", "The lockfile is stale."),
+            _continue_item("tool", "lockfile regenerated", toolCallId="call_1"),
+            _continue_item("user", "How do I verify it?"),
+            _continue_item("assistant", [{"type": "text", "text": "Run npm ci."}]),
+        ],
+    }
+    path = tmp_path / "abc-123.json"
+    path.write_text(json.dumps(session, indent=2), encoding="utf-8")
+
+    result = normalize(str(path))
+
+    assert result == (
+        "> Why does the build fail?\n"
+        "The lockfile is stale.\n[tool] lockfile regenerated\n\n"
+        "> How do I verify it?\nRun npm ci.\n"
+    )
+
+
 def test_continue_json_with_system_messages():
     """System messages are skipped."""
     data = {
