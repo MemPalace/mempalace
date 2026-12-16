@@ -145,6 +145,18 @@ def cmd_serve(args):
         token, token_created = load_or_create_server_token(palace_path)
         token_file = str(server_token_path(palace_path))
     token_path = server_token_path(palace_path)
+    grants_file = getattr(args, "grants_file", None)  # the env var is checked by the server
+    if grants_file is not None:
+        from ..acl.grants import GrantsError, load_for_server
+
+        grants_file = (
+            os.path.abspath(os.path.expanduser(grants_file)) if grants_file.strip() else ""
+        )
+        try:
+            load_for_server(grants_file, token, local_only and not token)
+        except GrantsError as exc:
+            print(f"mempalace: --grants-file refused: {exc}", file=sys.stderr)
+            sys.exit(2)
 
     # Build the child environment. The token goes in the env or by file path,
     # never argv, where ``ps`` would show it. Exactly one form is passed: the
@@ -166,6 +178,8 @@ def cmd_serve(args):
         env[token_file_env] = token_file
     elif token:
         env[token_env] = token
+    if grants_file:
+        env["MEMPALACE_MCP_GRANTS_FILE"] = grants_file
     if not token and not local_only and tokenless:
         env["MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN"] = "1"
 
