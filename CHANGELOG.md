@@ -85,9 +85,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   idempotency key, so a checkpoint job replayed after a crashed worker finds
   the drawer it already filed instead of filing it twice. Direct writes keep
   the old id shape.
+- **On the daemon route, PreCompact no longer waits for the mine.** The hook
+  queues the job and returns; the daemon runs it at once.
+- **A Stop-triggered daemon mine lands 2 to 15 minutes later.** Stop jobs wait
+  for 120 s without a new Stop for the same source, and never longer than
+  15 minutes after the first one (`daemon.debounce.stop`). PreCompact and
+  SessionEnd still run at once.
+- **Repeated checkpoints for one session are coalesced while queued.** A
+  newer checkpoint for a session replaces the one still waiting in the queue
+  (latest wins; it covers the most messages). The same holds for repeated
+  mines of one source.
 
 ### Added
 
+- **The daemon can run a mine's compute in a background-priority child**
+  (`daemon.mine_child`, `MEMPALACE_DAEMON_MINE_CHILD=1`; off by default).
+  The child parses and embeds; every write still runs in the daemon, so the
+  palace keeps one writer. A heartbeat and reaper kill a child that goes
+  silent. Only Linux `SCHED_IDLE` lets the reaper tell a starved child from a
+  wedged one; elsewhere a silent background child gets 10 minutes, not 60 s.
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
