@@ -13,6 +13,7 @@
     taxonomy: {},
     wingTotals: [], // sorted [{ wing, count, roomsCount }]
     workspaceWing: '',
+    agentHost: '',
     palaceOffset: 0,
     palaceLimit: 30,
     palaceTotal: 0,
@@ -360,6 +361,7 @@
     const data = res.data || {};
     state.overview = data;
     state.workspaceWing = data.workspace_wing || '';
+    state.agentHost = data.agent_host || '';
 
     const version = data.version || (data.status && data.status.version) || '3.12.0';
     document.getElementById('version-badge').textContent = `v${version}`;
@@ -1538,7 +1540,7 @@
       typeEl.value = 'patch.ready';
     } else if (preset === 'inbox') {
       const ws = state.workspaceWing || 'mempalace';
-      toAgentEl.value = `windows:antigravity:${ws}`;
+      toAgentEl.value = `${state.agentHost || 'local'}:antigravity:${ws}`;
     }
     loadLogstreamEvents();
   }

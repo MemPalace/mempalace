@@ -794,3 +794,32 @@ def test_lexical_strategy_rejects_media_or_code_task(tmp_path) -> None:
     )
     assert "error" in err
     assert "lexical" in err["error"]
+
+
+@pytest.mark.parametrize(
+    "platform, host",
+    [("win32", "windows"), ("darwin", "macos"), ("linux", "linux"), ("freebsd14", "linux")],
+)
+def test_agent_host_follows_os_family(monkeypatch, platform, host) -> None:
+    bridge = _load_bridge("test_agy_bridge_agent_host")
+    monkeypatch.setattr(bridge.sys, "platform", platform)
+    assert bridge._agent_host() == host
+
+
+def test_overview_reports_agent_host() -> None:
+    bridge = _load_bridge("test_agy_bridge_overview_host")
+    out = bridge._build_overview_response(
+        {"taxonomy": {"taxonomy": {}}, "graph_stats": {}, "status": {}},
+        {},
+        {"events": []},
+        workspace_path="",
+        backend_name="chroma",
+        hub_connected=True,
+    )
+    assert out["agent_host"] == bridge._agent_host()
+
+
+def test_sidecar_ui_has_no_hardcoded_host_identity() -> None:
+    for name in ("app.js", "index.html"):
+        text = (SIDECAR_DIR / name).read_text(encoding="utf-8")
+        assert "windows:antigravity" not in text, name

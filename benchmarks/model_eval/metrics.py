@@ -300,15 +300,17 @@ class HostInfo:
     gpu_vram_mb: int = 0
     ollama_version: str = ""
     os: str = ""
-    hostname: str = ""
+    label: str = ""
 
 
-def gather_host_info() -> HostInfo:
+def gather_host_info(label: str = "") -> HostInfo:
     """Best-effort introspection of the test machine. Failures degrade
-    silently rather than aborting the benchmark."""
-    info = HostInfo()
+    silently rather than aborting the benchmark.
 
-    info.hostname = (_run(["hostname"]) or "").strip()
+    The machine's hostname is never read: results files get committed, so
+    the run is identified only by the caller-chosen ``label``.
+    """
+    info = HostInfo(label=label)
 
     cpuinfo = _read_file("/proc/cpuinfo") or ""
     for line in cpuinfo.splitlines():

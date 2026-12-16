@@ -532,6 +532,15 @@ def _infer_workspace_wing(workspace_path: str, tax_map: dict[str, Any]) -> str:
     return ""
 
 
+def _agent_host() -> str:
+    """Return the OS family used as the host part of a host:harness:project identity."""
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
 def _build_overview_response(
     structure: dict[str, Any],
     kg_stats: Any,
@@ -556,6 +565,7 @@ def _build_overview_response(
         "vector_warming": False if hub_connected else _VECTOR_WARMING,
         "warmup_ms": None if hub_connected else _WARMUP_MS,
         "workspace_wing": workspace_wing,
+        "agent_host": _agent_host(),
         "palace_path": _palace_path(),
         "config_dir": _config_dir(),
         "status": status_obj,

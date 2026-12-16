@@ -5,7 +5,8 @@ Usage:
         --candidates tier1 \\
         --tasks all \\
         --dataset-dir benchmarks/model_eval/datasets \\
-        --output benchmarks/model_eval/results/$(date -u +%Y-%m-%d)-$(hostname).csv
+        --host-label rtx3090 \\
+        --output benchmarks/model_eval/results/$(date -u +%Y-%m-%d)-rtx3090.csv
 
 The matrix per default:
     candidates: all `tier1` entries from candidates.yaml
@@ -18,7 +19,6 @@ import argparse
 import csv
 import dataclasses
 import json
-import socket
 import sys
 import time
 from dataclasses import asdict
@@ -129,7 +129,7 @@ def result_to_row(result: Result) -> dict:
         "e2e_p95_ms": round(result.timing.e2e_p95_ms, 1),
         "vram_resident_mb": result.vram_resident_mb if result.vram_resident_mb else "",
         "vram_peak_mb": result.vram_peak_mb if result.vram_peak_mb else "",
-        "host": result.host.hostname,
+        "host": result.host.label,
         "gpu": result.host.gpu,
         "ollama_version": result.host.ollama_version.split("\n")[0] if result.host.ollama_version else "",
         "run_date": result.run_date,
@@ -175,6 +175,12 @@ def main():
              "other values use dataset.{lang}.jsonl. Example: 'en,pt-BR,es,zh'.",
     )
     parser.add_argument(
+        "--host-label",
+        default="local",
+        help="Name for this machine in results (CSV host column, --output-dir file names). "
+             "The real hostname is never recorded. Example: rtx3090.",
+    )
+    parser.add_argument(
         "--continue-on-error",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -210,7 +216,7 @@ def main():
     # from long multilingual runs stay grouped by locale and are easier to diff.
     # --output writes everything to one CSV (one shared file handle to avoid
     # interleaved buffer corruption across languages).
-    _host = socket.gethostname()
+    _host = args.host_label
     _date = time.strftime("%Y-%m-%d")
 
     def _csv_path(language: str) -> Path:
@@ -270,6 +276,7 @@ def main():
                             embed_model=args.embed_model,
                             language=language,
                             num_ctx=args.num_ctx,
+                            host_label=args.host_label,
                         )
                     except Exception as e:
                         if not args.continue_on_error:

@@ -245,6 +245,7 @@ def run(
     embed_model: str = _EMBED_MODEL,
     language: str = "en",
     num_ctx: Optional[int] = None,
+    host_label: str = "",
 ) -> Result:
     """Run one (model, task, mode) triple. Returns a Result.
 
@@ -252,7 +253,7 @@ def run(
     Labels and room_lists are always loaded from the English files — non-English inputs
     are scored against the same English ground truth (cross-lingual mapping test).
     """
-    host = gather_host_info()
+    host = gather_host_info(host_label)
     run_date = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
 
     if not _LANGUAGE_RE.match(language):
