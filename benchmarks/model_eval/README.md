@@ -190,7 +190,7 @@ No new HTTP plumbing. No reimplementation of provider abstraction. The harness b
 
 ## Hardware reporting
 
-Every result file includes the test machine's metadata (CPU, GPU, VRAM total, Ollama version, OS, hostname). Speed numbers are **not portable across machines** — use them for relative ranking on a single setup. Accuracy numbers cross-port cleanly.
+Every result file includes the test machine's metadata (CPU, GPU, VRAM total, Ollama version, OS, and a host label). The label comes from `MEMPALACE_BENCH_HOST_LABEL` (default `local`), never the machine's hostname, since result files may be committed. Speed numbers are **not portable across machines** — use them for relative ranking on a single setup. Accuracy numbers cross-port cleanly.
 
 ## Contributions welcome
 

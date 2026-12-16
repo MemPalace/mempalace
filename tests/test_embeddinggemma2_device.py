@@ -595,7 +595,7 @@ def test_cuda_oom_at_batch_size_one_raises_a_clear_error(monkeypatch):
     assert "from 4 down to 1" in message
 
 
-# torch's OOM text as Eve's Windows recheck printed it: the first sentence,
+# torch's OOM text as a Windows recheck printed it: the first sentence,
 # then a line per process (bogus 16 EiB figures on Windows) and allocator advice.
 _WINDOWS_TORCH_OOM = (
     "CUDA out of memory. Tried to allocate 36.00 GiB. GPU 0 has a total capacity of "

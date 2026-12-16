@@ -255,8 +255,8 @@ class TestPalaceCoordinate:
     def test_task_create_and_event_list(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
         cmd = (
-            "TASK CREATE project:mempalace from:windows:antigravity:mempalace "
-            'to:windows:claude:mempalace goal:"Implement PQL query engine" '
+            "TASK CREATE project:mempalace from:example:planner:mempalace "
+            'to:example:coder:mempalace goal:"Implement PQL query engine" '
             'branch:feat/pql base:e4f5a6b7 done:"All unit tests pass"'
         )
         req = {
@@ -275,7 +275,7 @@ class TestPalaceCoordinate:
         # Append a second event
         second_cmd = (
             "EVENT APPEND type:status stream:project/mempalace room:status "
-            'from:windows:claude:mempalace to:windows:antigravity:mempalace body:"Task acknowledged"'
+            'from:example:coder:mempalace to:example:planner:mempalace body:"Task acknowledged"'
         )
         second_res = mcp_light_server.handle_light_request(
             {
@@ -313,7 +313,7 @@ class TestPalaceCoordinate:
             "method": "tools/call",
             "params": {
                 "name": "palace_coordinate",
-                "arguments": "EVENT INBOX to:windows:claude:mempalace",
+                "arguments": "EVENT INBOX to:example:coder:mempalace",
             },
         }
         inbox_res = mcp_light_server.handle_light_request(inbox_req)
