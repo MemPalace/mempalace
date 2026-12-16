@@ -1,11 +1,11 @@
-"""Phase 2 Track 1 Train Builder: assembles atomic-commit wave branches + Neon Blind Audit Packets.
+"""Phase 2 Track 1 Train Builder: assembles atomic-commit wave branches + Blind Audit Packets.
 
 Multi-layer defense-in-depth per stacked PR:
   Layer 0: Clean git merge onto `train/<wave_id>` in an isolated worktree + ruff + AST invariants
-  Layer 1: `embeddinggemma-2` existing-helper & sibling-handler lookup
+  Layer 1: embedding-based existing-helper & sibling-handler lookup
   Layer 3: `/v1/systemone` veto-only surgical defect gate (NEVER approves!)
   Layer 4: Per-commit impacted `pytest` verification + auto-quarantine on failure
-  Output:  Local atomic-commit branch (`Co-authored-by` preserved) + Neon Blind Wave Audit Packet.
+  Output:  Local atomic-commit branch (`Co-authored-by` preserved) + Blind Wave Audit Packet.
            Never pushes to GitHub or merges without explicit human approval.
 """
 
@@ -471,7 +471,7 @@ class TrainBuilder:
                         )
                         continue
                 elif doc_flags or structural_flags:
-                    s1_decision = GateDecision.FLAG_FOR_NEON.value
+                    s1_decision = GateDecision.FLAG_FOR_REVIEW.value
 
                 # 4. Commit atomically preserving true non-merge content authors (never merge commits)
                 co_authors = self._resolve_content_co_authors(
@@ -554,7 +554,7 @@ class TrainBuilder:
                     )
                 )
 
-            # Write combined wave diff + Neon Blind Wave Audit Packet
+            # Write combined wave diff + Blind Wave Audit Packet
             diff_file = out_dir / f"{wave.wave_id}.diff"
             packet_file = out_dir / f"{wave.wave_id}.md"
             combined_diff = self._git(
@@ -562,7 +562,7 @@ class TrainBuilder:
             ).stdout
             diff_file.write_text(combined_diff, encoding="utf-8")
             packet_file.write_text(
-                self._render_neon_audit_packet(wave, result, diff_file),
+                self._render_audit_packet(wave, result, diff_file),
                 encoding="utf-8",
             )
             result.diff_path = str(diff_file)
@@ -575,16 +575,16 @@ class TrainBuilder:
         return result
 
     @staticmethod
-    def _render_neon_audit_packet(
+    def _render_audit_packet(
         wave: SubsystemWave,
         res: TrainBuildResult,
         diff_file: Path,
     ) -> str:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         lines = [
-            f"# Neon Blind Wave Audit Packet — `{wave.wave_id}`",
+            f"# Blind Wave Audit Packet — `{wave.wave_id}`",
             "",
-            f"> **Generated**: {now} | **Branch**: `{res.branch_name}` -> `{res.base_ref}` | **Status**: AWAITING NEON & HUMAN APPROVAL",
+            f"> **Generated**: {now} | **Branch**: `{res.branch_name}` -> `{res.base_ref}` | **Status**: AWAITING HUMAN APPROVAL",
             "> **Safety Policy**: Local NInfer `/v1/systemone` is **veto/flag-only** and NEVER approves PRs. Review this packet before pushing or opening a Train PR.",
             "",
             f"- **Landed Atomic Commits**: **{len(res.landed)}**",
@@ -604,7 +604,7 @@ class TrainBuilder:
 
         flagged = [lc for lc in res.landed if lc.flags or lc.helper_overlaps]
         if flagged:
-            lines.extend(["", "## 2. Layer 1 & Layer 3 Flags for Neon Attention", ""])
+            lines.extend(["", "## 2. Layer 1 & Layer 3 Flags for Reviewer Attention", ""])
             for lc in flagged:
                 lines.append(f"### PR #{lc.pr_number} (`{lc.commit_sha[:8]}`)")
                 for fl in lc.flags:

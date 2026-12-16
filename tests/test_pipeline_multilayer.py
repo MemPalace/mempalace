@@ -1,4 +1,4 @@
-"""Unit tests for Multi-Layer NInfer wiring (embeddinggemma-2, /v1/systemone veto gate, TrainBuilder, bisect_eject)."""
+"""Unit tests for Multi-Layer NInfer wiring (embeddings, /v1/systemone veto gate, TrainBuilder, bisect_eject)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def test_cosine_top_k_and_semantic_helper_lookup(tmp_path: Path):
     class _FakeEmbed:
         def probe(self):
             return EmbedProbeResult(
-                ok=True, base_url="http://127.0.0.1:8011/v1", model="embeddinggemma-2", dim=3
+                ok=True, base_url="http://embed.invalid/v1", model="embed-model", dim=3
             )
 
         def embed_texts(self, texts, *, max_chars=2400):
@@ -78,7 +78,7 @@ def test_systemone_defect_gate_never_approves_and_enforces_veto():
         def probe(self):
             return NInferProbeResult(
                 ok=True,
-                base_url="http://127.0.0.1:8010/v1",
+                base_url="http://llm.invalid/v1",
                 supports_chat=True,
                 supports_rerank=True,
                 supports_systemone=True,
@@ -106,7 +106,7 @@ def test_systemone_defect_gate_never_approves_and_enforces_veto():
     r_clean = clean_gate.inspect_diff("PR#ok", "+x = 1", ["mempalace/cli/cmd.py"])
     assert r_clean.decision == GateDecision.NO_DEFECT_FLAGGED
 
-    # 3. Helper overlap flags for Neon even when SystemOne scores clean
+    # 3. Helper overlap flags for the reviewer even when SystemOne scores clean
     class _FakeSem:
         def find_similar_helpers_for_diff(self, diff_text, changed_files, **kw):
             return [
@@ -124,7 +124,7 @@ def test_systemone_defect_gate_never_approves_and_enforces_veto():
         semantic_index=_FakeSem(),  # type: ignore[arg-type]
     )
     r_flag = flag_gate.inspect_diff("PR#3012", "+def _atomic_save(): pass", ["mempalace/diary.py"])
-    assert r_flag.decision == GateDecision.FLAG_FOR_NEON
+    assert r_flag.decision == GateDecision.FLAG_FOR_REVIEW
     assert any("atomic_write_json" in fl for fl in r_flag.flags)
 
 
@@ -302,10 +302,10 @@ def test_train_builder_uses_non_merge_content_author_and_defaults_to_refs(tmp_pa
         "-am",
         "docs: update guide",
         env={
-            "GIT_AUTHOR_NAME": "Isabel Wu",
-            "GIT_AUTHOR_EMAIL": "isabel@example.com",
-            "GIT_COMMITTER_NAME": "Isabel Wu",
-            "GIT_COMMITTER_EMAIL": "isabel@example.com",
+            "GIT_AUTHOR_NAME": "Test Contributor",
+            "GIT_AUTHOR_EMAIL": "contributor@example.com",
+            "GIT_COMMITTER_NAME": "Test Contributor",
+            "GIT_COMMITTER_EMAIL": "contributor@example.com",
         },
     )
     # Maintainer advances develop and merges develop into PR branch (last commit is maintainer merge!)
@@ -329,7 +329,7 @@ def test_train_builder_uses_non_merge_content_author_and_defaults_to_refs(tmp_pa
                 item_type="pr",
                 number=2077,
                 title="docs: update guide",
-                author="wuisabel-gif",
+                author="test-contributor",
                 subsystem="docs",
                 track=WaveTrack.TRACK1_CLEAN_PR,
                 risk_tier=RiskTier.LOW,
@@ -343,8 +343,8 @@ def test_train_builder_uses_non_merge_content_author_and_defaults_to_refs(tmp_pa
     res = builder.build_wave(wave, run_tests=False, run_systemone_gate=False, keep_branch=True)
     assert len(res.landed) == 1
     msg = git("show", "-s", "--format=%B", res.landed[0].commit_sha)
-    # Must credit Isabel Wu (non-merge author), NOT Maintainer, and emit Refs #2438 (not Closes)
-    assert "Co-authored-by: Isabel Wu <isabel@example.com>" in msg
+    # Must credit Test Contributor (non-merge author), NOT Maintainer, and emit Refs #2438 (not Closes)
+    assert "Co-authored-by: Test Contributor <contributor@example.com>" in msg
     assert "Refs #2438" in msg
     assert "Closes #2438" not in msg
     # Must flag both missing cited path and deleted prose lines in Audit Packet
