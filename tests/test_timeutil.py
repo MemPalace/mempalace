@@ -68,6 +68,13 @@ class TestParsing:
     def test_unusable_values_are_none(self, value):
         assert parse_timestamp(value) is None
 
+    @pytest.mark.parametrize("suffix", ["+05:30Z", "-04:00z", "ZZ"])
+    def test_conflicting_time_zones(self, suffix):
+        value = "2026-03-02T10:00:00" + suffix
+        with pytest.raises(ValueError):
+            parse_iso(value)
+        assert parse_timestamp(value) is None
+
     def test_parse_iso_raises_on_garbage(self):
         with pytest.raises(ValueError):
             parse_iso("next tuesday")
