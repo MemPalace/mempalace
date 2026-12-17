@@ -41,6 +41,7 @@ from .hub_client import (  # noqa: E402
     HubClient,
     proxy_error_response,
     search_settings_overridden,
+    sent_nothing,
     tool_result,
 )
 from .query_parser import (  # noqa: E402
@@ -1383,7 +1384,7 @@ class _LightHubProxy:
             self.hub = None
             self._tool_schemas = None
             self._wings_cache = None
-            if underlying in READ_ONLY_REFUSED_TOOLS:
+            if underlying in READ_ONLY_REFUSED_TOOLS and not sent_nothing(exc):
                 return proxy_error_response(request, failed_url, exc)
             restarted = HubClient.discover(self.palace_path) if self.palace_path else None
             # A hub restarted on the same port writes a new listener key.

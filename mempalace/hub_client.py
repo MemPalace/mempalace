@@ -159,6 +159,11 @@ FORWARD_ERRORS = (
 )
 
 
+def sent_nothing(exc: BaseException) -> bool:
+    """Whether the request was refused before any byte of it was sent."""
+    return isinstance(exc, HubIdentityError)
+
+
 def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
     """The JSON-RPC error for a request the hub may have run but did not answer.
 
@@ -311,15 +316,24 @@ class HubClient:
             nonce = secrets.token_urlsafe(24)
             conn.request("GET", f"/healthz?nonce={nonce}", headers=hub_request_headers())
             response = conn.getresponse()
-            response.read()
+            refused = HubIdentityError(
+                f"the process answering at {self.base_url} did not prove it is this "
+                "palace's hub; sending it nothing"
+            )
+            # Judge the reply from its headers before reading a body whose size
+            # the listener chose: the hub's is three bytes.
+            if response.status != 200 or response.length is None or response.length > 64:
+                raise refused
             proof = response.getheader(server_registry.LISTENER_PROOF_HEADER) or ""
             peer = conn.sock.getpeername() if conn.sock is not None else None
-            expected = server_registry.listener_proof(key, nonce, peer) if peer else ""
-            if response.status != 200 or not expected or not hmac.compare_digest(proof, expected):
-                raise HubIdentityError(
-                    f"the process answering at {self.base_url} did not prove it is this "
-                    "palace's hub; sending it nothing"
-                )
+            try:
+                expected = server_registry.listener_proof(key, nonce, peer) if peer else ""
+                proven = bool(expected) and proof.isascii() and hmac.compare_digest(proof, expected)
+            except (TypeError, ValueError, IndexError) as exc:
+                raise refused from exc
+            if not proven:
+                raise refused
+            response.read()
             if response.will_close or conn.sock is None:
                 raise HubIdentityError(
                     f"the hub at {self.base_url} closed the verified connection; sending it nothing"
@@ -437,6 +451,10 @@ def forward_tool_call(
         if exc.code == 401:
             return False, None
         return True, {"success": False, "error": f"hub refused {tool_name} ({exc.code})"}
+    except HubIdentityError as exc:
+        # Raised before anything was sent, so the write is still the caller's.
+        logger.warning("%s", exc)
+        return False, None
     except Exception:
         logger.debug("hub tool call %s did not complete", tool_name, exc_info=True)
         return True, None

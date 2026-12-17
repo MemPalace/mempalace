@@ -305,6 +305,50 @@ class TestListenerProof:
             server.server_close()
         assert posted == []
 
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            # A proof header that is not ASCII must not crash the comparison.
+            [(server_registry.LISTENER_PROOF_HEADER, "\u00e9\u00e9"), ("Content-Length", "3")],
+            # A body size the listener chose is never allocated.
+            [("Content-Length", "100000000000000")],
+            # No length at all: refused before reading.
+            [],
+        ],
+    )
+    def test_a_hostile_healthz_reply_is_refused_cleanly(self, isolated_home, monkeypatch, headers):
+        self._secret_setup(isolated_home, monkeypatch)
+        posted = []
+
+        class Hostile(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(b"ok\n")
+                self.close_connection = True
+
+            def do_POST(self):
+                posted.append(self.headers.get("Authorization"))
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hostile)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = HubClient(str(isolated_home / "palace"), hub_info(server.server_address[1]))
+            assert client.healthy() is False
+            with pytest.raises(HubIdentityError):
+                client.post({})
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert posted == []
+
     def test_the_proof_covers_the_nonce_and_the_address(self):
         key, nonce = "k" * 43, "n" * 32
         base = server_registry.listener_proof(key, nonce, ("127.0.0.1", 8765))

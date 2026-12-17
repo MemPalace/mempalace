@@ -23,7 +23,7 @@ import pytest
 
 from mempalace import cli, hub_client, server_registry
 from mempalace.config import MempalaceConfig
-from tests._hub_fakes import LISTENER_KEY, answer_healthz
+from tests._hub_fakes import LISTENER_KEY, ProvingHub, answer_healthz
 
 
 @pytest.fixture
@@ -904,6 +904,31 @@ class TestForwardDiaryWriteToHub:
     ``cmd_mine`` forwards to the hub; the diary path had no such forward.
     """
 
+    def test_an_impostor_after_the_health_check_leaves_the_write_to_the_caller(
+        self, isolated_home, monkeypatch
+    ):
+        """The hub that passed the probe was replaced before the call: nothing was sent."""
+        from mempalace.hub_client import HubClient, forward_tool_call
+
+        palace = str(isolated_home / "palace")
+        impostor = ProvingHub(key="not-the-recorded-key")
+        try:
+            server_registry.write_serverinfo(
+                palace,
+                host="127.0.0.1",
+                port=impostor.port,
+                scheme="http",
+                read_only=False,
+                listener_key=LISTENER_KEY,
+            )
+            _disown_record(palace)
+            monkeypatch.setattr(HubClient, "healthy", lambda self, timeout=0: True)
+            result = forward_tool_call(palace, "mempalace_diary_write", {"entry": "private"})
+        finally:
+            impostor.stop()
+        assert result == (False, None)
+        assert impostor.bodies == [] and impostor.tokens == []
+
     def test_forwards_the_checkpoint_and_returns_the_hub_result(self, isolated_home, fake_hub):
         palace = str(isolated_home / "palace")
         _register_hub(palace, fake_hub)
@@ -1362,6 +1387,37 @@ class TestStdioProxy:
         assert local_calls == [request]
         assert response["result"] == "local"
 
+    def test_an_impostor_listener_leaves_a_mutating_request_to_run_locally(
+        self, proxied_palace, monkeypatch
+    ):
+        """It never proved it is the hub, so nothing was sent and nothing can be replayed."""
+        from mempalace import mcp_server
+
+        local_calls = self._local_sentinel(monkeypatch)
+        impostor = ProvingHub(key="not-the-recorded-key")
+        try:
+            server_registry.write_serverinfo(
+                proxied_palace,
+                host="127.0.0.1",
+                port=impostor.port,
+                scheme="http",
+                read_only=False,
+                listener_key=LISTENER_KEY,
+            )
+            self._disown_record(proxied_palace)
+            request = {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "mempalace_add_drawer", "arguments": {"content": "x"}},
+            }
+            response = mcp_server._dispatch_stdio_request(request)
+        finally:
+            impostor.stop()
+        assert local_calls == [request]
+        assert response["result"] == "local"
+        assert impostor.bodies == [] and impostor.tokens == []
+
     def test_unreachable_hub_mutating_request_errors_without_local_replay(
         self, proxied_palace, monkeypatch
     ):
@@ -1489,6 +1545,7 @@ class TestServeHttpRegistersServerinfo:
 
             def serve_forever(self, poll_interval=0.5):
                 observed["during"] = server_registry.read_live_serverinfo(palace)
+                observed["served_key"] = getattr(self, "listener_key", None)
                 raise KeyboardInterrupt
 
         monkeypatch.setattr(mcp_server, "_build_http_server", lambda h, p: DummyHTTPd())
@@ -1500,6 +1557,8 @@ class TestServeHttpRegistersServerinfo:
         assert "mine_include_subagents" in observed["during"]["capabilities"]
         # A fresh listener key per hub run, so local clients can verify it.
         assert len(observed["during"]["listener_key"]) >= 32
+        # The key the record names is the one this server proves with.
+        assert observed["served_key"] == observed["during"]["listener_key"]
         # After shutdown the record is gone — no stale forwarding target.
         assert server_registry.read_live_serverinfo(palace) is None
 

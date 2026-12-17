@@ -464,6 +464,46 @@ def test_light_hub_proxy_does_not_replay_mutating_errors() -> None:
     assert "hub down" in resp["error"]["message"]
 
 
+def test_light_hub_proxy_retries_a_hub_restarted_on_the_same_port(monkeypatch) -> None:
+    """A restart writes a new listener key; the first write must reach the new hub."""
+    from mempalace.hub_client import HubIdentityError
+
+    old = HubClient("/palace", {"host": "127.0.0.1", "port": 8765, "listener_key": "old-key"})
+    new = HubClient("/palace", {"host": "127.0.0.1", "port": 8765, "listener_key": "new-key"})
+    proxy = mcp_light_server._LightHubProxy(old, "/palace")
+    monkeypatch.setattr(HubClient, "discover", classmethod(lambda cls, _p: new))
+    sent = []
+
+    def forward(request):
+        if proxy.hub is old:
+            raise HubIdentityError("the old key no longer proves anything")
+        sent.append(request)
+        if request.get("method") == "tools/list":
+            return {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}
+        return {
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"content": [{"type": "text", "text": json.dumps({"success": True})}]},
+        }
+
+    proxy._forward = forward
+    resp = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "palace_exec",
+                "arguments": {"action": "add_drawer", "wing": "w", "room": "r", "content": "hi"},
+            },
+        }
+    )
+    assert "error" not in resp, resp
+    assert proxy.hub is new
+    writes = [r for r in sent if (r.get("params") or {}).get("name") == "mempalace_add_drawer"]
+    assert len(writes) == 1
+
+
 def test_light_server_subprocess_hub_proxy_stays_light(tmp_path) -> None:
     """Running mempalace.mcp_light_server against a live hub never imports chromadb/numpy."""
     from mempalace import server_registry
