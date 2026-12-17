@@ -63,12 +63,13 @@ follow a restarted hub — without touching their config. Set
 `MEMPALACE_HUB_FORWARD=0` to opt out.
 
 Local agents that speak HTTP natively can also connect directly to
-`http://127.0.0.1:8765/mcp` with the hub's token, which `mempalace serve`
-stores at the path it prints (`~/.mempalace/server/<key>/token`):
+`http://127.0.0.1:8765/mcp` with the hub's token. `mempalace serve` prints
+where it stores it (`~/.mempalace/server/<key>/token`):
 
 ```bash
+TOKEN_FILE=~/.mempalace/server/<key>/token   # the path serve printed
 claude mcp add --transport http mempalace http://127.0.0.1:8765/mcp \
-  --header "Authorization: Bearer $MEMPALACE_MCP_HTTP_TOKEN"
+  --header "Authorization: Bearer $(cat "$TOKEN_FILE")"
 ```
 
 ## 3. Bring in remote machines
@@ -89,9 +90,8 @@ The hub requires a bearer token on every bind, loopback included: it reuses or
 auto-generates one stored `0600` at `~/.mempalace/server/<key>/token` (the
 path is printed at startup), and local `mempalace` clients read it from there.
 Hand that token to remote agents, or pass your own with `--token` /
-`MEMPALACE_MCP_HTTP_TOKEN`. Once a proxy publishes the hub or it binds a
-network address, it also mines only under the roots you allow (see
-[Remote / Team Server](/guide/remote-server)).
+`MEMPALACE_MCP_HTTP_TOKEN`. Mines from remote agents run only under the roots
+you allow on the hub's host (see [Remote / Team Server](/guide/remote-server)).
 
 ::: warning Never expose the logstream unauthenticated
 Events and artifacts carry work metadata and patch contents. The hub's

@@ -357,6 +357,44 @@ def _http_proxied(headers) -> bool:
     return False
 
 
+def _http_loopback_address(value: str) -> bool:
+    import ipaddress
+
+    text = (value or "").strip().strip("[]")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text.lower() == "localhost"
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+def _http_host_header_name(value: str) -> str:
+    text = (value or "").strip()
+    if text.startswith("["):
+        return text[1 : text.find("]")] if "]" in text else text
+    return text.rsplit(":", 1)[0] if text.count(":") == 1 else text
+
+
+def _http_request_may_be_remote(handler) -> bool:
+    """Whether this request may come from another machine.
+
+    It may when a proxy header is present, when the peer is not a loopback
+    address, or, on a hub a proxy publishes or a network bind, when the Host
+    header names something other than loopback. A local caller (the CLI, the
+    save hooks, a stdio proxy) dials 127.0.0.1 with no proxy headers. A raw TCP
+    forwarder leaves no trace; listing allowed mine roots covers that case.
+    """
+    if _http_proxied(handler.headers):
+        return True
+    peer = handler.client_address[0] if handler.client_address else ""
+    if not _http_loopback_address(peer):
+        return True
+    if not getattr(handler.server, "network_reachable", True):
+        return False
+    return not _http_loopback_address(_http_host_header_name(handler.headers.get("Host") or ""))
+
+
 def _http_client_identity(handler) -> tuple[str, dict]:
     headers = handler.headers
     peer = handler.client_address[0] if handler.client_address else ""
@@ -1620,10 +1658,8 @@ def _build_http_server(host: str, port: int):
             # Locking policy lives in _http_dispatch: global lock for
             # Chroma-touching tools, lock-free for logstream tools.
             # Tools run on this thread; mempalace_mine reads the flag to confine
-            # what a hub other machines can reach may read from the host.
-            network_flag = _mine_network_request.set(
-                bool(getattr(self.server, "network_reachable", True))
-            )
+            # what a caller on another machine may read from the host.
+            network_flag = _mine_network_request.set(_http_request_may_be_remote(self))
             try:
                 dispatch = _http_dispatch_light if path == _HTTP_LIGHT_MCP_PATH else _http_dispatch
                 response = dispatch(request)
@@ -1689,7 +1725,7 @@ def _build_http_server(host: str, port: int):
         httpd.socket = _wrap_tls(httpd.socket, tls_cert, tls_key)
         httpd.scheme = "https"
     httpd.local_only_tokenless = not auth_token and _http_local_only(host)
-    # Reachable from other machines: mines are confined to allowed roots.
+    # Reachable from other machines: a non-loopback Host marks a remote caller.
     httpd.network_reachable = not _http_local_only(host)
     httpd.same_origins = _http_same_origins(httpd.scheme, bound_port)
     return httpd

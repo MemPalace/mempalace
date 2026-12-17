@@ -10,11 +10,20 @@ rules apply:
   ``~/.mempalace`` (the hub's and the daemon's bearer tokens), the daemon state
   root and the file a hub token is read from. A source inside one of them, or
   one that contains one, is refused.
-* A hub other machines can reach mines only under the roots its operator lists
-  in ``MEMPALACE_MINE_ALLOWED_ROOTS`` (separated by ``os.pathsep``) or in
+* A request that may come from another machine (the HTTP transport decides:
+  a non-loopback client, proxy headers, or a public Host on a hub a proxy
+  publishes) mines only under the roots the operator lists in
+  ``MEMPALACE_MINE_ALLOWED_ROOTS`` (separated by ``os.pathsep``) or in
   ``config.json`` ``mine_allowed_roots``. With none listed it mines nothing.
-  A hub only this machine can reach, stdio and the CLI keep mining any
-  directory the user can read: whoever reaches them already holds that access.
+  Once roots are listed they confine every mine, on any transport, which is
+  the switch for a hub behind a forwarder that leaves no trace in the request.
+  Without roots, a caller on this machine (stdio, the CLI and the save hooks,
+  directly or through the hub) mines any directory the user can read: it
+  already holds that access.
+
+Paths are compared both as canonical strings and by file identity
+(``st_dev``/``st_ino``), so an extended-length (``\\?\\``) or UNC spelling on Windows, or a case
+variant on a case-insensitive macOS volume, names the same protected place.
 
 Keep this module import-light: the hub imports it, and hooks reach it through
 the CLI.
@@ -29,38 +38,92 @@ from typing import Iterable, Optional
 ALLOWED_ROOTS_ENV = "MEMPALACE_MINE_ALLOWED_ROOTS"
 ALLOWED_ROOTS_KEY = "mine_allowed_roots"
 
-# Set by the HTTP transport around one request: True when the hub serving it
-# is reachable from other machines. Tool handlers run on the request's own
-# thread, so the value is scoped to that request.
+# Set by the HTTP transport around one request: True when the request may come
+# from another machine. Tool handlers run on the request's own thread, so the
+# value is scoped to that request.
 network_request: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mempalace_mine_network_request", default=False
 )
 
 
-def _canonical(path: str) -> str:
-    return os.path.normcase(os.path.abspath(os.path.realpath(os.path.expanduser(str(path)))))
+def _resolved(path) -> str:
+    """Absolute, symlink-resolved ``path`` with Windows' extended prefix removed."""
+    resolved = os.path.abspath(os.path.realpath(os.path.expanduser(str(path))))
+    if os.name == "nt":
+        if resolved.startswith("\\\\?\\UNC\\"):
+            resolved = "\\\\" + resolved[len("\\\\?\\UNC\\") :]
+        elif resolved.startswith("\\\\?\\"):
+            resolved = resolved[len("\\\\?\\") :]
+    return resolved
 
 
-def _contains(parent: str, child: str) -> bool:
-    """True when canonical ``child`` is ``parent`` or lies below it."""
+def _canonical(path) -> str:
+    return os.path.normcase(_resolved(path))
+
+
+def _identity(path: str):
     try:
-        return os.path.commonpath([parent, child]) == parent
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not st.st_ino:
+        # Some filesystems report no file id; the string check still applies.
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _lineage(path: str):
+    """``path`` and each of its parents, up to the root."""
+    current = path
+    while True:
+        yield current
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            return
+        current = parent
+
+
+class _Place:
+    """One path, by canonical string and by the file identity of it and its parents."""
+
+    def __init__(self, path):
+        self.resolved = _resolved(path)
+        self.canonical = os.path.normcase(self.resolved)
+        self.identity = _identity(self.resolved)
+
+    def ids_up(self):
+        for step in _lineage(self.resolved):
+            ident = _identity(step)
+            if ident is not None:
+                yield ident
+
+
+def _contains(parent: _Place, child: _Place) -> bool:
+    """True when ``child`` is ``parent`` or lies below it."""
+    try:
+        if os.path.commonpath([parent.canonical, child.canonical]) == parent.canonical:
+            return True
     except ValueError:
-        # Different drives, or one path relative: neither contains the other.
-        return False
+        # Different drives or path forms: fall through to the identity check.
+        pass
+    return parent.identity is not None and parent.identity in set(child.ids_up())
 
 
-def protected_paths(config) -> list[tuple[str, str]]:
-    """``(label, canonical path)`` for every location a mine must not read."""
+def protected_paths(config, extra: Iterable = ()) -> list[tuple[str, _Place]]:
+    """``(label, place)`` for every location a mine must not read.
+
+    ``extra`` adds credential files the caller knows of, such as the hub's TLS
+    key from its command line.
+    """
     from . import paths
 
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, _Place]] = []
 
     def add(label: str, path) -> None:
         if not path or not str(path).strip():
             return
         try:
-            found.append((label, _canonical(str(path))))
+            found.append((label, _Place(str(path))))
         except (OSError, ValueError, RuntimeError):
             pass
 
@@ -73,12 +136,21 @@ def protected_paths(config) -> list[tuple[str, str]]:
         # No resolvable home directory: nothing there to protect.
         pass
     add("the daemon state directory", os.environ.get("MEMPALACE_DAEMON_STATE_ROOT", ""))
-    add("the hub token file", os.environ.get("MEMPALACE_MCP_HTTP_TOKEN_FILE", ""))
+    # Every secret MemPalace reads from a file (MEMPALACE_<NAME>_FILE), and the
+    # hub's TLS key and certificate.
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if upper.startswith("MEMPALACE_") and upper.endswith("_FILE"):
+            add("a credential file MemPalace is configured with", value)
+    for name in ("MEMPALACE_MCP_TLS_KEY", "MEMPALACE_MCP_TLS_CERT"):
+        add("a credential file MemPalace is configured with", os.environ.get(name, ""))
+    for path in extra:
+        add("a credential file MemPalace is configured with", path)
     return found
 
 
-def allowed_roots(config) -> list[str]:
-    """Canonical allowed mine roots: the env list, else ``config.json``.
+def allowed_roots(config) -> list[_Place]:
+    """Allowed mine roots: the env list, else ``config.json``.
 
     Relative entries are ignored: a root must name one place whatever the
     hub's working directory is.
@@ -92,25 +164,27 @@ def allowed_roots(config) -> list[str]:
     for entry in entries:
         text = os.path.expanduser(str(entry).strip())
         if text and os.path.isabs(text):
-            roots.append(_canonical(text))
+            roots.append(_Place(text))
     return roots
 
 
 def include_ignored_refusal(include_ignored) -> Optional[str]:
-    """An error for ``include_ignored`` entries that point outside the source."""
+    """An error for ``include_ignored`` entries that climb out of the source.
+
+    The miner matches entries against paths relative to the source and strips
+    a leading ``/``, so only a ``..`` segment can try to name something above
+    it; refuse that rather than rely on it never matching.
+    """
     for entry in include_ignored or []:
-        text = str(entry).strip().replace("\\", "/")
-        if text.startswith("/") or os.path.isabs(text) or (len(text) > 1 and text[1] == ":"):
-            return f"include_ignored entries must be project-relative paths, not {entry!r}"
-        if ".." in text.split("/"):
+        if ".." in str(entry).strip().replace("\\", "/").split("/"):
             return f"include_ignored entries must stay inside the source, not {entry!r}"
     return None
 
 
-def mine_source_refusal(source: str, config) -> Optional[str]:
+def mine_source_refusal(source: str, config, extra_protected: Iterable = ()) -> Optional[str]:
     """Why ``source`` may not be mined, or None when it may."""
-    target = _canonical(source)
-    for label, protected in protected_paths(config):
+    target = _Place(source)
+    for label, protected in protected_paths(config, extra_protected):
         if _contains(protected, target):
             return f"refusing to mine {source!r}: it is inside {label}, which holds MemPalace's own data and credentials"
         if _contains(target, protected):
@@ -118,8 +192,8 @@ def mine_source_refusal(source: str, config) -> Optional[str]:
                 f"refusing to mine {source!r}: it contains {label}, which holds MemPalace's "
                 "own data and credentials; mine a narrower directory"
             )
-    if network_request.get():
-        roots = allowed_roots(config)
+    roots = allowed_roots(config)
+    if network_request.get() or roots:
         if not roots:
             return (
                 "this hub is reachable from other machines, so it mines only under allowed "

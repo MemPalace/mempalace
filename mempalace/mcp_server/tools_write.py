@@ -909,8 +909,9 @@ def tool_mine(
     # machines can reach mines only under its operator's allowed roots.
     from ..mine_scope import include_ignored_refusal, mine_source_refusal
 
+    tls_files = (getattr(_args, "tls_key", None), getattr(_args, "tls_cert", None))
     refusal = include_ignored_refusal(include_ignored) or (
-        mine_source_refusal(src, _config) if src else None
+        mine_source_refusal(src, _config, [p for p in tls_files if p]) if src else None
     )
     if refusal:
         return {"success": False, "error": refusal, "error_class": "PermissionError"}

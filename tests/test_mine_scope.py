@@ -102,8 +102,8 @@ def test_daemon_state_root_and_token_file_from_env_are_refused(tmp_path, home, m
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
     cfg = _cfg(tmp_path)
     assert "daemon state" in mine_scope.mine_source_refusal(str(daemon_root / "k"), cfg)
-    assert "token file" in mine_scope.mine_source_refusal(str(token_file), cfg)
-    assert "token file" in mine_scope.mine_source_refusal(str(token_dir), cfg)
+    assert "credential file" in mine_scope.mine_source_refusal(str(token_file), cfg)
+    assert "credential file" in mine_scope.mine_source_refusal(str(token_dir), cfg)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
@@ -128,17 +128,69 @@ def test_a_config_without_config_dir_still_works(tmp_path, home):
 # ── include_ignored stays inside the source ─────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "entry",
-    ["/etc/passwd", "../outside.txt", "a/../../b", "..\\up", "C:\\Users\\x", "c:/x"],
-)
-def test_include_ignored_cannot_leave_the_source(entry):
+@pytest.mark.parametrize("entry", ["../outside.txt", "a/../../b", "..\\up", " .. "])
+def test_include_ignored_cannot_climb_out_of_the_source(entry):
     assert mine_scope.include_ignored_refusal([entry])
 
 
-@pytest.mark.parametrize("entries", [None, [], [".agents/notes.md", "docs/a b.md", "..x/y"]])
+@pytest.mark.parametrize(
+    "entries",
+    # The miner strips a leading "/" and matches entries relative to the source,
+    # so these stay project-relative; refusing them would only break the CLI.
+    [None, [], [".agents/notes.md", "docs/a b.md", "..x/y", "/dist", "a:b.md"]],
+)
 def test_project_relative_include_ignored_is_accepted(entries):
     assert mine_scope.include_ignored_refusal(entries) is None
+
+
+# ── Other spellings of a protected place ────────────────────────────────
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path forms")
+def test_extended_length_and_unc_spellings_of_the_palace_are_refused(tmp_path, home):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "peers.json").write_text("{}", encoding="utf-8")
+    cfg = _cfg(tmp_path)
+    resolved = os.path.realpath(palace)
+    spellings = ["\\\\?\\" + resolved]
+    drive, rest = os.path.splitdrive(resolved)
+    unc = f"\\\\localhost\\{drive[0]}$" + rest
+    if os.path.exists(unc):  # the admin share is not always reachable
+        spellings.append(unc)
+    for spelling in spellings:
+        assert mine_scope.mine_source_refusal(spelling, cfg), spelling
+        peers = os.path.join(spelling, "peers.json")
+        assert mine_scope.mine_source_refusal(peers, cfg), peers
+
+
+def test_a_case_variant_of_a_protected_dir_is_refused(tmp_path, home):
+    palace = tmp_path / "Palace"
+    palace.mkdir()
+    variant = tmp_path / "pALACE"
+    if not variant.exists():
+        pytest.skip("case-sensitive filesystem: the variant is a different directory")
+    assert mine_scope.mine_source_refusal(str(variant), _cfg(tmp_path, palace_path=str(palace)))
+
+
+def test_credential_files_from_env_and_tls_are_refused(tmp_path, home, monkeypatch):
+    secrets = tmp_path / "etc"
+    secrets.mkdir()
+    for name in ("qdrant.key", "tls.key", "tls.crt", "argv.key"):
+        (secrets / name).write_text("x", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(secrets / "qdrant.key"))
+    monkeypatch.setenv("MEMPALACE_MCP_TLS_KEY", str(secrets / "tls.key"))
+    monkeypatch.setenv("MEMPALACE_MCP_TLS_CERT", str(secrets / "tls.crt"))
+    cfg = _cfg(tmp_path)
+    for name in ("qdrant.key", "tls.key", "tls.crt"):
+        assert mine_scope.mine_source_refusal(str(secrets / name), cfg), name
+    assert mine_scope.mine_source_refusal(str(secrets), cfg)
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY_FILE")
+    monkeypatch.delenv("MEMPALACE_MCP_TLS_KEY")
+    monkeypatch.delenv("MEMPALACE_MCP_TLS_CERT")
+    assert mine_scope.mine_source_refusal(str(secrets), cfg) is None
+    extra = [str(secrets / "argv.key")]
+    assert mine_scope.mine_source_refusal(str(secrets), cfg, extra)
 
 
 # ── A hub other machines can reach mines only under allowed roots ───────
@@ -174,6 +226,19 @@ def test_a_reachable_hub_mines_inside_allowed_roots_only(tmp_path, home, monkeyp
         mine_scope.network_request.reset(token)
 
 
+def test_listed_roots_confine_local_mines_too(tmp_path, home, monkeypatch):
+    """The operator's switch for a hub behind a forwarder that leaves no trace."""
+    allowed = tmp_path / "shared"
+    allowed.mkdir()
+    other = tmp_path / "private"
+    other.mkdir()
+    cfg = _cfg(tmp_path)
+    assert mine_scope.mine_source_refusal(str(other), cfg) is None
+    monkeypatch.setenv(mine_scope.ALLOWED_ROOTS_ENV, str(allowed))
+    assert "outside the allowed" in mine_scope.mine_source_refusal(str(other), cfg)
+    assert mine_scope.mine_source_refusal(str(allowed), cfg) is None
+
+
 def test_protected_data_stays_refused_inside_an_allowed_root(tmp_path, home, monkeypatch):
     monkeypatch.setenv(mine_scope.ALLOWED_ROOTS_ENV, str(tmp_path))
     (tmp_path / "palace").mkdir()
@@ -188,9 +253,11 @@ def test_allowed_roots_come_from_env_then_config(tmp_path, home, monkeypatch):
     a, b = tmp_path / "a", tmp_path / "b"
     cfg = _cfg(tmp_path, mine_allowed_roots=[str(a), "relative/ignored", 7])
     roots = mine_scope.allowed_roots(cfg)
-    assert roots == [os.path.normcase(os.path.abspath(os.path.realpath(a)))]
+    assert [r.canonical for r in roots] == [os.path.normcase(os.path.realpath(a))]
     monkeypatch.setenv(mine_scope.ALLOWED_ROOTS_ENV, os.pathsep.join([str(b), "", "rel"]))
-    assert mine_scope.allowed_roots(cfg) == [os.path.normcase(os.path.abspath(os.path.realpath(b)))]
+    assert [r.canonical for r in mine_scope.allowed_roots(cfg)] == [
+        os.path.normcase(os.path.realpath(b))
+    ]
 
 
 def test_config_reads_mine_allowed_roots_from_config_json(tmp_path):
@@ -263,7 +330,7 @@ def test_tool_mine_still_mines_an_ordinary_project(monkeypatch, config, tmp_path
     assert result["success"] is True and seen["project_dir"] == str(tmp_path)
 
 
-# ── Over HTTP: the hub's reach decides ──────────────────────────────────
+# ── Over HTTP: whether the caller may be remote decides ─────────────────
 
 
 def _serve(httpd):
@@ -274,7 +341,7 @@ def _serve(httpd):
     return thread
 
 
-def _call_mine(port, token, source):
+def _call_mine(port, source, headers=None):
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -283,14 +350,11 @@ def _call_mine(port, token, source):
             "params": {"name": "mempalace_mine", "arguments": {"source": source}},
         }
     ).encode("utf-8")
+    sent = {"Content-Type": "application/json", "Authorization": "Bearer mine-scope-test-token"}
+    sent.update(headers or {})
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        conn.request(
-            "POST",
-            "/mcp",
-            body=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        )
+        conn.request("POST", "/mcp", body=body, headers=sent)
         response = conn.getresponse()
         assert response.status == 200
         payload = json.loads(response.read())
@@ -301,7 +365,7 @@ def _call_mine(port, token, source):
 
 @pytest.fixture
 def mine_hub(monkeypatch, config, tmp_path):
-    """Start a hub on loopback; ``reachable`` publishes it the way a proxy would."""
+    """Start a hub on loopback; ``published`` names a public host as a proxy would."""
     from mempalace import mcp_server
 
     monkeypatch.setattr(mcp_server, "_config", config)
@@ -312,14 +376,14 @@ def mine_hub(monkeypatch, config, tmp_path):
     monkeypatch.setattr("mempalace.miner.mine", lambda **kw: seen.append(kw["project_dir"]))
     started = []
 
-    def start(reachable):
-        if reachable:
+    def start(published):
+        if published:
             monkeypatch.setenv("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS", "box.example.ts.net")
         else:
             monkeypatch.delenv("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS", raising=False)
         httpd = mcp_server._build_http_server("127.0.0.1", 0)
         started.append((httpd, _serve(httpd)))
-        assert httpd.network_reachable is reachable
+        assert httpd.network_reachable is published
         return httpd.server_address[1]
 
     yield start, seen
@@ -329,25 +393,100 @@ def mine_hub(monkeypatch, config, tmp_path):
         thread.join(timeout=5)
 
 
-def test_a_reachable_hub_refuses_mines_until_roots_are_allowed(mine_hub, tmp_path, monkeypatch):
+def test_a_remote_caller_mines_only_once_roots_are_allowed(mine_hub, tmp_path, monkeypatch):
     start, seen = mine_hub
-    port = start(reachable=True)
+    port = start(published=True)
     project = tmp_path / "project"
     project.mkdir()
-    refused = _call_mine(port, "mine-scope-test-token", str(project))
+    public = {"Host": "box.example.ts.net"}
+    refused = _call_mine(port, str(project), public)
     assert refused["success"] is False and "none are set" in refused["error"]
     assert seen == []
     monkeypatch.setenv(mine_scope.ALLOWED_ROOTS_ENV, str(tmp_path))
-    assert _call_mine(port, "mine-scope-test-token", str(project))["success"] is True
+    assert _call_mine(port, str(project), public)["success"] is True
     assert seen == [str(project)]
     # The flag is per request: this thread never saw it.
     assert mine_scope.network_request.get() is False
 
 
-def test_a_local_only_hub_mines_any_project(mine_hub, tmp_path):
+def test_a_local_caller_of_a_published_hub_mines_any_project(mine_hub, tmp_path):
+    """The CLI and save hooks on the hub's host dial 127.0.0.1 with no proxy headers."""
     start, seen = mine_hub
-    port = start(reachable=False)
+    port = start(published=True)
     project = tmp_path / "project"
     project.mkdir()
-    assert _call_mine(port, "mine-scope-test-token", str(project))["success"] is True
+    assert _call_mine(port, str(project))["success"] is True
     assert seen == [str(project)]
+
+
+@pytest.mark.parametrize(
+    "header", [{"X-Forwarded-For": "203.0.113.9"}, {"X-Real-IP": "203.0.113.9"}, {"Via": "1.1 x"}]
+)
+def test_a_proxied_request_to_a_loopback_hub_is_confined(mine_hub, tmp_path, header):
+    """A forwarder in front of a plain loopback hub still marks remote callers."""
+    start, seen = mine_hub
+    port = start(published=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    refused = _call_mine(port, str(project), header)
+    assert refused["success"] is False and "none are set" in refused["error"]
+    assert seen == []
+
+
+def test_a_local_only_hub_mines_any_project(mine_hub, tmp_path):
+    start, seen = mine_hub
+    port = start(published=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    assert _call_mine(port, str(project))["success"] is True
+    assert seen == [str(project)]
+
+
+@pytest.mark.parametrize(
+    ("peer", "host", "reachable", "remote"),
+    [
+        ("127.0.0.1", "127.0.0.1:8765", True, False),
+        ("::1", "[::1]:8765", True, False),
+        ("::ffff:127.0.0.1", "localhost:8765", True, False),
+        ("127.0.0.1", "box.example.ts.net", True, True),
+        ("127.0.0.1", "box.example.ts.net", False, False),
+        ("192.168.1.20", "127.0.0.1:8765", True, True),
+        ("192.168.1.20", "127.0.0.1:8765", False, True),
+    ],
+)
+def test_request_may_be_remote(peer, host, reachable, remote):
+    from types import SimpleNamespace
+
+    from mempalace import mcp_server
+
+    handler = SimpleNamespace(
+        headers={"Host": host},
+        client_address=(peer, 50000),
+        server=SimpleNamespace(network_reachable=reachable),
+    )
+    assert mcp_server._http_request_may_be_remote(handler) is remote
+
+
+# ── Extract mode stays inside its source ────────────────────────────────
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions")
+def test_extract_scan_does_not_follow_a_junction_out_of_the_source(tmp_path):
+    import subprocess
+
+    from mempalace.format_miner import scan_formats
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.pdf").write_bytes(b"%PDF-1.4")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mine.pdf").write_bytes(b"%PDF-1.4")
+    link = project / "link"
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, check=False
+    )
+    if made.returncode != 0:
+        pytest.skip("could not create a junction")
+    found = [p.name for p in scan_formats(project)]
+    assert found == ["mine.pdf"]

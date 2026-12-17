@@ -215,11 +215,14 @@ messages between machines.
   refused while the server holds the lease).
 - **Which directories the hub mines.** A mine files every readable file under
   its source as drawers that search returns verbatim, so the source decides
-  what a caller can read. No hub ever mines MemPalace's own data: the palace,
-  the config directory, `~/.mempalace` (the hub and daemon tokens) or a
-  directory containing one of them. A hub other machines can reach (a network
-  bind, or a loopback bind a proxy publishes) mines only under the roots you
-  list on its host, in `config.json` or in the hub's environment:
+  what a caller can read. `mempalace_mine` never mines MemPalace's own data:
+  the palace, the config directory, `~/.mempalace` (the hub and daemon
+  tokens), the daemon state, the TLS key and certificate and any
+  `MEMPALACE_*_FILE` secret, or a directory containing one of them. A mine
+  that may come from another machine (a non-loopback client, a request
+  carrying proxy headers, or one addressed to the public name a proxy
+  publishes) runs only under the roots you list on the hub's host, in
+  `config.json` or in the hub's environment:
 
   ```json
   { "mine_allowed_roots": ["/srv/repos", "/home/team/notes"] }
@@ -229,10 +232,13 @@ messages between machines.
   MEMPALACE_MINE_ALLOWED_ROOTS=/srv/repos:/home/team/notes   # ';' on Windows
   ```
 
-  With none listed it mines nothing, including the mines the CLI and save
-  hooks hand to it, so list the project and transcript directories they
-  mine. A hub only this machine can reach mines any directory the user can
-  read.
+  With none listed, such a mine is refused. Mines from this machine (the CLI,
+  the save hooks and local agents, which dial `127.0.0.1`) are not confined
+  until you list roots: once you do, the roots apply to every mine, so list
+  the project and transcript directories those mine too. List them whenever
+  something forwards raw TCP to the hub (`ssh -R`, `socat`,
+  `tailscale serve --tcp`): such a forwarder leaves no trace in the request,
+  so the roots are what confines its callers.
 - **One writer-lease per process**: a single `mempalace-mcp --transport http`
   process safely handles concurrent reads and writes. Don't point two server
   processes at the same backend collection.
@@ -276,7 +282,7 @@ messages between machines.
   the `Host` header (`tailscale serve` and many nginx setups do), which the
   loopback bind's DNS-rebinding pin would otherwise reject. Setting it also
   marks the hub as reachable from other machines, so `--no-token` is refused
-  and mines are limited to the allowed roots.
+  and mines addressed to that name are limited to the allowed roots.
 
   **Keep the token whenever anything forwards to the hub.** A loopback hub
   started with `--no-token` refuses requests carrying the usual proxy headers
