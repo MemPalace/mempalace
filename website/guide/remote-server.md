@@ -237,9 +237,12 @@ messages between machines.
   directories they mine. A hub only this machine can reach mines any
   directory the user can read, but it still confines a request that carries
   proxy headers or comes from another address. List roots there too if
-  something forwards raw TCP to it (`ssh -R`, `socat`,
-  `tailscale serve --tcp`): such a forwarder leaves no trace in the request,
-  and listed roots confine every mine.
+  anything forwards to it without adding headers: raw TCP forwarders
+  (`ssh -R`, `socat`, `tailscale serve --tcp`) and HTTP proxies left at their
+  defaults, such as nginx's plain `proxy_pass`, which rewrites Host to
+  `127.0.0.1` and adds no `X-Forwarded-For`. Those leave no trace in the
+  request, and listed roots confine every mine. Entries must be absolute
+  paths; while any is not, every mine is refused.
 - **One writer-lease per process**: a single `mempalace-mcp --transport http`
   process safely handles concurrent reads and writes. Don't point two server
   processes at the same backend collection.

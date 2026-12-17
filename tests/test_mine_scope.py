@@ -39,6 +39,9 @@ def home(tmp_path, monkeypatch):
         "MEMPALACE_CONFIG_DIR",
         "MEMPALACE_DAEMON_STATE_ROOT",
         "MEMPALACE_MCP_HTTP_TOKEN_FILE",
+        "MEMPALACE_QDRANT_API_KEY_FILE",
+        "MEMPALACE_MCP_TLS_KEY",
+        "MEMPALACE_MCP_TLS_CERT",
         "XDG_CONFIG_HOME",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -268,7 +271,55 @@ def test_config_reads_mine_allowed_roots_from_config_json(tmp_path):
     (cfg_dir / "config.json").write_text(
         json.dumps({"mine_allowed_roots": ["/srv/repos", 3, "  ", "/data"]}), encoding="utf-8"
     )
-    assert MempalaceConfig(config_dir=str(cfg_dir)).mine_allowed_roots == ["/srv/repos", "/data"]
+    # A non-string entry stays visible, so mine_scope refuses it as invalid.
+    assert MempalaceConfig(config_dir=str(cfg_dir)).mine_allowed_roots == [
+        "/srv/repos",
+        "3",
+        "/data",
+    ]
+    (cfg_dir / "config.json").write_text(json.dumps({"mine_allowed_roots": "/srv"}), "utf-8")
+    assert MempalaceConfig(config_dir=str(cfg_dir)).mine_allowed_roots == ["/srv"]
+    (cfg_dir / "config.json").write_text(json.dumps({"mine_allowed_roots": {"a": 1}}), "utf-8")
+    assert len(MempalaceConfig(config_dir=str(cfg_dir)).mine_allowed_roots) == 1
+
+
+@pytest.mark.parametrize("env_value", ["relative/dir", f" {os.pathsep} ", f"/abs{os.pathsep}rel"])
+def test_unusable_env_roots_refuse_every_mine(tmp_path, home, monkeypatch, env_value):
+    """A mistyped setting must not quietly override config roots and unconfine mines."""
+    allowed = tmp_path / "shared"
+    allowed.mkdir()
+    other = tmp_path / "private"
+    other.mkdir()
+    cfg = _cfg(tmp_path, mine_allowed_roots=[str(allowed)])
+    assert "outside the allowed" in mine_scope.mine_source_refusal(str(other), cfg)
+    monkeypatch.setenv(mine_scope.ALLOWED_ROOTS_ENV, env_value)
+    for source in (other, allowed):
+        refusal = mine_scope.mine_source_refusal(str(source), cfg)
+        assert refusal and "must be absolute paths" in refusal
+
+
+def test_unusable_config_roots_refuse_every_mine(tmp_path, home):
+    project = tmp_path / "project"
+    project.mkdir()
+    for bad in (["relative"], ["3"]):
+        refusal = mine_scope.mine_source_refusal(
+            str(project), _cfg(tmp_path, mine_allowed_roots=bad)
+        )
+        assert refusal and "must be absolute paths" in refusal
+
+
+def test_settings_named_like_files_are_not_protected(tmp_path, home, monkeypatch):
+    """Only secret files are protected, not every MEMPALACE_*_FILE setting."""
+    work = tmp_path / "work"
+    project = work / "project"
+    project.mkdir(parents=True)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("MEMPALACE_MAX_CHUNKS_PER_FILE", "500")
+    monkeypatch.setenv("MEMPALACE_LOG_FILE", str(project / "mempalace.log"))
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(project / "mine.pid"))
+    cfg = _cfg(tmp_path)
+    assert mine_scope.mine_source_refusal(str(project), cfg) is None
+    assert mine_scope.mine_source_refusal(str(work), cfg) is None
 
 
 # ── tool_mine enforces it before any miner runs ─────────────────────────

@@ -26,6 +26,11 @@ class SecretEnvError(ValueError):
     """
 
 
+# Every secret MemPalace reads through read_secret_env. Their ``_FILE``
+# variables name credential files that mempalace_mine must never read.
+SECRET_ENV_NAMES = ("MEMPALACE_MCP_HTTP_TOKEN", "MEMPALACE_QDRANT_API_KEY")
+
+
 def secret_file_env(name: str) -> str:
     """Return the name of the variable that points at ``name``'s secret file."""
     return f"{name}_FILE"

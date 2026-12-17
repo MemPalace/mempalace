@@ -23,7 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (separated by `os.pathsep`) on the hub's host. With none listed, such a hub
   refuses every mine, including the ones the CLI, save hooks, stdio and light
   agents on its own host hand to it, so list their project and transcript
-  directories. Once listed, the roots confine every mine on any transport.
+  directories. Once listed, the roots confine every `mempalace_mine` call.
+  List them too for a loopback hub behind a proxy that adds no forwarding
+  headers (nginx's plain `proxy_pass`, `ssh -R`, `socat`). Entries must be
+  absolute paths; while any is not, every mine is refused.
 - **`mempalace_mine` refuses a source that contains MemPalace's own data**,
   such as `~` with the default `~/.mempalace` layout, or a folder holding the
   palace. Mine a narrower directory.

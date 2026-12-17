@@ -1140,9 +1140,19 @@ class MempalaceConfig:
         client cannot widen its own reach.
         """
         cfg = self._file_config.get("mine_allowed_roots")
+        if cfg is None:
+            return []
+        if isinstance(cfg, str):
+            return [cfg] if cfg.strip() else []
         if isinstance(cfg, list):
-            return [str(s) for s in cfg if isinstance(s, str) and s.strip()]
-        return []
+            # Non-string items stay as text so mine_scope refuses them as invalid
+            # rather than silently leaving mines unconfined.
+            return [
+                s if isinstance(s, str) else repr(s)
+                for s in cfg
+                if not (isinstance(s, str) and not s.strip())
+            ]
+        return [repr(cfg)]
 
     @property
     def embedding_device(self):
