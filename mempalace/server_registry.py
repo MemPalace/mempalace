@@ -24,9 +24,14 @@ that every reader ignores and the next hub overwrites.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
+import re
+import secrets
 from pathlib import Path
 
 from mempalace import paths
@@ -41,6 +46,17 @@ logger = logging.getLogger(__name__)
 # Bind-address wildcards: a hub bound to "all interfaces" is dialed via
 # loopback by local forwarders.
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "[::]"}
+
+# Proof that the listener at the recorded address is the hub that wrote the
+# record. The hub keeps a random key for its lifetime and writes it into the
+# private serverinfo.json; a client sends a fresh nonce to /healthz and checks
+# the hub's HMAC over that nonce and the socket address it is connected to
+# before it sends a credential or a payload. A process that took the port of
+# a hub that died, or that answers on another address the recorded host name
+# resolves to, cannot produce it.
+LISTENER_PROOF_HEADER = "X-MemPalace-Hub-Proof"
+_LISTENER_PROOF_CONTEXT = b"mempalace-hub-listener-proof-v1"
+_LISTENER_NONCE = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _TOKEN_ENV = "MEMPALACE_MCP_HTTP_TOKEN"
 
 
@@ -103,6 +119,43 @@ def load_or_create_server_token(palace_path: str) -> tuple[str, bool]:
     return token, True
 
 
+def new_listener_key() -> str:
+    """A fresh key for one hub process to prove it is the listener."""
+    return secrets.token_urlsafe(32)
+
+
+def valid_listener_nonce(nonce) -> bool:
+    return isinstance(nonce, str) and _LISTENER_NONCE.fullmatch(nonce) is not None
+
+
+def _socket_host(host) -> str:
+    text = str(host).split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text.lower()
+    mapped = getattr(address, "ipv4_mapped", None)
+    return str(mapped or address)
+
+
+def listener_proof(key: str, nonce: str, address) -> str:
+    """HMAC of ``nonce`` and the socket ``address`` (host, port) under ``key``.
+
+    The hub passes the local address of the connection it accepted; the client
+    passes the peer address of the connection it opened. The two match only on
+    the very socket the hub is listening on.
+    """
+    message = b"\n".join(
+        (
+            _LISTENER_PROOF_CONTEXT,
+            nonce.encode("ascii"),
+            _socket_host(address[0]).encode("ascii", "replace"),
+            str(int(address[1])).encode("ascii"),
+        )
+    )
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
 def write_serverinfo(
     palace_path: str,
     *,
@@ -112,11 +165,13 @@ def write_serverinfo(
     read_only: bool,
     capabilities=None,
     search_config_fingerprint=None,
+    listener_key: str | None = None,
 ):
     """Record this process as the palace's HTTP hub. Returns the file path.
 
-    0600 like the token: the record itself is not secret, but the directory
-    convention is "private to the user" and there is no reason to relax it.
+    0600 like the token: ``listener_key`` lets local clients check that the
+    process answering on the recorded port is this hub before they send it a
+    credential, so the record is as private as the token itself.
     """
     path = serverinfo_path(palace_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,6 +189,8 @@ def write_serverinfo(
         "search_config_fingerprint": search_config_fingerprint,
         "palace_path": paths.canonical_palace_path(palace_path),
     }
+    if listener_key:
+        payload["listener_key"] = listener_key
     atomic_write_text(path, json.dumps(payload) + "\n")
     return path
 

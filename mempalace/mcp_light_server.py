@@ -1377,6 +1377,7 @@ class _LightHubProxy:
             )
         except FORWARD_ERRORS as exc:
             failed_url = self.base_url
+            failed_key = self.hub.info.get("listener_key") if self.hub is not None else None
             if isinstance(exc, urllib.error.HTTPError):
                 return proxy_error_response(request, failed_url, exc)
             self.hub = None
@@ -1385,7 +1386,10 @@ class _LightHubProxy:
             if underlying in READ_ONLY_REFUSED_TOOLS:
                 return proxy_error_response(request, failed_url, exc)
             restarted = HubClient.discover(self.palace_path) if self.palace_path else None
-            if restarted is not None and restarted.base_url != failed_url:
+            # A hub restarted on the same port writes a new listener key.
+            if restarted is not None and (
+                restarted.base_url != failed_url or restarted.info.get("listener_key") != failed_key
+            ):
                 self._set_hub(restarted)
                 try:
                     forwarded, taxonomy_wing, resp = self._dispatch_to_hub(

@@ -1093,6 +1093,60 @@ def test_healthz_ok(http_server):
     assert body == b"ok\n"
 
 
+def test_healthz_proves_the_listener_on_a_connection_it_keeps_open(http_server):
+    """A local client checks the proof, then sends its request on the same socket."""
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    nonce = "n" * 32
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", f"/healthz?nonce={nonce}")
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        proof = response.getheader(server_registry.LISTENER_PROOF_HEADER)
+        assert proof == server_registry.listener_proof(
+            httpd.listener_key, nonce, conn.sock.getpeername()
+        )
+        assert not response.will_close
+        conn.request("GET", "/healthz")
+        assert conn.getresponse().read() == b"ok\n"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("query", ["", "?nonce=", "?nonce=short", "?nonce=" + "x" * 200])
+def test_healthz_gives_no_proof_without_a_valid_nonce(http_server, query):
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz" + query)
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+        assert response.will_close
+    finally:
+        conn.close()
+
+
+def test_healthz_gives_no_proof_without_a_listener_key(http_server):
+    from mempalace import server_registry
+
+    port, _httpd = http_server
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz?nonce=" + "n" * 32)
+        response = conn.getresponse()
+        response.read()
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+    finally:
+        conn.close()
+
+
 def test_statusz_ok_distinguishes_absent_verdict_from_failed_one(http_server, monkeypatch):
     """`ok: null` means no integrity verdict exists, not that one came back bad.
 

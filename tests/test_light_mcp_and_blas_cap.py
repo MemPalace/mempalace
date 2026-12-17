@@ -15,6 +15,7 @@ import pytest
 
 from mempalace import mcp_light_server
 from mempalace.hub_client import HubClient
+from tests._hub_fakes import LISTENER_KEY, answer_healthz
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -474,8 +475,14 @@ def test_light_server_subprocess_hub_proxy_stays_light(tmp_path) -> None:
     palace_dir.mkdir()
 
     class _Hub(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format, *args):
             return
+
+        def do_GET(self):
+            if not answer_healthz(self):
+                self.send_error(404)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -526,6 +533,7 @@ def test_light_server_subprocess_hub_proxy_stays_light(tmp_path) -> None:
             read_only=False,
             capabilities=[],
             search_config_fingerprint=fp,
+            listener_key=LISTENER_KEY,
         )
 
         env = os.environ.copy()

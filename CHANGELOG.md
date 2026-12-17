@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`mempalace_mine` refuses a source that contains MemPalace's own data**,
   such as `~` with the default `~/.mempalace` layout, or a folder holding the
   palace. Mine a narrower directory.
+- **Restart `mempalace serve` after upgrading.** Local clients now check that
+  the hub proves who it is before they send it anything, using a key the hub
+  writes into its `serverinfo.json`. A hub started by an older MemPalace
+  writes no key, so until it restarts the CLI, hooks and proxies treat it as
+  unreachable and say so.
 
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
@@ -581,12 +586,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   another machine, anything outside the allowed roots.** A mine source inside
   the palace (whose `peers.json` holds peer tokens), the config directory,
   `~/.mempalace` (hub and daemon tokens), the daemon state root, the hub's TLS
-  files or any `MEMPALACE_*_FILE` secret, or one containing them, is refused
+  files or the files holding its token or Qdrant key, or one containing them, is refused
   on every transport, whatever its spelling (`\\?\`, UNC or case variants
   are compared by file identity), and `include_ignored` entries must stay
   inside the source. A hub other machines can reach, or a request that
   carries proxy headers or comes from another address, mines only under
   `mine_allowed_roots`, so a token holder can no longer read the host's files.
+- **Local clients no longer hand the hub token to a process that took the
+  hub's port.** They trusted `serverinfo.json` whenever its recorded process
+  ID was alive, and a reused ID counts as alive. A hub stopped by force left
+  that record behind, so another local user who bound the recorded port
+  received the stored token and the payload of every forwarded call, such as
+  diary entries. Each hub run now writes a fresh key into its private
+  `serverinfo.json`, and a client sends a request only after the listener has
+  proved knowledge of that key over a fresh nonce and the exact socket
+  address, on the same connection. That also stops a process that answers on
+  another address the recorded host name resolves to (`localhost` reaching
+  `::1`).
 - **Extract-mode mines stay inside their source on Windows.** The scan
   descended into NTFS junctions, so a junction under the source pulled in
   documents from wherever it pointed.

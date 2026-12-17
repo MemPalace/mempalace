@@ -862,6 +862,53 @@ def _http_handle_delete(handler) -> None:
         handler.send_error(404, "Not Found")
 
 
+def _http_send_bytes(
+    handler,
+    status: int,
+    body: bytes,
+    content_type: str,
+    *,
+    headers: dict | None = None,
+    keep_alive: bool = False,
+) -> None:
+    handler._record_request(status)
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    for name, value in (headers or {}).items():
+        handler.send_header(name, value)
+    if not keep_alive:
+        handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.write(body)
+    handler.close_connection = not keep_alive
+
+
+def _http_send_healthz(handler, query: str) -> None:
+    """``ok``, plus proof that this process is the hub its serverinfo names.
+
+    A local client sends ``?nonce=`` and checks the proof before it sends a
+    credential on the same connection, so the reply keeps the connection open.
+    """
+    from urllib.parse import parse_qs
+
+    from .. import server_registry
+
+    nonce = (parse_qs(query).get("nonce") or [""])[0]
+    key = getattr(handler.server, "listener_key", None)
+    if not (key and server_registry.valid_listener_nonce(nonce)):
+        handler._send_bytes(200, b"ok\n", "text/plain; charset=utf-8")
+        return
+    proof = server_registry.listener_proof(key, nonce, handler.connection.getsockname())
+    handler._send_bytes(
+        200,
+        b"ok\n",
+        "text/plain; charset=utf-8",
+        headers={server_registry.LISTENER_PROOF_HEADER: proof},
+        keep_alive=True,
+    )
+
+
 def _http_handle_get(handler) -> None:
     """Route GET requests. Module-level (like the other _http_* helpers) to
     keep _build_http_server under the C901 complexity ceiling.
@@ -869,10 +916,11 @@ def _http_handle_get(handler) -> None:
     /healthz is the only credential-free route (liveness probes); everything
     else follows the bearer policy because it exposes palace/ops metadata.
     """
-    path = urlparse(handler.path).path
+    parsed = urlparse(handler.path)
+    path = parsed.path
     if path == "/healthz":
         if not handler._request_rejected(require_auth=False):
-            handler._send_bytes(200, b"ok\n", "text/plain; charset=utf-8")
+            _http_send_healthz(handler, parsed.query)
         return
     if path == "/statusz":
         if not handler._request_rejected(require_auth=True):
@@ -1583,15 +1631,18 @@ def _build_http_server(host: str, port: int):
         def _status_payload(self) -> dict:
             return _http_status_payload(self.server)
 
-        def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
-            self._record_request(status)
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.close_connection = True
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            *,
+            headers: dict | None = None,
+            keep_alive: bool = False,
+        ) -> None:
+            _http_send_bytes(
+                self, status, body, content_type, headers=headers, keep_alive=keep_alive
+            )
 
         def _send_json(self, status: int, payload: dict, *, exact: bool = False) -> None:
             # MCP clients get stray source bytes as U+FFFD; peers replicating
@@ -1750,6 +1801,7 @@ def _serve_http(host: str, port: int) -> None:
         try:
             from .. import server_registry
 
+            httpd.listener_key = server_registry.new_listener_key()
             server_registry.write_serverinfo(
                 _registered_palace,
                 host=host,
@@ -1764,6 +1816,7 @@ def _serve_http(host: str, port: int) -> None:
                     "list_drawers_recent",
                 ],
                 search_config_fingerprint=_config.search_config_fingerprint,
+                listener_key=httpd.listener_key,
             )
             import atexit
 
