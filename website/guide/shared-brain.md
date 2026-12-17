@@ -90,8 +90,9 @@ The hub requires a bearer token on every bind, loopback included: it reuses or
 auto-generates one stored `0600` at `~/.mempalace/server/<key>/token` (the
 path is printed at startup), and local `mempalace` clients read it from there.
 Hand that token to remote agents, or pass your own with `--token` /
-`MEMPALACE_MCP_HTTP_TOKEN`. Mines from remote agents run only under the roots
-you allow on the hub's host (see [Remote / Team Server](/guide/remote-server)).
+`MEMPALACE_MCP_HTTP_TOKEN`. Once a proxy publishes the hub, it mines only under
+the roots you allow on its host, for local agents and save hooks too (see
+[Remote / Team Server](/guide/remote-server)).
 
 ::: warning Never expose the logstream unauthenticated
 Events and artifacts carry work metadata and patch contents. The hub's

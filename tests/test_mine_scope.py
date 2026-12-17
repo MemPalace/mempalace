@@ -409,14 +409,20 @@ def test_a_remote_caller_mines_only_once_roots_are_allowed(mine_hub, tmp_path, m
     assert mine_scope.network_request.get() is False
 
 
-def test_a_local_caller_of_a_published_hub_mines_any_project(mine_hub, tmp_path):
-    """The CLI and save hooks on the hub's host dial 127.0.0.1 with no proxy headers."""
+@pytest.mark.parametrize(
+    "headers",
+    # What a proxy that adds no forwarding headers would pass on: nothing in
+    # the request may loosen the confinement of a hub other machines reach.
+    [{}, {"Host": "127.0.0.1"}, {"Host": "localhost"}, {"Host": "[::1]"}],
+)
+def test_a_published_hub_confines_even_requests_that_look_local(mine_hub, tmp_path, headers):
     start, seen = mine_hub
     port = start(published=True)
     project = tmp_path / "project"
     project.mkdir()
-    assert _call_mine(port, str(project))["success"] is True
-    assert seen == [str(project)]
+    refused = _call_mine(port, str(project), headers)
+    assert refused["success"] is False and "none are set" in refused["error"]
+    assert seen == []
 
 
 @pytest.mark.parametrize(
@@ -443,25 +449,30 @@ def test_a_local_only_hub_mines_any_project(mine_hub, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("peer", "host", "reachable", "remote"),
+    ("peer", "headers", "reachable", "remote"),
     [
-        ("127.0.0.1", "127.0.0.1:8765", True, False),
-        ("::1", "[::1]:8765", True, False),
-        ("::ffff:127.0.0.1", "localhost:8765", True, False),
-        ("127.0.0.1", "box.example.ts.net", True, True),
-        ("127.0.0.1", "box.example.ts.net", False, False),
-        ("192.168.1.20", "127.0.0.1:8765", True, True),
-        ("192.168.1.20", "127.0.0.1:8765", False, True),
+        # A hub other machines can reach confines every request.
+        ("127.0.0.1", {"Host": "127.0.0.1:8765"}, True, True),
+        ("::1", {"Host": "[::1]:8765"}, True, True),
+        ("127.0.0.1", {"Host": "box.example.ts.net"}, True, True),
+        # A loopback-only hub: local unless a signal says otherwise.
+        ("127.0.0.1", {"Host": "127.0.0.1:8765"}, False, False),
+        ("::1", {"Host": "[::1]:8765"}, False, False),
+        ("::ffff:127.0.0.1", {"Host": "localhost:8765"}, False, False),
+        ("192.168.1.20", {"Host": "127.0.0.1:8765"}, False, True),
+        ("127.0.0.1", {"Host": "127.0.0.1", "X-Forwarded-For": "203.0.113.9"}, False, True),
+        ("127.0.0.1", {"Host": "127.0.0.1", "Tailscale-User-Login": "a@b"}, False, True),
+        ("", {}, False, True),
     ],
 )
-def test_request_may_be_remote(peer, host, reachable, remote):
+def test_request_may_be_remote(peer, headers, reachable, remote):
     from types import SimpleNamespace
 
     from mempalace import mcp_server
 
     handler = SimpleNamespace(
-        headers={"Host": host},
-        client_address=(peer, 50000),
+        headers=headers,
+        client_address=(peer, 50000) if peer else None,
         server=SimpleNamespace(network_reachable=reachable),
     )
     assert mcp_server._http_request_may_be_remote(handler) is remote

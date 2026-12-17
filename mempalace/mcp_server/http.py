@@ -369,30 +369,23 @@ def _http_loopback_address(value: str) -> bool:
     return (mapped or address).is_loopback
 
 
-def _http_host_header_name(value: str) -> str:
-    text = (value or "").strip()
-    if text.startswith("["):
-        return text[1 : text.find("]")] if "]" in text else text
-    return text.rsplit(":", 1)[0] if text.count(":") == 1 else text
-
-
 def _http_request_may_be_remote(handler) -> bool:
     """Whether this request may come from another machine.
 
-    It may when a proxy header is present, when the peer is not a loopback
-    address, or, on a hub a proxy publishes or a network bind, when the Host
-    header names something other than loopback. A local caller (the CLI, the
-    save hooks, a stdio proxy) dials 127.0.0.1 with no proxy headers. A raw TCP
-    forwarder leaves no trace; listing allowed mine roots covers that case.
+    Every request to a hub other machines can reach (a network bind, or a
+    loopback bind a proxy publishes) may: nothing a caller sends proves it is
+    local, so none is trusted to loosen that. On a loopback-only hub a request
+    still counts as remote when it carries proxy headers or its peer is not a
+    loopback address, which catches a forwarder the operator did not declare.
+    These signals only ever tighten. A raw TCP forwarder leaves no trace;
+    listing allowed mine roots covers that case.
     """
+    if getattr(handler.server, "network_reachable", True):
+        return True
     if _http_proxied(handler.headers):
         return True
     peer = handler.client_address[0] if handler.client_address else ""
-    if not _http_loopback_address(peer):
-        return True
-    if not getattr(handler.server, "network_reachable", True):
-        return False
-    return not _http_loopback_address(_http_host_header_name(handler.headers.get("Host") or ""))
+    return not _http_loopback_address(peer)
 
 
 def _http_client_identity(handler) -> tuple[str, dict]:
@@ -1725,7 +1718,7 @@ def _build_http_server(host: str, port: int):
         httpd.socket = _wrap_tls(httpd.socket, tls_cert, tls_key)
         httpd.scheme = "https"
     httpd.local_only_tokenless = not auth_token and _http_local_only(host)
-    # Reachable from other machines: a non-loopback Host marks a remote caller.
+    # Reachable from other machines: every mine is confined to allowed roots.
     httpd.network_reachable = not _http_local_only(host)
     httpd.same_origins = _http_same_origins(httpd.scheme, bound_port)
     return httpd

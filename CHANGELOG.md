@@ -18,12 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `http://127.0.0.1:8765/mcp` or `/mcp/light` with no `Authorization` header
   now gets 401: add the token from the path `serve` prints. `--no-token` is
   the explicit opt-out on a plain loopback bind.
-- **Mines from another machine run only under allowed roots.** List them in
-  `config.json` `mine_allowed_roots` or `MEMPALACE_MINE_ALLOWED_ROOTS`
-  (separated by `os.pathsep`) on the hub's host. With none listed, a mine that
-  may come from another machine is refused; local mines (CLI, save hooks,
-  stdio and light agents) are unaffected until roots are listed, after which
-  the roots apply to every mine.
+- **A hub other machines can reach mines only under allowed roots.** List them
+  in `config.json` `mine_allowed_roots` or `MEMPALACE_MINE_ALLOWED_ROOTS`
+  (separated by `os.pathsep`) on the hub's host. With none listed, such a hub
+  refuses every mine, including the ones the CLI, save hooks, stdio and light
+  agents on its own host hand to it, so list their project and transcript
+  directories. Once listed, the roots confine every mine on any transport.
 - **`mempalace_mine` refuses a source that contains MemPalace's own data**,
   such as `~` with the default `~/.mempalace` layout, or a folder holding the
   palace. Mine a narrower directory.
@@ -581,8 +581,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   files or any `MEMPALACE_*_FILE` secret, or one containing them, is refused
   on every transport, whatever its spelling (`\\?\`, UNC or case variants
   are compared by file identity), and `include_ignored` entries must stay
-  inside the source. A remote token holder mines only under
-  `mine_allowed_roots`, so it can no longer read the host's files.
+  inside the source. A hub other machines can reach, or a request that
+  carries proxy headers or comes from another address, mines only under
+  `mine_allowed_roots`, so a token holder can no longer read the host's files.
 - **Extract-mode mines stay inside their source on Windows.** The scan
   descended into NTFS junctions, so a junction under the source pulled in
   documents from wherever it pointed.

@@ -10,16 +10,17 @@ rules apply:
   ``~/.mempalace`` (the hub's and the daemon's bearer tokens), the daemon state
   root and the file a hub token is read from. A source inside one of them, or
   one that contains one, is refused.
-* A request that may come from another machine (the HTTP transport decides:
-  a non-loopback client, proxy headers, or a public Host on a hub a proxy
+* A hub other machines can reach (a network bind, or a loopback bind a proxy
   publishes) mines only under the roots the operator lists in
   ``MEMPALACE_MINE_ALLOWED_ROOTS`` (separated by ``os.pathsep``) or in
-  ``config.json`` ``mine_allowed_roots``. With none listed it mines nothing.
-  Once roots are listed they confine every mine, on any transport, which is
+  ``config.json`` ``mine_allowed_roots``, for every caller, local ones
+  included: nothing in a request proves it came from this machine. With none
+  listed it mines nothing. A loopback-only hub also confines a request that
+  carries proxy headers or comes from a non-loopback peer.
+* Once roots are listed they confine every mine, on any transport, which is
   the switch for a hub behind a forwarder that leaves no trace in the request.
-  Without roots, a caller on this machine (stdio, the CLI and the save hooks,
-  directly or through the hub) mines any directory the user can read: it
-  already holds that access.
+  Without roots, stdio, the CLI and a loopback-only hub mine any directory the
+  user can read: whoever reaches them already holds that access.
 
 Paths are compared both as canonical strings and by file identity
 (``st_dev``/``st_ino``), so an extended-length (``\\?\\``) or UNC spelling on Windows, or a case
