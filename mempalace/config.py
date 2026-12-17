@@ -1132,6 +1132,19 @@ class MempalaceConfig:
         return normalized
 
     @property
+    def mine_allowed_roots(self):
+        """Directories a hub other machines can reach may mine, from ``config.json``.
+
+        ``MEMPALACE_MINE_ALLOWED_ROOTS`` overrides it (see ``mempalace.mine_scope``).
+        Only strings are kept; there is deliberately no MCP setter, so a hub
+        client cannot widen its own reach.
+        """
+        cfg = self._file_config.get("mine_allowed_roots")
+        if isinstance(cfg, list):
+            return [str(s) for s in cfg if isinstance(s, str) and s.strip()]
+        return []
+
+    @property
     def embedding_device(self):
         """Hardware device for the ONNX embedding model.
 

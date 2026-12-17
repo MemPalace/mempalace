@@ -1436,18 +1436,20 @@ def _http_local_only(host: str) -> bool:
 def _http_resolve_token(host: str) -> str:
     """The bearer token /mcp requires, or "" when serving without one.
 
-    A local-only loopback bind needs no token unless ``MEMPALACE_MCP_HTTP_TOKEN``
-    sets one; the Host pin and Origin check guard it against browsers. Any other
-    bind reuses or mints the palace's stored token, which local clients read
-    from the same place, unless ``MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN``
-    (``mempalace serve --allow-insecure``) says a trusted proxy guards it.
+    ``MEMPALACE_MCP_HTTP_TOKEN`` (or its ``_FILE`` form) wins. Otherwise every
+    bind, loopback included, reuses or mints the palace's stored 0600 token,
+    which local clients read from the same place: another process or OS user
+    on this machine can reach a loopback port too, and the Host pin and Origin
+    check stop only browsers. ``MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN``
+    (``mempalace serve --no-token`` on loopback, ``--allow-insecure`` behind a
+    trusted proxy) is the explicit opt-out.
     """
     from ..secret_env import read_secret_env
 
     # MEMPALACE_MCP_HTTP_TOKEN_FILE (a Compose secret, a systemd credential)
     # keeps the token out of the environment; a bad one raises before bind.
     token = (read_secret_env("MEMPALACE_MCP_HTTP_TOKEN") or "").strip()
-    if token or _http_local_only(host) or env_bool(_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV, False):
+    if token or env_bool(_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV, False):
         return token
     if not _config.palace_path:
         raise ValueError(
@@ -1617,6 +1619,11 @@ def _build_http_server(host: str, port: int):
 
             # Locking policy lives in _http_dispatch: global lock for
             # Chroma-touching tools, lock-free for logstream tools.
+            # Tools run on this thread; mempalace_mine reads the flag to confine
+            # what a hub other machines can reach may read from the host.
+            network_flag = _mine_network_request.set(
+                bool(getattr(self.server, "network_reachable", True))
+            )
             try:
                 dispatch = _http_dispatch_light if path == _HTTP_LIGHT_MCP_PATH else _http_dispatch
                 response = dispatch(request)
@@ -1641,6 +1648,8 @@ def _build_http_server(host: str, port: int):
                     return
                 self._send_json(500, _json_rpc_internal_error(req_id))
                 return
+            finally:
+                _mine_network_request.reset(network_flag)
 
             if response is None:
                 # JSON-RPC notifications intentionally have no response body.
@@ -1680,6 +1689,8 @@ def _build_http_server(host: str, port: int):
         httpd.socket = _wrap_tls(httpd.socket, tls_cert, tls_key)
         httpd.scheme = "https"
     httpd.local_only_tokenless = not auth_token and _http_local_only(host)
+    # Reachable from other machines: mines are confined to allowed roots.
+    httpd.network_reachable = not _http_local_only(host)
     httpd.same_origins = _http_same_origins(httpd.scheme, bound_port)
     return httpd
 

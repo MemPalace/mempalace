@@ -161,20 +161,26 @@ def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
     """
     if request.get("id") is None:
         return None
+    if getattr(exc, "code", None) == 401:
+        # The auth gate refused it before dispatch: nothing ran.
+        hint = (
+            "The palace hub refused this client's bearer token. Local clients send "
+            "the token stored under ~/.mempalace/server/; run as the user that "
+            "started the hub, or set MEMPALACE_MCP_HTTP_TOKEN to the hub's token."
+        )
+    else:
+        hint = (
+            "The palace hub did not complete this request. Mutating tools "
+            "are not replayed locally — the hub may still be executing the "
+            "call. Check the hub process, then retry."
+        )
     return {
         "jsonrpc": "2.0",
         "id": request.get("id"),
         "error": {
             "code": -32000,
             "message": f"palace hub proxy failed: {exc}",
-            "data": {
-                "hub": base_url,
-                "hint": (
-                    "The palace hub did not complete this request. Mutating tools "
-                    "are not replayed locally — the hub may still be executing the "
-                    "call. Check the hub process, then retry."
-                ),
-            },
+            "data": {"hub": base_url, "hint": hint},
         },
     }
 
@@ -183,8 +189,8 @@ class HubClient:
     """The live hub serving one palace on this machine, and the way to call it.
 
     Every request carries the exact-wire header. The bearer token comes from
-    the palace's local token candidates; a hub serving loopback without a
-    token gets none.
+    the palace's local token candidates; a hub started with ``--no-token``
+    gets none.
     """
 
     def __init__(self, palace_path: str, info: Mapping):

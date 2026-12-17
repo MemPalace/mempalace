@@ -1412,10 +1412,14 @@ def test_bearer_token_enforced_when_configured(monkeypatch):
         thread.join(timeout=5)
 
 
-def _tokenless_loopback_hub(monkeypatch, tmp_path):
+def _tokenless_loopback_hub(monkeypatch, tmp_path, *, opted_out=True):
+    """A loopback hub, opted out of the token (``serve --no-token``) by default."""
     from types import SimpleNamespace
 
-    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    if opted_out:
+        monkeypatch.setenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", "1")
+    else:
+        monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
     monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -1429,18 +1433,44 @@ def _tokenless_loopback_hub(monkeypatch, tmp_path):
     return httpd, palace
 
 
-def test_loopback_hub_needs_no_token_by_default(monkeypatch, tmp_path):
-    """A loopback hub serves local clients with no token and mints no token file."""
+def test_loopback_hub_requires_the_stored_token_by_default(monkeypatch, tmp_path):
+    """Another process or OS user can reach a loopback port, so loopback needs the token.
+
+    The hub reuses or mints the palace's stored 0600 token, the one local
+    clients read, and every route but /healthz refuses a request without it.
+    """
+    from mempalace import server_registry
+
+    httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path, opted_out=False)
+    port = httpd.server_address[1]
+    try:
+        token = server_registry.load_server_tokens(palace)[0]
+        assert token and httpd.auth_token == token
+        assert not httpd.local_only_tokenless
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 401
+        assert _post(port, "/mcp/light", ping)[0] == 401
+        for path in ("/statusz", "/logstream/stream", "/sync/version_vector"):
+            assert _get(port, path)[0] == 401, path
+        assert _post(port, "/mcp", ping, headers={"Authorization": f"Bearer {token}"})[0] == 200
+        assert _get(port, "/healthz")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_loopback_hub_opted_out_serves_without_a_token(monkeypatch, tmp_path):
+    """``serve --no-token`` keeps a tokenless loopback hub, and mints no token file."""
     from mempalace import server_registry
 
     httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
     port = httpd.server_address[1]
     try:
         assert httpd.auth_token == ""
+        assert httpd.local_only_tokenless
         assert not server_registry.server_token_path(palace).exists()
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         assert _post(port, "/mcp", ping)[0] == 200
-        assert _get(port, "/healthz")[0] == 200
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- **A loopback hub now requires its bearer token.** `mempalace serve` and
+  `mempalace-mcp --transport http` on `127.0.0.1` reuse or create the palace's
+  stored `0600` token, as a network bind already did. The CLI, the save hooks,
+  the stdio and light proxies and the palace sidecar read that token, so they
+  need nothing new. An HTTP client you configured by hand against
+  `http://127.0.0.1:8765/mcp` or `/mcp/light` with no `Authorization` header
+  now gets 401: add the token from the path `serve` prints. `--no-token` is
+  the explicit opt-out on a plain loopback bind.
+- **A hub other machines can reach mines only under allowed roots.** List them
+  in `config.json` `mine_allowed_roots` or `MEMPALACE_MINE_ALLOWED_ROOTS`
+  (separated by `os.pathsep`) on the hub's host. With none listed, such a hub
+  refuses every mine, including the ones the CLI and save hooks hand to it.
+
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
   differently spelled wing are not moved automatically. Re-mining the same
@@ -551,6 +564,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- **A loopback hub no longer serves every tool to any local process.** It
+  required no token, so another process or OS user on the machine could call
+  every tool, delete and diary tools included, and mine any directory the hub
+  could read, then read it back through search. The hub now requires the
+  palace's stored token on loopback too (`--no-token` opts out).
+- **`mempalace_mine` no longer reads MemPalace's own data or, on a reachable
+  hub, anything outside the allowed roots.** A mine source inside the palace
+  (whose `peers.json` holds peer tokens), the config directory, `~/.mempalace`
+  (hub and daemon tokens), the daemon state root or the hub token file, or one
+  containing them, is refused on every transport, and `include_ignored`
+  entries must stay inside the source. A hub other machines can reach mines
+  only under `mine_allowed_roots`, so a token holder can no longer read the
+  host's files through it.
 - **The Cursor hooks no longer run Python code from the workspace.** Cursor
   starts the hooks in the open project, and `python -c` puts that directory
   first on `sys.path`, so a `json.py` in a cloned repository ran as the user

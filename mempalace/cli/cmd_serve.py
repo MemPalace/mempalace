@@ -72,9 +72,9 @@ def _server_is_loopback(host: str) -> bool:
 def cmd_serve(args):
     """Run a secure remote HTTP MCP server for a team to share one palace.
 
-    A turnkey wrapper over ``mempalace-mcp --transport http``: on a network bind
-    it resolves a bearer token (reusing or auto-generating the palace's stored
-    one; a loopback bind needs none unless ``--token`` is given), prints a
+    A turnkey wrapper over ``mempalace-mcp --transport http``: it resolves a
+    bearer token (reusing or auto-generating the palace's stored one, on
+    loopback too unless ``--no-token`` opts out), prints a
     ready-to-paste client config, then execs the real server in the foreground so
     Docker/systemd own the process lifecycle. The token reaches the server in
     the environment or by file path, never on its argv, where ``ps`` would show
@@ -105,9 +105,10 @@ def cmd_serve(args):
             sys.exit(2)
     scheme = "https" if tls_cert else "http"
 
-    # A loopback bind no proxy publishes (no MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS)
-    # needs no token unless one is given; --no-token is a no-op there. A
-    # reachable hub goes tokenless only through --allow-insecure.
+    # Every bind requires a token by default, loopback included: any process
+    # or OS user on this machine can reach a loopback port. --no-token opts a
+    # loopback bind no proxy publishes (no MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS)
+    # out; a reachable hub goes tokenless only through --allow-insecure.
     local_only = loopback and not env_str("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS")
     no_token = bool(getattr(args, "no_token", False))
     if no_token and not local_only:
@@ -140,7 +141,7 @@ def cmd_serve(args):
             # reads the same file.
             token_file = raw_token_file
     token_created = False
-    tokenless = local_only or args.allow_insecure
+    tokenless = no_token or args.allow_insecure
     if not token and not tokenless:
         token, token_created = load_or_create_server_token(palace_path)
         token_file = str(server_token_path(palace_path))
@@ -166,7 +167,8 @@ def cmd_serve(args):
         env[token_file_env] = token_file
     elif token:
         env[token_env] = token
-    if not token and not local_only and tokenless:
+    if not token and tokenless:
+        # The server mints the stored token on every bind unless told not to.
         env["MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN"] = "1"
 
     # `serve` is run from wherever the operator stands, which may be an
@@ -200,7 +202,7 @@ def cmd_serve(args):
         state = "new, " if token_created else ""
         print(f"  token    : {token_path}  ({state}0600; local mempalace clients read it)")
     elif not token:
-        reason = "loopback bind" if local_only else "--allow-insecure"
+        reason = "--no-token" if no_token else "--allow-insecure"
         print(f"  token    : none ({reason})")
     print("\nConnect a client:")
     if token:
