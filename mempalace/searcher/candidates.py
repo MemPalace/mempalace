@@ -43,14 +43,20 @@ def _candidate_pool_limits(
         n_results,
         date_window_active,
     )
+    rerank_enabled, rerank_pool = _resolve_rerank_settings()
 
     if candidate_strategy == "union":
+        if rerank_enabled:
+            floor = max(n_results, rerank_pool)
+            return max(base_query_limit, floor), floor
         return base_query_limit, n_results
 
     widened = max(
         base_query_limit,
         n_results * _CLOSET_RESULT_POOL_MULTIPLIER,
     )
+    if rerank_enabled:
+        widened = max(widened, rerank_pool)
     return widened, widened
 
 
@@ -345,9 +351,10 @@ def _finalize_candidate_hits(
         metric=_metric_for_collection(drawers_col),
         stop_words=stop_words,
     )
-    hits = _fold_copies_across_sources(
+    folded = _fold_copies_across_sources(
         _dedupe_rendered_hits(ranked), _search_hit_source, _search_hit_ref
-    )[:n_results]
+    )
+    hits = _apply_cross_encoder_rerank(folded, query, n_results, stats=stats)
 
     for hit in hits:
         hit.pop("_sort_key", None)

@@ -236,3 +236,58 @@ def _hybrid_rank(
     )
     results[:] = [r for _, r in scored]
     return results
+
+
+def _resolve_rerank_settings() -> tuple[bool, int]:
+    """Return ``(rerank_enabled, rerank_pool)`` from config, defaulting to off."""
+    try:
+        cfg = MempalaceConfig()
+        return bool(cfg.rerank_enabled), int(cfg.rerank_pool)
+    except Exception:
+        logger.debug("rerank config resolution failed; keeping rerank disabled", exc_info=True)
+        return False, 40
+
+
+def _apply_cross_encoder_rerank(
+    hits: list,
+    query: str,
+    n_results: int,
+    *,
+    stats: Optional[dict] = None,
+) -> list:
+    """Optionally re-rank ``hits`` with the local ONNX cross-encoder.
+
+    When ``rerank_enabled`` is False (the default), returns ``hits[:n_results]``
+    untouched without importing ONNX Runtime or downloading any weights. When
+    enabled, scores up to ``max(n_results, rerank_pool)`` candidates and returns
+    the top ``n_results`` with ``rerank_score`` attached. Any model-load or
+    inference failure logs a one-shot warning, records ``rerank_fallback`` in
+    ``stats`` (when provided), and falls back to the incoming hybrid-rank order.
+    """
+    if not hits or n_results <= 0:
+        return []
+
+    enabled, rerank_pool = _resolve_rerank_settings()
+    if not enabled:
+        return hits[:n_results]
+
+    try:
+        from ..rerank import get_reranker
+
+        reranker = get_reranker()
+        if reranker is None:
+            return hits[:n_results]
+        window = max(n_results, rerank_pool)
+        return reranker.rerank(query, hits[:window], top_k=n_results, text_key="text")
+    except Exception as exc:  # noqa: BLE001 - reranker failure degrades to hybrid rank
+        from .._once import first_time
+
+        if first_time("rerank_fallback", type(exc).__name__, str(exc)):
+            logger.warning(
+                "Local ONNX reranker unavailable (%s: %s); falling back to hybrid ranking",
+                type(exc).__name__,
+                exc,
+            )
+        if stats is not None:
+            stats["rerank_fallback"] = type(exc).__name__
+        return hits[:n_results]
