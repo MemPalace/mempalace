@@ -277,29 +277,63 @@ def _settled(stored: Optional[tuple], doc, meta: dict) -> bool:
     return old_doc == doc and _filed_fields(old_meta) == _filed_fields(meta)
 
 
+def _purge_stale(collection, source_file, stale, owned, preserving, palace_path) -> None:
+    """Delete a re-file's ``stale`` drawers, journaling ``owned`` first when ``preserving``.
+
+    Runs before the re-file marks the file complete, so a failure leaves it
+    unfinished and the next mine retries.
+    """
+    if not stale:
+        return
+    try:
+        if preserving:
+            _archive_prior_text(palace_path, source_file, owned, "remine_prune")
+        collection.delete(ids=stale)
+    except MINE_ABORTS:
+        raise
+    except PriorTextArchiveFailed:
+        raise
+    except Exception as exc:
+        raise StaleDrawerPurgeFailed(
+            f"stale-drawer purge failed for {source_file!r} ({exc!r}); the new drawers "
+            "stay marked unfinished and the next mine retries"
+        ) from exc
+
+
 def _plan_settling_refile(
     collection, source_file, drawers, extract_mode, prune_wing, owner, completion
-) -> bool:
-    """Whether a re-file may skip settled drawers and finish with ``completion``.
+):
+    """The stale drawers a one-pass re-file must remove, or None when it may not run.
 
-    Only when it has nothing to prune: every drawer of the file's scope that
-    this miner owns is among ``drawers`` (or is the completion row itself).
-    A file that lost drawers takes the two-pass rewrite instead. So does one
-    whose completion row is stored in another wing: the row id carries no
-    wing, and taking it over would leave that wing's drawers unmarked.
+    Stale drawers are the ones of the file's scope that this miner owns and
+    ``drawers`` no longer has (the completion row itself is not one). A
+    growing transcript usually has a few: its last exchange grows into its
+    next turn, and when that moves it to another room its drawer id changes
+    with it. The one pass removes them before it writes ``completion``, as
+    the two-pass rewrite does before it settles ``chunk_total``.
+
+    Returns ``(stale_ids, owned_rows, kept)``: the ids to delete, their stored
+    ``(id, document, metadata)`` rows when ``owner`` is given (journaled first
+    by a preserving owner), and how many rows of the scope another producer
+    filed and the re-file keeps. A file whose completion row is stored in
+    another wing takes the two-pass rewrite instead (None): the row id
+    carries no wing, and taking it over would leave that wing's drawers
+    unmarked.
 
     A failed read only means the cheaper path is not proven safe, so it
-    answers False and the two-pass rewrite runs as before; an error in
+    answers None and the two-pass rewrite runs as before; an error in
     :data:`MINE_ABORTS` propagates.
     """
     completion_id, _, completion_meta = completion
     fresh = {drawer_id for drawer_id, _, _ in drawers}
     fresh.add(completion_id)
+    owned: list = []
+    kept = 0
     try:
         stored = collection.get(ids=[completion_id], include=["metadatas"])
         for meta in stored.get("metadatas") or []:
             if (meta or {}).get("wing") != completion_meta.get("wing"):
-                return False
+                return None
         stale = [
             drawer_id
             for drawer_id in _source_file_delete_ids(
@@ -308,7 +342,7 @@ def _plan_settling_refile(
             if drawer_id not in fresh
         ]
         if stale and owner is not None:
-            owned, _kept = _owned_rows(collection, stale, owner)
+            owned, kept = _owned_rows(collection, stale, owner)
             stale = [drawer_id for drawer_id, _, _ in owned]
     except MINE_ABORTS:
         raise
@@ -316,16 +350,30 @@ def _plan_settling_refile(
         logger.warning(
             "could not list the drawers of %r; re-filing all of them", source_file, exc_info=True
         )
-        return False
-    return not stale
+        return None
+    return stale, owned, kept
 
 
 def _settling_refile(
-    collection, source_file, drawers, completion, preserving, palace_path, aaak_col
+    collection,
+    source_file,
+    drawers,
+    completion,
+    stale_plan,
+    owner,
+    preserving,
+    palace_path,
+    aaak_col,
 ) -> int:
     """The one-pass re-file :func:`write_file_drawers` describes for ``completion``."""
+    stale, owned, kept = stale_plan
     total = len(drawers)
-    drawers = [(i, doc, {**meta, "chunk_total": total}) for i, doc, meta in drawers]
+    # With stale drawers to remove, the drawers this pass writes must not
+    # prove the new state complete before they are gone: they go in one short
+    # of their count, as the two-pass rewrite files every drawer, and are
+    # settled once the stale ones are removed.
+    marker = total + 1 if stale else total
+    drawers = [(i, doc, {**meta, "chunk_total": marker}) for i, doc, meta in drawers]
     written = []
     rewritten = []
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
@@ -358,8 +406,23 @@ def _settling_refile(
         _upsert(collection, to_embed)
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
-    if rewritten:
-        drawers_removed(None, aaak_ids=rewritten, aaak_col=aaak_col, reraise=MINE_ABORTS)
+    _purge_stale(collection, source_file, stale, owned, preserving, palace_path)
+    if marker != total:
+        for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
+            batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
+            collection.update(
+                ids=[drawer_id for drawer_id, _, _ in batch],
+                metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
+            )
+    if kept:
+        logger.info(
+            "kept %d drawers another producer filed under %r while re-filing it as %s",
+            kept,
+            source_file,
+            owner,
+        )
+    if rewritten or stale:
+        drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
     # Last: until this row names the new source state, that state has fewer
     # drawers than their chunk_total and the file reads as unfinished.
     assert_no_collisions([(completion[0], completion[2])], collection)
@@ -367,7 +430,7 @@ def _settling_refile(
     _upsert(collection, reuse, embeddings=reuse_vectors)
     _upsert(collection, to_embed)
     filed = FiledDrawers(len(written))
-    filed.unchanged = bool(drawers) and not rewritten
+    filed.unchanged = bool(drawers) and not rewritten and not stale
     return filed
 
 
@@ -408,16 +471,17 @@ def write_file_drawers(
 
     ``completion`` is a ``(drawer_id, document, metadata)`` bookkeeping row
     (the convo miner's registry row) stamped with the source state being
-    filed and no ``chunk_total``. When it is given, nothing is stale and no
-    ``before_complete`` waits, the re-file takes one pass: drawers already
-    stored as given (see :func:`_settled`) are left as they are, the others
-    are written with their real ``chunk_total``, and ``completion`` is written
-    last. Until it is, the new source state is complete only once every
-    drawer was written in it, so a crash part-way leaves the file unfinished,
-    as with the two-pass rewrite; with nothing stale there is nothing a
-    finished-looking file could still be holding. Re-mining a transcript that
-    only grew then writes its new exchanges, not every exchange it ever had,
-    twice.
+    filed and no ``chunk_total``. When it is given and no ``before_complete``
+    waits, the re-file takes one pass: drawers already stored as given (see
+    :func:`_settled`) are left as they are, the others are written with their
+    real ``chunk_total``, and ``completion`` is written last. Until it is, the
+    file reads as unfinished. When the file also has stale drawers, the
+    drawers written go in with ``chunk_total`` one over their count, the stale
+    ones are removed, and only then are the written ones set to it: a crash
+    before that, with a stale drawer still stored, leaves the file unfinished
+    for the next mine, as with the two-pass rewrite. Re-mining a transcript
+    that only grew then writes its new exchanges, and its last one when that
+    grew too, not every exchange it ever had, twice.
 
     ``owner`` names the miner filing (``project``, ``format``, ``convo`` or
     ``diary``; see :mod:`mempalace.retention`). A path is not an ownership
@@ -446,17 +510,22 @@ def write_file_drawers(
     if owner is not None and owner not in OWNERS:
         raise ValueError(f"unknown drawer owner {owner!r}")
     preserving = owner in PRESERVING_OWNERS
-    if (
-        prune
-        and completion is not None
-        and before_complete is None
-        and _plan_settling_refile(
+    if prune and completion is not None and before_complete is None:
+        stale_plan = _plan_settling_refile(
             collection, source_file, drawers, extract_mode, prune_wing, owner, completion
         )
-    ):
-        return _settling_refile(
-            collection, source_file, drawers, completion, preserving, palace_path, aaak_col
-        )
+        if stale_plan is not None:
+            return _settling_refile(
+                collection,
+                source_file,
+                drawers,
+                completion,
+                stale_plan,
+                owner,
+                preserving,
+                palace_path,
+                aaak_col,
+            )
     if prune:
         total = len(drawers)
         drawers = [(i, doc, {**meta, "chunk_total": total + 1}) for i, doc, meta in drawers]
@@ -494,6 +563,7 @@ def write_file_drawers(
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
     kept = 0
+    owned: list = []
     try:
         stale = [
             drawer_id
@@ -505,19 +575,14 @@ def write_file_drawers(
         if stale and owner is not None:
             owned, kept = _owned_rows(collection, stale, owner)
             stale = [drawer_id for drawer_id, _, _ in owned]
-            if preserving:
-                _archive_prior_text(palace_path, source_file, owned, "remine_prune")
-        if stale:
-            collection.delete(ids=stale)
     except MINE_ABORTS:
-        raise
-    except PriorTextArchiveFailed:
         raise
     except Exception as exc:
         raise StaleDrawerPurgeFailed(
             f"stale-drawer purge failed for {source_file!r} ({exc!r}); the new drawers "
             "stay marked unfinished and the next mine retries"
         ) from exc
+    _purge_stale(collection, source_file, stale, owned, preserving, palace_path)
     if kept:
         logger.info(
             "kept %d drawers another producer filed under %r while re-filing it as %s",

@@ -380,6 +380,63 @@ def test_convo_remine_of_an_appended_transcript_writes_only_its_new_exchanges(
     assert _mined_at_current_state(convo) == (True, True)
 
 
+def test_convo_remine_whose_last_exchange_changed_room_writes_only_what_changed(
+    tmp_path, monkeypatch
+):
+    """The drawer of a transcript's last exchange is the one a next turn grows.
+
+    When the grown text lands in another room, its drawer id changes and the
+    old one goes stale. That must not send the re-mine back to rewriting
+    every exchange twice: the one pass removes the stale drawer, journaling
+    its text first, before it marks the file complete.
+    """
+    from mempalace.convo_miner import detect_convo_room
+    from mempalace.revisions import load_drawer_revisions
+
+    convo = _Convo(tmp_path)
+    convo.write(range(4))
+    convo.mine()
+    before = {meta["chunk_index"]: (doc, meta) for doc, meta in convo.rows()}
+    last_doc, last_meta = before[3]
+
+    grown = " The build crashed, the fix failed and the problem is still broken."
+    body = convo.doc.read_text(encoding="utf-8").rstrip("\n") + grown
+    body += "".join(f"\n\n> question {i} " + "asked " * 30 + "\n" + "answer " * 60 for i in (4, 5))
+    convo.doc.write_text(body + "\n", encoding="utf-8")
+    _touch(convo.doc)
+    writes = _record_writes(monkeypatch, convo.palace)
+    deletes = []
+    cls = type(get_collection(convo.palace))
+    real_delete = cls.delete
+
+    def delete(self, *args, **kwargs):
+        deletes.append(list(kwargs.get("ids") or args[0]))
+        return real_delete(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, "delete", delete)
+    convo.mine()
+
+    rows = {meta["chunk_index"]: (doc, meta) for doc, meta in convo.rows()}
+    assert sorted(rows) == list(range(6))
+    new_doc, new_meta = rows[3]
+    assert grown.strip() in new_doc
+    assert new_meta["room"] != last_meta["room"] == detect_convo_room(last_doc)
+    upserted = [i for kind, ids in writes if kind == "upsert" for i in ids]
+    updated = [i for kind, ids in writes if kind == "update" for i in ids]
+    changed = [i for i in upserted if not i.startswith("_reg_")]
+    assert len(changed) == 3, writes
+    # Only the drawers it wrote are settled after the stale one is gone.
+    assert sorted(updated) == sorted(changed), writes
+    assert upserted[-1].startswith("_reg_"), "the completion row is written last"
+    assert len(deletes) == 1 and len(deletes[0]) == 1, deletes
+    # The exchanges that did not change keep their filing as it was.
+    for index in range(3):
+        assert rows[index] == before[index]
+    journaled = load_drawer_revisions(convo.palace)
+    assert [r["content"] for r in journaled] == [last_doc]
+    assert _mined_at_current_state(convo) == (True, True)
+
+
 def test_convo_remine_killed_before_its_completion_row_is_redone(tmp_path, monkeypatch):
     convo = _Convo(tmp_path)
     convo.write(range(3))
