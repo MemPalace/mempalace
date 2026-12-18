@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-Detailed parameter schemas for all 47 MCP tools.
+Detailed parameter schemas for all 48 MCP tools.
 
 ## Palace — Read Tools
 
@@ -104,6 +104,29 @@ Check if content already exists in the palace before filing.
 | `threshold` | number | No | Similarity threshold 0–1 (default: 0.85–0.87) |
 
 **Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`
+
+---
+
+### `mempalace_find_duplicates`
+
+Read-only duplicate audit. Returns connected clusters of near-duplicate logical drawers with pairwise cosine distances — never raw vectors or content. Clusters are the connected components of the "distance < threshold" graph (similarity is symmetric but not transitive). Chunked drawers are deduped by `parent_drawer_id`, falling back to legacy diary `parent_entry_id`, and each drawer's own chunks are never reported as duplicates of one another. When both `wing` and `room` are supplied, both filters apply.
+
+Thresholds and returned distances use the cosine scale, including for legacy
+squared-L2 Chroma collections with unit-length embeddings. Each logical drawer's
+longest stored chunk supplies its query text. Neighbor searches start at 32 rows
+and expand while the boundary remains below the threshold, up to 512 physical
+rows per query. Clusters therefore reflect discovered edges, not an exhaustive
+all-pairs comparison. If vector search is disabled, the tool returns empty
+clusters with `vector_disabled: true` and a repair hint.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `wing` | string | No | Filter by wing |
+| `room` | string | No | Filter by room |
+| `threshold` | number | No | Cosine distance threshold (default 0.15). Lower is stricter. |
+| `max_clusters` | integer | No | Maximum number of clusters to return |
+
+**Returns:** `{ clusters: [{ drawer_ids, pairs: [{ a, b, distance }], size }], params }`
 
 ---
 
