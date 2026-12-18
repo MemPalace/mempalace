@@ -1712,7 +1712,7 @@ def _rebuild_one_collection(
             # embedding_metadata could yield an emb_id with no rows.
             # Coerce to a sentinel that satisfies validation and is
             # discoverable later via `where={"_repaired_empty_meta": True}`.
-            metas.append(meta if (meta and len(meta) > 0) else {"_repaired_empty_meta": True})
+            metas.append(meta if isinstance(meta, dict) and len(meta) > 0 else {"_repaired_empty_meta": True})
             if len(ids) >= batch_size:
                 _flush()
         _flush()
