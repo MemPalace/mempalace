@@ -56,6 +56,11 @@ _WILDCARD_HOSTS = {"0.0.0.0", "::", "[::]"}
 # resolves to, cannot produce it.
 LISTENER_PROOF_HEADER = "X-MemPalace-Hub-Proof"
 _LISTENER_PROOF_CONTEXT = b"mempalace-hub-listener-proof-v1"
+# The palace daemon proves itself the same way under its own context, so a
+# proof from one service never stands in for the other.
+DAEMON_PROOF_CONTEXT = b"mempalace-daemon-listener-proof-v1"
+# The largest proof reply body a client reads: the real ones are a few bytes.
+_MAX_PROOF_BODY = 64
 _LISTENER_NONCE = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _TOKEN_ENV = "MEMPALACE_MCP_HTTP_TOKEN"
 
@@ -138,22 +143,66 @@ def _socket_host(host) -> str:
     return str(mapped or address)
 
 
-def listener_proof(key: str, nonce: str, address) -> str:
+class ListenerIdentityError(ConnectionError):
+    """The listener did not prove it holds the key its record names.
+
+    Raised before any credential or payload is sent on the connection.
+    """
+
+
+def listener_proof(
+    key: str, nonce: str, address, *, context: bytes = _LISTENER_PROOF_CONTEXT
+) -> str:
     """HMAC of ``nonce`` and the socket ``address`` (host, port) under ``key``.
 
-    The hub passes the local address of the connection it accepted; the client
-    passes the peer address of the connection it opened. The two match only on
-    the very socket the hub is listening on.
+    The server passes the local address of the connection it accepted; the
+    client passes the peer address of the connection it opened. The two match
+    only on the very socket the server is listening on.
     """
     message = b"\n".join(
         (
-            _LISTENER_PROOF_CONTEXT,
+            context,
             nonce.encode("ascii"),
             _socket_host(address[0]).encode("ascii", "replace"),
             str(int(address[1])).encode("ascii"),
         )
     )
     return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def prove_listener(
+    conn, key: str, path: str, *, headers=None, context: bytes = _LISTENER_PROOF_CONTEXT
+) -> None:
+    """Make the listener on ``conn`` prove it holds ``key``, keeping the connection.
+
+    Sends ``GET <path>?nonce=<fresh nonce>`` on the ``http.client`` connection
+    and checks the proof header against the address the connection reached.
+    On success the connection stays open with reconnecting turned off, so the
+    caller's next request goes to the very listener that proved itself. Raises
+    :class:`ListenerIdentityError` otherwise; closing ``conn`` is the caller's.
+    """
+    nonce = secrets.token_urlsafe(24)
+    conn.request("GET", f"{path}?nonce={nonce}", headers=dict(headers or {}))
+    response = conn.getresponse()
+    # Judge the reply from its headers before reading a body whose size the
+    # listener chose.
+    if response.status != 200 or response.length is None or response.length > _MAX_PROOF_BODY:
+        raise ListenerIdentityError("it did not prove it holds the recorded key")
+    proof = response.getheader(LISTENER_PROOF_HEADER) or ""
+    peer = conn.sock.getpeername() if conn.sock is not None else None
+    try:
+        expected = listener_proof(key, nonce, peer, context=context) if peer else ""
+        proven = bool(expected) and proof.isascii() and hmac.compare_digest(proof, expected)
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ListenerIdentityError("it did not prove it holds the recorded key") from exc
+    if not proven:
+        raise ListenerIdentityError("it did not prove it holds the recorded key")
+    response.read()
+    if response.will_close or conn.sock is None:
+        raise ListenerIdentityError("it closed the verified connection")
+    # Never reconnect behind the caller's back: a new connection would be an
+    # unverified one.
+    conn.auto_open = 0
 
 
 def write_serverinfo(

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import hmac
 import http.client
 import io
 import json
 import logging
 import os
-import secrets
 import urllib.error
 from typing import Mapping
 from urllib.parse import urlsplit
@@ -313,34 +311,13 @@ class HubClient:
             )
         conn = self._connection(timeout)
         try:
-            nonce = secrets.token_urlsafe(24)
-            conn.request("GET", f"/healthz?nonce={nonce}", headers=hub_request_headers())
-            response = conn.getresponse()
-            refused = HubIdentityError(
-                f"the process answering at {self.base_url} did not prove it is this "
-                "palace's hub; sending it nothing"
-            )
-            # Judge the reply from its headers before reading a body whose size
-            # the listener chose: the hub's is three bytes.
-            if response.status != 200 or response.length is None or response.length > 64:
-                raise refused
-            proof = response.getheader(server_registry.LISTENER_PROOF_HEADER) or ""
-            peer = conn.sock.getpeername() if conn.sock is not None else None
             try:
-                expected = server_registry.listener_proof(key, nonce, peer) if peer else ""
-                proven = bool(expected) and proof.isascii() and hmac.compare_digest(proof, expected)
-            except (TypeError, ValueError, IndexError) as exc:
-                raise refused from exc
-            if not proven:
-                raise refused
-            response.read()
-            if response.will_close or conn.sock is None:
+                server_registry.prove_listener(conn, key, "/healthz", headers=hub_request_headers())
+            except server_registry.ListenerIdentityError as exc:
                 raise HubIdentityError(
-                    f"the hub at {self.base_url} closed the verified connection; sending it nothing"
-                )
-            # Never reconnect behind the caller's back: a new connection would
-            # be an unverified one.
-            conn.auto_open = 0
+                    f"the process answering at {self.base_url} did not prove it is this "
+                    f"palace's hub ({exc}); sending it nothing"
+                ) from exc
             return conn
         except BaseException:
             conn.close()

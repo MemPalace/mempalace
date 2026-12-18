@@ -34,7 +34,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the hub proves who it is before they send it anything, using a key the hub
   writes into its `serverinfo.json`. A hub started by an older MemPalace
   writes no key, so until it restarts the CLI, hooks and proxies treat it as
-  unreachable and say so.
+  unreachable and say so. The same goes for a palace daemon: stop one an
+  older version started (`mempalace daemon stop` names the process to end)
+  and start it again.
 
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
@@ -603,6 +605,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   address, on the same connection. That also stops a process that answers on
   another address the recorded host name resolves to (`localhost` reaching
   `::1`).
+- **The palace daemon's token goes only to the daemon that registered.**
+  Its clients trusted `endpoint.json` whenever the recorded process ID was
+  alive, so a process that took the port of a daemon that had died received
+  the daemon token, even on the health probe, and every queued payload. The
+  daemon now writes a fresh key into its private `endpoint.json`, and clients
+  send a request only on a connection whose listener proved knowledge of that
+  key. On Windows the daemon also stops sharing its port: it bound with
+  `SO_REUSEADDR`, which let a second socket bind the same port and take its
+  connections, and now takes it exclusively.
 - **Extract-mode mines stay inside their source on Windows.** The scan
   descended into NTFS junctions, so a junction under the source pulled in
   documents from wherever it pointed.
