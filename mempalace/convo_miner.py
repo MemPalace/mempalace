@@ -29,6 +29,7 @@ from .ids import (
     make_exchange_drawer_id,
 )
 from .normalize import (
+    TOOL_OUTPUT_MODES,
     UnparsedCodexTranscriptError,
     normalize_conversations_with_mtime,
     recording_transforms,
@@ -50,6 +51,7 @@ from .palace import (
     prefetch_mined_set,
     print_files_failed,
     raise_if_files_failed,
+    tool_output_metadata,
     write_file_drawers,
 )
 from .source_identity import identity_metadata, source_directory_identity
@@ -223,6 +225,7 @@ def _register_file(
     extract_mode: str,
     source_mtime: Optional[float] = None,
     source_metadata: Optional[dict] = None,
+    tool_output: Optional[str] = None,
 ):
     """Write a sentinel so file_already_mined() returns True for 0-chunk files.
 
@@ -253,6 +256,7 @@ def _register_file(
     if source_mtime is not None:
         meta["source_mtime"] = source_mtime
     meta.update(source_metadata or {})
+    meta.update(tool_output_metadata(tool_output))
     write_file_drawers(
         collection,
         source_file,
@@ -770,6 +774,7 @@ def _file_chunks_locked(
     source_encoding: str = "utf-8",
     aaak_col=None,
     palace_path: Optional[str] = None,
+    tool_output: Optional[str] = None,
 ):
     """Lock the source file and replace its drawers in this extraction mode.
 
@@ -801,6 +806,7 @@ def _file_chunks_locked(
             extract_mode=extract_mode,
             check_source_fingerprint=True,
             wing=wing,
+            tool_output=tool_output,
         ):
             return 0, room_counts_delta, True
 
@@ -839,6 +845,7 @@ def _file_chunks_locked(
             if source_mtime is not None:
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
+            meta.update(tool_output_metadata(tool_output))
             if transforms:
                 # Every drawer of a file whose parse changed its text: the
                 # RFC 002 transformations it applied.
@@ -944,6 +951,7 @@ def mine_convos(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    tool_output: Optional[str] = None,
 ):
     """Mine a directory of conversation files into the palace.
 
@@ -953,6 +961,13 @@ def mine_convos(
     include_subagents:
         False (default) — skip Claude Code ``subagents/`` directories
         True            — also mine subagent transcripts
+    tool_output:
+        How Claude Code JSONL tool calls and results are filed; other formats
+        ignore it. None (default) reads ``convo.tool_output`` from the config.
+        "capped" — one-line call summaries and size-capped results
+        "omit"   — only the conversation: user and assistant text,
+                   AskUserQuestion answers, ExitPlanMode plans and approvals
+        Files filed under another setting are re-mined, not skipped.
 
     The real work is in :func:`_mine_convos_impl`; this wrapper holds the
     per-palace flock around it so two concurrent ``mempalace mine --mode
@@ -983,6 +998,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                tool_output=tool_output,
             )
 
         with mine_palace_lock(palace_path):
@@ -995,6 +1011,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                tool_output=tool_output,
             )
     finally:
         _cleanup_mine_pid_file()
@@ -1025,6 +1042,7 @@ def _normalize_convo_conversations(
     extract_mode: str,
     dry_run: bool,
     source_metadata: Optional[dict] = None,
+    tool_output: Optional[str] = None,
 ) -> Optional[tuple[list, float]]:
     """Normalize a transcript file into its individual conversations,
     registering it as filed when there's nothing worth mining. Returns None
@@ -1051,7 +1069,13 @@ def _normalize_convo_conversations(
     except ValueError:
         if not dry_run:
             _register_file(
-                collection, source_file, wing, agent, extract_mode, source_metadata=source_metadata
+                collection,
+                source_file,
+                wing,
+                agent,
+                extract_mode,
+                source_metadata=source_metadata,
+                tool_output=tool_output,
             )
         return None
 
@@ -1065,6 +1089,7 @@ def _normalize_convo_conversations(
                 extract_mode,
                 source_mtime=source_mtime,
                 source_metadata=source_metadata,
+                tool_output=tool_output,
             )
         return None
 
@@ -1120,6 +1145,7 @@ def _mine_convos_impl(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    tool_output: Optional[str] = None,
 ):
     from .config import MempalaceConfig
 
@@ -1127,6 +1153,12 @@ def _mine_convos_impl(
     palace_config = MempalaceConfig(palace_path=palace_path)
     cfg_chunk_size = palace_config.chunk_size
     spellcheck = palace_config.convo_spellcheck
+    if tool_output is None:
+        tool_output = palace_config.convo_tool_output
+    if tool_output not in TOOL_OUTPUT_MODES:
+        raise ValueError(
+            f"tool_output must be one of {', '.join(TOOL_OUTPUT_MODES)}; got {tool_output!r}"
+        )
     # Only override convo_miner's MIN_CHUNK_SIZE when the user has set
     # min_chunk_size explicitly. min_chunk_size_explicit returns the
     # validated value or None — None keeps convo's lower 30-char floor
@@ -1151,6 +1183,8 @@ def _mine_convos_impl(
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
     print(f"  Palace:  {palace_path}")
+    if tool_output != "capped":
+        print(f"  Tool output: {tool_output}")
     if dry_run:
         print("  DRY RUN -- nothing will be filed")
     print(f"{'-' * 55}\n")
@@ -1175,6 +1209,7 @@ def _mine_convos_impl(
             source_files=candidate_source_files,
             source_fingerprints=True,
             wing=wing,
+            tool_output=tool_output,
         )
         if collection is not None
         else {}
@@ -1216,7 +1251,9 @@ def _mine_convos_impl(
                 continue
 
             source_metadata: dict = {}
-            with recording_transforms(spellcheck=spellcheck) as normalize_run:
+            with recording_transforms(
+                spellcheck=spellcheck, tool_output=tool_output
+            ) as normalize_run:
                 normalized = _normalize_convo_conversations(
                     filepath,
                     source_file,
@@ -1226,6 +1263,7 @@ def _mine_convos_impl(
                     extract_mode,
                     dry_run,
                     source_metadata=source_metadata,
+                    tool_output=tool_output,
                 )
             if normalized is None:
                 continue
@@ -1259,6 +1297,7 @@ def _mine_convos_impl(
                         extract_mode,
                         source_mtime=source_mtime,
                         source_metadata=source_metadata,
+                        tool_output=tool_output,
                     )
                 continue
 
@@ -1302,6 +1341,7 @@ def _mine_convos_impl(
                 source_encoding=normalize_run.encoding,
                 aaak_col=aaak_col,
                 palace_path=palace_path,
+                tool_output=tool_output,
             )
             if skipped:
                 files_skipped += 1

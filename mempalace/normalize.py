@@ -45,6 +45,22 @@ _SLACK_PROVENANCE_FOOTER = (
 # default) records nothing and keeps user turns as written.
 _NORMALIZE_RUN = ContextVar("_NORMALIZE_RUN", default=None)
 
+# How Claude Code JSONL tool calls and results are filed. ``capped`` keeps a
+# one-line summary of each call and a size-capped copy of each result.
+# ``omit`` files only the conversation: the user's text, the assistant's
+# text, and the tool traffic that carries the user's own decisions.
+TOOL_OUTPUT_MODES = ("capped", "omit")
+DEFAULT_TOOL_OUTPUT = "capped"
+
+# Tools whose results are the user's answers (AskUserQuestion) or plan
+# approvals (ExitPlanMode). ``omit`` keeps these results.
+_USER_DECISION_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode"})
+
+# Opening of the user turn Claude Code writes after compacting a session: a
+# model-written summary of the earlier conversation, not something the user
+# typed. ``omit`` drops it, like records flagged ``isCompactSummary``.
+_COMPACTION_SUMMARY_PREFIX = "This session is being continued from a previous conversation"
+
 
 def _record(transform: str) -> None:
     """Note that the parse in progress applied an RFC 002 transformation."""
@@ -390,10 +406,16 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
 
 
 def _try_claude_code_jsonl(content: str) -> Optional[str]:
-    """Claude Code JSONL sessions."""
+    """Claude Code JSONL sessions.
+
+    Inside ``recording_transforms(tool_output="omit")`` tool calls, their
+    results and compaction summaries are left out; see ``_extract_content``.
+    """
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
     tool_use_map = {}  # tool_use_id → tool_name
+    run = _NORMALIZE_RUN.get()
+    omit_tools = run is not None and run.tool_output == "omit"
 
     for line in lines:
         try:
@@ -410,6 +432,10 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
             continue
         msg_content = message.get("content", "")
 
+        if omit_tools and entry.get("isCompactSummary"):
+            _record("conversations.content_block_drop")
+            continue
+
         # Build tool_use_map from assistant messages
         if msg_type == "assistant" and isinstance(msg_content, list):
             for block in msg_content:
@@ -423,11 +449,14 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
             is_tool_only = isinstance(msg_content, list) and all(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in msg_content
             )
-            text = _extract_content(msg_content, tool_use_map=tool_use_map)
+            text = _extract_content(msg_content, tool_use_map=tool_use_map, omit_tools=omit_tools)
             # Strip Claude Code system-injected noise per message, never across
             # message boundaries — prevents span-eating.
             if text:
                 text = strip_noise(text)
+            if omit_tools and text.startswith(_COMPACTION_SUMMARY_PREFIX):
+                _record("conversations.content_block_drop")
+                continue
             if text:
                 if is_tool_only and messages and messages[-1][0] == "assistant":
                     # Append tool results to the previous assistant message
@@ -438,7 +467,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
                 else:
                     _record("tool_result_omitted")
         elif msg_type == "assistant":
-            text = _extract_content(msg_content, tool_use_map=tool_use_map)
+            text = _extract_content(msg_content, tool_use_map=tool_use_map, omit_tools=omit_tools)
             if text:
                 text = strip_noise(text)
             if text:
@@ -1130,13 +1159,17 @@ def _try_continue_json(data) -> Optional[str]:
     return None
 
 
-def _extract_content(content, tool_use_map: dict = None) -> str:
+def _extract_content(content, tool_use_map: dict = None, omit_tools: bool = False) -> str:
     """Pull text from content — handles str, list of blocks, or dict.
 
     Args:
         content: Message content — string, list of content blocks, or dict.
         tool_use_map: Optional mapping of tool_use_id → tool_name, used to
                       select the right formatting strategy for tool_result blocks.
+        omit_tools: Leave tool calls and results out, except the ones that
+                    carry the user's decisions: results of
+                    ``_USER_DECISION_TOOLS`` and the plan an ``ExitPlanMode``
+                    call puts to the user, which is kept as written.
     """
     if isinstance(content, str):
         return content.strip()
@@ -1150,10 +1183,20 @@ def _extract_content(content, tool_use_map: dict = None) -> str:
                 if block_type == "text":
                     parts.append(item.get("text", ""))
                 elif block_type == "tool_use":
-                    parts.append(_format_tool_use(item))
+                    if not omit_tools:
+                        parts.append(_format_tool_use(item))
+                    else:
+                        plan = _plan_put_to_user(item)
+                        if plan:
+                            parts.append(plan)
+                        else:
+                            _record("conversations.content_block_drop")
                 elif block_type == "tool_result":
                     tid = item.get("tool_use_id", "")
                     tname = (tool_use_map or {}).get(tid, "Unknown")
+                    if omit_tools and tname not in _USER_DECISION_TOOLS:
+                        _record("tool_result_omitted")
+                        continue
                     result_content = item.get("content", "")
                     formatted = _format_tool_result(result_content, tname)
                     if formatted:
@@ -1165,6 +1208,20 @@ def _extract_content(content, tool_use_map: dict = None) -> str:
     if isinstance(content, dict):
         return content.get("text", "").strip()
     return ""
+
+
+def _plan_put_to_user(block: dict) -> str:
+    """The plan of an ``ExitPlanMode`` call, as the agent wrote it, or ""."""
+    if block.get("name") != "ExitPlanMode":
+        return ""
+    inp = block.get("input")
+    if not isinstance(inp, dict):
+        return ""
+    plan = inp.get("plan")
+    if not isinstance(plan, str) or not plan.strip():
+        return ""
+    _note_input_left_out(inp, ("plan",))
+    return plan.strip()
 
 
 def _format_tool_use(block: dict) -> str:
@@ -1311,8 +1368,13 @@ class NormalizeRun:
     transformations it applied (``applied``) and the codec its bytes decoded
     with (``encoding``)."""
 
-    def __init__(self, spellcheck: bool):
+    def __init__(self, spellcheck: bool, tool_output: str = DEFAULT_TOOL_OUTPUT):
+        if tool_output not in TOOL_OUTPUT_MODES:
+            raise ValueError(
+                f"tool_output must be one of {', '.join(TOOL_OUTPUT_MODES)}; got {tool_output!r}"
+            )
         self.spellcheck = spellcheck
+        self.tool_output = tool_output
         self.applied: set = set()
         self.encoding = "utf-8"
 
@@ -1326,13 +1388,16 @@ class NormalizeRun:
 
 
 @contextmanager
-def recording_transforms(spellcheck: bool = False):
+def recording_transforms(spellcheck: bool = False, tool_output: str = DEFAULT_TOOL_OUTPUT):
     """Record the transformations applied to conversations parsed inside this
     block, and spell-correct their user messages when ``spellcheck`` is on.
 
+    ``tool_output`` (one of ``TOOL_OUTPUT_MODES``) sets how Claude Code JSONL
+    tool traffic is filed; other formats ignore it.
+
     Yields a ``NormalizeRun``. Turns are kept as written otherwise.
     """
-    run = NormalizeRun(spellcheck)
+    run = NormalizeRun(spellcheck, tool_output)
     token = _NORMALIZE_RUN.set(run)
     try:
         yield run

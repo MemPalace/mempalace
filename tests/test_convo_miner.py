@@ -1168,6 +1168,7 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
             *,
             source_fingerprints=False,
             wing=None,
+            tool_output=None,
         ):
             seen["mined_set_source_files"] = source_files
             seen["mined_set_source_fingerprints"] = source_fingerprints
@@ -1178,6 +1179,7 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
                 source_files=source_files,
                 source_fingerprints=source_fingerprints,
                 wing=wing,
+                tool_output=tool_output,
             )
 
         monkeypatch.setattr(convo_miner_module, "prefetch_mined_set", _spy_mined_set)
@@ -1830,3 +1832,169 @@ def test_mine_convos_classifies_each_exchange_chunk_independently(tmp_path, caps
         room == "logs" and "Deploying Metadata..." in doc and "drwxr-xr-x" in doc
         for _, room, doc in drawers
     )
+
+
+# ── tool_output: switching the setting re-mines ────────────────────────
+
+
+def _claude_code_session(path: Path) -> None:
+    records = [
+        {"type": "user", "message": {"role": "user", "content": "Which port does the API use?"}},
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking the config for the API port."},
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": {"command": "grep TOOL_CALL_MARKER config.yaml"},
+                    },
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "TOOL_RESULT_MARKER"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {"role": "assistant", "content": "The API listens on port 8080."},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+
+
+def _stored(palace_path):
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    rows = col.get(include=["documents", "metadatas"])
+    return rows["documents"], rows["metadatas"]
+
+
+def test_mine_convos_switching_tool_output_re_mines_instead_of_skipping(tmp_path, capsys):
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    _claude_code_session(convos / "session.jsonl")
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(convos), palace_path, wing="test")
+    capsys.readouterr()
+    docs, metas = _stored(palace_path)
+    assert any("TOOL_RESULT_MARKER" in d for d in docs)
+    # The default adds no metadata key, so existing drawers stay as they are.
+    assert all("convo_tool_output" not in m for m in metas)
+
+    # Unchanged file, new setting: re-mined, and the tool traffic is gone.
+    mine_convos(str(convos), palace_path, wing="test", tool_output="omit")
+    out = capsys.readouterr().out
+    assert "Files skipped (already filed): 0" in out
+    docs, metas = _stored(palace_path)
+    assert not any("TOOL_CALL_MARKER" in d or "TOOL_RESULT_MARKER" in d for d in docs)
+    assert any("port 8080" in d for d in docs)
+    assert metas and all(m["convo_tool_output"] == "omit" for m in metas)
+
+    # Same setting again: skipped as usual.
+    mine_convos(str(convos), palace_path, wing="test", tool_output="omit")
+    assert "Files skipped (already filed): 1" in capsys.readouterr().out
+
+    # And back to the default.
+    mine_convos(str(convos), palace_path, wing="test", tool_output="capped")
+    assert "Files skipped (already filed): 0" in capsys.readouterr().out
+    docs, metas = _stored(palace_path)
+    assert any("TOOL_RESULT_MARKER" in d for d in docs)
+    assert all("convo_tool_output" not in m for m in metas)
+
+
+def test_mine_convos_tool_output_switch_re_mines_a_registered_empty_file(tmp_path, capsys):
+    """A file filed only as a registry sentinel is re-mined on a switch too."""
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    (convos / "empty.jsonl").write_text("   \n", encoding="utf-8")
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(convos), palace_path, wing="test", tool_output="omit")
+    mine_convos(str(convos), palace_path, wing="test", tool_output="omit")
+    assert "Files skipped (already filed): 1" in capsys.readouterr().out
+    _, metas = _stored(palace_path)
+    assert [m.get("convo_tool_output") for m in metas] == ["omit"]
+
+    mine_convos(str(convos), palace_path, wing="test")
+    assert "Files skipped (already filed): 0" in capsys.readouterr().out
+
+
+def test_mine_convos_reads_tool_output_from_config_and_the_argument_wins(
+    tmp_path, monkeypatch, capsys
+):
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    _claude_code_session(convos / "session.jsonl")
+    palace_path = str(tmp_path / "palace")
+    monkeypatch.setenv("MEMPALACE_CONVO_TOOL_OUTPUT", "omit")
+
+    mine_convos(str(convos), palace_path, wing="test")
+    docs, _ = _stored(palace_path)
+    assert not any("TOOL_RESULT_MARKER" in d for d in docs)
+
+    mine_convos(str(convos), palace_path, wing="test", tool_output="capped")
+    docs, _ = _stored(palace_path)
+    assert any("TOOL_RESULT_MARKER" in d for d in docs)
+
+
+def test_mine_convos_rejects_an_unknown_tool_output(tmp_path):
+    with pytest.raises(ValueError, match="tool_output"):
+        mine_convos(str(tmp_path), str(tmp_path / "palace"), dry_run=True, tool_output="all")
+
+
+def test_file_already_mined_scopes_to_tool_output(tmp_path):
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    session = convos / "session.jsonl"
+    _claude_code_session(session)
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(convos), palace_path, wing="test", tool_output="omit")
+    col = palace.get_collection(palace_path)
+    kwargs = dict(extract_mode="exchange", check_source_fingerprint=True, wing="test")
+
+    assert file_already_mined(col, str(session), **kwargs)
+    assert file_already_mined(col, str(session), tool_output="omit", **kwargs)
+    assert not file_already_mined(col, str(session), tool_output="capped", **kwargs)
+    assert str(session) in prefetch_mined_set(col, "exchange", tool_output="omit", wing="test")
+    assert str(session) not in prefetch_mined_set(
+        col, "exchange", tool_output="capped", wing="test"
+    )
+
+
+def test_hook_style_mine_reads_tool_output_from_the_config_file(tmp_path, monkeypatch):
+    """The save hooks mine without CLI flags (a daemon job or a bare
+    ``mempalace mine --mode convos``), so the config file has to carry the
+    setting on its own."""
+    from mempalace import service
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(
+        json.dumps({"convo": {"tool_output": "omit"}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+    monkeypatch.delenv("MEMPALACE_CONVO_TOOL_OUTPUT", raising=False)
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    _claude_code_session(convos / "session.jsonl")
+    palace_path = str(tmp_path / "palace")
+
+    result = service.run_mine(
+        {"palace_path": palace_path, "source": str(convos), "mode": "convos", "wing": "test"}
+    )
+
+    assert result["success"] is True
+    docs, metas = _stored(palace_path)
+    assert any("port 8080" in d for d in docs)
+    assert not any("TOOL_RESULT_MARKER" in d for d in docs)
+    assert all(m["convo_tool_output"] == "omit" for m in metas)

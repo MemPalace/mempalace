@@ -52,6 +52,47 @@ Supports five chat formats automatically:
 - Markdown conversations
 - Plain text transcripts
 
+### Claude Code tool output
+
+By default a Claude Code session is filed with its tool traffic: a one-line
+summary of each tool call and a capped copy of each result (Bash output keeps
+its first and last 20 lines, Grep and Glob their first 20 matches, other tools
+their first 2 KB). That keeps findings that only ever appeared in a command's
+output searchable, but on long agentic sessions the tool traffic can be most of
+what gets filed.
+
+To file only the conversation, set `tool_output` to `omit`:
+
+```bash
+mempalace mine ~/.claude/projects/ --mode convos --tool-output omit
+```
+
+or in `config.json`, which is what the save hooks read since they don't pass
+CLI flags:
+
+```json
+{
+  "convo": {
+    "tool_output": "omit"
+  }
+}
+```
+
+The flag wins over the config key, and `MEMPALACE_CONVO_TOOL_OUTPUT` wins over
+the config key too. With `omit` the miner keeps your messages, the assistant's
+replies, your answers to `AskUserQuestion`, and the plans `ExitPlanMode` puts
+to you along with your approval. It drops every other tool call and result,
+thinking blocks, and the summaries Claude Code writes when it compacts a
+session. The tradeoff is that anything that only showed up in tool output
+can no longer be found.
+
+Only Claude Code JSONL transcripts are affected. Other formats are filed the
+same way under either setting.
+
+Changing the setting re-mines transcripts that were filed under the other one
+on the next run, so an existing palace switches over without a manual purge.
+Transcripts in other formats are re-mined once too, with the same result.
+
 ### General Extraction
 
 Auto-classifies conversation content into five memory types:

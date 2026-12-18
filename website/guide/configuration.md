@@ -305,6 +305,7 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_MAX_BACKUPS` | Override `max_backups` retention count (`0` disables pruning) |
 | `MEMPALACE_POST_MINE_INTEGRITY_CHECK` | Override `post_mine_integrity_check` (`scoped` or `full`) |
 | `MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS` | Override `integrity_full_check_interval_hours` (`0` disables the interval trigger) |
+| `MEMPALACE_CONVO_TOOL_OUTPUT` | Override `convo.tool_output` (`capped` or `omit`); see [Claude Code tool output](/guide/mining#claude-code-tool-output) |
 | `MEMPALACE_MIN_FREE_DISK_MB` | Override `min_free_disk_mb` (`0` disables the free-space check) |
 | `MEMPALACE_HNSW_MAX_LINK_RATIO` | Override `hnsw_max_link_ratio` (`0` disables the segment-growth check) |
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |

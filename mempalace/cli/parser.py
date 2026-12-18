@@ -269,6 +269,22 @@ def main():
             "session, and on typical workspaces they dominate file counts."
         ),
     )
+    from ..normalize import TOOL_OUTPUT_MODES
+
+    p_mine.add_argument(
+        "--tool-output",
+        choices=TOOL_OUTPUT_MODES,
+        default=None,
+        help=(
+            "How --mode convos files Claude Code tool calls and results. "
+            "capped (default): a one-line summary of each call and a size-capped "
+            "copy of each result. omit: only the conversation (your messages, the "
+            "assistant's replies, AskUserQuestion answers and ExitPlanMode plans "
+            "and approvals). Overrides convo.tool_output in the config. Other "
+            "transcript formats are unaffected. Changing it re-mines transcripts "
+            "filed under the other setting."
+        ),
+    )
 
     # sweep
     p_sweep = sub.add_parser(
