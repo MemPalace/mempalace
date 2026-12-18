@@ -491,8 +491,61 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _add_drawer_wing_guard(col, wing: str, create_wing: bool):
+    """Gate filing under a wing the palace does not hold.
+
+    A drawer filed under a name no wing uses creates a NEW wing — and a
+    misspelled project name is how those appear: the drawer then reads
+    back fine, and searches for the intended wing silently miss it. This
+    guard rejects that case unless the caller opts in with
+    ``create_wing``; it resolves the wing the same way search does, so a
+    surface spelling of a held wing is accepted and every other new name
+    on a non-empty palace is a creation.
+
+    Returns ``(rejection, created_wing)``: ``rejection`` is a ready
+    response dict when the wing must not be filed (the caller returns it
+    unchanged, before the WAL intent), else None. ``created_wing`` is True
+    when the write will create a new wing, False when the wing already
+    exists, and None when it cannot be determined (a palace with drawers
+    on a backend that cannot report its wings: filed, pre-guard
+    behaviour).
+    """
+    known = known_wings(col)
+    if not known:
+        try:
+            occupancy = col.count() or 0
+        except Exception:
+            return None, None
+        # An empty palace's first filing creates its first wing — that is
+        # a creation, and first-save callers rely on it being accepted.
+        return None, True if occupancy == 0 else None
+    if any(name in known for name in wing_aliases(wing, known)):
+        return None, False
+    if create_wing:
+        return None, True
+    known_sorted = sorted(known)
+    return (
+        {
+            "success": False,
+            "error": (
+                f"wing '{wing}' is not a wing in this palace and create_wing is not set; "
+                f"known wings: {', '.join(known_sorted)}. "
+                f"Pass create_wing=true to file into a new wing anyway."
+            ),
+            "rejected_wing": wing,
+            "known_wings": known_sorted,
+        },
+        None,
+    )
+
+
 def tool_add_drawer(
-    wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
+    wing: str,
+    room: str,
+    content: str,
+    source_file: str = None,
+    added_by: str = "mcp",
+    create_wing: bool = False,
 ):
     """File verbatim content into a wing/room. Checks for duplicates first.
 
@@ -504,6 +557,13 @@ def tool_add_drawer(
     ``tool_get_drawer(drawer_id)`` automatically hydrates and reassembles all
     chunks, and ``tool_delete_drawer(drawer_id)`` removes both the logical group
     and all constituent physical chunks.
+
+    Wing guard: filing under a name no wing in this palace holds
+    is rejected unless ``create_wing=true`` — see
+    ``_add_drawer_wing_guard``. The success response always carries
+    ``created_wing`` (true when this call created a wing, false when it
+    already existed, absent when it could not be determined), so a caller
+    never files blind.
     """
     global _metadata_cache
     try:
@@ -519,6 +579,14 @@ def tool_add_drawer(
     col = _get_collection(create=True)
     if not col:
         return _collection_error_or_no_palace()
+
+    rejection, created_wing = _add_drawer_wing_guard(col, wing, create_wing)
+    if rejection is not None:
+        return rejection
+    # created_wing is None when it could not be determined (a backend that
+    # reports occupancy but not wings); then it is omitted from results —
+    # a present key is a definitive true/false.
+    created_wing_field = {} if created_wing is None else {"created_wing": created_wing}
 
     drawer_id = make_drawer_id_from_content(wing, room, content)
 
@@ -568,7 +636,12 @@ def tool_add_drawer(
     try:
         existing = col.get(ids=idempotency_probe_ids, include=[])
         if _get_result_ids(existing):
-            outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
+            outcome = {
+                "success": True,
+                "reason": "already_exists",
+                "drawer_id": drawer_id,
+                **created_wing_field,
+            }
             _wal_result("add_drawer", outcome)
             return outcome
     except Exception as e:
@@ -598,6 +671,7 @@ def tool_add_drawer(
                 "wing": wing,
                 "room": room,
                 "chunks": 1,
+                **created_wing_field,
             }
             _wal_result("add_drawer", outcome)
             return outcome
@@ -636,6 +710,7 @@ def tool_add_drawer(
             "room": room,
             "chunks": len(chunk_ids),
             "chunk_ids": chunk_ids,
+            **created_wing_field,
         }
         _wal_result("add_drawer", outcome)
         return outcome
