@@ -2395,6 +2395,42 @@ def test_cmd_daemon_wait_reads_finished_job_when_stopped(
     assert "done" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("action", ["status", "wait"])
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_daemon_names_a_running_daemon_an_older_version_started(
+    mock_config_cls, tmp_path, monkeypatch, capsys, action
+):
+    """Not "not running": the process is alive, but clients can no longer verify it."""
+    import json as _json
+    import os as _os
+
+    from mempalace import daemon as _daemon
+
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    monkeypatch.setenv("MEMPALACE_DAEMON_STATE_ROOT", str(tmp_path / "state"))
+    mock_config_cls.return_value.palace_path = str(palace_dir)
+    _daemon.ensure_token(str(palace_dir))
+    record = {"host": "127.0.0.1", "port": 1, "pid": _os.getpid()}
+    _daemon.endpoint_path(str(palace_dir)).write_text(_json.dumps(record), encoding="utf-8")
+    job = _daemon.QueueStore(_daemon.queue_path(str(palace_dir))).enqueue("mine", {"source": "/s"})
+
+    args = argparse.Namespace(
+        palace=None,
+        backend=None,
+        global_backend=None,
+        daemon_action=action,
+        job_id=job.id,
+        limit=20,
+    )
+    with pytest.raises(SystemExit) as exited:
+        cmd_daemon(args)
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    assert "started by an older MemPalace" in captured.err
+    assert "not running" not in captured.out + captured.err
+
+
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_compress_no_palace(mock_config_cls, tmp_path, capsys):
     """cmd_compress exits non-zero with a 'No palace found' message on a missing dir.

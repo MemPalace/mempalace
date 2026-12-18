@@ -11,6 +11,7 @@ import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
 from mempalace import daemon, service
+from tests._daemon_fakes import DaemonListener
 
 _LOCK_CONTENDER = """
 from mempalace.palace import MineAlreadyRunning, mine_palace_lock
@@ -2181,58 +2182,6 @@ def test_start_daemon_replaces_a_dead_registration(tmp_path, monkeypatch):
 # --- The client sends the token only to the daemon that registered ---
 
 
-class _TokenCatcher:
-    """A listener on a daemon's recorded port that answers everything.
-
-    It records any bearer it is handed. With ``proof_key`` it also answers the
-    proof challenge with that key, under ``context``.
-    """
-
-    def __init__(self, *, proof_key=None, context=None):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        from mempalace import server_registry
-
-        caught = self.caught = []
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args):
-                pass
-
-            def _answer(self):
-                caught.append(self.headers.get("Authorization"))
-                length = int(self.headers.get("Content-Length") or 0)
-                if length:
-                    self.rfile.read(length)
-                body = json.dumps({"ok": True, "job": {"id": "x", "state": "done"}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                if proof_key is not None and "nonce=" in self.path:
-                    nonce = self.path.split("nonce=", 1)[1]
-                    proof = server_registry.listener_proof(
-                        proof_key,
-                        nonce,
-                        self.connection.getsockname(),
-                        context=context or server_registry.DAEMON_PROOF_CONTEXT,
-                    )
-                    self.send_header(server_registry.LISTENER_PROOF_HEADER, proof)
-                self.end_headers()
-                self.wfile.write(body)
-
-            do_GET = do_POST = _answer
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-
 def _register(tmp_path, monkeypatch, port, **extra):
     monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
     palace = tmp_path / "palace"
@@ -2255,7 +2204,7 @@ def test_a_process_on_the_daemons_port_is_never_sent_the_token(
     tmp_path, monkeypatch, catcher_kwargs
 ):
     """A stale endpoint whose pid looks alive: the port now belongs to someone else."""
-    catcher = _TokenCatcher(**catcher_kwargs)
+    catcher = DaemonListener(**catcher_kwargs)
     try:
         palace = _register(tmp_path, monkeypatch, catcher.port, listener_key="k" * 43)
         assert daemon.get_client_if_running(str(palace)) is None
@@ -2264,7 +2213,7 @@ def test_a_process_on_the_daemons_port_is_never_sent_the_token(
             client.submit("mcp_tool", {"tool": "mempalace_diary_write"})
     finally:
         catcher.stop()
-    assert all(auth is None for auth in catcher.caught), catcher.caught
+    assert all(auth is None for auth in catcher.tokens), catcher.caught
 
 
 def test_a_hub_proof_never_stands_in_for_a_daemon_proof(tmp_path, monkeypatch):
@@ -2272,7 +2221,7 @@ def test_a_hub_proof_never_stands_in_for_a_daemon_proof(tmp_path, monkeypatch):
     from mempalace import server_registry
 
     key = "k" * 43
-    catcher = _TokenCatcher(proof_key=key, context=b"mempalace-hub-listener-proof-v1")
+    catcher = DaemonListener(proof_key=key, context=b"mempalace-hub-listener-proof-v1")
     try:
         palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
         with pytest.raises(daemon.DaemonError, match="did not prove"):
@@ -2280,24 +2229,27 @@ def test_a_hub_proof_never_stands_in_for_a_daemon_proof(tmp_path, monkeypatch):
     finally:
         catcher.stop()
     assert server_registry.DAEMON_PROOF_CONTEXT != b"mempalace-hub-listener-proof-v1"
-    assert all(auth is None for auth in catcher.caught)
+    assert all(auth is None for auth in catcher.tokens)
 
 
 def test_the_client_sends_the_token_on_the_connection_that_proved_itself(tmp_path, monkeypatch):
     key = "k" * 43
-    catcher = _TokenCatcher(proof_key=key)
+    catcher = DaemonListener(proof_key=key)
     try:
         palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
         assert daemon.DaemonClient(str(palace)).health()["ok"] is True
     finally:
         catcher.stop()
-    # The proof request carries no credential; the request after it does.
-    assert catcher.caught[0] is None
-    assert catcher.caught[1] == f"Bearer {daemon.read_token(str(palace))}"
+    (proof_from, proof_auth), (request_from, request_auth) = catcher.caught
+    # The proof request carries no credential; the request after it does,
+    # from the very socket whose listener just proved the key.
+    assert proof_auth is None
+    assert request_auth == f"Bearer {daemon.read_token(str(palace))}"
+    assert request_from == proof_from
 
 
 def test_an_endpoint_without_a_listener_key_is_not_trusted(tmp_path, monkeypatch):
-    catcher = _TokenCatcher()
+    catcher = DaemonListener()
     try:
         palace = _register(tmp_path, monkeypatch, catcher.port)
         with pytest.raises(daemon.DaemonError, match="older MemPalace"):

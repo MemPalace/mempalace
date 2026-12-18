@@ -111,6 +111,20 @@ class DaemonError(RuntimeError):
     """Raised when daemon client operations fail."""
 
 
+class DaemonNotAccepted(DaemonError):
+    """The daemon provably did not act on the request.
+
+    Raised when the listener could not be reached or verified, when sending
+    the request failed (the daemon reads the whole body before it acts), or
+    when the daemon answered with an error status (``/jobs`` answers 202 only
+    after the job is queued). ``status`` is that error status, if any.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 class DaemonWaitTimeout(DaemonError):
     """Raised when a wait runs out before the job it waits on ends.
 
@@ -1227,26 +1241,35 @@ class DaemonClient:
         # http.client, not urllib: no proxy discovery (on macOS urllib's runs
         # unbounded by the timeout), no redirects, and the request goes on the
         # connection whose listener just proved it is this daemon.
+        transport_errors = (OSError, ValueError, http.client.HTTPException)
         try:
             conn = self._verified_connection(timeout)
+        except DaemonError:
+            raise
+        except transport_errors as exc:
+            raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+        try:
             try:
                 conn.request(method, path, body=data, headers=headers)
+            except transport_errors as exc:
+                # The daemon reads the whole body before it acts on it.
+                raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+            try:
                 resp = conn.getresponse()
                 status = resp.status
                 raw = resp.read().decode("utf-8", errors="replace")
-            finally:
-                conn.close()
-        except DaemonError:
-            raise
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise DaemonError(str(exc) or type(exc).__name__) from exc
+            except transport_errors as exc:
+                # The request was sent: the daemon may have acted on it.
+                raise DaemonError(str(exc) or type(exc).__name__) from exc
+        finally:
+            conn.close()
         if not 200 <= status < 300:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
                 payload = None
             error = payload.get("error") if isinstance(payload, dict) else None
-            raise DaemonError(str(error or raw or f"HTTP {status}"))
+            raise DaemonNotAccepted(str(error or raw or f"HTTP {status}"), status=status)
         if not raw:
             return {}
         try:
@@ -1267,7 +1290,7 @@ class DaemonClient:
             return conn
         except server_registry.ListenerIdentityError as exc:
             conn.close()
-            raise DaemonError(
+            raise DaemonNotAccepted(
                 f"the process at {self.base_url} did not prove it is this palace's daemon "
                 f"({exc}); sending it nothing"
             ) from exc
@@ -1528,6 +1551,21 @@ def _live_but_unreachable(palace_path: str, pid: int, what: str) -> str:
             f"({_stop_hint(pid)}) and start the daemon again."
         )
     return what
+
+
+def unreachable_daemon_message(palace_path: str) -> str | None:
+    """Why a registered daemon that is still running cannot be used, or None.
+
+    For callers whose probe failed: None when no live daemon is registered.
+    """
+    state, pid = _registration_state(canonical_palace_path(palace_path))
+    if state != "live" or pid is None:
+        return None
+    return _live_but_unreachable(
+        palace_path,
+        pid,
+        f"daemon pid {pid} is running but did not answer the health probe (busy or wedged)",
+    )
 
 
 def _refuse_live_registration(palace_path: str) -> None:
