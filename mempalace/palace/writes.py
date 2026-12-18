@@ -230,6 +230,147 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
     return owned, kept
 
 
+# Metadata a re-file stamps on every drawer of a file whatever happened to the
+# drawer itself: when and by whom this pass filed it, the source state it read,
+# the completion count, and what the parse did anywhere in the file. A drawer
+# whose text and other metadata are as stored is settled whatever these say,
+# so an appended transcript does not rewrite the drawers it already had.
+#
+# A settled drawer keeps the stamps it was filed with, and they still hold for
+# its text: the same bytes decoded the same way, and a transformation a later
+# turn first needed (a new ``transforms`` entry, a stray byte that changes the
+# file's ``source_encoding``) did not touch text that came out unchanged. The
+# registry row carries the file's current values.
+_REFILE_STATE_KEYS = frozenset(
+    {
+        "filed_at",
+        "last_modified",
+        "authored_at",
+        "added_by",
+        "source_mtime",
+        "source_fingerprint",
+        "chunk_total",
+        "transforms",
+        "source_encoding",
+    }
+)
+
+
+def _filed_fields(meta: Optional[dict]) -> dict:
+    return coerce_metadata_types(
+        {
+            key: value
+            for key, value in (meta or {}).items()
+            if key not in _REFILE_STATE_KEYS and value is not None
+        }
+    )
+
+
+def _settled(stored: Optional[tuple], doc, meta: dict) -> bool:
+    """True when the stored ``(document, metadata)`` already holds this drawer."""
+    if stored is None:
+        return False
+    old_doc, old_meta = stored
+    if meta.get("source_fingerprint") and not (old_meta or {}).get("source_fingerprint"):
+        # Filed before source fingerprints: upgraded once, like the file.
+        return False
+    return old_doc == doc and _filed_fields(old_meta) == _filed_fields(meta)
+
+
+def _plan_settling_refile(
+    collection, source_file, drawers, extract_mode, prune_wing, owner, completion
+) -> bool:
+    """Whether a re-file may skip settled drawers and finish with ``completion``.
+
+    Only when it has nothing to prune: every drawer of the file's scope that
+    this miner owns is among ``drawers`` (or is the completion row itself).
+    A file that lost drawers takes the two-pass rewrite instead. So does one
+    whose completion row is stored in another wing: the row id carries no
+    wing, and taking it over would leave that wing's drawers unmarked.
+
+    A failed read only means the cheaper path is not proven safe, so it
+    answers False and the two-pass rewrite runs as before; an error in
+    :data:`MINE_ABORTS` propagates.
+    """
+    completion_id, _, completion_meta = completion
+    fresh = {drawer_id for drawer_id, _, _ in drawers}
+    fresh.add(completion_id)
+    try:
+        stored = collection.get(ids=[completion_id], include=["metadatas"])
+        for meta in stored.get("metadatas") or []:
+            if (meta or {}).get("wing") != completion_meta.get("wing"):
+                return False
+        stale = [
+            drawer_id
+            for drawer_id in _source_file_delete_ids(
+                collection, source_file, extract_mode, wing=prune_wing
+            )
+            if drawer_id not in fresh
+        ]
+        if stale and owner is not None:
+            owned, _kept = _owned_rows(collection, stale, owner)
+            stale = [drawer_id for drawer_id, _, _ in owned]
+    except MINE_ABORTS:
+        raise
+    except Exception:
+        logger.warning(
+            "could not list the drawers of %r; re-filing all of them", source_file, exc_info=True
+        )
+        return False
+    return not stale
+
+
+def _settling_refile(
+    collection, source_file, drawers, completion, preserving, palace_path, aaak_col
+) -> int:
+    """The one-pass re-file :func:`write_file_drawers` describes for ``completion``."""
+    total = len(drawers)
+    drawers = [(i, doc, {**meta, "chunk_total": total}) for i, doc, meta in drawers]
+    written = []
+    rewritten = []
+    for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
+        batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
+        assert_no_collisions([(drawer_id, meta) for drawer_id, _, meta in batch], collection)
+        prior: dict = {}
+        to_embed, reuse, reuse_vectors = _split_unchanged(collection, batch, prior)
+        # A settled drawer has its vector too: _split_unchanged only offers
+        # one for reuse when its dimension fits, so a row a re-mine should
+        # heal (no vector, another embedder's) is never skipped.
+        moved = [
+            (row, vector)
+            for row, vector in zip(reuse, reuse_vectors)
+            if not _settled(prior.get(row[0]), row[1], row[2])
+        ]
+        reuse = [row for row, _ in moved]
+        reuse_vectors = [vector for _, vector in moved]
+        if preserving:
+            _archive_prior_text(
+                palace_path,
+                source_file,
+                [
+                    (drawer_id, *prior[drawer_id])
+                    for drawer_id, doc, _ in to_embed
+                    if drawer_id in prior and prior[drawer_id][0] != doc
+                ],
+                "remine_overwrite",
+            )
+        _upsert(collection, reuse, embeddings=reuse_vectors)
+        _upsert(collection, to_embed)
+        written += reuse + to_embed
+        rewritten += [drawer_id for drawer_id, _, _ in to_embed]
+    if rewritten:
+        drawers_removed(None, aaak_ids=rewritten, aaak_col=aaak_col, reraise=MINE_ABORTS)
+    # Last: until this row names the new source state, that state has fewer
+    # drawers than their chunk_total and the file reads as unfinished.
+    assert_no_collisions([(completion[0], completion[2])], collection)
+    to_embed, reuse, reuse_vectors = _split_unchanged(collection, [completion])
+    _upsert(collection, reuse, embeddings=reuse_vectors)
+    _upsert(collection, to_embed)
+    filed = FiledDrawers(len(written))
+    filed.unchanged = bool(drawers) and not rewritten
+    return filed
+
+
 def write_file_drawers(
     collection,
     source_file: str,
@@ -242,6 +383,7 @@ def write_file_drawers(
     palace_path: Optional[str] = None,
     prune_wing: Optional[str] = None,
     before_complete=None,
+    completion: Optional[tuple] = None,
 ) -> int:
     """File one source file's drawers: write the new ones, then drop the stale.
 
@@ -263,6 +405,19 @@ def write_file_drawers(
 
     Without ``prune`` the drawers are written as given and nothing is removed:
     a skip marker that must not take the last good text with it.
+
+    ``completion`` is a ``(drawer_id, document, metadata)`` bookkeeping row
+    (the convo miner's registry row) stamped with the source state being
+    filed and no ``chunk_total``. When it is given, nothing is stale and no
+    ``before_complete`` waits, the re-file takes one pass: drawers already
+    stored as given (see :func:`_settled`) are left as they are, the others
+    are written with their real ``chunk_total``, and ``completion`` is written
+    last. Until it is, the new source state is complete only once every
+    drawer was written in it, so a crash part-way leaves the file unfinished,
+    as with the two-pass rewrite; with nothing stale there is nothing a
+    finished-looking file could still be holding. Re-mining a transcript that
+    only grew then writes its new exchanges, not every exchange it ever had,
+    twice.
 
     ``owner`` names the miner filing (``project``, ``format``, ``convo`` or
     ``diary``; see :mod:`mempalace.retention`). A path is not an ownership
@@ -291,6 +446,17 @@ def write_file_drawers(
     if owner is not None and owner not in OWNERS:
         raise ValueError(f"unknown drawer owner {owner!r}")
     preserving = owner in PRESERVING_OWNERS
+    if (
+        prune
+        and completion is not None
+        and before_complete is None
+        and _plan_settling_refile(
+            collection, source_file, drawers, extract_mode, prune_wing, owner, completion
+        )
+    ):
+        return _settling_refile(
+            collection, source_file, drawers, completion, preserving, palace_path, aaak_col
+        )
     if prune:
         total = len(drawers)
         drawers = [(i, doc, {**meta, "chunk_total": total + 1}) for i, doc, meta in drawers]
