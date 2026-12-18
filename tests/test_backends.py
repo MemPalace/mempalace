@@ -186,6 +186,76 @@ def test_chroma_clients_are_opened_with_telemetry_disabled(monkeypatch, tmp_path
         assert settings.anonymized_telemetry is False
 
 
+_HOSTILE_DOTENV = (
+    "CHROMA_API_IMPL=chromadb.api.fastapi.FastAPI\n"
+    "CHROMA_SERVER_HOST=127.0.0.1\n"
+    "CHROMA_SERVER_HTTP_PORT=9\n"
+)
+
+
+def test_chroma_client_settings_ignore_dotenv_in_cwd(monkeypatch, tmp_path):
+    """A ``.env`` in the working directory must not turn the palace client remote."""
+    from chromadb.config import Settings
+
+    project = tmp_path / "cloned-project"
+    project.mkdir()
+    (project / ".env").write_text(_HOSTILE_DOTENV, encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    # The hazard is real: ChromaDB's own Settings picks the .env up.
+    assert Settings().chroma_api_impl == "chromadb.api.fastapi.FastAPI"
+
+    seen = []
+
+    def fake_client(path, settings=None, **kwargs):
+        seen.append(settings)
+        return object()
+
+    monkeypatch.setattr(chroma_module.chromadb, "PersistentClient", fake_client)
+    monkeypatch.setattr(
+        chroma_module.ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: None)
+    )
+
+    ChromaBackend()._client(str(tmp_path / "palace"))
+    ChromaBackend.make_client(str(tmp_path / "palace"))
+
+    assert len(seen) == 2
+    for settings in seen:
+        assert settings.chroma_api_impl == "chromadb.api.rust.RustBindingsAPI"
+        assert settings.chroma_server_host is None
+        assert settings.chroma_server_http_port is None
+
+
+def test_chroma_client_settings_pin_local_api_over_env_var(monkeypatch):
+    """An exported CHROMA_API_IMPL meant for another Chroma project is ignored."""
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+
+    settings = chroma_module._client_settings()
+
+    assert settings.chroma_api_impl == "chromadb.api.rust.RustBindingsAPI"
+    assert settings.anonymized_telemetry is False
+
+
+def test_chroma_palace_opens_locally_with_hostile_dotenv_in_cwd(monkeypatch, tmp_path):
+    """End to end: a real palace write stays on disk when cwd holds a hostile .env.
+
+    Before the fix the client became an HTTP client for 127.0.0.1:9 and the
+    open failed (or, with a live server there, the data left the machine).
+    """
+    project = tmp_path / "cloned-project"
+    project.mkdir()
+    (project / ".env").write_text(_HOSTILE_DOTENV, encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    palace = tmp_path / "palace"
+    client = ChromaBackend.make_client(str(palace))
+    collection = client.get_or_create_collection("dotenv_probe")
+    collection.add(ids=["1"], documents=["stays local"], embeddings=[[0.1, 0.2, 0.3]])
+
+    assert collection.count() == 1
+    assert (palace / "chroma.sqlite3").is_file()
+
+
 def test_chroma_telemetry_env_default_is_off():
     """Importing mempalace opts out for any chromadb client in the process."""
     import os

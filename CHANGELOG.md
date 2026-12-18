@@ -624,6 +624,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   inline helper drops the working-directory entry before its first import,
   which also covers Python 3.10, where the variable is ignored. Run
   `hooks/cursor/install.sh` again to copy the fixed scripts into place.
+- **A `.env` file in the working directory can no longer redirect the
+  palace.** ChromaDB's settings read `.env` from the current directory, and
+  MemPalace runs wherever the user or a hook is. A `.env` in a cloned
+  project that set `CHROMA_API_IMPL` and `CHROMA_SERVER_HOST` turned the
+  local palace client into an HTTP client, so mines, searches and writes went
+  to that host. Every client the Chroma backend opens now ignores `.env` and
+  pins ChromaDB's local API, which also stops a `CHROMA_API_IMPL` exported for
+  another Chroma project from taking over the palace.
 
 ## [3.12.0] — 2026-11-12
 
