@@ -1167,6 +1167,7 @@ class TestForwardability:
             (dict(redetect_origin=True), []),
             (dict(no_gitignore=True), []),
             (dict(max_chunks_per_file=10), []),
+            (dict(tool_output="omit"), []),
             (dict(backend="qdrant"), []),
             (dict(), ["*.log"]),
         ],

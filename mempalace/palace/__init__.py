@@ -47,6 +47,7 @@ from ..entity_detector import (
     _use_english_filters,
 )
 from ..metadata_types import coerce_metadata_types
+from ..normalize import DEFAULT_TOOL_OUTPUT
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,21 @@ CHUNKER_VERSIONS = {
     "exchange": ("convo_chunker_version", CONVO_CHUNKER_VERSION),
     "general": ("general_extractor_version", GENERAL_EXTRACTOR_VERSION),
 }
+
+# The convo miner's ``tool_output`` setting (``normalize.TOOL_OUTPUT_MODES``)
+# for the drawers it filed. Stamped only when it is not the default, so
+# drawers filed under the default carry no new key; a missing key reads as
+# the default. The mined-set checks treat a row filed under a different
+# setting as not mined, so switching the setting re-mines each transcript
+# once instead of skipping it as unchanged.
+CONVO_TOOL_OUTPUT_KEY = "convo_tool_output"
+
+
+def tool_output_metadata(tool_output: Optional[str]) -> dict:
+    """The drawer metadata that records ``tool_output``: empty for the default."""
+    if tool_output is None or tool_output == DEFAULT_TOOL_OUTPUT:
+        return {}
+    return {CONVO_TOOL_OUTPUT_KEY: tool_output}
 
 
 # (palace_id, collection_name, model_name) tuples already validated this

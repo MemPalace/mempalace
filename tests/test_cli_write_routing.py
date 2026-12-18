@@ -884,6 +884,26 @@ def test_service_run_mine_passes_include_subagents_to_convo_miner(
     assert mine_convos.call_args.kwargs["include_subagents"] is expected
 
 
+@pytest.mark.parametrize("payload_value", ["omit", "capped", None])
+def test_service_run_mine_passes_tool_output_to_convo_miner(tmp_path, payload_value):
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    payload = {
+        "palace_path": str(tmp_path / "palace"),
+        "source": str(convos),
+        "mode": "convos",
+        "dry_run": True,
+    }
+    if payload_value is not None:
+        payload["tool_output"] = payload_value
+
+    with patch("mempalace.convo_miner.mine_convos") as mine_convos:
+        result = service.run_mine(payload)
+
+    assert result["success"] is True
+    assert mine_convos.call_args.kwargs["tool_output"] == payload_value
+
+
 def test_service_run_mine_rejects_prescanned_path_outside_project(
     tmp_path,
 ):

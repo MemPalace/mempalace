@@ -133,3 +133,21 @@ def test_convo_spellcheck_ignores_a_convo_section_that_is_not_an_object(
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     cfg._file_config = {"convo": section}
     assert cfg.convo_spellcheck is False
+
+
+def test_convo_tool_output_setting(monkeypatch, tmp_path, caplog):
+    monkeypatch.delenv("MEMPALACE_CONVO_TOOL_OUTPUT", raising=False)
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+    assert cfg.convo_tool_output == "capped"
+
+    cfg._file_config = {"convo": {"tool_output": "omit"}}
+    assert cfg.convo_tool_output == "omit"
+
+    monkeypatch.setenv("MEMPALACE_CONVO_TOOL_OUTPUT", "capped")
+    assert cfg.convo_tool_output == "capped"
+
+    monkeypatch.delenv("MEMPALACE_CONVO_TOOL_OUTPUT")
+    cfg._file_config = {"convo": {"tool_output": "everything"}}
+    with caplog.at_level("WARNING"):
+        assert cfg.convo_tool_output == "capped"
+    assert "convo.tool_output" in caplog.text

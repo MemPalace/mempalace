@@ -24,6 +24,7 @@ from mempalace.normalize import (
     _try_slack_json,
     normalize,
     normalize_conversations,
+    recording_transforms,
     strip_noise,
 )
 
@@ -2426,3 +2427,211 @@ def test_slack_null_user_is_filed_as_unknown():
     assert result is not None
     assert "[unknown] from a deleted account" in result
     assert "[U2] reply" in result
+
+
+# ── tool_output="omit" for Claude Code JSONL ───────────────────────────
+
+
+def _blocks(role, *blocks):
+    return {"type": role, "message": {"role": role, "content": list(blocks)}}
+
+
+# A session that exercises every block the tool_output setting decides on.
+_TOOL_SESSION = "\n".join(
+    json.dumps(record)
+    for record in [
+        {"type": "user", "message": {"role": "user", "content": "Add a retry to the sync job."}},
+        _blocks(
+            "assistant",
+            {"type": "thinking", "thinking": "Need to look at the job first."},
+            {"type": "text", "text": "Let me look at the sync job."},
+            {
+                "type": "tool_use",
+                "id": "t1",
+                "name": "Bash",
+                "input": {"command": "grep -rn sync_job src/"},
+            },
+        ),
+        _blocks(
+            "user",
+            {
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": "src/jobs.py:12: def sync_job():",
+            },
+        ),
+        _blocks(
+            "assistant",
+            {
+                "type": "tool_use",
+                "id": "t2",
+                "name": "AskUserQuestion",
+                "input": {"questions": [{"question": "How many retries?"}]},
+            },
+        ),
+        _blocks(
+            "user",
+            {
+                "type": "tool_result",
+                "tool_use_id": "t2",
+                "content": "User answered: three retries with backoff",
+            },
+        ),
+        _blocks(
+            "assistant",
+            {
+                "type": "tool_use",
+                "id": "t3",
+                "name": "ExitPlanMode",
+                "input": {"plan": "1. Wrap sync_job in a retry loop\n2. Back off 1s, 2s, 4s"},
+            },
+        ),
+        _blocks(
+            "user",
+            {"type": "tool_result", "tool_use_id": "t3", "content": "User has approved your plan."},
+        ),
+        _blocks(
+            "assistant",
+            {
+                "type": "tool_use",
+                "id": "t4",
+                "name": "Edit",
+                "input": {"file_path": "src/jobs.py", "old_string": "a", "new_string": "b"},
+            },
+        ),
+        _blocks(
+            "user",
+            {
+                "type": "tool_result",
+                "tool_use_id": "t4",
+                "content": "The file src/jobs.py has been updated.",
+            },
+        ),
+        _blocks("assistant", {"type": "text", "text": "Done: sync_job now retries three times."}),
+        {
+            "type": "user",
+            "isCompactSummary": True,
+            "message": {
+                "role": "user",
+                "content": "This session is being continued from a previous conversation "
+                "that ran out of context. Summary: retries added.",
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": "This session is being continued from a previous conversation. "
+                "Analysis: earlier work.",
+            },
+        },
+        {"type": "user", "message": {"role": "user", "content": "Thanks, ship it."}},
+        {"type": "assistant", "message": {"role": "assistant", "content": "Shipped."}},
+    ]
+)
+
+# What the Claude Code parser produced for _TOOL_SESSION before tool_output
+# existed. The default must keep producing exactly this.
+_TOOL_SESSION_CAPPED = (
+    "> Add a retry to the sync job.\n"
+    "Let me look at the sync job.\n"
+    "[Bash] grep -rn sync_job src/\n"
+    "→ src/jobs.py:12: def sync_job():\n"
+    '[AskUserQuestion] {"questions":[{"question":"How many retries?"}]}\n'
+    "→ User answered: three retries with backoff\n"
+    '[ExitPlanMode] {"plan":"1. Wrap sync_job in a retry loop\\n2. Back off 1s, 2s, 4s"}\n'
+    "→ User has approved your plan.\n"
+    "[Edit src/jobs.py]\n"
+    "Done: sync_job now retries three times.\n"
+    "\n"
+    "> This session is being continued from a previous conversation that ran out of "
+    "context. Summary: retries added.\n"
+    "\n"
+    "> This session is being continued from a previous conversation. Analysis: earlier work.\n"
+    "\n"
+    "> Thanks, ship it.\n"
+    "Shipped.\n"
+)
+
+
+def test_claude_code_default_tool_output_is_unchanged():
+    assert _try_claude_code_jsonl(_TOOL_SESSION) == _TOOL_SESSION_CAPPED
+    with recording_transforms() as default_run:
+        assert _try_claude_code_jsonl(_TOOL_SESSION) == _TOOL_SESSION_CAPPED
+    with recording_transforms(tool_output="capped") as capped_run:
+        assert _try_claude_code_jsonl(_TOOL_SESSION) == _TOOL_SESSION_CAPPED
+    assert capped_run.applied == default_run.applied
+
+
+def test_claude_code_omit_keeps_the_conversation_and_user_decisions():
+    with recording_transforms(tool_output="omit"):
+        result = _try_claude_code_jsonl(_TOOL_SESSION)
+    assert result == (
+        "> Add a retry to the sync job.\n"
+        "Let me look at the sync job.\n"
+        "→ User answered: three retries with backoff\n"
+        "1. Wrap sync_job in a retry loop\n"
+        "2. Back off 1s, 2s, 4s\n"
+        "→ User has approved your plan.\n"
+        "Done: sync_job now retries three times.\n"
+        "\n"
+        "> Thanks, ship it.\n"
+        "Shipped.\n"
+    )
+
+
+def test_claude_code_omit_drops_tool_traffic_and_compaction_summaries():
+    with recording_transforms(tool_output="omit") as run:
+        result = _try_claude_code_jsonl(_TOOL_SESSION)
+    for gone in (
+        "[Bash]",
+        "grep -rn",
+        "src/jobs.py:12",
+        "[AskUserQuestion]",
+        "[ExitPlanMode]",
+        "[Edit",
+        "has been updated",
+        "Need to look at the job first",
+        "continued from a previous conversation",
+    ):
+        assert gone not in result
+    assert {"tool_result_omitted", "conversations.content_block_drop"} <= run.applied
+
+
+def test_claude_code_omit_drops_a_tool_only_assistant_turn_entirely():
+    session = "\n".join(
+        json.dumps(record)
+        for record in [
+            {"type": "user", "message": {"content": "Check the build."}},
+            _blocks(
+                "assistant",
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "make"}},
+            ),
+            _blocks("user", {"type": "tool_result", "tool_use_id": "b1", "content": "ok"}),
+            _blocks("assistant", {"type": "text", "text": "The build passes."}),
+        ]
+    )
+    with recording_transforms(tool_output="omit"):
+        assert _try_claude_code_jsonl(session) == "> Check the build.\nThe build passes.\n"
+
+
+def test_tool_output_omit_leaves_other_formats_alone():
+    """Only the Claude Code JSONL parser reads the setting."""
+    data = {
+        "history": [
+            {"role": "user", "content": "List files"},
+            {"role": "assistant", "content": "Let me check."},
+            {"role": "tool", "content": "file1.py\nfile2.py"},
+            {"role": "assistant", "content": "I found two files."},
+        ]
+    }
+    expected = _try_continue_json(data)
+    with recording_transforms(tool_output="omit"):
+        assert _try_continue_json(data) == expected
+    assert "[tool] file1.py" in expected
+
+
+def test_recording_transforms_rejects_an_unknown_tool_output():
+    with pytest.raises(ValueError, match="tool_output"):
+        with recording_transforms(tool_output="none"):
+            pass

@@ -34,6 +34,7 @@ def cmd_mine(args):
             False,
         ),
         "include_subagents": bool(getattr(args, "include_subagents", False)),
+        "tool_output": getattr(args, "tool_output", None),
         "related_drawer_id": getattr(args, "related_drawer_id", None),
         # The daemon names the palace in every job, so it cannot tell on its
         # own whether --palace was given; the graph path depends on that.
@@ -157,6 +158,7 @@ def cmd_mine(args):
                 dry_run=args.dry_run,
                 extract_mode=args.extract,
                 include_subagents=getattr(args, "include_subagents", False),
+                tool_output=getattr(args, "tool_output", None),
             )
         elif mode == "extract":
             from ..format_miner import mine_formats
