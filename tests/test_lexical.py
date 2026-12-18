@@ -105,3 +105,21 @@ def test_cjk_query_matches_a_longer_run():
     assert scores[1] == 0
     # A short query still matches a run it is only part of.
     assert bm25_scores("授权", ["自建API授权"])[0] > 0
+
+
+def test_bm25_scores_are_identical_with_the_token_cache():
+    from mempalace import lexical
+
+    docs = [
+        "Alpha beta gamma",
+        "beta beta delta",
+        "",
+        None,
+        "x" * (lexical._TOKEN_CACHE_MAX_CHARS + 5) + " beta",
+    ]
+    lexical._tokenize_cached.cache_clear()
+    first = lexical.bm25_scores("beta delta", docs)
+    again = lexical.bm25_scores("beta delta", docs)  # served from the cache
+    assert first == again
+    assert first[1] > first[0] > 0 and first[2] == first[3] == 0.0
+    assert lexical._tokenize_cached.cache_info().hits >= 2
