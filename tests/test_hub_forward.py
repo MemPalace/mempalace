@@ -239,6 +239,9 @@ class _FakeHub:
                 authorization = self.headers.get("Authorization")
                 outer.auth_headers.append(authorization)
                 if required_token is not None and authorization != f"Bearer {required_token}":
+                    # Like the real hub: read the body before refusing, or the
+                    # close can reset the connection ahead of the 401 on Windows.
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     self.send_error(401)
                     return
                 length = int(self.headers.get("Content-Length", "0"))

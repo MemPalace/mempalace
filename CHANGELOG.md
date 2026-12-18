@@ -281,6 +281,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A wrong hub or daemon token is reported as one, not as a dropped
+  connection.** The hub and the palace daemon refused a request before reading
+  its body, and closing a socket that still held unread data reset the
+  connection on Windows; the reset could reach the client before the 401 did.
+  The client then reported "connection aborted", skipped its retry with the
+  next stored token, and a refused daemon submit looked as if the daemon might
+  have taken it. Both servers now read a body of up to 1 MiB before refusing.
+  For a larger one, such as a request over the hub's 16 MiB cap, the hub
+  sends its refusal, stops sending, and reads for up to a second before it
+  closes, so the client gets the 413 instead of a reset.
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted

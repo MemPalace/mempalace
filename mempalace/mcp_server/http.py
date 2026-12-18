@@ -508,6 +508,81 @@ def _http_status_payload(httpd) -> dict:
     }
 
 
+# A refusal sent before the request body is read leaves that body unread, and
+# closing a socket that still holds unread data resets the connection on
+# Windows. The reset can reach the client before the refusal does, so a client
+# that sent the wrong token saw "connection aborted" instead of the 401 it
+# acts on. Bodies up to this size are read and dropped before refusing.
+_HTTP_DISCARD_LIMIT = 1024 * 1024
+
+
+# How long a refusal of a body too large to read first keeps draining what the
+# client already sent before the connection closes (see _http_linger).
+_HTTP_LINGER_SECONDS = 1.0
+
+
+def _http_declared_length(handler) -> int:
+    try:
+        return int(handler.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _http_discard_body(handler) -> bool:
+    """Read and drop a modest request body so the refusal reaches the client.
+
+    False when the body is too large to read first; the caller then lingers
+    after replying (see _http_linger).
+    """
+    remaining = _http_declared_length(handler)
+    if remaining <= 0:
+        return True
+    if remaining > _HTTP_DISCARD_LIMIT:
+        return False
+    try:
+        while remaining > 0:
+            chunk = handler.rfile.read(min(remaining, 64 * 1024))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
+    return True
+
+
+def _http_linger(handler) -> None:
+    """After refusing a body too large to read: stop sending, drain briefly.
+
+    Closing at once would reset the connection over the bytes the client has
+    already sent, and the reset can overtake the reply. Shutting down the
+    sending side and reading for a bounded time lets the reply arrive first.
+    """
+    import socket
+
+    handler.close_connection = True
+    sock = handler.connection
+    try:
+        handler.wfile.flush()
+        sock.shutdown(socket.SHUT_WR)
+        sock.settimeout(_HTTP_LINGER_SECONDS)
+        drained = 0
+        while drained < _HTTP_DISCARD_LIMIT:
+            chunk = sock.recv(64 * 1024)
+            if not chunk:
+                break
+            drained += len(chunk)
+    except OSError:
+        pass
+
+
+def _http_refuse(handler, code: int, *args) -> None:
+    """``send_error`` without the unread body resetting the reply away."""
+    read_first = _http_discard_body(handler)
+    handler.send_error(code, *args)
+    if not read_first:
+        _http_linger(handler)
+
+
 def _http_request_rejected(handler, require_auth: bool) -> bool:
     """Enforce HTTP Host/Origin/auth policy before dispatching a request."""
     srv = handler.server
@@ -515,14 +590,17 @@ def _http_request_rejected(handler, require_auth: bool) -> bool:
         host_hdr = (handler.headers.get("Host") or "").strip().lower()
         if host_hdr not in srv.allowed_hosts:
             logger.warning("HTTP request rejected: Host %r not allowed", host_hdr)
-            handler.send_error(403, "Forbidden")
+            _http_refuse(handler, 403, "Forbidden")
             return True
     origin = handler.headers.get("Origin")
     if getattr(srv, "local_only_tokenless", False):
         if _http_proxied(handler.headers):
             logger.warning("HTTP request rejected: proxied request to a hub without a token")
-            handler.send_error(
-                403, "Forbidden", "Proxied access needs a token: set MEMPALACE_MCP_HTTP_TOKEN"
+            _http_refuse(
+                handler,
+                403,
+                "Forbidden",
+                "Proxied access needs a token: set MEMPALACE_MCP_HTTP_TOKEN",
             )
             return True
         # Browsers label every request; a cross-site <img> or <script> sends no
@@ -530,20 +608,20 @@ def _http_request_rejected(handler, require_auth: bool) -> bool:
         fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site not in ("", "same-origin", "none"):
             logger.warning("HTTP request rejected: Sec-Fetch-Site %r", fetch_site)
-            handler.send_error(403, "Forbidden")
+            _http_refuse(handler, 403, "Forbidden")
             return True
         allowed = origin is None or origin.strip().lower().rstrip("/") in srv.same_origins
     else:
         allowed = not origin or _http_origin_allowed(origin)
     if not allowed:
         logger.warning("HTTP request rejected: cross-origin %r", origin)
-        handler.send_error(403, "Forbidden")
+        _http_refuse(handler, 403, "Forbidden")
         return True
     if require_auth and srv.auth_token:
         provided = handler.headers.get("Authorization", "")
         if not hmac.compare_digest(provided, f"Bearer {srv.auth_token}"):
             logger.warning("HTTP request rejected: missing/invalid bearer token")
-            handler.send_error(401, "Unauthorized")
+            _http_refuse(handler, 401, "Unauthorized")
             return True
     return False
 
@@ -1664,14 +1742,14 @@ def _build_http_server(host: str, port: int):
                 return
             path = urlparse(self.path).path
             if path not in _HTTP_MCP_PATHS:
-                self.send_error(404, "Not Found")
+                _http_refuse(self, 404, "Not Found")
                 return
             # A browser can send text/plain cross-origin without a CORS preflight;
             # it cannot send application/json, so only JSON reaches the dispatcher.
             media_type = (self.headers.get("Content-Type") or "").split(";", 1)[0]
             if media_type.strip().lower() != "application/json":
-                self.send_error(
-                    415, "Unsupported Media Type", f"POST {path} needs application/json"
+                _http_refuse(
+                    self, 415, "Unsupported Media Type", f"POST {path} needs application/json"
                 )
                 return
 
@@ -1689,6 +1767,7 @@ def _build_http_server(host: str, port: int):
                         "error": {"code": -32600, "message": "Request too large"},
                     },
                 )
+                _http_linger(self)
                 return
 
             try:
