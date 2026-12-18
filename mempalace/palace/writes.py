@@ -266,13 +266,24 @@ def _filed_fields(meta: Optional[dict]) -> dict:
     )
 
 
-def _settled(stored: Optional[tuple], doc, meta: dict) -> bool:
-    """True when the stored ``(document, metadata)`` already holds this drawer."""
+def _settled(stored: Optional[tuple], doc, meta: dict, total: int) -> bool:
+    """True when the stored ``(document, metadata)`` already holds this drawer.
+
+    ``total`` is how many drawers the file has now. A stored drawer that
+    names more is not settled: an interrupted re-file wrote it with the
+    unfinished marker (one over its count), or the file has since shrunk,
+    and left as it is it would keep its file's drawer group from ever
+    reading complete.
+    """
     if stored is None:
         return False
     old_doc, old_meta = stored
-    if meta.get("source_fingerprint") and not (old_meta or {}).get("source_fingerprint"):
+    old_meta = old_meta or {}
+    if meta.get("source_fingerprint") and not old_meta.get("source_fingerprint"):
         # Filed before source fingerprints: upgraded once, like the file.
+        return False
+    old_total = old_meta.get("chunk_total")
+    if isinstance(old_total, (int, float)) and old_total > total:
         return False
     return old_doc == doc and _filed_fields(old_meta) == _filed_fields(meta)
 
@@ -387,7 +398,7 @@ def _settling_refile(
         moved = [
             (row, vector)
             for row, vector in zip(reuse, reuse_vectors)
-            if not _settled(prior.get(row[0]), row[1], row[2])
+            if not _settled(prior.get(row[0]), row[1], row[2], total)
         ]
         reuse = [row for row, _ in moved]
         reuse_vectors = [vector for _, vector in moved]
