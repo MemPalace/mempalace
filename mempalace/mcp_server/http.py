@@ -357,6 +357,37 @@ def _http_proxied(headers) -> bool:
     return False
 
 
+def _http_loopback_address(value: str) -> bool:
+    import ipaddress
+
+    text = (value or "").strip().strip("[]")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text.lower() == "localhost"
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+def _http_request_may_be_remote(handler) -> bool:
+    """Whether this request may come from another machine.
+
+    Every request to a hub other machines can reach (a network bind, or a
+    loopback bind a proxy publishes) may: nothing a caller sends proves it is
+    local, so none is trusted to loosen that. On a loopback-only hub a request
+    still counts as remote when it carries proxy headers or its peer is not a
+    loopback address, which catches a forwarder the operator did not declare.
+    These signals only ever tighten. A raw TCP forwarder leaves no trace;
+    listing allowed mine roots covers that case.
+    """
+    if getattr(handler.server, "network_reachable", True):
+        return True
+    if _http_proxied(handler.headers):
+        return True
+    peer = handler.client_address[0] if handler.client_address else ""
+    return not _http_loopback_address(peer)
+
+
 def _http_client_identity(handler) -> tuple[str, dict]:
     headers = handler.headers
     peer = handler.client_address[0] if handler.client_address else ""
@@ -831,6 +862,53 @@ def _http_handle_delete(handler) -> None:
         handler.send_error(404, "Not Found")
 
 
+def _http_send_bytes(
+    handler,
+    status: int,
+    body: bytes,
+    content_type: str,
+    *,
+    headers: dict | None = None,
+    keep_alive: bool = False,
+) -> None:
+    handler._record_request(status)
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    for name, value in (headers or {}).items():
+        handler.send_header(name, value)
+    if not keep_alive:
+        handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.write(body)
+    handler.close_connection = not keep_alive
+
+
+def _http_send_healthz(handler, query: str) -> None:
+    """``ok``, plus proof that this process is the hub its serverinfo names.
+
+    A local client sends ``?nonce=`` and checks the proof before it sends a
+    credential on the same connection, so the reply keeps the connection open.
+    """
+    from urllib.parse import parse_qs
+
+    from .. import server_registry
+
+    nonce = (parse_qs(query).get("nonce") or [""])[0]
+    key = getattr(handler.server, "listener_key", None)
+    if not (key and server_registry.valid_listener_nonce(nonce)):
+        handler._send_bytes(200, b"ok\n", "text/plain; charset=utf-8")
+        return
+    proof = server_registry.listener_proof(key, nonce, handler.connection.getsockname())
+    handler._send_bytes(
+        200,
+        b"ok\n",
+        "text/plain; charset=utf-8",
+        headers={server_registry.LISTENER_PROOF_HEADER: proof},
+        keep_alive=True,
+    )
+
+
 def _http_handle_get(handler) -> None:
     """Route GET requests. Module-level (like the other _http_* helpers) to
     keep _build_http_server under the C901 complexity ceiling.
@@ -838,10 +916,11 @@ def _http_handle_get(handler) -> None:
     /healthz is the only credential-free route (liveness probes); everything
     else follows the bearer policy because it exposes palace/ops metadata.
     """
-    path = urlparse(handler.path).path
+    parsed = urlparse(handler.path)
+    path = parsed.path
     if path == "/healthz":
         if not handler._request_rejected(require_auth=False):
-            handler._send_bytes(200, b"ok\n", "text/plain; charset=utf-8")
+            _http_send_healthz(handler, parsed.query)
         return
     if path == "/statusz":
         if not handler._request_rejected(require_auth=True):
@@ -1436,18 +1515,20 @@ def _http_local_only(host: str) -> bool:
 def _http_resolve_token(host: str) -> str:
     """The bearer token /mcp requires, or "" when serving without one.
 
-    A local-only loopback bind needs no token unless ``MEMPALACE_MCP_HTTP_TOKEN``
-    sets one; the Host pin and Origin check guard it against browsers. Any other
-    bind reuses or mints the palace's stored token, which local clients read
-    from the same place, unless ``MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN``
-    (``mempalace serve --allow-insecure``) says a trusted proxy guards it.
+    ``MEMPALACE_MCP_HTTP_TOKEN`` (or its ``_FILE`` form) wins. Otherwise every
+    bind, loopback included, reuses or mints the palace's stored 0600 token,
+    which local clients read from the same place: another process or OS user
+    on this machine can reach a loopback port too, and the Host pin and Origin
+    check stop only browsers. ``MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN``
+    (``mempalace serve --no-token`` on loopback, ``--allow-insecure`` behind a
+    trusted proxy) is the explicit opt-out.
     """
     from ..secret_env import read_secret_env
 
     # MEMPALACE_MCP_HTTP_TOKEN_FILE (a Compose secret, a systemd credential)
     # keeps the token out of the environment; a bad one raises before bind.
     token = (read_secret_env("MEMPALACE_MCP_HTTP_TOKEN") or "").strip()
-    if token or _http_local_only(host) or env_bool(_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV, False):
+    if token or env_bool(_HTTP_ALLOW_INSECURE_NO_TOKEN_ENV, False):
         return token
     if not _config.palace_path:
         raise ValueError(
@@ -1550,15 +1631,18 @@ def _build_http_server(host: str, port: int):
         def _status_payload(self) -> dict:
             return _http_status_payload(self.server)
 
-        def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
-            self._record_request(status)
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.close_connection = True
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            *,
+            headers: dict | None = None,
+            keep_alive: bool = False,
+        ) -> None:
+            _http_send_bytes(
+                self, status, body, content_type, headers=headers, keep_alive=keep_alive
+            )
 
         def _send_json(self, status: int, payload: dict, *, exact: bool = False) -> None:
             # MCP clients get stray source bytes as U+FFFD; peers replicating
@@ -1617,6 +1701,9 @@ def _build_http_server(host: str, port: int):
 
             # Locking policy lives in _http_dispatch: global lock for
             # Chroma-touching tools, lock-free for logstream tools.
+            # Tools run on this thread; mempalace_mine reads the flag to confine
+            # what a caller on another machine may read from the host.
+            network_flag = _mine_network_request.set(_http_request_may_be_remote(self))
             try:
                 dispatch = _http_dispatch_light if path == _HTTP_LIGHT_MCP_PATH else _http_dispatch
                 response = dispatch(request)
@@ -1641,6 +1728,8 @@ def _build_http_server(host: str, port: int):
                     return
                 self._send_json(500, _json_rpc_internal_error(req_id))
                 return
+            finally:
+                _mine_network_request.reset(network_flag)
 
             if response is None:
                 # JSON-RPC notifications intentionally have no response body.
@@ -1680,6 +1769,8 @@ def _build_http_server(host: str, port: int):
         httpd.socket = _wrap_tls(httpd.socket, tls_cert, tls_key)
         httpd.scheme = "https"
     httpd.local_only_tokenless = not auth_token and _http_local_only(host)
+    # Reachable from other machines: every mine is confined to allowed roots.
+    httpd.network_reachable = not _http_local_only(host)
     httpd.same_origins = _http_same_origins(httpd.scheme, bound_port)
     return httpd
 
@@ -1710,6 +1801,7 @@ def _serve_http(host: str, port: int) -> None:
         try:
             from .. import server_registry
 
+            httpd.listener_key = server_registry.new_listener_key()
             server_registry.write_serverinfo(
                 _registered_palace,
                 host=host,
@@ -1724,6 +1816,7 @@ def _serve_http(host: str, port: int) -> None:
                     "list_drawers_recent",
                 ],
                 search_config_fingerprint=_config.search_config_fingerprint,
+                listener_key=httpd.listener_key,
             )
             import atexit
 

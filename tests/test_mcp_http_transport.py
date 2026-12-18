@@ -1093,6 +1093,60 @@ def test_healthz_ok(http_server):
     assert body == b"ok\n"
 
 
+def test_healthz_proves_the_listener_on_a_connection_it_keeps_open(http_server):
+    """A local client checks the proof, then sends its request on the same socket."""
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    nonce = "n" * 32
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", f"/healthz?nonce={nonce}")
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        proof = response.getheader(server_registry.LISTENER_PROOF_HEADER)
+        assert proof == server_registry.listener_proof(
+            httpd.listener_key, nonce, conn.sock.getpeername()
+        )
+        assert not response.will_close
+        conn.request("GET", "/healthz")
+        assert conn.getresponse().read() == b"ok\n"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("query", ["", "?nonce=", "?nonce=short", "?nonce=" + "x" * 200])
+def test_healthz_gives_no_proof_without_a_valid_nonce(http_server, query):
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz" + query)
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+        assert response.will_close
+    finally:
+        conn.close()
+
+
+def test_healthz_gives_no_proof_without_a_listener_key(http_server):
+    from mempalace import server_registry
+
+    port, _httpd = http_server
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz?nonce=" + "n" * 32)
+        response = conn.getresponse()
+        response.read()
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+    finally:
+        conn.close()
+
+
 def test_statusz_ok_distinguishes_absent_verdict_from_failed_one(http_server, monkeypatch):
     """`ok: null` means no integrity verdict exists, not that one came back bad.
 
@@ -1412,10 +1466,14 @@ def test_bearer_token_enforced_when_configured(monkeypatch):
         thread.join(timeout=5)
 
 
-def _tokenless_loopback_hub(monkeypatch, tmp_path):
+def _tokenless_loopback_hub(monkeypatch, tmp_path, *, opted_out=True):
+    """A loopback hub, opted out of the token (``serve --no-token``) by default."""
     from types import SimpleNamespace
 
-    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    if opted_out:
+        monkeypatch.setenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", "1")
+    else:
+        monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
     monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -1429,18 +1487,44 @@ def _tokenless_loopback_hub(monkeypatch, tmp_path):
     return httpd, palace
 
 
-def test_loopback_hub_needs_no_token_by_default(monkeypatch, tmp_path):
-    """A loopback hub serves local clients with no token and mints no token file."""
+def test_loopback_hub_requires_the_stored_token_by_default(monkeypatch, tmp_path):
+    """Another process or OS user can reach a loopback port, so loopback needs the token.
+
+    The hub reuses or mints the palace's stored 0600 token, the one local
+    clients read, and every route but /healthz refuses a request without it.
+    """
+    from mempalace import server_registry
+
+    httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path, opted_out=False)
+    port = httpd.server_address[1]
+    try:
+        token = server_registry.load_server_tokens(palace)[0]
+        assert token and httpd.auth_token == token
+        assert not httpd.local_only_tokenless
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 401
+        assert _post(port, "/mcp/light", ping)[0] == 401
+        for path in ("/statusz", "/logstream/stream", "/sync/version_vector"):
+            assert _get(port, path)[0] == 401, path
+        assert _post(port, "/mcp", ping, headers={"Authorization": f"Bearer {token}"})[0] == 200
+        assert _get(port, "/healthz")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_loopback_hub_opted_out_serves_without_a_token(monkeypatch, tmp_path):
+    """``serve --no-token`` keeps a tokenless loopback hub, and mints no token file."""
     from mempalace import server_registry
 
     httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
     port = httpd.server_address[1]
     try:
         assert httpd.auth_token == ""
+        assert httpd.local_only_tokenless
         assert not server_registry.server_token_path(palace).exists()
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         assert _post(port, "/mcp", ping)[0] == 200
-        assert _get(port, "/healthz")[0] == 200
     finally:
         httpd.shutdown()
         httpd.server_close()

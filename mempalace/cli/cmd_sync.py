@@ -221,6 +221,7 @@ def cmd_daemon(args):
         queue_path,
         start_daemon,
         stop_daemon,
+        unreachable_daemon_message,
     )
 
     action = getattr(args, "daemon_action", None)
@@ -246,6 +247,9 @@ def cmd_daemon(args):
         if action == "status":
             client = get_client_if_running(palace_path)
             if client is None:
+                reason = unreachable_daemon_message(palace_path)
+                if reason:
+                    raise DaemonError(reason)
                 print("MemPalace daemon is not running")
                 sys.exit(1)
             health = client.health()
@@ -283,7 +287,8 @@ def cmd_daemon(args):
                     raise DaemonError("daemon is not running")
                 job = job_to_dict(QueueStore(qpath).get(args.job_id))
                 if job.get("state") not in TERMINAL_STATES:
-                    raise DaemonError(f"daemon is not running; job {args.job_id} is {job['state']}")
+                    reason = unreachable_daemon_message(palace_path) or "daemon is not running"
+                    raise DaemonError(f"{reason}; job {args.job_id} is {job['state']}")
             result = job.get("result") or {}
             from ..service import print_job_result
 

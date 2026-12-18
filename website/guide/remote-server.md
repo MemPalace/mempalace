@@ -123,15 +123,15 @@ and needs no extra.
 
 ## 3. Serve MCP over HTTP
 
-One command — `mempalace serve` — runs the server with secure defaults. A
-network bind, or a loopback bind a proxy publishes (see *Fronting proxies*
-below), **requires a bearer token**: unless you pass one, the server reuses or
-auto-generates a strong token stored `0600` at
+One command — `mempalace serve` — runs the server with secure defaults. Every
+bind, loopback included, **requires a bearer token**: unless you pass one, the
+server reuses or auto-generates a strong token stored `0600` at
 `~/.mempalace/server/<key>/token`, where local `mempalace` clients (the CLI,
-the save hooks, the stdio proxy) read it automatically. A plain loopback bind
-serves local clients with no token unless you pass `--token`. It prints the
-token's path and a ready-to-paste client config, never the token itself, and
-runs in the foreground so Docker/systemd own the lifecycle.
+the save hooks, the stdio proxy) read it automatically. Loopback needs one too
+because any other process or OS user on the machine can reach a loopback port;
+the Host and Origin checks stop only browsers. It prints the token's path and
+a ready-to-paste client config, never the token itself, and runs in the
+foreground so Docker/systemd own the lifecycle.
 
 ```bash
 mempalace serve --host 0.0.0.0 --port 8765 --backend milvus
@@ -146,16 +146,16 @@ Read the token from the printed path to hand it to remote clients. Useful flags:
 | `--backend` | config/env | Storage backend (e.g. `qdrant`) |
 | `--tls-cert` / `--tls-key` | _(none)_ | PEM cert + key to terminate **TLS natively** (server speaks `https`) |
 | `--read-only` | off | Expose recall only — the tools that change state are hidden and refused |
-| `--token` | auto on network binds | Use a specific bearer token (also enforces one on loopback) |
-| `--no-token` | off | Accepted for compatibility: a plain loopback bind already needs none (refused on a network bind or a proxied loopback bind) |
+| `--token` | auto (stored token) | Use a specific bearer token instead of the stored one |
+| `--no-token` | off | Serve a plain loopback bind without a token: any process or user on this machine can then call every tool (refused on a network bind or a proxied loopback bind) |
 | `--allow-insecure` | off | Permit a non-loopback bind with no token (only behind a trusted proxy) |
 
 `mempalace serve` hands the server its token through the environment, or by
 path when it comes from a file, never on the server's command line, where `ps`
-would show it. Off loopback, or behind a proxy, the server never runs
-tokenless without `--allow-insecure`; `mempalace-mcp --transport http` follows
-the same rule, and `MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN=1` is its
-explicit opt-out.
+would show it. The server never runs tokenless without `--no-token` (plain
+loopback only) or `--allow-insecure` (behind a trusted proxy);
+`mempalace-mcp --transport http` follows the same rule, and
+`MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN=1` is its explicit opt-out.
 Tool arguments are checked against each tool's schema before any handler runs,
 and an internal error reaches a client as its error class only. The server also guards against
 DNS-rebinding with a `Host` allowlist and an `Origin` loopback check, and
@@ -213,6 +213,36 @@ messages between machines.
   you — the server records its endpoint under `~/.mempalace/server/` at
   startup. Set `MEMPALACE_HUB_FORWARD=0` to force direct mines (they will be
   refused while the server holds the lease).
+- **Which directories the hub mines.** A mine files every readable file under
+  its source as drawers that search returns verbatim, so the source decides
+  what a caller can read. `mempalace_mine` never mines MemPalace's own data:
+  the palace, the config directory, `~/.mempalace` (the hub and daemon
+  tokens), the daemon state, the TLS key and certificate and any
+  `MEMPALACE_*_FILE` secret, or a directory containing one of them. A mine
+  through a hub other machines can reach (a network bind, or a loopback bind
+  a proxy publishes) runs only under the roots you list on the hub's host, in
+  `config.json` or in the hub's environment:
+
+  ```json
+  { "mine_allowed_roots": ["/srv/repos", "/home/team/notes"] }
+  ```
+
+  ```bash
+  MEMPALACE_MINE_ALLOWED_ROOTS=/srv/repos:/home/team/notes   # ';' on Windows
+  ```
+
+  With none listed, such a hub mines nothing, including the mines the CLI,
+  the save hooks and local agents on its own host hand to it: nothing in a
+  request proves it came from this machine. List the project and transcript
+  directories they mine. A hub only this machine can reach mines any
+  directory the user can read, but it still confines a request that carries
+  proxy headers or comes from another address. List roots there too if
+  anything forwards to it without adding headers: raw TCP forwarders
+  (`ssh -R`, `socat`, `tailscale serve --tcp`) and HTTP proxies left at their
+  defaults, such as nginx's plain `proxy_pass`, which rewrites Host to
+  `127.0.0.1` and adds no `X-Forwarded-For`. Those leave no trace in the
+  request, and listed roots confine every mine. Entries must be absolute
+  paths; while any is not, every mine is refused.
 - **One writer-lease per process**: a single `mempalace-mcp --transport http`
   process safely handles concurrent reads and writes. Don't point two server
   processes at the same backend collection.
@@ -255,11 +285,11 @@ messages between machines.
   or `host:port` values) lists the public names a proxy may pass through in
   the `Host` header (`tailscale serve` and many nginx setups do), which the
   loopback bind's DNS-rebinding pin would otherwise reject. Setting it also
-  marks the hub as reachable from other machines, so it requires a token like
-  a network bind, and `--no-token` is refused.
+  marks the hub as reachable from other machines, so `--no-token` is refused
+  and mines are limited to the allowed roots.
 
-  **Configure a token whenever anything forwards to the hub.** A loopback hub
-  serving without one refuses requests carrying the usual proxy headers
+  **Keep the token whenever anything forwards to the hub.** A loopback hub
+  started with `--no-token` refuses requests carrying the usual proxy headers
   (`X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `X-Original-Host`,
   `CF-Connecting-IP`, `True-Client-IP`, `Forwarded`, `Via`, `Tailscale-*`), but
   that check is best effort. An nginx `proxy_pass` that rewrites `Host` to
