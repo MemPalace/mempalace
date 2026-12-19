@@ -94,9 +94,22 @@ class FiledDrawers(int):
 # timestamp) but describe the source, not the drawer, so a difference in them
 # alone never makes a drawer worth rewriting: the source record holds them.
 # A drawer written for another reason gets their new values too, which is
-# what older binaries read.
+# what older binaries read. ``added_by``, ``transforms`` and
+# ``source_encoding`` are file-wide too, and the one-pass re-file without a
+# record (``_REFILE_STATE_KEYS``) ignores them for the same reason: a
+# transformation a later turn first needs did not touch text that came out
+# unchanged, so the drawers holding it keep the stamps they were filed with.
 _SOURCE_STAMP_KEYS = frozenset(
-    {"filed_at", "authored_at", "source_mtime", "source_fingerprint", "chunk_total"}
+    {
+        "filed_at",
+        "authored_at",
+        "added_by",
+        "source_mtime",
+        "source_fingerprint",
+        "chunk_total",
+        "transforms",
+        "source_encoding",
+    }
 )
 
 # Keys a backend writes on its own; a re-filed drawer never names them.

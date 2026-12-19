@@ -151,6 +151,33 @@ def test_an_append_writes_only_the_new_drawers(palace, monkeypatch):
     assert head.complete and head.chunk_total == 4 and head.source_fingerprint == "2:2:2"
 
 
+def test_a_file_wide_stamp_a_later_filing_changes_does_not_rewrite_earlier_drawers(
+    palace, monkeypatch
+):
+    """``transforms``, ``source_encoding`` and ``added_by`` describe the filing.
+
+    A transformation a new turn first needs, a stray byte that changes the
+    file's encoding, or another agent re-mining leaves the text of the
+    earlier turns as it was, so their drawers are not written for it, as on
+    the one-pass re-file without a record.
+    """
+    _file(palace, _drawers(["one", "two"], transforms="tool_result_truncate", added_by="a"))
+    spy = _WriteSpy(monkeypatch, get_collection(palace))
+
+    later = {
+        "transforms": "strip_tool_chrome,tool_result_truncate",
+        "source_encoding": "cp1252",
+        "added_by": "b",
+    }
+    _file(palace, _drawers(["one", "two", "three"], "2:2:2", **later))
+
+    assert spy.ids("upsert") == ["drawer_2"]
+    assert spy.ids("update") == ["drawer_2"]
+    rows = _rows(palace)
+    assert rows["drawer_0"][1]["transforms"] == "tool_result_truncate"
+    assert rows["drawer_2"][1]["transforms"] == later["transforms"]
+
+
 def test_changed_text_is_journaled_before_it_is_replaced(palace, monkeypatch):
     _file(palace, _drawers(["one", "two"]))
     spy = _WriteSpy(monkeypatch, get_collection(palace))
