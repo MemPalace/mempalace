@@ -28,6 +28,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A negative `max_distance` no longer hides every media or code-task
+  result.** Search with `include_media` or `query_task` treated any non-zero
+  `max_distance` as a cutoff, so `-1` dropped every hit, while drawer-only
+  search reads `None`, `0` and negative values as no cutoff. Both paths now
+  share that rule.
 - **`mempalace migrate` removes its staging folder on Windows even when a
   file in it is still held open for a moment.** A refused or failed
   migration used to leave a `.mempalace_migrate_*` folder beside the palace

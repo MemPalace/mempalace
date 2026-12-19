@@ -38,6 +38,7 @@ def search_with_media(
     from ..embedding import embedding_section, get_embedding_function
     from ..palace import ASSETS_COLLECTION_NAME
     from . import (
+        _beyond_max_distance,
         _distance_to_similarity,
         _result_date_fields,
         _search_result_envelope,
@@ -113,7 +114,7 @@ def search_with_media(
                 metadata = metadata or {}
                 if not math.isfinite(distance):
                     continue
-                if max_distance and distance > max_distance:
+                if _beyond_max_distance(distance, max_distance, "cosine"):
                     continue
                 if date_active and not filed_at_in_window(
                     metadata.get("filed_at"), since_dt, before_dt
