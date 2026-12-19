@@ -439,17 +439,24 @@ def _build_ef_class():
         def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol; embed_query routes here
             return super().__call__(as_text_batch(input))
 
-        def _download_model_if_not_exists(self):
-            # Upstream's only network call, made on the first embed of a
-            # machine that has no cached model.
-            import httpx
+        if hasattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists"):
+            # Private upstream hook: only wrap it while chromadb still has it.
+            # If a release renames it, the override is left out and a failed
+            # first download surfaces as upstream raises it, as before, rather
+            # than shadowing a name upstream no longer calls (or calling a
+            # super() method that no longer exists).
 
-            try:
-                super()._download_model_if_not_exists()
-            except httpx.HTTPError as exc:
-                raise EmbeddingModelDownloadError(
-                    self.MODEL_NAME, self.MODEL_DOWNLOAD_URL, self.DOWNLOAD_PATH, exc
-                ) from exc
+            def _download_model_if_not_exists(self):
+                # Upstream's only network call, made on the first embed of a
+                # machine that has no cached model.
+                import httpx
+
+                try:
+                    super()._download_model_if_not_exists()
+                except httpx.HTTPError as exc:
+                    raise EmbeddingModelDownloadError(
+                        self.MODEL_NAME, self.MODEL_DOWNLOAD_URL, self.DOWNLOAD_PATH, exc
+                    ) from exc
 
         def _forward(self, documents, batch_size=32):
             # Every upstream embed path (__call__, embed_query) runs the

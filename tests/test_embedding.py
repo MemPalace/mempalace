@@ -1143,3 +1143,36 @@ def test_minilm_download_failure_that_is_not_the_network_keeps_its_error(monkeyp
         ef(["first embed"])
 
     assert excinfo.value is cause
+
+
+def test_minilm_download_wrap_is_skipped_when_chromadb_renames_its_hook(monkeypatch):
+    """``_download_model_if_not_exists`` is a private chromadb method. If a
+    release renames it, the wrapper must not be defined: building the EF still
+    works and a failed first download surfaces as upstream raises it, instead
+    of an override that shadows a dead name and whose ``super()`` call would
+    raise ``AttributeError``."""
+    import httpx
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    cause = httpx.ConnectError("[Errno 61] Connection refused")
+
+    def renamed_download(self):
+        raise cause
+
+    def upstream_call(self, input):  # noqa: A002 - ChromaDB EF protocol
+        self._fetch_model_if_missing()
+        raise AssertionError("the download was expected to fail")
+
+    monkeypatch.delattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists")
+    monkeypatch.setattr(
+        ONNXMiniLM_L6_V2, "_fetch_model_if_missing", renamed_download, raising=False
+    )
+    monkeypatch.setattr(ONNXMiniLM_L6_V2, "__call__", upstream_call)
+
+    ef_class = embedding._build_ef_class()
+    assert not hasattr(ef_class, "_download_model_if_not_exists")
+
+    ef = ef_class(preferred_providers=["CPUExecutionProvider"])
+    with pytest.raises(httpx.ConnectError) as excinfo:
+        ef(["first embed"])
+    assert excinfo.value is cause
