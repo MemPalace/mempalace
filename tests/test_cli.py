@@ -1387,6 +1387,34 @@ def test_main_search_dispatches():
         mock_cmd.assert_called_once()
 
 
+def test_main_search_parses_max_distance():
+    """``--max-distance`` reaches cmd_search as a float."""
+    with (
+        patch("sys.argv", ["mempalace", "search", "my query", "--max-distance", "0.6"]),
+        patch("mempalace.cli.cmd_search") as mock_cmd,
+    ):
+        main()
+    assert mock_cmd.call_args.args[0].max_distance == 0.6
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_search_passes_max_distance_to_search(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        palace=None,
+        query="q",
+        wing=None,
+        room=None,
+        results=5,
+        since=None,
+        before=None,
+        max_distance=0.5,
+    )
+    with patch("mempalace.searcher.search") as mock_search:
+        cmd_search(args)
+    assert mock_search.call_args.kwargs["max_distance"] == 0.5
+
+
 def test_main_init_dispatches():
     with (
         patch("sys.argv", ["mempalace", "init", "/some/dir"]),

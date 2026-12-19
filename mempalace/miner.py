@@ -1764,8 +1764,9 @@ def process_file(
 
     Returns ``(drawer_count, room_name, skip_reason)``. ``skip_reason`` is
     ``None`` on success and on every non-chunk-cap skip path: already
-    filed (pre- or post-lock re-check), unreadable (``OSError``), or
-    too-short content (below ``min_chunk_size``). It is ``"chunk_cap"``
+    filed (pre- or post-lock re-check) or unreadable (``OSError``). It is
+    ``"too_short"`` when the stripped content is below ``min_chunk_size``,
+    so the mine summary can name those files. It is ``"chunk_cap"``
     when the per-file chunk cap aborted the file. Callers use the tag to
     surface a separate counter in the mine summary. It is
     ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
@@ -1793,7 +1794,7 @@ def process_file(
 
     content = content.strip()
     if len(content) < effective_min:
-        return 0, "general", None
+        return 0, "general", "too_short"
 
     room = detect_room(filepath, content, rooms, project_path)
     chunks = chunk_text(
@@ -2089,6 +2090,42 @@ def scan_project(
 # =============================================================================
 
 
+_TOO_SHORT_NAMES_SHOWN = 10
+
+
+def _note_too_short(too_short: list, skip_reason, filepath: Path) -> None:
+    """Keep the name of a file skipped as too short for the mine summary."""
+    if skip_reason == "too_short":
+        too_short.append(filepath.name)
+
+
+def _print_skip_summary(dry_run: bool, skipped: int, too_short: list, min_chars: int) -> None:
+    """Mine-summary lines for files skipped other than by the chunk cap.
+
+    The residual bucket label depends on mode: dry-run bypasses the
+    already-mined check, so the only paths producing (0, room, None) under
+    dry_run are OSError / post-lock re-check (and re-check itself is
+    unreachable when nothing is being written). Outside dry_run, the
+    dominant case is "already filed". Too-short files get their own line,
+    with their names and the minimum size, so a user can see why a small
+    file produced no drawers.
+    """
+    residual_label = (
+        "Files skipped (read error)" if dry_run else "Files skipped (already filed or other)"
+    )
+    print(f"  {residual_label}: {max(0, skipped - len(too_short))}")
+    if not too_short:
+        return
+    print(
+        f"  Files skipped (under {min_chars} chars, the minimum to file): {len(too_short)} "
+        "(set min_chunk_size in config.json to change it)"
+    )
+    for name in too_short[:_TOO_SHORT_NAMES_SHOWN]:
+        print(f"    - {name}")
+    if len(too_short) > _TOO_SHORT_NAMES_SHOWN:
+        print(f"    ... and {len(too_short) - _TOO_SHORT_NAMES_SHOWN} more")
+
+
 def mine(
     project_dir: str,
     palace_path: str,
@@ -2252,6 +2289,7 @@ def _mine_impl(
     files_mined = 0
     files_skipped = 0
     files_skipped_chunk_cap = 0
+    files_too_short: list = []
     files_failed: list = []
     files_processed = 0
     last_file = None
@@ -2301,6 +2339,7 @@ def _mine_impl(
                 files_skipped += 1
                 if skip_reason == "chunk_cap":
                     files_skipped_chunk_cap += 1
+                _note_too_short(files_too_short, skip_reason, filepath)
             else:
                 total_drawers += drawers
                 room_counts[room] += 1
@@ -2368,17 +2407,12 @@ def _mine_impl(
         print("  Done.")
         print(f"  Files processed: {files_processed - files_skipped - len(files_failed)}")
         print_files_failed(files_failed)
-        # The residual skip bucket label depends on mode: dry-run bypasses
-        # the already-mined check, so the only paths producing (0, room,
-        # None) under dry_run are OSError / too-short / post-lock re-check
-        # (and re-check itself is unreachable when nothing is being
-        # written). Outside dry_run, the dominant case is "already filed".
-        residual_label = (
-            "Files skipped (read error or too short)"
-            if dry_run
-            else "Files skipped (already filed or other)"
+        _print_skip_summary(
+            dry_run,
+            files_skipped - files_skipped_chunk_cap,
+            files_too_short,
+            cfg_min_chunk_size,
         )
-        print(f"  {residual_label}: {max(0, files_skipped - files_skipped_chunk_cap)}")
         if files_skipped_chunk_cap > 0:
             # ``effective_chunk_cap`` is necessarily > 0 here: ``process_file``
             # only emits the ``"chunk_cap"`` skip_reason when its own
