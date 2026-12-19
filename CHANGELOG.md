@@ -16,13 +16,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (`source_state.sqlite3` in the palace directory) instead of on every drawer
   (#3055). A drawer whose text and metadata are unchanged is not rewritten,
   so it keeps its old per-row `source_fingerprint`, `chunk_total`, `filed_at`
-  and `authored_at`. An older binary reads those per-row stamps, sees an
-  incomplete set and re-mines the file. It does redundant work but never
-  loses data. `file_already_mined`, `prefetch_mined_set` and
-  `prefetch_complete_mtimes` read the palace's record even when called
-  without `source_state`; only a collection whose palace path is unknown
-  falls back to the per-row stamps, and then reads such a source as not
-  mined. `mempalace_delete_by_source` also deletes the source's records.
+  and `authored_at`. An older binary reads those per-row stamps: for a
+  source that was touched but not changed, they name an older snapshot than
+  the file on disk, so it re-mines the source once as a snapshot mismatch.
+  That is one redundant re-file, never data loss. `file_already_mined`,
+  `prefetch_mined_set` and `prefetch_complete_mtimes` read the palace's
+  record for project and conversation sources even when called without
+  `source_state`; only a collection whose palace path is unknown falls back
+  to the per-row stamps, and then reads such a source as not mined. Other
+  producers (the format miner) keep no record, so their checks never open
+  `source_state.sqlite3`. `mempalace_delete_by_source` also deletes the
+  source's records.
+- **Each record is bound to the drawer text it proves.** Every drawer a
+  project or conversation re-mine writes now carries `text_sha256`, the
+  SHA-256 of its text, and a complete record stores a digest of those
+  hashes. Unlike the `content_sha256` key an earlier draft wrote and nobody
+  read, this one has a reader: the mined-set checks fold the same digest
+  from the metadata they already scan and trust the record only when it
+  matches. Restoring
+  `chroma.sqlite3` from a backup without `source_state.sqlite3` therefore no
+  longer leaves a file's edited text unindexed: the rolled-back drawers no
+  longer match their record and the next mine files the file again. A
+  record without a digest (backfilled from drawers filed before records)
+  never decides alone; the per-row stamps do, as before, so an existing
+  palace is not rewritten to add the hash. A drawer filed before the hash
+  gets it as a one-key metadata update only when its file is re-filed anyway.
 
 ### Added
 
@@ -56,11 +74,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now re-mines with zero Chroma writes, so the post-mine `quick_check` and
   the conversation miner's hallway recompute are skipped; the project miner
   recomputes hallways on every mine, as before. A project file keeps its
-  closets unless its drawers changed, or the date or line range a closet
-  pointer quotes did, and they are rebuilt before its record says it is
-  mined. A project file whose `content_date`
-  falls back to its mtime still gets a metadata update when touched to
-  another day, because that date really changed, and its closets are rebuilt
+  closets, LLM-generated ones included, unless its drawers changed, or the
+  first drawer's date or line range (the one a closet pointer quotes) did,
+  and they are rebuilt before its record says it is mined. A kept drawer
+  whose stored `source_mtime` or `chunk_total` is not a number gets fresh
+  stamps, so its source does not read as unfiled on every mine. A project
+  file whose `content_date` falls back to its mtime still gets a metadata
+  update when touched to another day, because that date really changed, and its closets are rebuilt
   with it, since their pointers quote that date.
 - **Unchanged drawers keep their original `authored_at` and `filed_at` on
   re-mine.** A re-mine no longer restamps drawers whose text did not change,
