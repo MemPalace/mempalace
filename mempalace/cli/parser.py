@@ -627,14 +627,15 @@ def main():
     p_serve.add_argument(
         "--token",
         default=None,
-        help="Bearer token clients must present. A loopback bind needs none unless this is "
-        "given; a network bind reuses/auto-generates one (stored 0600 under "
-        "~/.mempalace/server/; local clients read it from there).",
+        help="Bearer token clients must present. Without it every bind, loopback included, "
+        "reuses/auto-generates one (stored 0600 under ~/.mempalace/server/; local clients "
+        "read it from there).",
     )
     p_serve.add_argument(
         "--no-token",
         action="store_true",
-        help="Accepted for compatibility: a loopback bind already serves without a token",
+        help="Serve a loopback bind without a token. Any process or user on this machine "
+        "can then call every tool; refused on a network or proxied bind",
     )
     p_serve.add_argument("--tls-cert", default=None, help="PEM certificate to enable TLS")
     p_serve.add_argument("--tls-key", default=None, help="PEM private key matching --tls-cert")
