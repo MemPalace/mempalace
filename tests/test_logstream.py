@@ -8,6 +8,7 @@ immutability, and size-limit errors.
 """
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
@@ -241,6 +242,176 @@ class TestFilters:
         _append(logstream, body="first")
         newest = _append(logstream, body="second")
         assert logstream.latest_event_id() == newest["id"]
+
+
+class TestSelectivePageIndexes:
+    @pytest.mark.parametrize(
+        ("filters", "index_name", "statement_count"),
+        [
+            ({"type": "task.request"}, "events_type_rowid_idx", 1),
+            ({"topic": "coordination"}, "events_topic_rowid_idx", 1),
+            ({"correlation_id": "task_123"}, "events_correlation_rowid_idx", 1),
+            ({"to_agent": "windows-codex"}, "events_to_agent_rowid_idx", 2),
+        ],
+    )
+    def test_newest_pages_follow_append_order_without_a_sqlite_sort(
+        self, logstream, filters, index_name, statement_count
+    ):
+        for index in range(20):
+            _append(
+                logstream, topic="coordination", to_agent="*" if index % 5 == 0 else "windows-codex"
+            )
+        conn = logstream._conn()
+        statements = []
+
+        def capture(statement):
+            if statement.startswith("SELECT rowid, * FROM events"):
+                statements.append(statement)
+
+        conn.set_trace_callback(capture)
+        try:
+            logstream.list_events(order="desc", limit=5, **filters)
+        finally:
+            conn.set_trace_callback(None)
+
+        assert len(statements) == statement_count
+        for statement in statements:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN " + statement, [None] * statement.count("?")
+            ).fetchall()
+            details = [row[3] for row in plan]
+            assert any(index_name in detail for detail in details)
+            assert not any("TEMP B-TREE" in detail for detail in details)
+
+    def test_indexed_pages_are_byte_identical_without_selective_indexes(self, logstream):
+        for index in range(64):
+            _append(
+                logstream,
+                type="task.request" if index % 3 else "patch.ready",
+                stream="project/mempalace" if index % 2 else "shared_agent_brain",
+                room="delegation" if index % 3 else "patches",
+                topic="coordination" if index % 4 else "release",
+                to_agent="*" if index % 7 == 0 else "windows-codex" if index % 2 else "mac-codex",
+                correlation_id="task_123" if index % 5 else "task_other",
+                status="ready" if index % 2 else "open",
+                body=f"event {index}: héllo 中文",
+            )
+        all_events = logstream.list_events(limit=64)
+        queries = [
+            {"type": "task.request", "order": "desc", "limit": 7},
+            {"topic": "coordination", "order": "asc", "limit": 9},
+            {"topic": "coordination", "order": "desc", "limit": 9},
+            {"to_agent": "windows-codex", "order": "asc", "limit": 8},
+            {"to_agent": "windows-codex", "order": "desc", "limit": 8},
+            {
+                "to_agent": "windows-codex",
+                "since_event_id": all_events[10]["id"],
+                "order": "desc",
+                "limit": 8,
+            },
+            {
+                "to_agent": "windows-codex",
+                "before_event_id": all_events[50]["id"],
+                "order": "asc",
+                "limit": 8,
+            },
+            {"to_agent": "*", "order": "desc", "limit": 6},
+            {"correlation_id": "task_123", "order": "desc", "limit": 7},
+            {
+                "type": "task.request",
+                "to_agent": "windows-codex",
+                "since_created_at": all_events[20]["created_at"],
+                "order": "desc",
+                "limit": 7,
+            },
+            {"order": "desc", "limit": 7},
+            {"stream": "project/mempalace", "room": "delegation", "limit": 7},
+        ]
+
+        def reference_page(query):
+            query = dict(query)
+            limit = query.pop("limit")
+            order = query.pop("order", "asc")
+            since_event_id = query.pop("since_event_id", None)
+            before_event_id = query.pop("before_event_id", None)
+            since_created_at = query.pop("since_created_at", None)
+            to_agent = query.pop("to_agent", None)
+            events = all_events
+            if since_event_id is not None:
+                anchor = next(event["seq"] for event in events if event["id"] == since_event_id)
+                events = [event for event in events if event["seq"] > anchor]
+            if before_event_id is not None:
+                anchor = next(event["seq"] for event in events if event["id"] == before_event_id)
+                events = [event for event in events if event["seq"] < anchor]
+            if since_created_at is not None:
+                events = [event for event in events if event["created_at"] >= since_created_at]
+            for column, value in query.items():
+                events = [event for event in events if event[column] == value]
+            if to_agent is not None:
+                events = [event for event in events if event["to_agent"] in (to_agent, "*")]
+            if order == "desc":
+                events = list(reversed(events))
+            return events[:limit]
+
+        def render(events):
+            return json.dumps(events, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        expected_pages = [render(reference_page(query)) for query in queries]
+        assert [render(logstream.list_events(**query)) for query in queries] == expected_pages
+
+        conn = logstream._conn()
+        for index_name in (
+            "events_correlation_rowid_idx",
+            "events_to_agent_rowid_idx",
+            "events_topic_rowid_idx",
+            "events_type_rowid_idx",
+        ):
+            conn.execute(f"DROP INDEX {index_name}")
+        assert [render(logstream.list_events(**query)) for query in queries] == expected_pages
+
+    def test_reopen_replaces_created_at_indexes(self, logstream):
+        for index in range(10):
+            _append(
+                logstream, topic="coordination", to_agent="*" if index % 4 == 0 else "windows-codex"
+            )
+        expected = logstream.list_events(to_agent="windows-codex", order="desc", limit=5)
+        db_path = logstream.db_path
+        logstream.close()
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                DROP INDEX events_correlation_rowid_idx;
+                DROP INDEX events_to_agent_rowid_idx;
+                DROP INDEX events_topic_rowid_idx;
+                DROP INDEX events_type_rowid_idx;
+                CREATE INDEX events_correlation_idx ON events(correlation_id, created_at);
+                CREATE INDEX events_to_agent_idx ON events(to_agent, created_at);
+                CREATE INDEX events_topic_created_idx ON events(topic, created_at);
+                CREATE INDEX events_type_idx ON events(type, created_at);
+            """)
+
+        reopened = Logstream(db_path=db_path)
+        try:
+            indexes = {
+                row[1]: row[2]
+                for row in reopened._conn().execute(
+                    "SELECT * FROM sqlite_master WHERE type = 'index'"
+                )
+            }
+            assert "events_correlation_idx" not in indexes
+            assert "events_to_agent_idx" not in indexes
+            assert "events_topic_created_idx" not in indexes
+            assert "events_type_idx" not in indexes
+            for index_name, column in (
+                ("events_correlation_rowid_idx", "correlation_id"),
+                ("events_to_agent_rowid_idx", "to_agent"),
+                ("events_topic_rowid_idx", "topic"),
+                ("events_type_rowid_idx", "type"),
+            ):
+                columns = reopened._conn().execute(f"PRAGMA index_info({index_name})").fetchall()
+                assert [row[2] for row in columns] == [column]
+            assert reopened.list_events(to_agent="windows-codex", order="desc", limit=5) == expected
+        finally:
+            reopened.close()
 
 
 # ── Wait ──────────────────────────────────────────────────────────────────
@@ -818,7 +989,7 @@ class TestTopicAndOrder:
                     "SELECT * FROM sqlite_master WHERE type='index'"
                 ).fetchall()
             }
-            assert "events_topic_created_idx" in indices
+            assert "events_topic_rowid_idx" in indices
             raw_conn.close()
 
             # Appending topic-bearing event works

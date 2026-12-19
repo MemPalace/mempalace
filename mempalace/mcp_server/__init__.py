@@ -147,6 +147,7 @@ from ..knowledge_graph import KnowledgeGraph, knowledge_graph_notice  # noqa: E4
 from ..logstream import LOGSTREAM_DB_FILENAME, Logstream  # noqa: E402
 from ..mcp_instructions import MCP_SERVER_INSTRUCTIONS, STORED_TEXT_RULE  # noqa: E402
 from ..metadata_types import BOOKKEEPING_WHERE, is_bookkeeping  # noqa: E402
+from ..mine_scope import network_request as _mine_network_request  # noqa: E402
 from ..palace_graph import (  # noqa: E402
     GraphUnavailable,
     _load_tunnels as _load_graph_tunnels,

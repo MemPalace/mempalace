@@ -41,6 +41,7 @@ from .hub_client import (  # noqa: E402
     HubClient,
     proxy_error_response,
     search_settings_overridden,
+    sent_nothing,
     tool_result,
 )
 from .mcp_instructions import MCP_SERVER_INSTRUCTIONS  # noqa: E402
@@ -940,11 +941,17 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for name, tool_def in LIGHT_TOOLS.items():
             if read_only and name in ("palace_exec", "palace_coordinate"):
                 continue
+            # Same annotation rules as the full catalog: a closed world, and
+            # only palace_query (the one tool read-only mode keeps) is a read.
+            annotations = {"openWorldHint": False}
+            if name == "palace_query":
+                annotations["readOnlyHint"] = True
             tools_list.append(
                 {
                     "name": name,
                     "description": tool_def["description"],
                     "inputSchema": tool_def["input_schema"],
+                    "annotations": annotations,
                 }
             )
         return {
@@ -1379,15 +1386,19 @@ class _LightHubProxy:
             )
         except FORWARD_ERRORS as exc:
             failed_url = self.base_url
+            failed_key = self.hub.info.get("listener_key") if self.hub is not None else None
             if isinstance(exc, urllib.error.HTTPError):
                 return proxy_error_response(request, failed_url, exc)
             self.hub = None
             self._tool_schemas = None
             self._wings_cache = None
-            if underlying in READ_ONLY_REFUSED_TOOLS:
+            if underlying in READ_ONLY_REFUSED_TOOLS and not sent_nothing(exc):
                 return proxy_error_response(request, failed_url, exc)
             restarted = HubClient.discover(self.palace_path) if self.palace_path else None
-            if restarted is not None and restarted.base_url != failed_url:
+            # A hub restarted on the same port writes a new listener key.
+            if restarted is not None and (
+                restarted.base_url != failed_url or restarted.info.get("listener_key") != failed_key
+            ):
                 self._set_hub(restarted)
                 try:
                     forwarded, taxonomy_wing, resp = self._dispatch_to_hub(
