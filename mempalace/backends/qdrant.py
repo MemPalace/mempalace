@@ -63,6 +63,12 @@ _PAYLOAD_METADATA = "metadata"
 _KEYWORD_PAYLOAD_FIELDS = ("wing", "room", "source_file")
 # IDs per has_id request when fetching vectors for locally matched points.
 _VECTOR_ID_BATCH = 1024
+# Values per match.any condition when iter_metadata scopes a scan to a set
+# of values (the mined-file prefetch passes every file being mined). The
+# filter is resent with every scroll page, so an unbounded list would make
+# each request as large as the whole set and hit Qdrant's request-size
+# limit; the set is scanned in batches of this many values instead.
+_MATCH_ANY_BATCH = 1024
 _POINT_NAMESPACE = uuid.UUID("c06c3fc7-5c14-4dc4-84c2-24a5f72d8dc1")
 # Page size for Qdrant's /points/scroll cursor. 4096 (up from the original
 # 256) cuts REST round-trips ~16x for any full-collection walk.
@@ -1024,31 +1030,36 @@ class QdrantCollection(BaseCollection):
         key_tuple = tuple(keys) if keys is not None else None
         equals_dict = dict(equals) if equals else None
         # A collection value (list/tuple/set) means "value is in this set" and
-        # is pushed down as Qdrant's match.any instead of filtering a full
-        # collection scan client-side.
-        q_filter = None
+        # is pushed down as Qdrant's match.any ($in) instead of filtering a
+        # full collection scan client-side. The set is split into batches of
+        # _MATCH_ANY_BATCH values, one scroll per batch, so no request carries
+        # more than that many values. A drawer holds one value per key, so the
+        # batches select disjoint drawers and nothing is yielded twice.
+        q_filters: list[Optional[dict]] = [None]
         if equals_dict:
-            must = []
+            scalars: dict = {}
+            batched: list[tuple[str, list[list]]] = []
             for k, v in equals_dict.items():
                 if isinstance(v, (list, tuple, set, frozenset)):
-                    must.append(
-                        {
-                            "key": f"{_PAYLOAD_METADATA}.{k}",
-                            "match": {
-                                "any": sorted(
-                                    (encode_filter(x) for x in v if isinstance(x, str)), key=str
-                                )
-                            },
-                        }
+                    values = sorted({x for x in v if isinstance(x, str)})
+                    batched.append(
+                        (
+                            k,
+                            [
+                                values[i : i + _MATCH_ANY_BATCH]
+                                for i in range(0, len(values), _MATCH_ANY_BATCH)
+                            ],
+                        )
                     )
                 else:
-                    must.append(
-                        {
-                            "key": f"{_PAYLOAD_METADATA}.{k}",
-                            "match": {"value": encode_filter(v)},
-                        }
-                    )
-            q_filter = {"must": must} if must else None
+                    scalars[k] = v
+            wheres: list[dict] = [dict(scalars)]
+            for k, chunks in batched:
+                # An empty set matches nothing: no batch, no scroll.
+                wheres = [{**w, k: {"$in": chunk}} for w in wheres for chunk in chunks]
+            # Through _qdrant_filter so validate_where and the stored-form
+            # encoding apply exactly as they do for get()/delete().
+            q_filters = [_qdrant_filter(w) for w in wheres]
 
         def rows():
             self._ensure_open()
@@ -1056,6 +1067,10 @@ class QdrantCollection(BaseCollection):
                 if self._marker_exists():
                     raise CollectionNotInitializedError(self._collection_name)
                 return
+            for q_filter in q_filters:
+                yield from scan(q_filter)
+
+        def scan(q_filter):
             offset = None
             while True:
                 points, offset = self._client.scroll_points(

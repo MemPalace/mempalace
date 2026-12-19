@@ -443,6 +443,22 @@ _PROJECT_MINED_KEYS = (
 )
 
 
+# Most files the project-miner prefetch scopes a Qdrant scan to. The scan
+# runs one scroll per _MATCH_ANY_BATCH files (see backends/qdrant.py).
+_QDRANT_SCOPE_MAX_FILES = 50000
+
+
+def _is_qdrant_collection(inner) -> bool:
+    """True for a Qdrant collection, without importing the Qdrant backend.
+
+    A QdrantCollection can only exist once its module is loaded, so a
+    palace on another backend never pays for loading it here.
+    """
+    module = sys.modules.get("mempalace.backends.qdrant")
+    cls = getattr(module, "QdrantCollection", None) if module is not None else None
+    return cls is not None and isinstance(inner, cls)
+
+
 def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tuple]]:
     """``source_file -> stored mtimes of its complete drawer groups``, in one
     sqlite pass, for the project miner's skip check.
@@ -465,7 +481,6 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     the per-file check for every file.
     """
     wanted = set(source_files)
-    from ..backends.qdrant import QdrantCollection
     from ..backends.sqlite_exact import SQLiteExactCollection
 
     inner = collection._inner if isinstance(collection, EmbeddingCollection) else collection
@@ -473,10 +488,12 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
         scope = None
     elif isinstance(inner, SQLiteExactCollection):
         scope = {"source_file": wanted} if len(wanted) <= 5000 else None
-    elif isinstance(inner, QdrantCollection):
-        # Pushed down as match.any on the indexed metadata.source_file field;
-        # without this every mine streams every drawer of the palace.
-        scope = {"source_file": wanted} if len(wanted) <= 200000 else None
+    elif _is_qdrant_collection(inner):
+        # Pushed down as match.any on the indexed metadata.source_file field,
+        # in bounded batches; without this every mine streams every drawer of
+        # the palace. Past the cap the mine covers so much of the palace that
+        # one full scan is cheaper than a scroll per batch.
+        scope = {"source_file": wanted} if len(wanted) <= _QDRANT_SCOPE_MAX_FILES else None
     else:
         scope = None
     rows = _fast_collection_metadata(
