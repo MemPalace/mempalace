@@ -1,11 +1,10 @@
 """The mine-time hallway recompute is capped by wing size.
 
 After filing, both miners recompute hallways for the wing they filed into,
-and that recompute reads every drawer in the wing. On a 242k-drawer
-``sessions`` wing (Qdrant) it took 19 s and 2.5 GB RSS on every auto-save
-hook that filed anything. ``max_wing_drawers`` stops the read just past the
-cap and keeps the wing's stored hallways; ``hallways --rebuild`` stays
-uncapped.
+and that recompute reads every drawer in the wing, so on a very large wing
+every auto-save hook that filed anything paid for the whole wing.
+``max_wing_drawers`` stops the read just past the cap and keeps the wing's
+stored hallways; ``hallways --rebuild`` stays uncapped.
 """
 
 from unittest.mock import MagicMock, patch
@@ -48,7 +47,7 @@ class TestCapOnPagedRead:
         with pytest.raises(hallways_mod.WingTooLargeForHallways) as exc:
             hallways_mod.compute_hallways_for_wing("big", col=col, max_wing_drawers=6_000)
 
-        assert "mempalace hallways --rebuild --wing big" in str(exc.value)
+        assert "hallways --rebuild --wing big" in str(exc.value)
         assert [h["id"] for h in hallways_mod._load_hallways()] == [SEED["id"]]
 
     def test_over_cap_stops_reading_past_the_cap(self, tmp_path, monkeypatch):
@@ -152,22 +151,27 @@ class TestSkipMessage:
         assert "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS" in line
         assert line.endswith("mempalace hallways --rebuild --wing big")
 
-    def test_rebuild_command_targets_a_non_default_palace(self, tmp_path):
+    def test_rebuild_command_quotes_a_palace_path_with_a_space(self, tmp_path):
         from mempalace.config import MempalaceConfig
 
         palace = tmp_path / "my palace"
         exc = hallways_mod.WingTooLargeForHallways(
             "big",
             5,
-            palace_path=hallways_mod._non_default_palace(MempalaceConfig(palace_path=str(palace))),
+            palace_path=hallways_mod._mined_palace(MempalaceConfig(palace_path=str(palace))),
         )
         assert str(exc).endswith(f'mempalace --palace "{palace}" hallways --rebuild --wing big')
 
-    def test_default_palace_needs_no_palace_flag(self):
+    def test_default_palace_is_named_too(self, monkeypatch):
+        """The default palace of the mining process need not be the default
+        of the shell the command is run from, so it is always named."""
+        import os
+
         from mempalace.config import MempalaceConfig
 
-        assert hallways_mod._non_default_palace(MempalaceConfig()) is None
-        assert hallways_mod._non_default_palace(None) is None
+        default = os.path.abspath(os.path.expanduser(MempalaceConfig().palace_path))
+        assert hallways_mod._mined_palace(MempalaceConfig()) == default
+        assert hallways_mod._mined_palace(None) == default
 
     def test_wing_with_a_space_is_quoted(self):
         assert hallways_mod.rebuild_command("my wing") == (
@@ -279,3 +283,184 @@ class TestMineCallers:
         src = (Path(mempalace.__file__).parent / "cli" / "cmd_query.py").read_text()
         assert "compute_hallways_for_wing(w, col=col, config=config)" in src
         assert "max_wing_drawers" not in src
+
+
+def _qdrant_wing(n, wing="big", entities="Alice;Bob"):
+    """A real QdrantCollection over a fake REST client holding ``n`` drawers
+    of ``wing``; ``served`` counts every point the client scrolled back."""
+    from mempalace.backends import qdrant as q
+    from mempalace.backends.base import PalaceRef
+
+    meta = {"wing": wing, "room": "r"}
+    if entities is not None:
+        meta["entities"] = entities
+    points = [
+        {
+            "id": f"p{i}",
+            "payload": {
+                q._PAYLOAD_ID: f"d{i}",
+                q._PAYLOAD_DOCUMENT: "verbatim drawer text",
+                q._PAYLOAD_METADATA: dict(meta),
+            },
+        }
+        for i in range(n)
+    ]
+    served = {"points": 0, "passes": 0}
+
+    def scroll(_collection, *, qdrant_filter=None, limit=4096, offset=None, with_vector=False):
+        start = offset or 0
+        if start == 0:
+            served["passes"] += 1
+        page = points[start : start + limit]
+        served["points"] += len(page)
+        return page, (start + limit if start + limit < len(points) else None)
+
+    client = MagicMock()
+    client.scroll_points.side_effect = scroll
+    backend = MagicMock()
+    backend._closed = False
+    col = q.QdrantCollection(
+        backend=backend,
+        client=client,
+        config=q._QdrantConfig(url="http://localhost:6333"),
+        palace=PalaceRef(id="p", local_path=None),
+        collection_name="mempalace",
+        remote_collection="r",
+    )
+    col._remote_exists = lambda: True
+    return col, served
+
+
+class TestCapReadsTheWingOnce:
+    """Under the cap, a capped recompute reads the wing once, as an uncapped
+    one does: counting and collecting happen in the same pass. A separate
+    count pass doubled the read on backends whose ``iter_metadata`` cannot
+    project one key in an index (Qdrant scrolls each drawer's full payload)."""
+
+    def test_qdrant_under_cap_scrolls_each_drawer_once(self, tmp_path, monkeypatch):
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        col, served = _qdrant_wing(3_000)
+
+        uncapped = hallways_mod.compute_hallways_for_wing("big", col=col, min_count=1)
+        uncapped_points = served["points"]
+        served.update(points=0, passes=0)
+        capped = hallways_mod.compute_hallways_for_wing(
+            "big", col=col, min_count=1, max_wing_drawers=100_000
+        )
+
+        assert _pairs(capped) == _pairs(uncapped) == [("Alice", "Bob", 3_000, ["r"])]
+        assert uncapped_points == 3_000
+        assert served == {"points": 3_000, "passes": 1}
+
+    def test_qdrant_over_cap_stops_in_the_first_pass(self, tmp_path, monkeypatch):
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        hallways_mod._save_hallways([SEED])
+        col, served = _qdrant_wing(20_000)
+
+        with pytest.raises(hallways_mod.WingTooLargeForHallways):
+            hallways_mod.compute_hallways_for_wing(
+                "big", col=col, min_count=1, max_wing_drawers=5_000
+            )
+
+        assert served["passes"] == 1 and served["points"] < 20_000
+        assert [h["id"] for h in hallways_mod._load_hallways()] == [SEED["id"]]
+
+    def test_qdrant_wing_without_entities_still_clears_old_hallways(self, tmp_path, monkeypatch):
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        hallways_mod._save_hallways([SEED])
+        col, served = _qdrant_wing(50, entities=None)
+
+        assert (
+            hallways_mod.compute_hallways_for_wing(
+                "big", col=col, min_count=1, max_wing_drawers=100
+            )
+            == []
+        )
+        assert served == {"points": 50, "passes": 1}
+        assert hallways_mod._load_hallways() == []
+
+    @pytest.mark.parametrize("wing", ["w", "bare"])
+    def test_chroma_under_cap_matches_uncapped_in_one_pass(self, tmp_path, monkeypatch, wing):
+        from mempalace.backends.chroma import ChromaCollection
+
+        col = _chroma_fixture_palace(tmp_path)
+        stale = [{**SEED, "id": f"hallway_{wing}_Old_Pair", "wing": wing}]
+        real = ChromaCollection.iter_metadata
+        passes = []
+
+        def recording(self, keys=None, *, require_key=None, equals=None):
+            passes.append(equals)
+            return real(self, keys, require_key=require_key, equals=equals)
+
+        results = {}
+        for label, cap in (("uncapped", None), ("capped", 1_000)):
+            (tmp_path / label).mkdir()
+            _use_tmp_hallway_file(monkeypatch, tmp_path / label)
+            hallways_mod._save_hallways(stale)
+            monkeypatch.setattr(ChromaCollection, "iter_metadata", recording)
+            passes.clear()
+            created = hallways_mod.compute_hallways_for_wing(
+                wing, col=col, min_count=1, max_wing_drawers=cap
+            )
+            results[label] = (_pairs(created), _pairs(hallways_mod._load_hallways()))
+            if cap:
+                assert passes == [{"wing": wing}]
+        assert results["capped"] == results["uncapped"]
+
+
+class TestSkipLineReachesTheMineOutput:
+    def test_project_mine_skip_line_is_in_the_captured_mine_output(self, monkeypatch):
+        """The MCP mine tool and the hub return only the mine's stdout, so
+        the skip line must be printed there, not to stderr."""
+        from mempalace import miner
+        from mempalace.config import MempalaceConfig
+        from mempalace.mcp_server import _capture_fd_stdout
+
+        def over_cap(wing, col=None, config=None, max_wing_drawers=None, **_kw):
+            raise miner.WingTooLargeForHallways(wing, max_wing_drawers, "/p")
+
+        monkeypatch.setattr(miner, "compute_hallways_for_wing", over_cap)
+        monkeypatch.setenv("MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS", "5")
+        _, output = _capture_fd_stdout(
+            lambda: miner._compute_hallways_after_mine("big", object(), MempalaceConfig())
+        )
+        assert "Hallways not recomputed for wing 'big'" in output
+        assert "hallways --rebuild --wing big" in output
+
+
+class TestRebuildCommandAlwaysNamesThePalace:
+    """The printed command is run later from another shell, whose default
+    palace can differ from the mining process's (``MEMPALACE_PALACE_PATH`` is
+    set to the mined palace by the MCP ``--palace`` guard, the daemon and the
+    hub), so it always carries the mined palace's absolute path."""
+
+    def test_env_pointing_at_the_mined_palace_still_names_it(self, tmp_path, monkeypatch):
+        from mempalace.config import MempalaceConfig
+
+        palace = tmp_path / "mined"
+        monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(palace))
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        col, _ = _collection_that_counts_fetched_rows(_drawers(20))
+        with pytest.raises(hallways_mod.WingTooLargeForHallways) as exc:
+            hallways_mod.compute_hallways_for_wing(
+                "big",
+                col=col,
+                config=MempalaceConfig(palace_path=str(palace)),
+                max_wing_drawers=10,
+            )
+        assert str(exc.value).endswith(f"mempalace --palace {palace} hallways --rebuild --wing big")
+
+    def test_relative_palace_path_is_made_absolute(self, tmp_path, monkeypatch):
+        from mempalace.config import MempalaceConfig
+
+        monkeypatch.chdir(tmp_path)
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        col, _ = _collection_that_counts_fetched_rows(_drawers(20))
+        with pytest.raises(hallways_mod.WingTooLargeForHallways) as exc:
+            hallways_mod.compute_hallways_for_wing(
+                "big",
+                col=col,
+                config=MempalaceConfig(palace_path="rel_palace"),
+                max_wing_drawers=10,
+            )
+        assert f"--palace {tmp_path / 'rel_palace'} hallways" in str(exc.value)

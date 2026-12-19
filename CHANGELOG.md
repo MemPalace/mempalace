@@ -11,9 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Upgrade notes
 
 - **A mine no longer recomputes hallways for a wing with more than 100,000
-  drawers.** It prints one line naming the wing and the command that
-  recomputes its hallways on demand, `mempalace hallways --rebuild --wing
-  <wing>` (with `--palace` for a palace other than the default), which is not
+  drawers.** It prints one line, with the rest of the mine's output, naming
+  the wing and the command that recomputes its hallways on demand,
+  `mempalace --palace <palace> hallways --rebuild --wing <wing>`, which is not
   capped. Until then the wing keeps the hallways it has. Every drawer of the
   wing counts, on every backend. Set `hallway_auto_max_wing_drawers` in
   `config.json` or `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to move the cap;
@@ -24,11 +24,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Filing into a very large wing no longer rereads the whole wing for its
   hallways.** The recompute a mine runs after filing read every drawer in the
-  wing however little was filed, so each auto-save hook into a 242,000-drawer
-  wing spent 19 s and 2.5 GB of memory on it. Above the new
-  `hallway_auto_max_wing_drawers` cap the mine stops counting at the first
-  drawer past it and leaves the wing's hallways as they were (2.9 s and
-  144 MB on the same wing); smaller wings are recomputed as before.
+  wing however little was filed, so each auto-save hook into a wing of a few
+  hundred thousand drawers paid for the whole wing in time and memory. Above
+  the new `hallway_auto_max_wing_drawers` cap the mine stops reading at the
+  first drawer past it and leaves the wing's hallways as they were; smaller
+  wings are recomputed as before, reading the wing once.
   ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
 
 ### Bug Fixes

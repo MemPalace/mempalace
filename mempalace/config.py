@@ -1563,11 +1563,10 @@ class MempalaceConfig:
         After filing, the project and conversation miners recompute hallways
         for the wing they filed into. That recompute reads every drawer in
         the wing, however few the mine just added, so on a large wing every
-        auto-save hook pays for the whole wing: 19 s and 2.5 GB RSS for a
-        242k-drawer ``sessions`` wing on Qdrant. Above this many drawers (every
-        drawer of the wing, with entities or not, on every backend) the mine
-        leaves the wing's hallways as they were and prints one line naming
-        the wing, this setting and the rebuild command;
+        auto-save hook pays for the whole wing in time and memory. Above this
+        many drawers (every drawer of the wing, with entities or not, on
+        every backend) the mine leaves the wing's hallways as they were and
+        prints one line naming the wing, this setting and the rebuild command;
         ``mempalace hallways --rebuild`` ignores the cap. ``0`` means no
         cap. Reads ``MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS`` env first,
         then the ``hallway_auto_max_wing_drawers`` config-file value, then

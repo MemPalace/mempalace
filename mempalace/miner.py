@@ -2181,8 +2181,8 @@ def _compute_hallways_after_mine(wing, collection, graph_config) -> None:
     fault-tolerance pattern — hallway computation must never fail a mine;
     it's a derived analytic, not load-bearing for the drawer write that
     already committed. A wing over ``hallway_auto_max_wing_drawers`` gets one
-    line naming the wing, the setting and the rebuild command, so its
-    hallways never go stale silently.
+    line on stdout, with the rest of the mine's output, naming the wing, the
+    setting and the rebuild command, so its hallways never go stale silently.
     """
     try:
         hallways_created = compute_hallways_for_wing(
@@ -2194,7 +2194,10 @@ def _compute_hallways_after_mine(wing, collection, graph_config) -> None:
         if hallways_created:
             print(f"\n  Hallways: +{len(hallways_created)} within-wing entity link(s)")
     except WingTooLargeForHallways as e:
-        print(f"\n  {e}", file=sys.stderr)
+        # stdout, not stderr: the MCP mine tool and a mine forwarded to the
+        # hub return only the mine's stdout, and this line is how the caller
+        # learns the wing's hallways were left as they were.
+        print(f"\n  {e}")
     except Exception as e:
         print(
             f"\n  WARNING: hallway computation skipped — {e}",
