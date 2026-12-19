@@ -84,6 +84,31 @@ class TestParentlessChunkGroupStats:
             "parentless_chunk_groups": 2,
         }
 
+    def test_sentinel_row_cannot_mask_a_parentless_group(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """A bookkeeping row carrying the chunk group's id is not a parent
+        row: the group stays parentless and the sentinel stays uncounted."""
+        _add_drawers(monkeypatch, config, kg, ["Q" * 2000])
+        _client, col = _get_collection(palace_path)
+        metas = col.get(include=["metadatas"])["metadatas"]
+        parent = next(m["parent_drawer_id"] for m in metas if m.get("parent_drawer_id"))
+        col.upsert(
+            ids=[parent],
+            documents=["sentinel"],
+            metadatas=[{"wing": "w", "room": "r", "is_sentinel": True}],
+        )
+        del _client
+
+        stats = get_parentless_chunk_group_stats(palace_path, "mempalace_drawers")
+
+        assert stats == {
+            "drawers": 1,
+            "chunks": 3,
+            "rows": 3,
+            "parentless_chunk_groups": 1,
+        }
+
     def test_probe_missing_collection_returns_none(self, monkeypatch, config, palace_path):
         """No database at all, and a database with no collection, both read as unknown."""
         import chromadb

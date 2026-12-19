@@ -714,7 +714,10 @@ def get_parentless_chunk_group_stats(palace_path: str, collection_name: str) -> 
     not define what counts as a logical drawer. A row carrying both parent
     keys is attributed to
     ``parent_drawer_id``, matching drawer resolution. Registry rows and
-    sentinels are excluded, as in :func:`_sqlite_wing_room_counts`.
+    sentinels are excluded — including from the parent-row lookup, so a
+    bookkeeping row that happens to carry a chunk group's id cannot mask
+    it — as in :func:`_sqlite_wing_room_counts`. An empty parent value is
+    no parent link, matching how the join would resolve nothing.
 
     Read-only, pure sqlite. ``None`` when the database is missing, the
     collection is not bootstrapped, or any sqlite error makes the counts
@@ -740,11 +743,12 @@ def get_parentless_chunk_group_stats(palace_path: str, collection_name: str) -> 
                         JOIN collections c2 ON s2.collection = c2.id
                         WHERE c2.name = ?
                           AND e2.embedding_id IS NOT NULL
+                          AND {not_bookkeeping_sql(conn, "e2.id")}
                     ) THEN parent
                 END) AS parentless_chunk_groups
             FROM (
                 SELECT e.embedding_id AS eid,
-                       COALESCE(pd.string_value, pe.string_value) AS parent
+                       COALESCE(NULLIF(pd.string_value, ''), NULLIF(pe.string_value, '')) AS parent
                 {_DRAWERS_SQL}
                 LEFT JOIN embedding_metadata pd
                     ON pd.id = e.id AND pd.key = 'parent_drawer_id'
