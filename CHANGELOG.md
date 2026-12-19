@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`mempalace rules --coordination skill` keeps only the memory rules in the
+  system prompt.** The rendered block keeps the agent identity, the memory
+  rules and the declared-idle rule, and points at the new
+  `mempalace-logstream` skill for the inbox, watcher, ack, topic, delegation
+  and patch rules, so an agent loads them only when it starts coordinating.
+  The default, `--coordination inline`, renders the same block as before.
+
 - **`mempalace search --max-distance` drops weak matches.** The CLI used to
   print the `--results` nearest drawers however far they were from the query.
   The new flag takes the same cosine-scale cutoff as the `max_distance`
