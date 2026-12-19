@@ -1039,7 +1039,7 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     try:
         from .hallways import compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+        compute_hallways_for_wing(wing, col=collection, config=config, return_records=False)
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
