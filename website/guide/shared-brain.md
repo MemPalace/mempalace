@@ -125,6 +125,7 @@ agent's identity filled in:
 ```bash
 mempalace rules --host mac --harness claude --project myapp >> ~/.claude/CLAUDE.md
 # 3-tool server: add --mcp light
+# memory rules only, coordination rules as a skill: add --coordination skill
 ```
 
 The output is wrapped in `<!-- mempalace-shared-brain:start/end -->`
