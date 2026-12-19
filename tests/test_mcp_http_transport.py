@@ -2442,3 +2442,90 @@ def test_server_discover_skips_the_palace_request_lock():
         mcp._HTTP_REQUEST_LOCK.release_write()
         worker.join(timeout=5)
     assert result["error"]["code"] == -32601
+
+
+def _refusal_waits_for_the_body(port, request_line, headers, body):
+    """Send the head, check nothing comes back yet, then send the body.
+
+    Returns the status line of the reply that follows the body. A server that
+    refused before reading the body would answer while the body is still
+    unsent, and on close that unread body resets the connection.
+    """
+    import socket
+
+    headers = {"Host": f"127.0.0.1:{port}", **headers}
+    head = request_line + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    head += f"Content-Length: {len(body)}\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode("ascii"))
+        sock.settimeout(0.5)
+        with pytest.raises(socket.timeout):
+            sock.recv(1)
+        sock.settimeout(5)
+        sock.sendall(body)
+        return sock.makefile("rb").readline().decode("ascii")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/json"},  # no token: 401
+        {"Content-Type": "application/json", "Authorization": "Bearer wrong"},
+    ],
+    ids=["no-token", "wrong-token"],
+)
+def test_a_refused_post_is_answered_after_its_body_is_read(http_server, headers):
+    """Otherwise the close can reset the connection ahead of the 401 (seen on Windows)."""
+    port, hub = http_server
+    hub.auth_token = "the-right-token"
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    status_line = _refusal_waits_for_the_body(port, "POST /mcp HTTP/1.1\r\n", headers, body)
+    assert " 401 " in status_line
+
+
+@pytest.mark.parametrize(
+    "path, content_type, status",
+    [("/elsewhere", "application/json", 404), ("/mcp", "text/plain", 415)],
+)
+def test_other_refused_posts_are_answered_after_the_body_too(
+    http_server, path, content_type, status
+):
+    port, _ = http_server
+    status_line = _refusal_waits_for_the_body(
+        port, f"POST {path} HTTP/1.1\r\n", {"Content-Type": content_type}, b'{"x": 1}'
+    )
+    assert f" {status} " in status_line
+
+
+@pytest.mark.parametrize(
+    "authorization, status",
+    [("Bearer the-right-token", 413), ("Bearer wrong", 401)],
+    ids=["too-large", "too-large-and-unauthorized"],
+)
+def test_a_body_too_large_to_read_first_is_drained_after_the_refusal(
+    http_server, authorization, status
+):
+    """The hub keeps reading after it refuses, so the client's bytes end in a clean close."""
+    import socket
+
+    port, hub = http_server
+    hub.auth_token = "the-right-token"
+    head = (
+        f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: {authorization}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {mcp._HTTP_MAX_REQUEST_BYTES + 1}\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode("ascii") + b"x" * 4096)
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            chunk = sock.recv(4096)
+            assert chunk, "the hub closed without a reply"
+            reply += chunk
+        assert reply.split(b"\r\n", 1)[0].split()[1] == str(status).encode()
+        time.sleep(0.2)
+        # Still being read: more of the body neither fails nor draws a reset.
+        sock.sendall(b"x" * 65536)
+        sock.settimeout(3)
+        while sock.recv(65536):
+            pass
