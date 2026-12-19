@@ -208,6 +208,7 @@ def prepare_upgrade(
                     "mempalace",
                     "mempalace-recall",
                     "mempalace-task",
+                    "mempalace-logstream",
                 ],
             },
             {
