@@ -27,6 +27,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   briefly; a folder that still cannot be removed is named so it can be deleted
   by hand. The previous palace folder after a successful swap gets the same
   treatment.
+- **The first `mempalace mine` on a machine with no network says what it
+  needs.** MiniLM runs locally, but its model files are fetched once, on the
+  first embed. With no route to that host, `mine` printed its abort summary
+  and then two chained httpx tracebacks ending in `ConnectError`, which named
+  neither the model nor where it is cached. The failure is now one message
+  with the model, the download URL and the cache directory, and `mine` exits
+  1 without a traceback. A checksum mismatch or a full disk keeps its own
+  error. ([#1048](https://github.com/MemPalace/mempalace/issues/1048))
 
 ## [3.13.0] — 2026-12-19
 
