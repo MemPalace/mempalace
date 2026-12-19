@@ -52,6 +52,7 @@ from typing import Optional
 from . import paths
 from .config import sanitize_iso_temporal
 from .ids import make_triple_id
+from .privacy import redact_private_text
 from .timeutil import utc_now_iso, utc_now_z
 
 logger = logging.getLogger(__name__)
@@ -644,7 +645,13 @@ class KnowledgeGraph:
         A ``None`` value leaves the stored key as it is. A legacy row keeps
         its stored name: renaming it would change which spellings reach it.
         """
-        props = json.dumps(_drop_none(properties or {}))
+        cfg = getattr(self, "_config", None)
+        name = redact_private_text(name, config=cfg)
+        clean_props = {
+            k: (redact_private_text(v, config=cfg) if isinstance(v, str) else v)
+            for k, v in (properties or {}).items()
+        }
+        props = json.dumps(_drop_none(clean_props))
         with self._lock, self._write_txn() as conn:
             eid = self._resolve_entity_id(conn, name)
             row = conn.execute("SELECT name FROM entities WHERE id = ?", (eid,)).fetchone()
@@ -689,6 +696,12 @@ class KnowledgeGraph:
             add_triple("Max", "does", "swimming", valid_from="2025-01-01")
             add_triple("Alice", "worried_about", "Max injury", valid_from="2026-01-01")
         """
+
+        cfg = getattr(self, "_config", None)
+        subject = redact_private_text(subject, config=cfg)
+        obj = redact_private_text(obj, config=cfg)
+        if isinstance(source_closet, str):
+            source_closet = redact_private_text(source_closet, config=cfg)
 
         valid_from = sanitize_iso_temporal(valid_from, "valid_from")
         valid_to = sanitize_iso_temporal(valid_to, "valid_to")

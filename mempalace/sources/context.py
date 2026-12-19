@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol
 
+from ..privacy import redact_private_text
 from ..source_identity import source_directory_identity
 from .base import DrawerRecord
 
@@ -128,8 +129,9 @@ class PalaceContext:
         if self.adapter_version:
             meta.setdefault("adapter_version", self.adapter_version)
         drawer_id = _build_drawer_id(record)
+        content = redact_private_text(record.content, config=self.config)
         self.drawer_collection.upsert(
-            documents=[record.content],
+            documents=[content],
             ids=[drawer_id],
             metadatas=[meta],
         )

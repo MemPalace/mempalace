@@ -103,9 +103,9 @@ def tool_kg_add(
     the form ``YYYY-MM-DDTHH:MM:SSZ``.
     """
     try:
-        subject = sanitize_kg_value(subject, "subject")
+        subject = redact_private_text(sanitize_kg_value(subject, "subject"), config=_config)
         predicate = sanitize_name(predicate, "predicate")
-        object = sanitize_kg_value(object, "object")
+        object = redact_private_text(sanitize_kg_value(object, "object"), config=_config)
         valid_from = sanitize_iso_temporal(valid_from, "valid_from")
         valid_to = sanitize_iso_temporal(valid_to, "valid_to")
     except ValueError as e:

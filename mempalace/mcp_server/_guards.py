@@ -1000,6 +1000,7 @@ def _get_kg(canonical_path=None, read=False) -> KnowledgeGraph:
     )
     kg = _kg_by_path.get(path)
     if kg is not None:
+        kg._config = _config
         return kg
     if read and not os.path.isfile(path):
         return KnowledgeGraph.empty()
@@ -1007,6 +1008,7 @@ def _get_kg(canonical_path=None, read=False) -> KnowledgeGraph:
         kg = _kg_by_path.get(path)
         if kg is None:
             kg = KnowledgeGraph(db_path=path)
+            kg._config = _config
             _kg_by_path[path] = kg
     return kg
 

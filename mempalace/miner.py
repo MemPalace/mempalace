@@ -61,6 +61,7 @@ from .palace import (
     upsert_closet_lines,
     write_file_drawers,
 )
+from .privacy import redact_private_text
 
 # Re-exported: callers and tests import these from the miner.
 from .project_config import (  # noqa: F401
@@ -1695,6 +1696,7 @@ def add_drawer(
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
     """
+    content = redact_private_text(content)
     drawer_id = make_drawer_id_from_chunk(wing, room, source_file, chunk_index)
     try:
         source_mtime = os.path.getmtime(source_file)
@@ -1790,6 +1792,7 @@ def process_file(
     if read_result is None:
         return 0, "general", None
     content, read_mtime, source_encoding = read_result
+    content = redact_private_text(content)
 
     content = content.strip()
     if len(content) < effective_min:
