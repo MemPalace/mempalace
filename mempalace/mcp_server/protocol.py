@@ -726,20 +726,26 @@ def _normalize_envelope(request: dict) -> "tuple[str, dict]":
 
 
 def _tool_catalog_entry(name: str, tool: dict) -> dict:
-    """Build one tools/list row, including MCP ToolAnnotations when set.
+    """Build one tools/list row with its MCP ToolAnnotations.
 
     Plan modes, read-only subagents, and schema-pruning harnesses use
     ``annotations.readOnlyHint`` to admit inspection tools without a
-    host-side allowlist.
+    host-side allowlist. The MCP defaults for the other hints are
+    ``destructiveHint: true`` and ``openWorldHint: true``, so every tool says
+    ``openWorldHint: false`` (a memory store is the spec's own example of a
+    closed world) and the additive writers say ``destructiveHint: false``.
     """
-    entry = {
+    annotations = {"openWorldHint": False}
+    if _tool_capabilities.classify_tool(name) == "read":
+        annotations["readOnlyHint"] = True
+    elif name in _tool_capabilities.ADDITIVE_TOOLS:
+        annotations["destructiveHint"] = False
+    return {
         "name": name,
         "description": tool["description"],
         "inputSchema": tool["input_schema"],
+        "annotations": annotations,
     }
-    if _tool_capabilities.classify_tool(name) == "read":
-        entry["annotations"] = {"readOnlyHint": True}
-    return entry
 
 
 class ToolArgumentError(ValueError):
@@ -902,7 +908,7 @@ def validate_tool_arguments(tool_name: str, arguments: dict) -> dict:
     return checked
 
 
-def call_tool(req_id, params: dict, internal: bool = False):
+def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
     """Validate, gate, and run one tools/call.
 
     Returns ``(error_response, None)`` when the call is refused or fails, and
@@ -913,6 +919,10 @@ def call_tool(req_id, params: dict, internal: bool = False):
     A handler exception reaches a client as its class only, never ``str(exc)``,
     except a ValueError, which tools raise to refuse an input. ``internal``
     callers (the daemon's job record) keep every message.
+
+    ``forward_refused_writes`` lets a write refused because the palace daemon
+    holds the writer lease run in that daemon instead. Only client transports
+    pass it; the daemon itself never does, so it cannot queue work for itself.
     """
     if not isinstance(params, dict) or "name" not in params:
         return _json_rpc_error(
@@ -965,8 +975,15 @@ def call_tool(req_id, params: dict, internal: bool = False):
     except ToolArgumentError as e:
         return _json_rpc_error(req_id, -32602, f"Invalid params for tool {tool_name}: {e}"), None
     tool_args.pop("wait_for_previous", None)
+    # A lease this call takes is released when it ends; one already held
+    # (writable HTTP, an embedding host) is left alone.
+    lease_held_before = _MCP_WRITER_LOCK_CM is not None
     preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
     if preflight_error is not None:
+        if forward_refused_writes:
+            forwarded = _forward_peer_refused_write(req_id, tool_name, tool_args, preflight_error)
+            if forwarded is not None:
+                return forwarded
         return preflight_error, None
 
     # 'content' is an accepted alias for diary_write's 'entry' (callers often
@@ -1011,6 +1028,8 @@ def call_tool(req_id, params: dict, internal: bool = False):
     except Exception as exc:
         expose = internal or isinstance(exc, ValueError)
         return _internal_tool_error(req_id, tool_name, exc, include_message=expose), None
+    finally:
+        _end_call_writer_lease(lease_held_before)
 
 
 def handle_request(request):
@@ -1062,7 +1081,7 @@ def handle_request(request):
             },
         }
     if method == "tools/call":
-        refusal, result = call_tool(req_id, params)
+        refusal, result = call_tool(req_id, params, forward_refused_writes=True)
         return refusal if refusal is not None else _tool_call_response(req_id, result)
 
     # Notifications (missing id) must never get a response

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from unittest.mock import MagicMock
@@ -524,10 +525,14 @@ class TestColdStartDiagnostics:
         assert "MEMPALACE-DOTTED-LINE-xyz" in body, body
         assert "MEMPALACE-SERVER-LINE-xyz" in body, body
         assert "HOST-ONLY-LINE-xyz" not in body, body
-        # Format is "%(message)s" in the embedded path too: the line is the bare
-        # message with no "LEVEL:name:" prefix (the file handler sets its own
-        # formatter, independent of basicConfig which never runs here).
-        assert any(line == "MEMPALACE-SERVER-LINE-xyz" for line in body.splitlines()), body
+        # The file handler stamps time and level on each line (#2620), so a
+        # server-side record can be ordered and matched against a client-side
+        # timeout. basicConfig never runs here, so this format comes from the
+        # file handler's own formatter, not the host's.
+        stamped = re.compile(
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} INFO MEMPALACE-SERVER-LINE-xyz$"
+        )
+        assert any(stamped.match(line) for line in body.splitlines()), body
 
     def test_embedded_host_warning_root_gates_mempalace_info(self, tmp_path):
         """Documents the intentional embedded-mode level-gating tradeoff: when
@@ -698,8 +703,36 @@ class TestHandleRequest:
         assert hinted.isdisjoint(_READ_ONLY_REFUSED_TOOLS)
         filed = next(t for t in tools if t["name"] == "mempalace_memories_filed_away")
         assert filed.get("annotations", {}).get("readOnlyHint") is not True
-        mutating = next(t for t in tools if t["name"] == "mempalace_add_drawer")
-        assert "annotations" not in mutating
+        deleting = next(t for t in tools if t["name"] == "mempalace_delete_drawers")
+        assert deleting["annotations"] == {"openWorldHint": False}  # destructive by default
+
+    def test_tools_list_annotations_follow_the_mcp_defaults(self):
+        """destructiveHint and openWorldHint default to true in MCP, so they are
+        stated where they are false: every tool is closed-world, and only the
+        additive writers are non-destructive."""
+        from mempalace.mcp_server import TOOLS, handle_request
+        from mempalace.tool_capabilities import ADDITIVE_TOOLS
+
+        tools = handle_request({"method": "tools/list", "id": 3, "params": {}})["result"]["tools"]
+        assert {t["name"] for t in tools} == set(TOOLS)
+        assert all(t["annotations"]["openWorldHint"] is False for t in tools)
+        non_destructive = {
+            t["name"] for t in tools if t["annotations"].get("destructiveHint") is False
+        }
+        assert non_destructive == ADDITIVE_TOOLS & set(TOOLS)
+        assert ADDITIVE_TOOLS == {
+            "mempalace_add_drawer",
+            "mempalace_checkpoint",
+            "mempalace_diary_write",
+            "mempalace_event_append",
+            "mempalace_task_create",
+            "mempalace_artifact_put",
+            "mempalace_patch_submit",
+            "mempalace_reconnect",
+        }
+        # These update an existing record, so they keep the destructive default.
+        for name in ("mempalace_kg_add", "mempalace_create_tunnel", "mempalace_update_drawer"):
+            assert name not in ADDITIVE_TOOLS
 
     def test_search_description_is_past_session_scoped(self):
         from mempalace.mcp_server import TOOLS

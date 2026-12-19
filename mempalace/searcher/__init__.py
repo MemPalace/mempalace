@@ -64,7 +64,7 @@ from ..search_util import (
     palace_wing_aliases,
 )
 from ..stored_text import decode_record, encode_filter
-from ..timeutil import localize
+from ..timeutil import localize, recency_key
 
 logger = logging.getLogger(__name__)
 
@@ -89,9 +89,9 @@ _FRAGMENTS = (
 
 
 def _exec_fragment(filename: str) -> None:
-    path = _FRAGMENT_DIR / filename
-    source = path.read_text(encoding="utf-8")
-    exec(compile(source, str(path), "exec"), globals())
+    from .._fragments import fragment_code
+
+    exec(fragment_code(__name__, _FRAGMENT_DIR / filename), globals())
 
 
 for _fragment in _FRAGMENTS:

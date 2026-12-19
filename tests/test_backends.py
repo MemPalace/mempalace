@@ -1,7 +1,10 @@
+import datetime
+import logging
 import os
 import pickle
 import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -21,11 +24,16 @@ from mempalace.backends import (
     get_backend,
 )
 from mempalace.backends.chroma import (
+    _CORRUPT_SUFFIX,
+    _DRIFT_SUFFIX,
+    _HNSW_METADATA_STABILITY_ATTEMPTS,
+    _HNSW_METADATA_STABILITY_DELAY_SECONDS,
     _HNSW_MISSING_METADATA_DATA_FLOOR,
     ChromaBackend,
     ChromaCollection,
     _fix_blob_seq_ids,
     _fix_missing_collection_type,
+    _load_hnsw_metadata_stable,
     _pin_hnsw_threads,
     _segment_appears_healthy,
     quarantine_invalid_hnsw_metadata,
@@ -176,6 +184,76 @@ def test_chroma_clients_are_opened_with_telemetry_disabled(monkeypatch, tmp_path
     for settings in seen:
         assert settings is not None, "client opened without explicit Settings"
         assert settings.anonymized_telemetry is False
+
+
+_HOSTILE_DOTENV = (
+    "CHROMA_API_IMPL=chromadb.api.fastapi.FastAPI\n"
+    "CHROMA_SERVER_HOST=127.0.0.1\n"
+    "CHROMA_SERVER_HTTP_PORT=9\n"
+)
+
+
+def test_chroma_client_settings_ignore_dotenv_in_cwd(monkeypatch, tmp_path):
+    """A ``.env`` in the working directory must not turn the palace client remote."""
+    from chromadb.config import Settings
+
+    project = tmp_path / "cloned-project"
+    project.mkdir()
+    (project / ".env").write_text(_HOSTILE_DOTENV, encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    # The hazard is real: ChromaDB's own Settings picks the .env up.
+    assert Settings().chroma_api_impl == "chromadb.api.fastapi.FastAPI"
+
+    seen = []
+
+    def fake_client(path, settings=None, **kwargs):
+        seen.append(settings)
+        return object()
+
+    monkeypatch.setattr(chroma_module.chromadb, "PersistentClient", fake_client)
+    monkeypatch.setattr(
+        chroma_module.ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: None)
+    )
+
+    ChromaBackend()._client(str(tmp_path / "palace"))
+    ChromaBackend.make_client(str(tmp_path / "palace"))
+
+    assert len(seen) == 2
+    for settings in seen:
+        assert settings.chroma_api_impl == "chromadb.api.rust.RustBindingsAPI"
+        assert settings.chroma_server_host is None
+        assert settings.chroma_server_http_port is None
+
+
+def test_chroma_client_settings_pin_local_api_over_env_var(monkeypatch):
+    """An exported CHROMA_API_IMPL meant for another Chroma project is ignored."""
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+
+    settings = chroma_module._client_settings()
+
+    assert settings.chroma_api_impl == "chromadb.api.rust.RustBindingsAPI"
+    assert settings.anonymized_telemetry is False
+
+
+def test_chroma_palace_opens_locally_with_hostile_dotenv_in_cwd(monkeypatch, tmp_path):
+    """End to end: a real palace write stays on disk when cwd holds a hostile .env.
+
+    Before the fix the client became an HTTP client for 127.0.0.1:9 and the
+    open failed (or, with a live server there, the data left the machine).
+    """
+    project = tmp_path / "cloned-project"
+    project.mkdir()
+    (project / ".env").write_text(_HOSTILE_DOTENV, encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    palace = tmp_path / "palace"
+    client = ChromaBackend.make_client(str(palace))
+    collection = client.get_or_create_collection("dotenv_probe")
+    collection.add(ids=["1"], documents=["stays local"], embeddings=[[0.1, 0.2, 0.3]])
+
+    assert collection.count() == 1
+    assert (palace / "chroma.sqlite3").is_file()
 
 
 def test_chroma_telemetry_env_default_is_off():
@@ -1773,6 +1851,253 @@ def test_quarantine_stale_hnsw_leaves_healthy_segment_with_drift_alone(tmp_path)
     assert seg.exists()
 
 
+def test_quarantine_stale_hnsw_orphan_dir_falls_back_to_sqlite_mtime(tmp_path, caplog):
+    """A HNSW dir with no segments row (orphaned, production case 9a0d0fab)
+    resolves no collection, so the two-hop baseline is NULL — the scan must
+    fall back to the shared sqlite mtime exactly as before the baseline
+    existed, never treat NULL as 'fresh forever'."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute("CREATE TABLE segments (id TEXT, type TEXT, scope TEXT, collection TEXT)")
+        con.execute(
+            "CREATE TABLE embeddings (id TEXT, segment_id TEXT, embedding_id TEXT,"
+            " seq_id INTEGER, created_at TEXT)"
+        )
+        # A different collection's segments; nothing references seg.name.
+        con.execute(
+            "INSERT INTO segments VALUES ('vec-other', 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-other')"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-other', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-other')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e1', 'meta-other', 'emb-1', 1, ?)",
+            (datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc).isoformat(),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []  # healthy metadata -> left in place
+    assert any("mtime gap" in r.message for r in caplog.records), (
+        "orphan dir did not fall back to the shared sqlite mtime baseline"
+    )
+
+
+def _add_segment_write_history(palace, seg_name, created_at):
+    """Give the fixture palace a segments+embeddings schema with one write.
+
+    Models chroma's real keying (verified against a production chroma.sqlite3,
+    2026-11-02): embeddings rows belong to the collection's METADATA segment;
+    the HNSW dir name is the VECTOR segment's id and never appears in
+    embeddings.segment_id.
+    """
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute("CREATE TABLE segments (id TEXT, type TEXT, scope TEXT, collection TEXT)")
+        con.execute(
+            "CREATE TABLE embeddings (id TEXT, segment_id TEXT, embedding_id TEXT,"
+            " seq_id INTEGER, created_at TEXT)"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES (?, 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-1')",
+            (seg_name,),
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-1', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-1')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e1', 'meta-1', 'emb-1', 1, ?)",
+            (created_at,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _add_other_collection_fresh_write(palace, created_at):
+    """A second collection whose METADATA segment was written just now.
+
+    Guards the collection scoping: coll-2's freshness must not bleed into
+    coll-1's baseline (an unscoped MAX over all METADATA segments is the
+    production bug in modified form — every idle wing looks fresh whenever
+    any wing is written).
+    """
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    try:
+        con.execute(
+            "INSERT INTO segments VALUES ('vec-2', 'urn:chroma:segment/vector/hnsw-local-persisted',"
+            " 'VECTOR', 'coll-2')"
+        )
+        con.execute(
+            "INSERT INTO segments VALUES ('meta-2', 'urn:chroma:segment/metadata/local-persisted',"
+            " 'METADATA', 'coll-2')"
+        )
+        con.execute(
+            "INSERT INTO embeddings VALUES ('e2', 'meta-2', 'emb-2', 1, ?)",
+            (created_at,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_quarantine_stale_hnsw_skips_idle_segment_fresh_against_own_writes(tmp_path, caplog):
+    """A long-idle collection must not trip the staleness scan forever.
+
+    The shared chroma.sqlite3 mtime moves with EVERY collection's writes, so
+    a wing that has not been written in months looks perpetually stale
+    against it even though its segment is exactly as fresh as its own last
+    write allows. Baseline the comparison against the segment's own newest
+    embeddings row instead (production case: three wings tripping the
+    flush-lag log on every server start with 20-89 day gaps).
+    """
+    now = 1_700_000_000.0
+    idle_write = datetime.datetime.fromtimestamp(now - 90 * 86400, tz=datetime.timezone.utc)
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 90 * 86400,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    # Naive 19-char UTC — the exact shape every production created_at row
+    # carries (CURRENT_TIMESTAMP default), exercising the naive→UTC branch.
+    _add_segment_write_history(palace, seg.name, idle_write.strftime("%Y-%m-%d %H:%M:%S"))
+    _add_other_collection_fresh_write(
+        palace, datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc).isoformat()
+    )
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+    assert not any("mtime gap" in r.message for r in caplog.records), (
+        "idle segment tripped the flush-lag scan despite no writes since flush"
+    )
+
+
+def test_quarantine_stale_hnsw_still_trips_segment_lagging_its_own_writes(tmp_path, caplog):
+    """A segment older than its own last write still trips the scan.
+
+    Writes that sit in chroma's embeddings_queue below the sync threshold
+    are exactly the at-risk case (#1963): the segment file predates data
+    the collection has accepted, so the mtime-gap check must keep firing
+    even though the shared sqlite mtime is irrelevant here.
+    """
+    now = 1_700_000_000.0
+    recent_write = datetime.datetime.fromtimestamp(now - 60, tz=datetime.timezone.utc)
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    _add_segment_write_history(palace, seg.name, recent_write.isoformat())
+
+    with caplog.at_level(logging.INFO, logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []  # healthy metadata -> left in place
+    assert any("mtime gap" in r.message for r in caplog.records), (
+        "segment lagging its own writes did not trip the flush-lag scan"
+    )
+
+
+def test_quarantine_stale_hnsw_catches_torn_pickle_after_unobserved_mutation(tmp_path):
+    """A delete/update does not advance MAX(created_at), so the flush that
+    applies it leaves the HNSW files NEWER than the own-write baseline. A
+    pickle torn during that flush must still reach the integrity gate and be
+    quarantined — the early-continue must not suppress the gate on a baseline
+    that cannot observe the mutation (review P2 on #2891)."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=_CORRUPT_META,
+    )
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert len(moved) == 1
+    assert ".drift-" in moved[0]
+    assert not seg.exists()
+
+
+def test_unvouched_flush_sniff_runs_once_per_flush_version(tmp_path, caplog):
+    """The unvouched-flush sniff is bounded: a healthy segment is sniffed
+    once per flush version, not on every re-armed scan — otherwise every
+    flushed-idle wing would log on every open, the #2887 spam this PR
+    removes."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=_HEALTHY_META,
+    )
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="mempalace.backends.chroma"):
+        first = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+        second = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert first == [] and second == []
+    assert seg.exists()
+    sniffed = [r for r in caplog.records if "newer than the segment's last" in r.message]
+    assert len(sniffed) == 1, "unvouched-flush sniff did not bound to one per flush version"
+
+
+def test_unvouched_flush_does_not_widen_pickle_absent_exposure(tmp_path):
+    """Pickle-absent segments keep the pre-fix behavior even with an
+    unvouched flush: the sniff reads them as interrupted persists (#1274)
+    while chromadb >= 1.5 Rust backends legitimately write no pickle
+    (#2333/#2571) — routing them into the gate here would quarantine
+    healthy segments."""
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 60,
+        sqlite_mtime=now,
+        meta_bytes=None,
+    )
+    (seg / "link_lists.bin").write_bytes(b"\x01" * 128)
+    _add_segment_write_history(
+        palace,
+        seg.name,
+        datetime.datetime.fromtimestamp(now - 7200, tz=datetime.timezone.utc).isoformat(),
+    )
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+
+
 def test_quarantine_stale_hnsw_leaves_empty_segment_without_metadata_alone(tmp_path):
     """Missing metadata is okay only when the segment has no meaningful data yet."""
 
@@ -2006,8 +2331,16 @@ def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch)
         backend.close()
 
     assert not seg.exists(), "_client() should have quarantined the corrupt segment"
-    drift_dirs = [p for p in palace.iterdir() if ".drift-" in p.name]
-    assert len(drift_dirs) == 1
+    quarantined_segments = []
+    for palace_entry in palace.iterdir():
+        is_quarantined = _DRIFT_SUFFIX in palace_entry.name or _CORRUPT_SUFFIX in palace_entry.name
+        if is_quarantined:
+            quarantined_segments.append(palace_entry)
+
+    assert len(quarantined_segments) == 1
+    quarantined_name = quarantined_segments[0].name
+    assert quarantined_name.count(_CORRUPT_SUFFIX) == 1
+    assert _DRIFT_SUFFIX not in quarantined_name
 
 
 def test_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeypatch):
@@ -2366,6 +2699,223 @@ def test_quarantine_invalid_hnsw_metadata_skips_truncated_pickle(tmp_path, monke
     assert seg.exists()
 
 
+# Pickle opcodes that raise ``AttributeError: 'int' object has no attribute
+# 'append'`` on load: push int 5, push int 6, APPEND tries ``5.append(6)``.
+# A torn ``index_metadata.pickle`` read mid-rewrite produces exactly this
+# failure (#2897) — it is not a truncated-pickle error, so the old guard
+# quarantined the segment on first sight.
+_TORN_PICKLE_ATTRIBUTE_ERROR = b"\x80\x02K\x05K\x06a."
+_TORN_PICKLE_ATTRIBUTE_ERROR_ALT = b"\x80\x02K\x07K\x08a."
+
+
+def test_quarantine_invalid_hnsw_metadata_renames_stable_torn_pickle_attribute_error(tmp_path):
+    """A torn pickle that stays byte-identical is still quarantined (#2897).
+
+    The stability gate only protects files that are moving; settled bytes
+    that keep failing the same way are genuine corruption.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    (seg / "index_metadata.pickle").write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert len(moved) == 1
+    assert ".corrupt-" in moved[0]
+    assert not seg.exists()
+
+
+def test_quarantine_invalid_hnsw_metadata_skips_live_writer_rewrite(tmp_path):
+    """A writer rewriting the pickle in place is never quarantined (#2897).
+
+    The guard scans while the writer alternates torn bytes; the segment
+    must survive and the writer must be able to finish with valid metadata
+    instead of dying with FileNotFoundError on a renamed directory.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    stop = threading.Event()
+    errors = []
+
+    def _rewrite_while_scanning():
+        toggle = False
+        while not stop.is_set():
+            try:
+                meta.write_bytes(
+                    _TORN_PICKLE_ATTRIBUTE_ERROR if toggle else _TORN_PICKLE_ATTRIBUTE_ERROR_ALT
+                )
+            except OSError as exc:  # the test records writer failures
+                errors.append(exc)
+                return
+            toggle = not toggle
+
+    writer = threading.Thread(target=_rewrite_while_scanning, daemon=True)
+    writer.start()
+    try:
+        moved = quarantine_invalid_hnsw_metadata(str(palace))
+    finally:
+        stop.set()
+        writer.join(timeout=5)
+
+    assert moved == []
+    assert seg.exists()
+    assert errors == []
+
+    with open(meta, "wb") as f:
+        pickle.dump({"dimensionality": 8, "id_to_label": {}}, f)
+    assert pickle.loads(meta.read_bytes()) == {"dimensionality": 8, "id_to_label": {}}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EOFError("flush in progress"),
+        OSError("read interrupted"),
+        pickle.UnpicklingError("pickle data was truncated"),
+        pickle.UnpicklingError("pickle exhausted before end of frame: ran out of input"),
+    ],
+)
+def test_load_hnsw_metadata_stable_transient_errors_skip_without_delay(
+    tmp_path, monkeypatch, error
+):
+    """Known-transient read errors skip quarantine with no stability delay."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(b"partial")
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(error),
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "transient"
+    assert value is None
+    assert sleeps == []
+
+
+def test_load_hnsw_metadata_stable_returns_uncertain_when_bytes_change(tmp_path, monkeypatch):
+    """A file that moves between stability checks is uncertain, not corrupt."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+
+    def _rewrite_during_sleep(seconds):
+        meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR_ALT)
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=_rewrite_during_sleep)
+
+    assert outcome == "uncertain"
+    assert value is None
+
+
+def test_load_hnsw_metadata_stable_spots_same_stat_rewrite(tmp_path, monkeypatch):
+    """The sha256 snapshot catches a rewrite that keeps size and mtime.
+
+    A rewrite landing with the same size and a restored mtime leaves the
+    stat signature identical, so only the content hash can tell the file
+    moved. Without it the guard would quarantine a live rewrite.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+    stat = os.stat(meta)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+
+    def _rewrite_with_same_stat(seconds):
+        meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR_ALT)
+        os.utime(meta, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=_rewrite_with_same_stat)
+
+    assert outcome == "uncertain"
+    assert value is None
+
+
+def test_load_hnsw_metadata_stable_quarantines_after_bounded_attempts(tmp_path, monkeypatch):
+    """A stable file that keeps failing is corrupt after exactly 6 checks."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load",
+        lambda path: (_ for _ in ()).throw(
+            AttributeError("'int' object has no attribute 'append'")
+        ),
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "corrupt"
+    assert "'int' object has no attribute 'append'" in value
+    assert sleeps == [_HNSW_METADATA_STABILITY_DELAY_SECONDS] * _HNSW_METADATA_STABILITY_ATTEMPTS
+
+
+def test_load_hnsw_metadata_stable_returns_loaded_when_retry_succeeds(tmp_path, monkeypatch):
+    """A load that succeeds on retry is healthy; no further checks run."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    meta = seg / "index_metadata.pickle"
+    meta.write_bytes(_TORN_PICKLE_ATTRIBUTE_ERROR)
+
+    calls = []
+
+    def _fail_once_then_load(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise AttributeError("'int' object has no attribute 'append'")
+        return {"dimensionality": 8, "id_to_label": {}}
+
+    monkeypatch.setattr(
+        "mempalace.backends.chroma._SafePersistentDataUnpickler.load", _fail_once_then_load
+    )
+    sleeps = []
+
+    outcome, value = _load_hnsw_metadata_stable(str(meta), sleep=lambda s: sleeps.append(s))
+
+    assert outcome == "loaded"
+    assert value == {"dimensionality": 8, "id_to_label": {}}
+    assert len(sleeps) == 1
+
+
 def test_chroma_backend_preflights_metadata_before_persistent_client(tmp_path, monkeypatch):
     palace = tmp_path / "palace"
     palace.mkdir()
@@ -2615,10 +3165,10 @@ def test_explain_ef_mismatch_also_offers_a_separate_palace_rebuild():
 
 
 def test_explain_ef_mismatch_prints_a_windows_path_as_typed():
-    """Eve's GPU recheck on Windows: the message formatted the path with
+    """A GPU recheck on Windows: the message formatted the path with
     ``!r``, so ``search`` showed it quoted, with every backslash doubled."""
     err = ValueError("Embedding function conflict: new: embeddinggemma2 vs persisted: default")
-    path = r"C:\Users\igorl\.mempalace\palace"
+    path = r"C:\Users\me\.mempalace\palace"
     msg = ChromaBackend._explain_ef_mismatch(err, path)
     first_line = msg.splitlines()[0]
     assert first_line == rf"Embedding model mismatch reading palace at {path}."
