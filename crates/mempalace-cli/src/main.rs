@@ -122,8 +122,9 @@ fn default_config_dir_from(env: &ProcessEnv) -> Option<PathBuf> {
     }
     if let Some(xdg) = &env.xdg_config_home {
         let xdg_path = resolve_path(xdg);
-        // Per XDG spec, relative paths must be ignored as invalid.
-        if xdg_path.is_absolute() {
+        // Per XDG spec, relative paths must be ignored as invalid. Rooted
+        // paths count as absolute on Windows too, matching os.path.isabs.
+        if xdg_path.has_root() {
             return Some(xdg_path.join("mempalace"));
         }
     }
@@ -373,7 +374,7 @@ mod default_db_tests {
         let config_dir = home.path().join(".config/mempalace");
         std::fs::create_dir_all(&config_dir).unwrap();
         let palace = home.path().join("palaces/work");
-        let config = format!(r#"{{"palace_path": "{}"}}"#, palace.display());
+        let config = serde_json::json!({ "palace_path": palace }).to_string();
         std::fs::write(config_dir.join("config.json"), config).unwrap();
         let db = default_db_path_from(&env(home.path(), None, None)).unwrap();
         assert_eq!(db, palace.join("sqlite_exact.sqlite3"));
