@@ -2044,6 +2044,49 @@ def test_execute_does_not_retry_statement_level_errors(monkeypatch):
     assert not conn.closed
 
 
+@pytest.mark.parametrize("sqlstate", ["57014", "57000"])
+def test_execute_does_not_retry_a_cancelled_statement(monkeypatch, sqlstate):
+    """``statement_timeout`` and ``pg_cancel_backend()`` raise 57014 (and the
+    generic 57000 is likewise statement-level); the session survives both.
+    Only the ``57P`` codes end the connection, so a cancel must propagate on the
+    first attempt instead of reconnecting and running the statement again."""
+    from mempalace.backends.pgvector import _PgVectorClient, _PgVectorConfig
+
+    class _QueryCanceled(Exception):
+        pass
+
+    _QueryCanceled.sqlstate = sqlstate
+
+    class _CancelConn(_DropOnceConn):
+        def cursor(self):
+            class _Cur:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def execute(self, sql, params=None):
+                    raise _QueryCanceled("canceling statement due to statement timeout")
+
+                def fetchall(self):  # pragma: no cover - never reached
+                    return []
+
+            return _Cur()
+
+    conn = _CancelConn(_QueryCanceled)
+    handed_out = _install_fake_psycopg(monkeypatch, [conn, _DropOnceConn(_QueryCanceled)])
+
+    client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
+    with pytest.raises(BackendError, match="statement timeout") as excinfo:
+        client._execute("SELECT pg_sleep(2)", fetch=True)
+
+    assert "after reconnect" not in str(excinfo.value)
+    assert len(handed_out) == 1, "a cancelled statement must not trigger a reconnect"
+    assert client._conn is conn
+    assert not conn.closed
+
+
 def test_execute_surfaces_a_second_drop_as_backend_error(monkeypatch):
     """Two drops in a row is a real outage, not a stale pooled handle. It must
     reach the caller as the BackendError they already handle."""

@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from mempalace.closet_llm import (
+    MAX_OUTPUT_TOKENS,
     LLMConfig,
     _call_llm,
     _parsed_to_closet_lines,
@@ -159,6 +160,27 @@ class TestCallLLM:
         assert captured["body"]["model"] == "llama3:8b"
         assert captured["body"]["messages"][0]["role"] == "user"
 
+    @pytest.mark.parametrize(
+        "content",
+        ["", '{"topics": [', '{"topics":["partial"],"quotes":[],"summary":""}'],
+    )
+    def test_truncated_reply_is_not_retried_or_used(self, content):
+        cfg = self._make_cfg()
+        payload = {
+            "choices": [{"finish_reason": "length", "message": {"content": content}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 1500},
+        }
+        with (
+            patch("mempalace.closet_llm.post_json", return_value=payload) as send,
+            patch("mempalace.closet_llm.time.sleep") as sleep,
+        ):
+            assert _call_llm(cfg, "notes.md", "w", "r", "content") == (
+                None,
+                {"prompt_tokens": 20, "completion_tokens": 1500},
+            )
+        assert send.call_count == 1
+        sleep.assert_not_called()
+
     def test_omits_auth_header_when_no_key(self):
         cfg = LLMConfig(endpoint="http://localhost:11434/v1", model="llama3:8b")
         captured_headers = {}
@@ -227,6 +249,40 @@ class TestCallLLM:
             assert _call_llm(cfg, "/tmp/x", "w", "r", "c") == (None, None)
         assert len(calls) == 1
 
+    def test_switches_to_max_completion_tokens_when_a_400_asks_and_keeps_it(self):
+        from urllib.error import HTTPError
+
+        cfg = self._make_cfg()
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            body = json.loads(req.data)
+            bodies.append(body)
+            if "max_tokens" in body:
+                raise HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b"Use 'max_completion_tokens' instead."),
+                )
+            return _FakeResp(
+                {
+                    "choices": [{"message": {"content": '{"topics":[],"quotes":[],"summary":""}'}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                }
+            )
+
+        with patch("mempalace.llm_client.urlopen", side_effect=fake_urlopen):
+            parsed, _ = _call_llm(cfg, "/tmp/x", "w", "r", "c")
+            assert parsed is not None
+            assert len(bodies) == 2 and "max_tokens" not in bodies[1]
+            # It also counts reasoning tokens, so the visible-output cap is too small.
+            assert bodies[1]["max_completion_tokens"] > MAX_OUTPUT_TOKENS
+            # The next file in the run skips the request that is known to fail.
+            assert _call_llm(cfg, "/tmp/y", "w", "r", "c")[0] is not None
+        assert len(bodies) == 3 and "max_tokens" not in bodies[2]
+
     def test_returns_none_on_invalid_json(self):
         cfg = self._make_cfg()
 
@@ -265,6 +321,30 @@ class TestCallLLM:
             parsed, _ = _call_llm(cfg, "/tmp/x", "w", "r", "c")
         assert parsed is None
         assert call_count["n"] == 3
+
+    def test_usage_includes_malformed_attempt_before_success(self):
+        replies = [
+            _FakeResp(
+                {
+                    "choices": [{"message": {"content": "incomplete"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                }
+            ),
+            _FakeResp(
+                {
+                    "choices": [{"message": {"content": '{"topics":["ok"]}'}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 4},
+                }
+            ),
+        ]
+        with (
+            patch("mempalace.llm_client.urlopen", side_effect=replies),
+            patch("mempalace.closet_llm.time.sleep"),
+        ):
+            parsed, usage = _call_llm(self._make_cfg(), "/tmp/x", "w", "r", "c")
+
+        assert parsed == {"topics": ["ok"]}
+        assert usage == {"prompt_tokens": 10, "completion_tokens": 6}
 
 
 # ── regenerate_closets error paths ───────────────────────────────────────
@@ -346,13 +426,11 @@ with mine_palace_lock(sys.argv[1]):
                 stderr = holder.stderr.read() if holder.stderr is not None else ""
                 pytest.fail(f"lock holder failed with {holder.returncode}: {stderr}")
 
-    def test_regen_purges_regex_closets_and_stamps_normalize_version(self, tmp_path):
-        """Regression: before the hardening, regex closets for the same
-        source survived alongside fresh LLM closets (the old path used a
-        bare ``closets_col.delete(ids=...)`` with a swallowed exception).
-        Now we go through ``purge_file_closets`` + ``mine_lock`` + stamp
-        ``NORMALIZE_VERSION`` so the next mine's stale-version gate doesn't
-        treat the LLM closets as leftovers to rebuild over."""
+    @pytest.mark.parametrize("bad_reply", [False, True], ids=["parsed", "failed"])
+    def test_regen_counts_usage_and_only_replaces_regex_closets_on_success(
+        self, tmp_path, capsys, bad_reply
+    ):
+        """Retries count toward token usage even when the regex closets stay in place."""
         from mempalace.palace import (
             NORMALIZE_VERSION,
             get_closets_collection,
@@ -391,34 +469,42 @@ with mine_palace_lock(sys.argv[1]):
 
         cfg = LLMConfig(endpoint="http://127.0.0.1:11434/v1", model="llama3:8b")
 
-        def fake_urlopen(req, timeout=None):
-            return _FakeResp(
+        content = (
+            "not JSON"
+            if bad_reply
+            else json.dumps(
                 {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(
-                                    {
-                                        "topics": ["jwt auth", "session expiry"],
-                                        "quotes": [],
-                                        "summary": "auth refactor",
-                                    }
-                                )
-                            }
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "topics": ["jwt auth", "session expiry"],
+                    "quotes": [],
+                    "summary": "auth refactor",
                 }
             )
-
-        with patch("mempalace.llm_client.urlopen", side_effect=fake_urlopen):
+        )
+        reply = {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+        with (
+            patch("mempalace.llm_client.urlopen", return_value=_FakeResp(reply)) as send,
+            patch("mempalace.closet_llm.time.sleep"),
+        ):
             result = regenerate_closets(palace, cfg=cfg)
 
-        assert result["processed"] == 1 and result["failed"] == 0
-
-        # Every surviving closet for this source must be LLM-generated and
-        # must carry the current NORMALIZE_VERSION.
         survivors = closets.get(where={"source_file": source}, include=["documents", "metadatas"])
+        if bad_reply:
+            assert send.call_count == 3
+            assert result["input_tokens"] == 30 and result["output_tokens"] == 15
+            assert "Tokens: 30 in + 15 out" in capsys.readouterr().out
+            assert result["processed"] == 0 and result["failed"] == 1
+            assert len(survivors["ids"]) == 1
+            assert "STALE_REGEX_TOPIC" in survivors["documents"][0]
+            assert survivors["metadatas"][0]["generated_by"] == "regex"
+            return
+
+        assert send.call_count == 1
+        assert result["input_tokens"] == 10 and result["output_tokens"] == 5
+        assert result["processed"] == 1 and result["failed"] == 0
+        # Every surviving closet is LLM-generated and has the current normalize version.
         assert survivors["ids"], "LLM closets should have been written"
         joined = "\n".join(survivors["documents"])
         assert "STALE_REGEX_TOPIC" not in joined, (

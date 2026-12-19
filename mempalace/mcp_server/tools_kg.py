@@ -28,7 +28,7 @@ def _fact_interval_bucket(row: dict, now_key: str) -> str:
 def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
     """Query the knowledge graph for an entity's relationships."""
     try:
-        entity = sanitize_kg_value(entity, "entity")
+        entity = sanitize_kg_lookup(entity, "entity")
         as_of = sanitize_iso_temporal(as_of, "as_of")
     except ValueError as e:
         return {"error": str(e)}
@@ -162,13 +162,17 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     omits ``ended``, the underlying graph stamps ``date.today()`` and the
     response reflects that resolved value.
 
+    ``matched`` is the number of active facts that were ended. If no active
+    fact matches, the call fails with ``success: False`` and ``matched: 0``
+    instead of reporting a fact as ended when nothing changed.
+
     Temporal values accept either ``YYYY-MM-DD`` or canonical UTC datetimes in
     the form ``YYYY-MM-DDTHH:MM:SSZ``.
     """
     try:
-        subject = sanitize_kg_value(subject, "subject")
+        subject = sanitize_kg_lookup(subject, "subject")
         predicate = sanitize_name(predicate, "predicate")
-        object = sanitize_kg_value(object, "object")
+        object = sanitize_kg_lookup(object, "object")
         ended = sanitize_iso_temporal(ended, "ended")
     except ValueError as e:
         return {"success": False, "error": str(e)}
@@ -185,14 +189,36 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
         },
     )
 
-    _call_kg(lambda kg: kg.invalidate(subject, predicate, object, ended=resolved_ended))
-    return _with_kg_notice(
-        {
-            "success": True,
-            "fact": f"{subject} → {predicate} → {object}",
-            "ended": resolved_ended,
+    # The intent entry above is written before the graph knows whether any
+    # active fact matches. The outcome entry below is what tells a WAL reader
+    # that an invalidate matched nothing (or raised) and changed no row.
+    try:
+        matched = _call_kg(
+            lambda kg: kg.invalidate(subject, predicate, object, ended=resolved_ended)
+        )
+    except Exception as e:
+        _wal_result("kg_invalidate", {"success": False, "error": str(e)})
+        raise
+    matched = int(matched or 0)
+    if matched == 0:
+        outcome = {
+            "success": False,
+            "error": (
+                f"no active fact matched {subject!r} -> {predicate!r} -> {object!r}; "
+                "nothing was invalidated"
+            ),
+            "matched": 0,
         }
-    )
+        _wal_result("kg_invalidate", outcome)
+        return outcome
+    outcome = {
+        "success": True,
+        "fact": f"{subject} → {predicate} → {object}",
+        "ended": resolved_ended,
+        "matched": matched,
+    }
+    _wal_result("kg_invalidate", outcome)
+    return _with_kg_notice(outcome)
 
 
 def tool_kg_supersede(
@@ -214,9 +240,9 @@ def tool_kg_supersede(
     (``YYYY-MM-DDTHH:MM:SSZ``) and defaults to the current UTC instant.
     """
     try:
-        subject = sanitize_kg_value(subject, "subject")
+        subject = sanitize_kg_lookup(subject, "subject")
         predicate = sanitize_name(predicate, "predicate")
-        old_object = sanitize_kg_value(old_object, "old_object")
+        old_object = sanitize_kg_lookup(old_object, "old_object")
         new_object = sanitize_kg_value(new_object, "new_object")
         at = sanitize_iso_temporal(at, "at")
     except ValueError as e:
@@ -258,7 +284,7 @@ def tool_kg_timeline(entity: str = None, limit: int = 100, offset: int = 0):
     offset = max(0, offset)
     if entity is not None:
         try:
-            entity = sanitize_kg_value(entity, "entity")
+            entity = sanitize_kg_lookup(entity, "entity")
         except ValueError as e:
             return {"error": str(e)}
 
