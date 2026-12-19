@@ -7,6 +7,7 @@
 import math
 import os
 import time
+from typing import Optional
 
 
 def _first_or_empty(results, key: str) -> list:
@@ -100,8 +101,81 @@ def palace_wing_aliases(wing: str, col=None, known=None) -> list:
     return wing_aliases(wing, known_wings(col) if known is None else known)
 
 
+_STRUCTURAL_FILTER_KEYS = ("wing", "room", "source_file")
+
+
+def metadata_filter_clauses(metadata_filter, explicit_keys=()) -> list:
+    """Validate a ``metadata_filter`` and split it into one clause per key.
+
+    ``metadata_filter`` is the caller's own metadata constraint — anything the
+    structural ``wing``/``room``/``source_file`` arguments do not express
+    (``{"corridor": "c1", "status": {"$ne": "retired"}}``). Each key becomes
+    its own single-key clause so the caller can merge them with the structural
+    clauses.
+
+    Raises ``ValueError`` for a shape ChromaDB would reject or silently
+    answer differently from :func:`mempalace.backends._filters.matches_where`:
+
+    * not a dict, or a key that is not a non-empty string;
+    * an operator key (``$and``, ``$or``, ...) — the filter is a mapping of
+      metadata keys, and ``$and`` is how ``build_where_filter`` merges
+      clauses itself;
+    * a key that collides with an explicit structural filter, which would
+      silently override it;
+    * an empty operand dict, or one holding more than one operator
+      (``{"$gte": 2020, "$lte": 2025}``);
+    * ``$in`` / ``$nin`` without a non-empty list operand.
+
+    An empty or ``None`` filter yields no clauses.
+    """
+    if metadata_filter is None:
+        return []
+    if not isinstance(metadata_filter, dict):
+        raise ValueError(
+            "metadata_filter must be a dict of metadata keys to values, "
+            f"got {type(metadata_filter).__name__}"
+        )
+    clauses = []
+    for key, value in metadata_filter.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"metadata_filter keys must be non-empty strings, got {key!r}")
+        if key.startswith("$"):
+            raise ValueError(
+                f"metadata_filter key {key!r} is an operator; pass metadata keys "
+                "(build_where_filter merges them with $and)"
+            )
+        if key in explicit_keys:
+            raise ValueError(f"metadata_filter key {key!r} collides with the explicit {key} filter")
+        clauses.append({key: _validated_metadata_operand(key, value)})
+    return clauses
+
+
+def _validated_metadata_operand(key: str, value):
+    """``value``, or its single-operator dict, checked against the filter rules."""
+    if not isinstance(value, dict):
+        return value
+    if not value:
+        raise ValueError(f"metadata_filter[{key!r}] is an empty operator dict")
+    if len(value) > 1:
+        raise ValueError(
+            f"metadata_filter[{key!r}] allows one operator per key, got {sorted(value)}"
+        )
+    op, operand = next(iter(value.items()))
+    if not isinstance(op, str) or not op.startswith("$"):
+        raise ValueError(f"metadata_filter[{key!r}] operator {op!r} must start with '$'")
+    if op in ("$in", "$nin"):
+        if not isinstance(operand, list) or not operand:
+            raise ValueError(f"metadata_filter[{key!r}]{op} needs a non-empty list of values")
+    return {op: operand}
+
+
 def build_where_filter(
-    wing: str = None, room: str = None, source_file: str = None, col=None, known=None
+    wing: str = None,
+    room: str = None,
+    source_file: str = None,
+    col=None,
+    known=None,
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """Build a ChromaDB where filter from optional wing/room/source_file.
 
@@ -110,7 +184,27 @@ def build_where_filter(
     matches every spelling its project was filed under (``wing_aliases``),
     including the stored wings of ``col``'s palace (or ``known``) that slug
     to it.
+
+    ``metadata_filter`` is an optional caller-supplied metadata constraint
+    (see :func:`metadata_filter_clauses`). Its keys become additional clauses
+    merged with the structural ones under the same rules: zero clauses yield
+    ``{}``, one clause is returned bare, and two or more go under one ``$and``
+    — a singleton ``$and`` is never emitted, because some engines reject it.
+    A key that collides with an explicit ``wing``/``room``/``source_file``
+    argument raises ``ValueError`` instead of silently overriding it, and so
+    does an unusable operand (``$in``/``$nin`` without a non-empty list).
+
+    Missing-key semantics are ChromaDB's and are shared by
+    :func:`mempalace.backends._filters.matches_where`, which is how backends
+    without a metadata index evaluate the same filter: ``$ne`` and ``$nin``
+    *match* a row that does not carry the key at all, while bare equality,
+    ``$eq``, ``$in`` and the range operators do not.
     """
+    explicit = {
+        "wing": wing,
+        "room": room,
+        "source_file": source_file,
+    }
     clauses = []
     if wing:
         clauses.append({"wing": {"$in": palace_wing_aliases(wing, col, known)}})
@@ -118,6 +212,12 @@ def build_where_filter(
         clauses.append({"room": room})
     if source_file:
         clauses.append({"source_file": source_file})
+    clauses.extend(
+        metadata_filter_clauses(
+            metadata_filter,
+            tuple(key for key in _STRUCTURAL_FILTER_KEYS if explicit[key]),
+        )
+    )
     if not clauses:
         return {}
     if len(clauses) == 1:
