@@ -1,6 +1,6 @@
 {
   "model": "qwen3.8-27b-nvfp4",
-  "endpoint": "http://x870e-9950x3d:8010/v1/chat/completions",
+  "endpoint": "http://127.0.0.1:<port>/v1/chat/completions",
   "timestamp": "2026-09-01 12:18:09",
   "routine_benchmark": {
     "lightweight": {
@@ -312,10 +312,10 @@
             "base_commit": "a1b2c3d4e5f6",
             "branch": "feat/passkeys",
             "done": "All WebAuthn integration tests pass",
-            "from_agent": "windows:antigravity:mempalace",
+            "from_agent": "example:planner:mempalace",
             "goal": "Implement Passkey WebAuthn endpoints",
             "project": "mempalace",
-            "to_agent": "windows:claude:mempalace"
+            "to_agent": "example:coder:mempalace"
           },
           "selection_correct": true,
           "execution_success": true,
@@ -333,14 +333,14 @@
           "tool_args": {
             "action": "event_list",
             "stream": "project/mempalace",
-            "to_agent": "windows:antigravity:mempalace"
+            "to_agent": "example:planner:mempalace"
           },
           "selection_correct": true,
           "execution_success": true,
           "execution_error": null,
           "latency_sec": 23.45,
           "multi_turn_success": true,
-          "final_response_preview": "There is **1 coordination event** in stream `project/mempalace` sent to agent `windows:antigravity:mempalace`:  | Field "
+          "final_response_preview": "There is **1 coordination event** in stream `project/mempalace` sent to agent `example:planner:mempalace`:  | Field "
         },
         {
           "test_id": "coord_mesh_peers",
@@ -536,7 +536,7 @@
           "execution_error": null,
           "latency_sec": 32.54,
           "multi_turn_success": true,
-          "final_response_preview": "[{\"id\": \"a30daa020c4a6f4f\", \"source\": {\"wing\": \"project_backend\", \"room\": \"auth\", \"drawer_id\": \"C:\\\\Users\\\\igorl\\\\AppDat"
+          "final_response_preview": "[{\"id\": \"a30daa020c4a6f4f\", \"source\": {\"wing\": \"project_backend\", \"room\": \"auth\", \"drawer_id\": \"C:\\\\Users\\\\<user>\\\\AppDat"
         },
         {
           "test_id": "diary_read_recent",
@@ -656,10 +656,10 @@
             "base_commit": "a1b2c3d4e5f6",
             "branch": "feat/passkeys",
             "done": "All WebAuthn integration tests pass",
-            "from_agent": "windows:antigravity:mempalace",
+            "from_agent": "example:planner:mempalace",
             "goal": "Implement Passkey WebAuthn endpoints",
             "project": "mempalace",
-            "to_agent": "windows:claude:mempalace"
+            "to_agent": "example:coder:mempalace"
           },
           "selection_correct": true,
           "execution_success": true,
@@ -677,14 +677,14 @@
           "tool_args": {
             "limit": 100,
             "stream": "project/mempalace",
-            "to_agent": "windows:antigravity:mempalace"
+            "to_agent": "example:planner:mempalace"
           },
           "selection_correct": true,
           "execution_success": true,
           "execution_error": null,
           "latency_sec": 22.74,
           "multi_turn_success": true,
-          "final_response_preview": "Found **1 coordination event** in stream `project/mempalace` addressed to `windows:antigravity:mempalace`:  | Field | Va"
+          "final_response_preview": "Found **1 coordination event** in stream `project/mempalace` addressed to `example:planner:mempalace`:  | Field | Va"
         },
         {
           "test_id": "coord_mesh_peers",

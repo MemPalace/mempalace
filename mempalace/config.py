@@ -20,6 +20,7 @@ from pathlib import Path
 from . import fsio, paths
 from ._env import env_flag, env_float, env_int, env_str, parse_bool, parse_number
 from ._once import first_time
+from .secret_env import read_secret_env
 from .write_routing import (
     ResolvedWriteRoutingPolicy,
     RoutingPolicyCandidate,
@@ -822,8 +823,12 @@ class MempalaceConfig:
 
     @property
     def qdrant_api_key(self):
-        """API key for the opt-in ``qdrant`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_QDRANT_API_KEY")
+        """API key for the opt-in ``qdrant`` backend, if configured.
+
+        ``MEMPALACE_QDRANT_API_KEY_FILE`` names a file holding the key, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_QDRANT_API_KEY")
         if env_val:
             return env_val
         value = self._file_config.get("qdrant_api_key")
@@ -862,8 +867,12 @@ class MempalaceConfig:
 
     @property
     def milvus_token(self):
-        """Token for the opt-in ``milvus`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_MILVUS_TOKEN")
+        """Token for the opt-in ``milvus`` backend, if configured.
+
+        ``MEMPALACE_MILVUS_TOKEN_FILE`` names a file holding the token, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_MILVUS_TOKEN")
         if env_val:
             return env_val
         value = self._file_config.get("milvus_token")
@@ -902,9 +911,11 @@ class MempalaceConfig:
 
         Defaults to a localhost DSN so selecting pgvector never silently sends
         memory to a remote database. Point at a LAN or cloud Postgres via config
-        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen.
+        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen. The DSN can
+        carry a password, so ``MEMPALACE_PGVECTOR_DSN_FILE`` may name a file
+        holding it instead (see :mod:`mempalace.secret_env`).
         """
-        env_val = os.environ.get("MEMPALACE_PGVECTOR_DSN")
+        env_val = read_secret_env("MEMPALACE_PGVECTOR_DSN")
         if env_val:
             return env_val.strip()
         return str(
@@ -1125,6 +1136,29 @@ class MempalaceConfig:
         _make_config_dir(self._config_dir)
         self._persist_file_config()
         return normalized
+
+    @property
+    def mine_allowed_roots(self):
+        """Directories a hub other machines can reach may mine, from ``config.json``.
+
+        ``MEMPALACE_MINE_ALLOWED_ROOTS`` overrides it (see ``mempalace.mine_scope``).
+        Only strings are kept; there is deliberately no MCP setter, so a hub
+        client cannot widen its own reach.
+        """
+        cfg = self._file_config.get("mine_allowed_roots")
+        if cfg is None:
+            return []
+        if isinstance(cfg, str):
+            return [cfg] if cfg.strip() else []
+        if isinstance(cfg, list):
+            # Non-string items stay as text so mine_scope refuses them as invalid
+            # rather than silently leaving mines unconfined.
+            return [
+                s if isinstance(s, str) else repr(s)
+                for s in cfg
+                if not (isinstance(s, str) and not s.strip())
+            ]
+        return [repr(cfg)]
 
     @property
     def embedding_device(self):
@@ -1463,11 +1497,18 @@ class MempalaceConfig:
     def embedding_api_key(self):
         """Optional bearer token / API key for the embeddings endpoint.
 
-        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` first, then
+        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` (or the file
+        ``MEMPALACE_EMBEDDING_API_KEY_FILE`` names) first, then
         ``embedding_api_key`` in ``config.json``; ``None`` when unset (for
         local endpoints that need no auth).
         """
-        return self._resolve_str_setting("MEMPALACE_EMBEDDING_API_KEY", "embedding_api_key")
+        env_val = read_secret_env("MEMPALACE_EMBEDDING_API_KEY")
+        if env_val and env_val.strip():
+            return env_val.strip()
+        cfg_val = self._file_config.get("embedding_api_key")
+        if isinstance(cfg_val, str) and cfg_val.strip():
+            return cfg_val.strip()
+        return None
 
     @property
     def topic_tunnel_min_count(self):
@@ -1514,6 +1555,81 @@ class MempalaceConfig:
         except (TypeError, ValueError):
             parsed = 2
         return max(1, parsed)
+
+    @property
+    def post_mine_integrity_check(self) -> str:
+        """``"scoped"`` (default) or ``"full"``: what a writing mine checks at its end.
+
+        ``scoped`` scans the rows the mine wrote and quick_checks the two
+        tables writes touch, running the whole-database check only when it is
+        due (see :mod:`mempalace.integrity_check`). ``full`` restores the
+        whole-database ``PRAGMA quick_check`` after every writing mine. Reads
+        ``MEMPALACE_POST_MINE_INTEGRITY_CHECK`` env first, then
+        ``post_mine_integrity_check`` in ``config.json``. Anything else is
+        ``scoped``.
+        """
+        for raw in (
+            os.environ.get("MEMPALACE_POST_MINE_INTEGRITY_CHECK"),
+            self._file_config.get("post_mine_integrity_check"),
+        ):
+            if isinstance(raw, str) and raw.strip().lower() in ("scoped", "full"):
+                return raw.strip().lower()
+        return "scoped"
+
+    @property
+    def integrity_full_check_interval_hours(self) -> float:
+        """Hours a clean full check stays fresh before a writing mine runs another.
+
+        Reads ``MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS`` env first, then
+        ``integrity_full_check_interval_hours`` in ``config.json``, then 24.
+        ``0`` turns the interval trigger off (the unclean-exit trigger and
+        ``mempalace integrity-check`` still run the full check). Negative or
+        non-numeric values fall back to the default.
+        """
+        for raw in (
+            os.environ.get("MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS"),
+            self._file_config.get("integrity_full_check_interval_hours"),
+        ):
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value >= 0 and value == value and value != float("inf"):
+                return value
+        return 24.0
+
+    @property
+    def min_free_disk_mb(self) -> float:
+        """Free space (MiB) the palace volume must keep for a Chroma write to proceed.
+
+        Reads ``MEMPALACE_MIN_FREE_DISK_MB`` env first, then
+        ``min_free_disk_mb`` in ``config.json``, then 1024. ``0`` turns the
+        check off. Negative or non-numeric values fall back to the default.
+        See :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_MIN_FREE_DISK_MB
+
+        return self._resolve_float_setting(
+            "MEMPALACE_MIN_FREE_DISK_MB", "min_free_disk_mb", DEFAULT_MIN_FREE_DISK_MB
+        )
+
+    @property
+    def hnsw_max_link_ratio(self) -> float:
+        """Largest ``link_lists.bin`` / ``data_level0.bin`` ratio a Chroma write accepts.
+
+        Reads ``MEMPALACE_HNSW_MAX_LINK_RATIO`` env first, then
+        ``hnsw_max_link_ratio`` in ``config.json``, then 10 (the same limit
+        the open-time segment quarantine uses). ``0`` turns the check off.
+        Negative or non-numeric values fall back to the default. See
+        :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_HNSW_MAX_LINK_RATIO
+
+        return self._resolve_float_setting(
+            "MEMPALACE_HNSW_MAX_LINK_RATIO", "hnsw_max_link_ratio", DEFAULT_HNSW_MAX_LINK_RATIO
+        )
 
     @property
     def max_backups(self) -> int:

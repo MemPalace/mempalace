@@ -225,6 +225,8 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
                     "source_file": resolved,
                     "chunk_index": 999,
                     "normalize_version": 1,
+                    "ingest_mode": "convos",
+                    "extract_mode": "exchange",
                 }
             ],
         )
@@ -249,6 +251,14 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
         for meta in rebuilt["metadatas"]:
             assert meta.get("normalize_version") == NORMALIZE_VERSION
         del col, client
+        # The rebuild replaced conversation text, so it journaled every word first.
+        from mempalace.revisions import load_drawer_revisions
+
+        journaled = load_drawer_revisions(palace_path)
+        # The transcript's registry row holds no conversation text to journal.
+        drawer_ids = {i for i in first_ids if not i.startswith("_reg_")}
+        assert {r["drawer_id"] for r in journaled} == drawer_ids | {"orphan_drawer"}
+        assert {r["content"] for r in journaled} == {"STALE NOISE", "OLD ORPHAN"}
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -489,6 +499,23 @@ def test_resolve_wing_explicit_wins_over_auto_detection(tmp_path):
     target = tmp_path / ".claude" / "projects" / "-Users-x"
     target.mkdir(parents=True)
     assert _resolve_wing(target, wing="my_custom_wing") == "my_custom_wing"
+
+
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_resolve_wing_canonicalizes_explicit_name(tmp_path, explicit):
+    assert _resolve_wing(tmp_path, wing=explicit) == "a_b"
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_resolve_wing_rejects_invalid_explicit_name(tmp_path, invalid):
+    with pytest.raises(ValueError, match="wing"):
+        _resolve_wing(tmp_path, wing=invalid)
+
+
+def test_resolve_wing_canonical_explicit_name_precedes_ai_tool_default(tmp_path):
+    target = tmp_path / ".claude" / "projects" / "project"
+    target.mkdir(parents=True)
+    assert _resolve_wing(target, wing="A B") == "a_b"
 
 
 def test_resolve_wing_claude_projects_auto_routes_to_wing_api(tmp_path):
@@ -1004,7 +1031,14 @@ def test_register_file_sentinel_includes_source_mtime():
         client = chromadb.PersistentClient(path=palace_path)
         col = client.get_or_create_collection("mempalace_drawers")
 
-        _register_file(col, str(tiny_file), "test", "mempalace", "exchange")
+        _register_file(
+            col,
+            str(tiny_file),
+            "test",
+            "mempalace",
+            "exchange",
+            source_metadata={"source_mtime": tiny_file.stat().st_mtime},
+        )
 
         mined = prefetch_mined_set(col, extract_mode="exchange")
         assert str(tiny_file) in mined
@@ -1129,10 +1163,23 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
         seen = {}
         real_prefetch_mined_set = convo_miner_module.prefetch_mined_set
 
-        def _spy_mined_set(collection, extract_mode=None, source_files=None):
+        def _spy_mined_set(
+            collection,
+            extract_mode=None,
+            source_files=None,
+            *,
+            source_fingerprints=False,
+            wing=None,
+        ):
             seen["mined_set_source_files"] = source_files
+            seen["mined_set_source_fingerprints"] = source_fingerprints
+            seen["mined_set_wing"] = wing
             return real_prefetch_mined_set(
-                collection, extract_mode=extract_mode, source_files=source_files
+                collection,
+                extract_mode=extract_mode,
+                source_files=source_files,
+                source_fingerprints=source_fingerprints,
+                wing=wing,
             )
 
         monkeypatch.setattr(convo_miner_module, "prefetch_mined_set", _spy_mined_set)
@@ -1141,6 +1188,8 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
 
         resolved = str(convo_path.resolve())
         assert seen["mined_set_source_files"] == [resolved]
+        assert seen["mined_set_source_fingerprints"] is True
+        assert seen["mined_set_wing"] == "test"
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1241,10 +1290,58 @@ def _write_dry_run_transcript(path: Path) -> None:
     )
 
 
-def test_mine_convos_dry_run_skips_unchanged_mined_file(
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_mine_convos_files_explicit_wing_under_canonical_name(tmp_path, explicit, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(source), palace_path, wing=explicit)
+
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    stored = col.get(include=["metadatas"])
+    assert stored["ids"]
+    assert {meta["wing"] for meta in stored["metadatas"]} == {"a_b"}
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_mine_convos_invalid_explicit_wing_does_not_write_drawers(tmp_path, invalid, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(source), palace_path, wing="original")
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    before = col.get(include=["metadatas"])
+
+    with pytest.raises(ValueError, match="wing"):
+        mine_convos(str(source), palace_path, wing=invalid)
+
+    after = col.get(include=["metadatas"])
+    assert after == before
+
+
+def test_mine_convos_dry_run_prints_canonical_explicit_wing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = tmp_path / "palace"
+
+    mine_convos(str(source), str(palace_path), wing="A B", dry_run=True)
+
+    output = capsys.readouterr().out
+    assert "Wing:    a_b" in output
+    assert "[DRY RUN] session.txt" in output
+    assert not palace_path.exists()
+
+
+@pytest.mark.parametrize("wing", ["original", "target"])
+def test_mine_convos_dry_run_skips_only_the_unchanged_destination(
     tmp_path,
     capsys,
     monkeypatch,
+    wing,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -1264,15 +1361,19 @@ def test_mine_convos_dry_run_skips_unchanged_mined_file(
     mine_convos(
         str(convo_dir),
         palace_path,
-        wing="target",
+        wing=wing,
         dry_run=True,
     )
     output = capsys.readouterr().out
 
-    assert "[DRY RUN] session.txt" not in output
-    assert "Files processed: 0" in output
-    assert "Files skipped (already filed): 1" in output
-    assert "Drawers filed: 0" in output
+    skipped = wing == "original"
+    assert ("[DRY RUN] session.txt" not in output) == skipped
+    assert f"Files processed: {0 if skipped else 1}" in output
+    assert f"Files skipped (already filed): {1 if skipped else 0}" in output
+    assert f"Drawers filed: {0 if skipped else 3}" in output
+    rows = palace.get_collection(palace_path).get(include=["metadatas"])
+    assert rows["ids"]
+    assert all(meta["wing"] == "original" for meta in rows["metadatas"])
 
 
 def test_mine_convos_dry_run_keeps_modified_file_as_work(
@@ -1460,10 +1561,10 @@ def test_one_bad_transcript_does_not_abort_the_mine(tmp_path, monkeypatch):
     bad.write_text("[]", encoding="utf-8")
     real = convo_miner.normalize_conversations_with_mtime
 
-    def flaky(filepath):
+    def flaky(filepath, **kwargs):
         if filepath.endswith("bad.json"):
             raise TypeError("expected string or bytes-like object, got 'NoneType'")
-        return real(filepath)
+        return real(filepath, **kwargs)
 
     monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", flaky)
     palace = tmp_path / "palace"
@@ -1648,3 +1749,86 @@ def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_
         f"Expected a failure status, got {proc.returncode}; stderr={proc.stderr!r}"
     )
     assert not pid_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #2300: per-chunk room classification & noise routing
+# ---------------------------------------------------------------------------
+
+
+def test_mine_convos_classifies_each_exchange_chunk_independently(tmp_path, capsys):
+    """#2300: exchange mode must score each chunk rather than collapsing the
+    entire transcript (including chunks past char 3000) into the first chunk's room,
+    and terminal dumps must land in 'logs' without dropping verbatim content."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+
+    # Make chunk 0 pad well past the old 3000-char file prefix so later chunks
+    # would never even have been inspected by per-file content[:3000] scoring.
+    tech_padding = "We refactored the python function and database server query. " * 55
+    transcript = convo_dir / "multi_topic.txt"
+    transcript.write_text(
+        f"> Can we debug this python function and database server error?\n{tech_padding}\n\n"
+        "> How should we structure the service architecture and module interface?\n"
+        "Let's design a clean component layer and schema pattern for the service.\n\n"
+        "> What is the sprint roadmap and milestone deadline for the backlog?\n"
+        "Our priority plan sets the spec scope and requirements for next week.\n\n"
+        "> Why did we switch storage engines in git?\n"
+        "We decided and chose to migrate after weighing the trade-off and alternatives.\n\n"
+        "> Can you share the README documentation and tutorial guide for the API?\n"
+        "Yes, I updated the docs walkthrough and changelog docstring examples.\n\n"
+        "> What did the terminal print during deploy?\n"
+        "\x1b[32mDeploying Metadata...\x1b[0m\n"
+        "\x1b[36mDeploy ID: 0Af8c00000\x1b[0m\n"
+        "-rw-r--r--  1 dev staff  4096 Nov 11 10:00 app.py\n"
+        "drwxr-xr-x  5 dev staff   160 Nov 11 10:00 tests\n",
+        encoding="utf-8",
+    )
+
+    palace_path = str(tmp_path / "palace")
+
+    # Dry-run reports per-chunk room breakdown without mutating disk.
+    mine_convos(str(convo_dir), palace_path, wing="proj", dry_run=True)
+    dry_out = capsys.readouterr().out
+    assert "[DRY RUN] multi_topic.txt ->" in dry_out
+    for expected_room in (
+        "technical",
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ):
+        assert f"{expected_room}:" in dry_out
+
+    # Real mine files every chunk verbatim under its own classified room.
+    mine_convos(str(convo_dir), palace_path, wing="proj")
+    capsys.readouterr()
+
+    col = palace.get_collection(palace_path)
+    stored = col.get(
+        where={"source_file": str(transcript.resolve())},
+        include=["documents", "metadatas"],
+    )
+    drawers = sorted(
+        [
+            (meta["chunk_index"], meta["room"], doc)
+            for doc, meta in zip(stored["documents"], stored["metadatas"])
+            if meta.get("room") != "_registry"
+        ],
+        key=lambda row: row[0],
+    )
+    rooms_in_order = [room for _, room, _ in drawers]
+    assert rooms_in_order[0] == "technical"
+    assert rooms_in_order[-5:] == [
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ]
+    # Verbatim terminal text is preserved inside the 'logs' drawer, never dropped.
+    assert any(
+        room == "logs" and "Deploying Metadata..." in doc and "drwxr-xr-x" in doc
+        for _, room, doc in drawers
+    )
