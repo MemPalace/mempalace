@@ -34,6 +34,8 @@ jobs:
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
@@ -42,7 +44,8 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist -m crates/mempalace-py/Cargo.toml
-          sccache: 'true'
+          # A release build must not reuse cache entries other runs wrote.
+          sccache: ${{ github.event_name != 'release' }}
       - name: Smoke-test wheel on matching host architecture
         if: (runner.arch == 'X64' && startsWith(matrix.target, 'x86_64')) || (runner.arch == 'ARM64' && startsWith(matrix.target, 'aarch64'))
         run: |
@@ -72,6 +75,8 @@ jobs:
             binary_path: target/release/mempalace-native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       - name: Build binary
         run: cargo build --release --locked --bin mempalace-native
