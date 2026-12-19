@@ -67,7 +67,9 @@ mempal_log "sessionStart" "$MEMPAL_CONV_ID" \
 # mempalace_search and mempalace_diary_read both exist and accept
 # the wing parameter.
 "$MEMPAL_PYTHON_BIN" -c '
-import json, sys
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import json
 wing = sys.argv[1] if len(sys.argv) > 1 else "cursor_session"
 ctx = (
     "MemPalace wake-up. The Cursor workspace maps to wing=" + wing + ". "

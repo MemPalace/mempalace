@@ -25,7 +25,7 @@ WINGS = ["portal", "invoices", "acme_app", "mempalace", "mempalace-ts", "dash_da
     "path, key",
     [
         (
-            r"C:\Users\igorl\.claude\projects\p--acme-portal\abc.jsonl",
+            r"C:\Users\me\.claude\projects\p--acme-portal\abc.jsonl",
             "p--acme-portal",
         ),
         (
@@ -63,16 +63,16 @@ def test_project_key_reads_codex_cwd_when_file_exists(tmp_path):
             "mempalace-ts",
             "existing",
         ),  # longest match, not mempalace
-        ("p--UAM-dash-dashboard-ng", "dash_dashboard_ng", "existing"),
+        ("p--org-dash-dashboard-ng", "dash_dashboard_ng", "existing"),
         ("-Users-me-dev-ledger-rfp", "ledger_rfp", "derived"),
         (
-            "c--Users-igorl-Claude-Projects-gemma-cerebras-hackathon",
-            "gemma_cerebras_hackathon",
+            "c--Users-me-Claude-Projects-vision-model-demo",
+            "vision_model_demo",
             "derived",
         ),
         ("-home-me-matcher", "matcher", "derived"),
         ("p--photoapp", "photoapp", "derived"),
-        ("P--MemPalace-mempalace-ts--claude-worktrees-agent-ae3c", "mempalace-ts", "existing"),
+        ("d--work-mempalace-ts--claude-worktrees-agent-ae3c", "mempalace-ts", "existing"),
         ("-Users-me-dev-mempalace--claude-worktrees-review-pr-1696", "mempalace", "existing"),
         ("-Users-me--codex-worktrees-8c22-mempalace", "mempalace", "existing"),
         ("-Users-me--codex-worktrees-8c22-acme-app", "acme_app", "existing"),
@@ -85,7 +85,7 @@ def test_resolve_target(key, target, how):
 
 
 def _rows():
-    cw = "C:\\Users\\igorl\\.claude\\projects\\"
+    cw = "C:\\Users\\me\\.claude\\projects\\"
     return [
         {
             "id": "a1",
