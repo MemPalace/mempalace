@@ -52,9 +52,23 @@ SHARED_BRAIN_RULES_FILE = INSTRUCTIONS_DIR / "shared_brain_rules.md"
 _RULES_MARKER_START = (
     "<!-- mempalace-shared-brain:start (canonical source: mempalace repo "
     "integrations/shared/coordination-protocol.md — edit there, re-render "
-    "with `mempalace rules --host {host} --harness {harness} --project {project}`) -->"
+    "with `mempalace rules --host {host} --harness {harness} --project {project}{flags}`) -->"
 )
 _RULES_MARKER_END = "<!-- mempalace-shared-brain:end -->"
+
+_COORDINATION_HEADING = "Coordination (logstream):\n"
+
+# What `--coordination skill` leaves in the system prompt: the declared-idle
+# rule and a pointer. The rest of the section ships as the mempalace-logstream
+# skill, which tests pin to the template so the two cannot drift.
+COORDINATION_SKILL_POINTER = (
+    "- Chat sessions are declared-idle until a coordination loop starts.\n"
+    "  Do not arm a background watcher at session start. Focus on the user's\n"
+    "  request first. When the user asks you to listen, coordinate or\n"
+    "  delegate, or you accept a task, load the `mempalace-logstream` skill\n"
+    "  before any logstream event call: it holds the inbox, watcher, ack,\n"
+    "  topic, delegation and patch rules.\n"
+)
 
 
 def validate_identity_component(name: str, value: str) -> str:
@@ -79,7 +93,25 @@ def apply_mcp_shape(body: str, mcp: str) -> str:
     return body
 
 
-def render_shared_brain_rules(host: str, harness: str, project: str, mcp: str = "full") -> str:
+def apply_coordination_shape(body: str, coordination: str) -> str:
+    """Keep the coordination section inline, or replace it with a skill pointer."""
+    if coordination == "inline":
+        return body
+    if coordination != "skill":
+        raise ValueError("--coordination must be 'inline' or 'skill'")
+    head, heading, _section = body.partition(_COORDINATION_HEADING)
+    if not heading:
+        raise ValueError("rules template lost its 'Coordination (logstream):' section")
+    return head + heading + COORDINATION_SKILL_POINTER
+
+
+def render_shared_brain_rules(
+    host: str,
+    harness: str,
+    project: str,
+    mcp: str = "full",
+    coordination: str = "inline",
+) -> str:
     """Render the canonical shared-brain rules block for one agent identity.
 
     The template ships inside the package and is test-pinned to the
@@ -92,16 +124,23 @@ def render_shared_brain_rules(host: str, harness: str, project: str, mcp: str = 
     ``mcp`` selects tool names: ``full`` (default, the 47-tool server) or ``light``
     (palace_query / palace_exec / palace_coordinate). Prose is identical;
     only the tool tokens change.
+
+    ``coordination`` selects where the logstream rules live: ``inline``
+    (default, the whole section in the block) or ``skill`` (the block keeps
+    the memory rules and the declared-idle rule, and points at the
+    mempalace-logstream skill, which loads only when coordination starts).
     """
     host = validate_identity_component("host", host)
     harness = validate_identity_component("harness", harness)
     project = validate_identity_component("project", project)
     body = SHARED_BRAIN_RULES_FILE.read_text(encoding="utf-8")
     body = body.replace("<HOST>", host).replace("<HARNESS>", harness).replace("<PROJECT>", project)
+    body = apply_coordination_shape(body, coordination)
     body = apply_mcp_shape(body, mcp)
+    flags = " --coordination skill" if coordination == "skill" else ""
     return "\n".join(
         [
-            _RULES_MARKER_START.format(host=host, harness=harness, project=project),
+            _RULES_MARKER_START.format(host=host, harness=harness, project=project, flags=flags),
             "",
             body.rstrip("\n"),
             "",
@@ -110,10 +149,12 @@ def render_shared_brain_rules(host: str, harness: str, project: str, mcp: str = 
     )
 
 
-def run_rules(host: str, harness: str, project: str, mcp: str = "full"):
+def run_rules(
+    host: str, harness: str, project: str, mcp: str = "full", coordination: str = "inline"
+):
     """Print the rendered shared-brain rules block for the CLI."""
     try:
-        print(render_shared_brain_rules(host, harness, project, mcp=mcp))
+        print(render_shared_brain_rules(host, harness, project, mcp=mcp, coordination=coordination))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
