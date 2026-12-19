@@ -826,6 +826,7 @@ changes.
 - [#3192](https://github.com/MemPalace/mempalace/pull/3192) fix(http): read the request body before refusing it
 - [#3196](https://github.com/MemPalace/mempalace/pull/3196) fix(convo): re-mine an appended transcript without rewriting its old drawers
 - [#3206](https://github.com/MemPalace/mempalace/pull/3206) chore: sync main into develop for 3.13.0
+- [#3207](https://github.com/MemPalace/mempalace/pull/3207) chore(release): 3.13.0
 
 ---
 
