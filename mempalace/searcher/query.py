@@ -52,7 +52,7 @@ def _open_search_collection(
 
 
 def _query_drawers_with_filter_fallback(
-    drawers_col, dkwargs, query, n_results, wing, room, source_file=None
+    drawers_col, dkwargs, query, n_results, wing, room, source_file=None, metadata_filter=None
 ):
     """Run the filtered drawer query, falling back to an unfiltered query plus a
     Python-side post-filter when ChromaDB raises on the filtered query.
@@ -94,6 +94,8 @@ def _query_drawers_with_filter_fallback(
             if room and meta.get("room") != room:
                 continue
             if source_file and meta.get("source_file") != source_file:
+                continue
+            if metadata_filter and not matches_where(meta, metadata_filter):
                 continue
             fids.append(stored_drawer_id)
             fdocs.append(doc)
@@ -212,9 +214,12 @@ def _lexical_only_search(
     before_dt,
     date_window_active: bool,
     n_results: int,
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """Run FTS5/BM25 lexical search directly without loading the embedder or vector matrix."""
-    where = build_where_filter(wing, room, source_file, col=drawers_col)
+    where = build_where_filter(
+        wing, room, source_file, col=drawers_col, metadata_filter=metadata_filter
+    )
     pool_size = max(n_results * 3, n_results) if date_window_active else n_results
     try:
         lex = drawers_col.lexical_search(
@@ -269,6 +274,7 @@ def _lexical_only_search(
         candidates_fetched=len(raw_hits),
         pool_size=pool_size,
         date_window_active=date_window_active,
+        metadata_filter=metadata_filter,
     )
     envelope["strategy"] = "lexical"
     return envelope
@@ -291,6 +297,7 @@ def search_memories(
     _pool_scale: int = 1,
     include_media: bool = False,
     query_task: str = "search",
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -347,6 +354,18 @@ def search_memories(
               computed vector distance is past it is dropped; one whose
               distance cannot be computed is kept with ``distance=None`` and
               ``fallback_reason="distance_unavailable"``.
+        metadata_filter: Optional dict of extra metadata constraints, applied
+            on every retrieval path (vector, lexical, union, and the
+            ``vector_disabled`` BM25 fallback) with ChromaDB's semantics:
+            ``{"corridor": "c1", "status": {"$ne": "retired"}}``. Each key
+            becomes one clause merged with the wing/room/source_file filters,
+            so the result is ``{}``, a bare clause, or one ``$and`` — never a
+            singleton ``$and``. A key that collides with an explicit
+            wing/room/source_file argument raises ``ValueError``, as does an
+            ``$in``/``$nin`` without a non-empty list or an operand dict with
+            more than one operator. ``$ne`` and ``$nin`` match drawers that do
+            not carry the key at all. Echoed under
+            ``result["filters"]["metadata_filter"]`` only when set.
         lang: Locale code for BM25 stop-word filtering (opt-in). When
             omitted, reads ``MempalaceConfig().lang_explicit`` — returns an
             empty set unless the user has set ``MEMPALACE_LANG`` /
@@ -358,6 +377,22 @@ def search_memories(
     # regardless of whether the call routes through the vector path or
     # the BM25-only fallback below.
     _validate_candidate_strategy(candidate_strategy)
+
+    # Validate the metadata filter eagerly, before any branch below, so an
+    # unusable filter raises the same ValueError whichever retrieval path the
+    # call would have taken (vector, lexical, union, or the BM25-only fallback).
+    metadata_filter_clauses(
+        metadata_filter,
+        tuple(
+            key
+            for key, value in (
+                ("wing", wing),
+                ("room", room),
+                ("source_file", source_file),
+            )
+            if value
+        ),
+    )
 
     if include_media or query_task != "search":
         if candidate_strategy == "lexical":
@@ -402,6 +437,7 @@ def search_memories(
         collection_name=collection_name,
         source_file=source_file,
         stop_words=stop_words,
+        metadata_filter=metadata_filter,
     )
     if short_circuit is not None:
         return short_circuit
@@ -427,10 +463,25 @@ def search_memories(
             before_dt=before_dt,
             date_window_active=date_window_active,
             n_results=n_results,
+            metadata_filter=metadata_filter,
         )
 
     metric = _metric_for_collection(drawers_col)
-    where = build_where_filter(wing, room, source_file, col=drawers_col)
+    # Closets are a ranking signal, never a gate, so they are filtered by the
+    # structural scope only: the drawer's own ``metadata_filter`` must not
+    # suppress closet hits (a closet carries only wing/room/source_file).
+    structural_where = build_where_filter(wing, room, source_file, col=drawers_col)
+    where = (
+        build_where_filter(
+            wing,
+            room,
+            source_file,
+            col=drawers_col,
+            metadata_filter=metadata_filter,
+        )
+        if metadata_filter
+        else structural_where
+    )
 
     # Hybrid retrieval: always query drawers directly (the floor), then use
     # closet hits to boost rankings. Closets are a ranking SIGNAL, never a
@@ -452,7 +503,14 @@ def search_memories(
         if where:
             dkwargs["where"] = where
         drawer_results = _query_drawers_with_filter_fallback(
-            drawers_col, dkwargs, query, n_results, wing, room, source_file
+            drawers_col,
+            dkwargs,
+            query,
+            n_results,
+            wing,
+            room,
+            source_file,
+            metadata_filter,
         )
     except Exception as e:
         # The configured embedding function could not be built: the
@@ -467,7 +525,7 @@ def search_memories(
     try:
         closets_col = get_closets_collection(palace_path, create=False, read_only=True)
         closet_boost_by_source = _closet_boosts(
-            closets_col, query=query, n_results=n_results, where=where
+            closets_col, query=query, n_results=n_results, where=structural_where
         )
     except Exception:
         # No closets yet — hybrid degrades to pure drawer search.
@@ -577,6 +635,7 @@ def search_memories(
         before_dt=before_dt,
         stats=stats,
         known_distances=measured,
+        metadata_filter=metadata_filter,
     )
     if strategy_error:
         return strategy_error
@@ -595,6 +654,7 @@ def search_memories(
         date_window_active=date_window_active,
         stats=stats,
         distance_metric=metric,
+        metadata_filter=metadata_filter,
     )
     if _pool_left_results_short(
         hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped
@@ -615,6 +675,7 @@ def search_memories(
                 collection_name=collection_name,
                 lang=lang,
                 _pool_scale=_pool_scale * 4,
+                metadata_filter=metadata_filter,
             )
         envelope["distinct_results_truncated"] = True
     return envelope

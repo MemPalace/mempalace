@@ -6,7 +6,13 @@ the decoded metadata of each candidate row. The semantics follow Chroma:
 - a bare ``{"key": value}`` is equality;
 - a missing key reads as ``None``, so ``$ne`` and ``$nin`` match rows that do
   not carry the key, and ``$eq`` / ``$in`` / range operators do not;
-- booleans compare as ``0`` / ``1``, the way Chroma stores them;
+- values compare inside one type class only — ``bool``, number, and ``str``
+  never compare equal to each other, so ``True != 1`` and ``0 != False``;
+- a boolean never takes part in a range comparison, on either side
+  (``{"flag": {"$gte": 0}}`` matches no boolean row);
+- a float operand is truncated toward zero when the stored value is an
+  ``int`` (not a ``bool``), so ``{"y": {"$gte": 2024.5}}`` matches a stored
+  ``2024`` — ChromaDB 1.5.x compares it against the integer metadata column;
 - a range comparison between incomparable types (``"1" > 0``) is false, not
   an error;
 - ``$and`` / ``$or`` take lists of clauses.
@@ -45,25 +51,71 @@ def validate_where(where: Optional[dict]) -> None:
                 stack.extend(item for item in value if isinstance(item, dict))
 
 
-def _comparable(value: Any) -> Any:
+_RANGE_OPERATORS = ("$gt", "$gte", "$lt", "$lte")
+
+
+def _kind(value: Any) -> str:
+    """The type class ``value`` compares in: ``bool``, ``num``, ``str``, ``other``.
+
+    ChromaDB keeps a boolean, an integer/float, and a string in separate
+    metadata columns, so they never compare equal to one another — ``True``
+    is not ``1`` and ``False`` is not ``0``. ``bool`` is checked first
+    because it is a subclass of ``int``.
+    """
     if isinstance(value, bool):
-        return int(value)
-    return value
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "num"
+    if isinstance(value, str):
+        return "str"
+    return "other"
+
+
+def _align(actual: Any, expected: Any) -> tuple:
+    """Truncate a float operand toward zero when the stored value is an ``int``.
+
+    ChromaDB 1.5.x compares a numeric operand against the stored integer
+    metadata column after an ``i64`` conversion, so ``{"y": {"$gte": 2024.5}}``
+    matches a stored ``2024`` — the fraction is dropped, not rounded. Booleans
+    are excluded on both sides: they live in their own column and never take
+    part in numeric comparison.
+    """
+    if (
+        isinstance(actual, int)
+        and not isinstance(actual, bool)
+        and isinstance(expected, float)
+        and not isinstance(expected, bool)
+    ):
+        return actual, int(expected)
+    return actual, expected
+
+
+def _eq(actual: Any, expected: Any) -> bool:
+    """Chroma equality: values match only within one type class (``True != 1``)."""
+    if _kind(actual) != _kind(expected):
+        return False
+    actual, expected = _align(actual, expected)
+    return actual == expected
 
 
 def _compare(actual: Any, op: str, expected: Any) -> bool:
-    actual = _comparable(actual)
-    expected = _comparable(expected)
     if op == "$eq":
-        return actual == expected
+        return _eq(actual, expected)
     if op == "$ne":
-        return actual != expected
+        return not _eq(actual, expected)
     if op == "$in":
-        return actual in (expected or [])
+        return any(_eq(actual, item) for item in (expected or []))
     if op == "$nin":
-        return actual not in (expected or [])
+        return not any(_eq(actual, item) for item in (expected or []))
     if op == "$contains":
         return str(expected) in str(actual or "")
+    if op not in _RANGE_OPERATORS:
+        raise UnsupportedFilterError(f"operator {op!r} not supported")
+    # Range operators are numeric only, on both sides: a boolean stored value
+    # or a boolean/string operand matches nothing rather than comparing.
+    if _kind(actual) != "num" or _kind(expected) != "num":
+        return False
+    actual, expected = _align(actual, expected)
     try:
         if op == "$gt":
             return actual > expected
@@ -71,11 +123,9 @@ def _compare(actual: Any, op: str, expected: Any) -> bool:
             return actual >= expected
         if op == "$lt":
             return actual < expected
-        if op == "$lte":
-            return actual <= expected
+        return actual <= expected
     except TypeError:
         return False
-    raise UnsupportedFilterError(f"operator {op!r} not supported")
 
 
 def matches_where(meta: dict, where: Optional[dict]) -> bool:
@@ -100,7 +150,7 @@ def matches_where(meta: dict, where: Optional[dict]) -> bool:
             for op, operand in expected.items():
                 if not _compare(actual, op, operand):
                     return False
-        elif actual != expected:
+        elif not _eq(actual, expected):
             return False
     return True
 

@@ -249,6 +249,15 @@ def _text_equality_operand(value) -> bool:
 
 
 def _pushable_scalar(value) -> bool:
+    # SQLite's json_extract maps JSON booleans to integer 0/1, which would
+    # conflate True with 1 and False with 0 (unlike ChromaDB / matches_where).
+    # Keep booleans and 0/1 on the Python matches_where path so bool/int stay
+    # distinct while string and non-boolean-colliding numeric lookups still
+    # use SQL indexes.
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return False
     return isinstance(value, (str, int, float)) and not (
         isinstance(value, float) and value != value
     )

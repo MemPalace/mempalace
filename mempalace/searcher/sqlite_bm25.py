@@ -30,6 +30,18 @@ def _result_date_fields(meta: dict) -> dict:
     }
 
 
+def _result_filters(wing, room, source_file, metadata_filter=None) -> dict:
+    """The ``filters`` echo of a search envelope.
+
+    ``metadata_filter`` is reported only when the caller set one, so a call
+    without it keeps the historical three-key filters dict.
+    """
+    filters = {"wing": wing, "room": room, "source_file": source_file}
+    if metadata_filter:
+        filters["metadata_filter"] = metadata_filter
+    return filters
+
+
 def _window_sql_prefilters(since_dt, before_dt) -> list:
     """(operator, bound-string) pairs for the SQL date-window narrowing.
 
@@ -124,6 +136,7 @@ def _bm25_only_via_sqlite(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """BM25-only search reading drawers directly from chroma.sqlite3.
 
@@ -233,7 +246,7 @@ def _bm25_only_via_sqlite(
         if not candidate_ids:
             return {
                 "query": query,
-                "filters": {"wing": wing, "room": room, "source_file": source_file},
+                "filters": _result_filters(wing, room, source_file, metadata_filter),
                 "total_before_filter": 0,
                 "results": [],
                 "fallback": "bm25_only_via_sqlite",
@@ -257,6 +270,12 @@ def _bm25_only_via_sqlite(
         if room and meta.get("room") != room:
             continue
         if source_file and meta.get("source_file") != source_file:
+            continue
+        # The metadata_filter is evaluated here rather than pushed into SQL:
+        # matches_where holds the ChromaDB semantics (bool/int/str type classes,
+        # $ne/$nin matching a missing key), so this path answers the vector
+        # path's filter exactly.
+        if metadata_filter and not matches_where(meta, metadata_filter):
             continue
         if window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
             continue
@@ -304,7 +323,7 @@ def _bm25_only_via_sqlite(
 
     result = {
         "query": query,
-        "filters": {"wing": wing, "room": room, "source_file": source_file},
+        "filters": _result_filters(wing, room, source_file, metadata_filter),
         "total_before_filter": len(candidates),
         "results": hits,
         "fallback": "bm25_only_via_sqlite",
@@ -327,6 +346,7 @@ def _merge_bm25_union_candidates(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    metadata_filter: Optional[dict] = None,
 ) -> None:
     """Append top-K backend lexical candidates into ``hits`` in place.
 
@@ -355,7 +375,9 @@ def _merge_bm25_union_candidates(
     """
     stats = {} if stats is None else stats
     known_distances = known_distances or {}
-    where = build_where_filter(wing, room, source_file, col=drawers_col)
+    where = build_where_filter(
+        wing, room, source_file, col=drawers_col, metadata_filter=metadata_filter
+    )
     try:
         lexical = drawers_col.lexical_search(
             query=query,
@@ -391,6 +413,10 @@ def _merge_bm25_union_candidates(
         if (since_dt is not None or before_dt is not None) and not filed_at_in_window(
             meta.get("filed_at"), since_dt, before_dt
         ):
+            continue
+        # Belt and braces: a backend may ignore part of ``where``, so the same
+        # metadata_filter is re-checked the way the BM25-only path checks it.
+        if metadata_filter and not matches_where(meta, metadata_filter):
             continue
         full_source = meta.get("source_file", "") or ""
         if hit.id in known_distances:
