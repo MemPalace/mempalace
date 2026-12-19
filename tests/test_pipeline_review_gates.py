@@ -194,6 +194,39 @@ def test_co_author_trailers_written_by_the_contributor_survive_the_squash(tmp_pa
     ]
 
 
+def test_malformed_co_author_trailers_are_dropped_and_trailer_only_credit_is_reported(tmp_path):
+    _init_repo(tmp_path)
+    _git(tmp_path, "checkout", "-b", "pr")
+    (tmp_path / "a.txt").write_bytes(b"a\n")
+    _git(tmp_path, "add", ".")
+    message = "\n".join(
+        [
+            "fix: a",
+            "",
+            "Co-authored-by: Bob Stone <bob@example.com>",
+            "Co-authored-by: Alice Reed <alice@example.com>",
+            "Co-authored-by: Mallory <m@example.com> <second@example.com>",
+            "Co-authored-by: Eve <eve at example.com>",
+            "Co-authored-by: no address here",
+        ]
+    )
+    _git(
+        tmp_path,
+        "commit",
+        "-m",
+        message,
+        env={"GIT_AUTHOR_NAME": "Alice Reed", "GIT_AUTHOR_EMAIL": "alice@example.com"},
+    )
+    builder = TrainBuilder(repo_root=tmp_path)
+
+    assert builder._resolve_content_co_authors("pr", "develop", "") == [
+        "Co-authored-by: Alice Reed <alice@example.com>",
+        "Co-authored-by: Bob Stone <bob@example.com>",
+    ]
+    # Alice authored the commit; only Bob's credit rests on the trailer alone.
+    assert builder._trailer_only_credits("pr", "develop") == ["Bob Stone <bob@example.com>"]
+
+
 def test_file_list_cut_short_by_the_api_page_is_completed_from_git(tmp_path):
     _init_repo(tmp_path)
     base_sha = _git(tmp_path, "rev-parse", "HEAD")

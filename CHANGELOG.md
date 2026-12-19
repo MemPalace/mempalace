@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **`mempalace migrate` removes its staging folder on Windows even when a
+  file in it is still held open for a moment.** A refused or failed
+  migration used to leave a `.mempalace_migrate_*` folder beside the palace
+  whenever Chroma or a virus scan still had one of its files open. Migrate now
+  closes its Chroma client on the staging palace and retries the removal
+  briefly; a folder that still cannot be removed is named so it can be deleted
+  by hand. The previous palace folder after a successful swap gets the same
+  treatment.
+
 - **A mine or hub start on Windows no longer fails with `PermissionError` when
   another process is removing the same lock file.** Opening a lock file while
   another process deletes it fails for a few milliseconds, and the retry was
