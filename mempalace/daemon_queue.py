@@ -214,9 +214,6 @@ class QueueStore:
         # there, without delete sharing, makes another process's close-time
         # WAL deletion fail and retry.
         self._sync_after_commit = wall_clock_busy and os.name != "nt"
-        # Set by a hook commit made at synchronous=OFF: the WAL file it wrote
-        # into may be new, so ``_sync_wal`` syncs its directory too.
-        self._wal_dir_unsynced = False
         self._init_db()
 
     @contextlib.contextmanager
@@ -740,16 +737,25 @@ class QueueStore:
         run side by side, and the hook still returns only once its job is on
         disk, as with ``FULL``.
 
-        Even NORMAL fsyncs the WAL header (and, for a WAL file it created, its
-        directory) in the lock when the commit writes frame 1 of the WAL --
-        the usual case for the first hook of a burst, since the last close
-        between bursts deletes the WAL. When the WAL is an empty file or
-        missing, the hook commits at ``synchronous=OFF`` instead (see
-        ``_connect`` for why that is safe only then), and syncs the WAL's
-        directory here as well: the commit may have written into a WAL file
-        that nothing synced the directory entry of. A WAL that held frames
-        already was written first by an earlier commit, the one that had its
-        directory entry to sync, so the hook syncs the WAL alone.
+        Even NORMAL fsyncs the WAL header in the lock when the commit writes
+        frame 1 of the WAL -- the usual case for the first hook of a burst,
+        since the last close between bursts deletes the WAL -- and SQLite
+        syncs the WAL's directory along with a connection's first sync of
+        its WAL. When the WAL is an empty file or missing, the hook commits
+        at ``synchronous=OFF`` instead (see ``_connect`` for why that is safe
+        only then), so the commit may have created the WAL, or written into
+        one, whose directory entry nothing has synced yet.
+
+        Every hook therefore syncs the WAL *and its directory* here, side by
+        side, whichever level it committed at. A hook that appends to a WAL
+        holding frames makes no sync in the lock, so SQLite syncs no
+        directory for it; the hook that wrote frame 1 at OFF may still be in
+        its own directory sync, or may have died before it, and under POSIX
+        an fsync of the WAL alone does not make its directory entry durable.
+        Without the directory sync, a power loss could then drop the WAL
+        file and with it the appending hook's acknowledged job. Outside the
+        lock the extra sync delays no other hook, and on a journaling
+        filesystem it joins the same journal commit as the WAL's.
 
         A missing WAL file was checkpointed into the main file and deleted
         (when no pin could be taken); no connection checkpoints at OFF (see
@@ -768,12 +774,10 @@ class QueueStore:
             fd = os.open(str(wal), os.O_RDONLY)
         except FileNotFoundError:
             return
-        dir_sync = None
-        if self._wal_dir_unsynced:
-            # Side by side: on a busy disk each sync waits out a device cache
-            # flush, and one after the other the hook would wait out two.
-            dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
-            dir_sync.start()
+        # Side by side: on a busy disk each sync waits out a device cache
+        # flush, and one after the other the hook would wait out two.
+        dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
+        dir_sync.start()
         try:
             os.fsync(fd)
         except OSError as exc:
@@ -781,8 +785,7 @@ class QueueStore:
                 raise
         finally:
             os.close(fd)
-            if dir_sync is not None:
-                dir_sync.join()
+            dir_sync.join()
 
     def _enqueue_once(
         self,
@@ -799,16 +802,12 @@ class QueueStore:
                 return self._enqueue_in(conn, *args)
         # A hook: the commit skips every fsync in the write lock that it can
         # skip safely, and ``_sync_wal`` makes it durable after.
-        self._wal_dir_unsynced = False
         if not self._wal_size():
             try:
                 with self._connect(unsynced_commit=True) as conn:
-                    job = self._enqueue_in(conn, *args)
+                    return self._enqueue_in(conn, *args)
             except _NeedsSyncedCommit:
                 pass  # another commit got into the WAL first
-            else:
-                self._wal_dir_unsynced = True
-                return job
         with self._connect() as conn:
             # No checkpoint in the hook's budget; the daemon and the last
             # close checkpoint.

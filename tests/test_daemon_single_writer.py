@@ -573,7 +573,6 @@ def test_hook_commit_at_off_needs_an_empty_wal_with_the_write_lock_held(tmp_path
     assert len(hook_logs) == 2
     assert "PRAGMA synchronous=NORMAL" in hook_logs[1]
     assert "COMMIT" in hook_logs[1]
-    assert store._wal_dir_unsynced is False
     jobs = daemon_queue.QueueStore(path).list(10)
     assert sorted(j.id for j in jobs) == sorted([job.id, raced[0].id])
 
@@ -596,20 +595,28 @@ def test_hook_commit_on_a_queue_out_of_wal_mode_is_synced(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
-def test_hook_syncs_the_directory_only_after_a_commit_at_off(tmp_path, monkeypatch):
-    """Only a commit at OFF may have written into a WAL whose directory entry
-    nothing synced; a hook appending to a WAL with frames syncs the WAL alone."""
+def test_hook_syncs_the_wals_directory_after_every_commit(tmp_path, monkeypatch):
+    """A hook appending to a WAL with frames makes no sync in the lock, so
+    SQLite syncs no directory for it, and the hook that created the WAL at
+    OFF may have died before its own directory sync: every hook syncs the
+    WAL's directory, not just one that committed at OFF."""
     path = tmp_path / "queue.sqlite3"
     daemon_queue.QueueStore(path)
     holder = sqlite3.connect(str(path))  # keeps the WAL between the hooks
     holder.execute("SELECT count(*) FROM jobs").fetchone()
     synced_dirs = []
     monkeypatch.setattr(daemon_queue, "fsync_directory", synced_dirs.append)
+    logs = _trace_connections(monkeypatch)
     try:
         store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        # The first hook's directory sync never happens (it died first).
+        monkeypatch.setattr(store, "_sync_wal", lambda: None)
         store.enqueue("mine", {"rev": 1}, dedupe_key="a")  # empty WAL: OFF
-        assert synced_dirs == [path.parent]
+        assert "PRAGMA synchronous=OFF" in _committed_log(logs)
+        logs.clear()
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
         store.enqueue("mine", {"rev": 1}, dedupe_key="b")  # WAL with frames
+        assert "PRAGMA synchronous=NORMAL" in _committed_log(logs)
     finally:
         holder.close()
     assert synced_dirs == [path.parent]
