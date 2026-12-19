@@ -65,6 +65,12 @@ class TestLightMcpProtocol:
         props = coord_tool["inputSchema"]["properties"]
         for expected_prop in ("order", "limit", "preview", "since_created_at"):
             assert expected_prop in props, f"Missing {expected_prop} in palace_coordinate schema"
+        annotations = {t["name"]: t["annotations"] for t in tools}
+        assert annotations == {
+            "palace_query": {"openWorldHint": False, "readOnlyHint": True},
+            "palace_exec": {"openWorldHint": False},
+            "palace_coordinate": {"openWorldHint": False},
+        }
 
     def test_tools_list_read_only(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
