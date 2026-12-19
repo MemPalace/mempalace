@@ -570,6 +570,55 @@ def test_a_record_from_an_older_normalizer_or_chunker_reads_as_not_mined(palace,
     assert mined() == (False, False)
 
 
+@pytest.mark.parametrize("bump", ["normalize_version", "chunker_version"])
+def test_a_version_bump_turns_a_complete_record_into_not_mined_and_re_files(
+    convo, monkeypatch, bump
+):
+    """Bumping the normalizer or the exchange chunker re-files a mined transcript.
+
+    The complete record of the earlier filing names the older version, so
+    both the per-file check and the prefetch read the source as not mined,
+    and the next mine records the version it filed with.
+    """
+    from mempalace import convo_miner
+    from mempalace.palace import CHUNKER_VERSIONS, prefetch_mined_set
+
+    doc, palace, mine = convo
+    doc.write_text(_convo_text(range(3)), encoding="utf-8")
+    mine()
+    stream = source_stream(str(doc), extract_mode="exchange", wing="chats")
+
+    def mined():
+        collection = get_collection(palace)
+        one = file_already_mined(
+            collection, str(doc), extract_mode="exchange", wing="chats", check_mtime=True
+        )
+        bulk = prefetch_mined_set(
+            collection, extract_mode="exchange", source_files=[str(doc)], wing="chats"
+        )
+        return one, str(doc) in bulk
+
+    assert mined() == (True, True)
+    if bump == "normalize_version":
+        import mempalace.palace as palace_pkg
+
+        monkeypatch.setattr(palace_pkg, "NORMALIZE_VERSION", NORMALIZE_VERSION + 1)
+        monkeypatch.setattr(convo_miner, "NORMALIZE_VERSION", NORMALIZE_VERSION + 1)
+    else:
+        key, version = CHUNKER_VERSIONS["exchange"]
+        monkeypatch.setitem(CHUNKER_VERSIONS, "exchange", (key, version + 1))
+
+    assert mined() == (False, False)
+    mine()
+    head = SourceStateStore(palace).get(stream)
+    assert head.complete
+    if bump == "normalize_version":
+        assert head.normalize_version == NORMALIZE_VERSION + 1
+    else:
+        assert head.chunker_version == CHUNKER_VERSIONS["exchange"][1]
+    assert mined() == (True, True)
+
+
 def test_a_reader_given_no_store_reads_the_palaces_own_record(tmp_path):
     import os
 
