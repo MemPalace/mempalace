@@ -164,12 +164,19 @@ def _cli_ranked_hits(
     ]
     # Bookkeeping rows held slots in the fetch, so the caller widens for them too.
     skipped = len(docs) - len(hits)
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    try:
+        vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    except InvalidHybridRankFusionError as e:
+        import sys
+
+        print(f"mempalace: {e}", file=sys.stderr)
+        raise SearchError(str(e)) from e
     hits = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=metric,
         stop_words=stop_words,
     )

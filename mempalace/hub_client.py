@@ -38,6 +38,7 @@ SEARCH_SETTINGS = (
     ("lang_explicit", ("MEMPALACE_LANG", "MEMPAL_LANG"), None),
     ("hybrid_rank_vector_weight", ("MEMPALACE_HYBRID_VECTOR_WEIGHT",), None),
     ("hybrid_rank_bm25_weight", ("MEMPALACE_HYBRID_BM25_WEIGHT",), None),
+    ("hybrid_rank_fusion", ("MEMPALACE_HYBRID_FUSION",), None),
     (
         "embedding_api_key",
         ("MEMPALACE_EMBEDDING_API_KEY", "MEMPALACE_EMBEDDING_API_KEY_FILE"),
