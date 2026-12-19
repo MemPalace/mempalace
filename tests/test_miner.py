@@ -4311,3 +4311,94 @@ def test_scan_project_mines_half_of_a_legacy_virtualenv_layout(tmp_path):
         "env/bin/deploy.sh",
         "vendor/lib/python3.12/site-packages/patched.py",
     ]
+
+
+def test_scan_project_mines_a_folder_holding_an_in_place_virtualenv(tmp_path):
+    # ``virtualenv .`` (old tutorials) or ``python -m venv .`` run inside a
+    # source folder puts the environment next to the user's own files. Only
+    # the environment's internals are pruned; app.py and models.py still mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    legacy = project_root / "backend"
+    write_file(legacy / "bin" / "activate", "# activate\n")
+    write_file(legacy / "lib" / "python2.7" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(legacy / "include" / "python2.7" / "Python.h", "/* h */\n" * 20)
+    write_file(legacy / "app.py", "print('app')\n" * 20)
+    write_file(legacy / "models.py", "print('models')\n" * 20)
+    modern = project_root / "service"
+    write_file(modern / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(modern / "lib" / "python3.12" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(modern / "Scripts" / "activate.ps1", "# activate\n" * 20)
+    write_file(modern / "server.py", "print('server')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "backend/app.py",
+        "backend/models.py",
+        "service/server.py",
+    ]
+
+
+def test_scan_project_prunes_internals_when_the_project_root_is_a_virtualenv(tmp_path):
+    # The mine root itself can be the in-place environment; its own files mine
+    # and its site-packages does not.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(project_root / "lib" / "python3.12" / "site-packages" / "six.py", "x = 1\n" * 20)
+    write_file(project_root / "bin" / "activate.sh", "# activate\n" * 20)
+    write_file(project_root / "app.py", "print('app')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["app.py"]
+
+
+def test_scan_project_skips_dedicated_virtualenv_with_package_data(tmp_path):
+    # share/, etc/ and the uv/virtualenv marker files are written by the
+    # environment itself, so they do not make it look like a source folder.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    env = project_root / "tools-env"
+    write_file(env / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    write_file(env / ".gitignore", "*\n")
+    write_file(env / "share" / "jupyter" / "kernel.json", "{}\n" * 20)
+    write_file(env / "etc" / "jupyter" / "config.json", "{}\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_survives_a_directory_it_cannot_inspect(tmp_path, monkeypatch):
+    # Path.is_file raises PermissionError (it only swallows ENOENT-like errors)
+    # for a file inside a folder the user cannot search. The environment probe
+    # must treat that as "not an environment" instead of aborting the scan.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_project_skips_an_unreadable_directory(tmp_path):
+    # A mode-000 folder (another user's docker volume, lost+found) is walked
+    # past, as os.walk always did, instead of failing the whole mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "a.md", "# readable\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        files = scanned_files(project_root, respect_gitignore=False)
+    finally:
+        locked.chmod(0o700)
+    assert files == ["a.md"]

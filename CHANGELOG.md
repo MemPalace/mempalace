@@ -25,7 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   name was mined. A directory is now skipped as an environment when it holds
   `pyvenv.cfg`, `conda-meta/`, or the layout older virtualenv releases wrote
   (an activate script next to `site-packages`), whatever it is called.
-  `mine --mode extract` follows the same rule (#3163).
+  A virtualenv created inside a source folder (`virtualenv .` or
+  `python -m venv .` next to your own files) is not skipped whole: only its
+  `bin/`, `lib/`, `include/` and `Scripts/` are, and the folder's own files
+  are still mined. A folder the miner cannot read is passed over instead of
+  failing the mine. `mine --mode extract` follows the same rule (#3163).
 
 ## [3.13.0] — 2026-12-19
 
