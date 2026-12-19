@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`mempalace search --max-distance` drops weak matches.** The CLI used to
+  print the `--results` nearest drawers however far they were from the query.
+  The new flag takes the same cosine-scale cutoff as the `max_distance`
+  parameter of the `mempalace_search` MCP tool (0 = identical, 2 = opposite;
+  no cutoff by default). Hits past it are dropped before the `--results` cut,
+  the header says how many were dropped, and the search may return nothing.
+  A search with the flag is forwarded to a running `mempalace serve` hub with
+  the cutoff; with a hub started from an older release, the search runs
+  directly instead.
+  The BM25-only fallback has no vector distance, so it says the cutoff is
+  ignored.
+- **`mempalace mine` names the files it skipped as too short.** Files whose
+  text is under `min_chunk_size` characters get their own summary line with
+  the minimum and the first ten file names, instead of being counted with
+  files already filed.
+
 ### Bug Fixes
 
 - **`mempalace migrate` removes its staging folder on Windows even when a
