@@ -66,7 +66,9 @@ def parse_iso(value: str) -> datetime:
     if zulu:
         iso = iso[:-1]
     parsed = datetime.fromisoformat(iso)
-    if zulu and parsed.tzinfo is None:
+    if zulu:
+        if parsed.tzinfo is not None:
+            raise ValueError("Timestamp cannot contain both a UTC offset and Z")
         return parsed.replace(tzinfo=timezone.utc)
     return localize(parsed)
 
