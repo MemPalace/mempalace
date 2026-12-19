@@ -71,11 +71,15 @@ os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 
 # ONNX Runtime 1.29+ ships 1DS telemetry in its Linux and macOS wheels: a
 # process that loads it sends events to mobile.events.data.microsoft.com every
-# few seconds. Every embedding model here runs on ONNX Runtime, so a palace that
-# never leaves the machine would still phone home. ``disable_telemetry_events()``
-# does not stop the 1.32 uploads; this variable does, and ONNX Runtime reads it
-# when it starts, so it is set here, before any module imports onnxruntime.
-# setdefault, as above, so an exported value wins.
+# few seconds. The ONNX-backed embedders (``minilm``, ``embeddinggemma``) run on
+# it, so a palace that never leaves the machine would still phone home;
+# ``embeddinggemma2`` runs on PyTorch and ``openai-compat`` on an endpoint.
+# ``disable_telemetry_events()`` does not stop the 1.32 uploads; this variable
+# does. ONNX Runtime reads it when it initializes, so it only takes effect when
+# ``mempalace`` is imported before ``onnxruntime``: it covers every MemPalace
+# entry point, but cannot undo telemetry a host application already started by
+# loading ONNX Runtime first. setdefault, as above, so an exported value
+# (including ``0``) wins: this is a default opt-out, not a ban.
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 # BLAS/OpenMP thread pools are capped by the long-lived server entry points

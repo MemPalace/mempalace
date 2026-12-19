@@ -1,12 +1,12 @@
 """Layer 3 Surgical Defect-Flagging Gate powered by NInfer `/v1/systemone`.
 
 STRICT SAFETY CONTRACT:
-- This gate ONLY vetoes/flags defects or routes to Neon — it NEVER approves a PR or patch.
-- Built on the empirical 18-diff MemPalace benchmark (AUROC=1.000 on diff-visible bugs,
-  invariant breaches, security/Windows hazards, and gamed tests at 0 output tokens).
+- This gate ONLY vetoes/flags defects or routes to review — it NEVER approves a PR or patch.
+- Targets diff-visible bugs, invariant breaches, security/Windows hazards and gamed tests
+  at 0 output tokens.
 - Avoids broad omnibus `has_defect` prompts (which cause false positives on complex storage
   fixes); instead combines narrow surgical `noul` checks + calibrated `quality_score` +
-  `embeddinggemma-2` existing-helper/sibling hints.
+  embedding-based existing-helper/sibling hints.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ logger = logging.getLogger("tools.pipeline.systemone_gate")
 
 class GateDecision(str, Enum):
     VETO_HARD_DEFECT = "VETO_HARD_DEFECT"  # Blocks entry into batch train automatically
-    FLAG_FOR_NEON = "FLAG_FOR_NEON"  # Surfaces explicit warning in Neon blind wave audit
-    NO_DEFECT_FLAGGED = "NO_DEFECT_FLAGGED"  # NOT an approval — proceed to pytest + Neon/human gate
+    FLAG_FOR_REVIEW = "FLAG_FOR_REVIEW"  # Surfaces explicit warning in blind wave audit
+    NO_DEFECT_FLAGGED = "NO_DEFECT_FLAGGED"  # NOT an approval — proceed to pytest + human gate
 
 
 @dataclass
@@ -49,16 +49,16 @@ class SystemOneDefectGate:
         semantic_index: Optional[SemanticBacklogIndex] = None,
         *,
         hard_veto_prob: float = 0.85,
-        neon_flag_prob: float = 0.50,
+        review_flag_prob: float = 0.50,
         hard_veto_quality: float = 1.5,
-        neon_flag_quality: float = 2.5,
+        review_flag_quality: float = 2.5,
     ):
         self.ninfer = ninfer or NInferClient()
         self.semantic_index = semantic_index
         self.hard_veto_prob = hard_veto_prob
-        self.neon_flag_prob = neon_flag_prob
+        self.review_flag_prob = review_flag_prob
         self.hard_veto_quality = hard_veto_quality
-        self.neon_flag_quality = neon_flag_quality
+        self.review_flag_quality = review_flag_quality
 
     def inspect_diff(
         self,
@@ -73,7 +73,7 @@ class SystemOneDefectGate:
             reason = f"Diff exceeds screening limit ({len(diff_text)} > {max_diff_chars} chars)"
             return SystemOneGateResult(
                 item_label=item_label,
-                decision=GateDecision.FLAG_FOR_NEON,
+                decision=GateDecision.FLAG_FOR_REVIEW,
                 quality_score=-1.0,
                 flags=[reason + "; full diff requires manual review"],
                 skipped_reason=reason,
@@ -93,7 +93,7 @@ class SystemOneDefectGate:
             ]
             return SystemOneGateResult(
                 item_label=item_label,
-                decision=GateDecision.FLAG_FOR_NEON if flags else GateDecision.NO_DEFECT_FLAGGED,
+                decision=GateDecision.FLAG_FOR_REVIEW if flags else GateDecision.NO_DEFECT_FLAGGED,
                 quality_score=-1.0,
                 flags=flags,
                 similar_helpers=similar_helpers,
@@ -107,7 +107,7 @@ class SystemOneDefectGate:
                 for h in similar_helpers
             ]
             helper_hint = (
-                "\n### Similar Existing Helpers / Sibling Functions in Repo (embeddinggemma-2)\n"
+                "\n### Similar Existing Helpers / Sibling Functions in Repo (embeddings)\n"
                 + "\n".join(lines)
                 + "\n"
             )
@@ -179,7 +179,7 @@ class SystemOneDefectGate:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             return SystemOneGateResult(
                 item_label=item_label,
-                decision=GateDecision.FLAG_FOR_NEON,
+                decision=GateDecision.FLAG_FOR_REVIEW,
                 quality_score=-1.0,
                 flags=[f"Incomplete or invalid SystemOne response; manual review required: {exc}"],
                 similar_helpers=similar_helpers,
@@ -192,16 +192,16 @@ class SystemOneDefectGate:
         for key, prob in noul_scores.items():
             if prob >= self.hard_veto_prob:
                 hard_flags.append(f"SystemOne HARD VETO `{key}` (P={prob:.2f})")
-            elif prob >= self.neon_flag_prob:
+            elif prob >= self.review_flag_prob:
                 warn_flags.append(f"SystemOne WARN `{key}` (P={prob:.2f})")
 
         if quality < self.hard_veto_quality:
             hard_flags.append(
                 f"SystemOne HARD VETO `quality_score={quality:.2f}` (< {self.hard_veto_quality})"
             )
-        elif quality < self.neon_flag_quality:
+        elif quality < self.review_flag_quality:
             warn_flags.append(
-                f"SystemOne WARN `quality_score={quality:.2f}` (< {self.neon_flag_quality})"
+                f"SystemOne WARN `quality_score={quality:.2f}` (< {self.review_flag_quality})"
             )
 
         for h in similar_helpers:
@@ -213,7 +213,7 @@ class SystemOneDefectGate:
         if hard_flags:
             decision = GateDecision.VETO_HARD_DEFECT
         elif warn_flags:
-            decision = GateDecision.FLAG_FOR_NEON
+            decision = GateDecision.FLAG_FOR_REVIEW
         else:
             # STRICT: Never approves — only signals "no Layer 3 defect flagged"
             decision = GateDecision.NO_DEFECT_FLAGGED

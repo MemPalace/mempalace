@@ -1,12 +1,12 @@
-"""Phase 2 Track 2 AST Context-Packed Patch Compiler (`Qwen4-35B-A3B` + `SystemOneDefectGate`).
+"""Phase 2 Track 2 AST Context-Packed Patch Compiler (local chat model + `SystemOneDefectGate`).
 
 Eliminates open-ended agentic repo exploration:
 1. Packs a surgical 4K-15K token AST context bundle (`ast_index.pack_context_bundle`)
-2. Calls local `Qwen4-35B-A3B` with strict `json_schema` constrained edits (max 2 retries)
+2. Calls the local chat model with strict `json_schema` constrained edits (max 2 retries)
 3. Verifies edits in an isolated git worktree with `ruff` + `ast_invariants` + impacted `pytest`
 4. Runs Layer 3 `SystemOneDefectGate` (veto-only anti-reward-hacking & invariant screen)
-5. Stages locally-verified patch artifacts for Neon/human review, or emits a pre-packed
-   Neon Escalation Packet if Qwen4 fails after 2 attempts.
+5. Stages locally-verified patch artifacts for human review, or emits a pre-packed
+   Review Escalation Packet if the LLM fails after 2 attempts.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ Return ONLY JSON conforming to the schema."""
 @dataclass
 class CompiledPatchResult:
     issue_number: int
-    status: str  # "STAGED_FOR_NEON" | "VETOED_SYSTEMONE" | "ESCALATE_NEON"
+    status: str  # "STAGED_FOR_REVIEW" | "VETOED_SYSTEMONE" | "ESCALATE_REVIEW"
     attempts: int
     patch_path: str = ""
     escalation_path: str = ""
@@ -76,7 +76,7 @@ class CompiledPatchResult:
 
 
 class ASTPatchCompiler:
-    """Context-packed Qwen4 patch loop with local worktree verification and System One veto gate."""
+    """Context-packed LLM patch loop with local worktree verification and System One veto gate."""
 
     def __init__(
         self,
@@ -182,7 +182,7 @@ class ASTPatchCompiler:
             )
             return CompiledPatchResult(
                 issue_number=issue.number,
-                status="ESCALATE_NEON",
+                status="ESCALATE_REVIEW",
                 attempts=0,
                 escalation_path=str(esc_path),
                 failure_reason="No target files resolved",
@@ -307,12 +307,12 @@ class ASTPatchCompiler:
                             )
                         continue
 
-                # Stage verified patch artifact for Neon blind wave review (never auto-merged!)
+                # Stage verified patch artifact for blind wave review (never auto-merged!)
                 patch_file = staging_dir / f"issue-{issue.number}.patch"
                 patch_file.write_text(diff_text, encoding="utf-8")
                 return CompiledPatchResult(
                     issue_number=issue.number,
-                    status="STAGED_FOR_NEON",
+                    status="STAGED_FOR_REVIEW",
                     attempts=attempt,
                     patch_path=str(patch_file),
                     test_summary=test_summary,
@@ -322,7 +322,7 @@ class ASTPatchCompiler:
             esc_path = self._write_escalation(esc_dir, issue, bundle, last_feedback)
             return CompiledPatchResult(
                 issue_number=issue.number,
-                status="ESCALATE_NEON",
+                status="ESCALATE_REVIEW",
                 attempts=self.max_retries,
                 escalation_path=str(esc_path),
                 failure_reason=last_feedback[:500],
@@ -340,7 +340,7 @@ class ASTPatchCompiler:
     ) -> Path:
         path = esc_dir / f"issue-{issue.number}.md"
         parts = [
-            f"# Neon Escalation Packet — Issue #{issue.number}: {issue.title}",
+            f"# Review Escalation Packet — Issue #{issue.number}: {issue.title}",
             "",
             f"- **Subsystem**: `{bundle.subsystem}`",
             f"- **Target Files**: {', '.join(f'`{f}`' for f in bundle.target_files) or 'none'}",

@@ -116,6 +116,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **MCP tools state `openWorldHint: false`, and additive writers state `destructiveHint: false`.**
+  - **Defaults:** MCP defaults both hints to `true`, so every tool used to look
+    open-world and every writer destructive. The spec names a memory store as
+    its example of a closed world.
+  - **Non-destructive tools:** the tools that never overwrite or delete what
+    they did not just create now say `destructiveHint: false`: `add_drawer`,
+    `checkpoint`, `diary_write`, `event_append`, `task_create`,
+    `artifact_put`, `patch_submit` and `reconnect`.
+  - **Still destructive:** deleting and updating tools keep the default, as do
+    `kg_add` and `create_tunnel`, which can update an existing record.
+  - **Light server:** its three tools carry the same hints.
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
@@ -281,6 +292,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **The Claude Code plugin hooks run on Windows again.**
+  - **The problem:** the Stop, SessionEnd and PreCompact commands wrapped the
+    hook script in `bash -c '...'`. When a Windows program starts the shell,
+    the command line is parsed once more on the way in, the nested quoting
+    falls apart, and the script path reaches bash with every `\` and `/`
+    removed. Every hook failed with "No such file or directory", under
+    PowerShell and under Git Bash alike, so nothing was saved (#3167).
+  - **The fix:** the commands are back to `bash "${CLAUDE_PLUGIN_ROOT}/hooks/<script>.sh"`.
+    Claude Code passes the path with forward slashes under Git Bash and with
+    backslashes under PowerShell, and bash opens both. A test now runs each
+    command through bash and, on Windows, through PowerShell.
 - **A wrong hub or daemon token is reported as one, not as a dropped
   connection.** The hub and the palace daemon refused a request before reading
   its body, and closing a socket that still held unread data reset the
@@ -295,9 +317,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted
     `mobile.events.data.microsoft.com` five times in 90 s.
-  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`
-    before anything imports `onnxruntime`. `setdefault` lets an exported value
-    win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
+  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`.
+    It applies to the ONNX-backed embedders (`minilm`, `embeddinggemma`) when
+    `mempalace` is imported before `onnxruntime`, as every MemPalace entry
+    point does; a host application that loaded ONNX Runtime first has already
+    started its telemetry. `embeddinggemma2` runs on PyTorch and
+    `openai-compat` on an endpoint. `setdefault` lets an exported value,
+    including `0`, win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
   - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
     stop these uploads.
 - **A stdio MCP session that fell back to local serving once no longer exits
@@ -312,6 +338,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   does not load the local server.
   ([#3094](https://github.com/MemPalace/mempalace/issues/3094))
 
+- **Windows: hook transcript ingest runs again under Claude Code.** Since
+  3.12.0 the Stop hook's detached checkpoint child started the transcript
+  mine from inside a job object that forbids breakaway, so the spawn failed
+  with `WinError 5` and the error was dropped: checkpoints saved, but no
+  transcript drawers were filed and nothing was logged. The spawn is now
+  retried once without the breakaway flag, and a spawn that still fails is
+  written to `hook.log`.
+  ([#3137](https://github.com/MemPalace/mempalace/issues/3137))
+- **A hook transcript ingest that finds the palace lock held now waits for
+  it instead of being dropped.** On the direct (non-daemon) hook path the
+  background `mempalace mine` failed at once when another session's mine
+  held the lock. `hook.log` still said `Transcript ingest started`, the
+  refusal was an untimestamped line that named no file, and nothing retried:
+  if that was the session's last Stop hook, the end of the transcript was
+  never mined. The background mine now waits up to 5 minutes for the lock
+  (`MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS`; `0` restores fail-fast). The wait
+  happens only in the detached process, never in the hook. If the lock is
+  still held when the wait ends, `hook.log` gets a timestamped
+  `Transcript ingest refused (lock held by PID N, waited Ns): <file>` line.
+  A manual `mempalace mine` still fails fast. A Stop hook that finds this
+  session's checkpoint still running no longer starts a second ingest of the
+  same transcript, because that checkpoint mines it after its diary write;
+  the redundant ingest only produced a lock refusal in the log.
+  ([#3124](https://github.com/MemPalace/mempalace/issues/3124))
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
     the repo's moving `main`. A palace, which records only the model name,

@@ -31,8 +31,8 @@ from tools.pipeline.core.models import (
     WaveTrack,
 )
 from tools.pipeline.core.ninfer_client import (
-    DEFAULT_BASE_URL,
-    DEFAULT_EMBED_URL,
+    EMBED_URL_ENV,
+    LLM_URL_ENV,
     EmbeddingClient,
     NInferClient,
 )
@@ -350,8 +350,8 @@ def _run_analysis_and_waves(args: argparse.Namespace) -> None:
     totals = json_data["totals"]
     print(
         f"\n[OK] Full-backlog wave plan completed in {time.perf_counter() - t0:.1f}s!\n"
-        f"     Track 1: {totals['track1_waves']} waves ({totals['track1_prs']} clean PRs; {totals['track1_zero_neon_prs']} zero-Neon)\n"
-        f"     Track 2: {totals['track2_waves']} waves ({totals['track2_items']} items; {totals['track2_qwen4_items']} Qwen4, {totals['track2_neon_escalations']} Neon)\n"
+        f"     Track 1: {totals['track1_waves']} waves ({totals['track1_prs']} clean PRs; {totals['track1_no_review_prs']} no-review)\n"
+        f"     Track 2: {totals['track2_waves']} waves ({totals['track2_items']} items; {totals['track2_llm_items']} LLM, {totals['track2_review_escalations']} review)\n"
         f"     Eliminated: {totals['duplicate_prs_eliminated']} dup PRs, {totals['issues_linked_to_open_prs']} PR-linked issues, {totals['issues_already_fixed']} already-fixed\n"
         f"     CI Savings: {totals['ci_minutes_pr_by_pr']:,.0f} -> {totals['ci_minutes_batched']:,.0f} min ({totals['ci_minutes_saved']:,.0f} min saved)\n"
         f"     Report MD:   {report_md}\n"
@@ -375,6 +375,11 @@ def _load_wave_from_report(report_json_path: Path, wave_id: str) -> SubsystemWav
     data = json.loads(report_json_path.read_text(encoding="utf-8"))
     for w in data.get("waves", []):
         if w.get("wave_id") == wave_id:
+            if "review_required" not in w:
+                raise ValueError(
+                    f"{report_json_path} was written by an older pipeline version; "
+                    "re-run backlog-report or plan-waves to regenerate it"
+                )
             items = [
                 WaveItem(
                     item_type=it["item_type"],
@@ -388,7 +393,7 @@ def _load_wave_from_report(report_json_path: Path, wave_id: str) -> SubsystemWav
                     impacted_tests=list(it.get("impacted_tests") or []),
                     co_author=it.get("co_author") or "",
                     closes_issues=list(it.get("closes_issues") or []),
-                    needs_neon=bool(it.get("needs_neon", False)),
+                    needs_review=bool(it.get("needs_review", False)),
                     notes=it.get("notes") or "",
                 )
                 for it in w.get("items", [])
@@ -402,14 +407,14 @@ def _load_wave_from_report(report_json_path: Path, wave_id: str) -> SubsystemWav
                 touched_files=list(w.get("touched_files") or []),
                 impacted_tests=list(w.get("impacted_tests") or []),
                 estimated_ci_minutes_saved=float(w.get("estimated_ci_minutes_saved") or 0.0),
-                neon_review_required=bool(w.get("neon_review_required", False)),
+                review_required=bool(w.get("review_required", False)),
                 pairwise_conflicts_avoided=int(w.get("pairwise_conflicts_avoided") or 0),
             )
     raise ValueError(f"Wave '{wave_id}' not found in {report_json_path}")
 
 
 def cmd_build_train(args: argparse.Namespace) -> None:
-    """Assemble a local atomic-commit Train branch + Neon Blind Wave Audit Packet."""
+    """Assemble a local atomic-commit Train branch + Blind Wave Audit Packet."""
     report_json = Path(args.report_json)
     wave = _load_wave_from_report(report_json, args.wave_id)
     if args.base_ref:
@@ -439,12 +444,12 @@ def cmd_build_train(args: argparse.Namespace) -> None:
         f"     Quarantined:  {len(res.quarantined)} item(s)\n"
         f"     Audit Packet: {res.audit_packet_path}\n"
         f"     Combined Diff:{res.diff_path}\n"
-        f"     (Reminder: SystemOne is veto-only. Review the Audit Packet with Neon/human before pushing.)"
+        f"     (Reminder: SystemOne is veto-only. Have a human review the Audit Packet before pushing.)"
     )
 
 
 def cmd_compile_issue(args: argparse.Namespace) -> None:
-    """Run Track 2 AST context-packed Qwen4 patch compiler on a single cached issue."""
+    """Run Track 2 AST context-packed LLM patch compiler on a single cached issue."""
     store = BacklogStore(db_path=Path(args.db))
     issues = {i.number: i for i in store.load_issues()}
     triage = store.load_triage_links()
@@ -567,13 +572,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wave_opts.add_argument(
         "--ninfer-url",
-        default=DEFAULT_BASE_URL,
-        help=f"Local NInfer OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})",
+        default=None,
+        help=f"Local NInfer OpenAI-compatible base URL (default: ${LLM_URL_ENV}; unset skips the LLM layers)",
     )
     wave_opts.add_argument(
         "--embed-url",
-        default=DEFAULT_EMBED_URL,
-        help=f"Local embeddinggemma-2 base URL (default: {DEFAULT_EMBED_URL})",
+        default=None,
+        help=f"Local embedding server base URL (default: ${EMBED_URL_ENV}; unset skips the semantic index)",
     )
     wave_opts.add_argument(
         "--no-ninfer",
@@ -591,7 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--issue-batch-size",
         type=int,
         default=6,
-        help="Issues grouped per Qwen4 routing request (default: 6)",
+        help="Issues grouped per LLM routing request (default: 6)",
     )
     wave_opts.add_argument(
         "--min-wave-size",
@@ -667,7 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser(
         "build-train",
         parents=[common, phase1_common, wave_opts],
-        help="Assemble a local atomic-commit wave branch + Neon Blind Wave Audit Packet",
+        help="Assemble a local atomic-commit wave branch + Blind Wave Audit Packet",
     )
     p_train.add_argument("wave_id", help="Wave ID from backlog_wave_report.json (e.g. t1-docs-01)")
     p_train.add_argument(
@@ -692,11 +697,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile = sub.add_parser(
         "compile-issue",
         parents=[common, phase1_common, wave_opts],
-        help="Run Track 2 AST context-packed Qwen4 patch compiler on a single cached issue",
+        help="Run Track 2 AST context-packed LLM patch compiler on a single cached issue",
     )
     p_compile.add_argument("issue", type=int, help="GitHub issue number from local backlog cache")
     p_compile.add_argument(
-        "--max-retries", type=int, default=2, help="Max Qwen4 retries (default: 2)"
+        "--max-retries", type=int, default=2, help="Max LLM retries (default: 2)"
     )
     p_compile.set_defaults(func=cmd_compile_issue)
 
