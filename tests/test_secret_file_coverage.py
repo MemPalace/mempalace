@@ -211,3 +211,61 @@ def test_mine_refuses_every_configured_credential_file(tmp_path, monkeypatch):
     _write_peers(palace, {"url": "https://peer.invalid", "token_file": str(peer_secret)})
     assert "credential file" in mine_scope.mine_source_refusal(str(peer_secret), cfg)
     assert "credential file" in mine_scope.mine_source_refusal(str(peer_secret.parent), cfg)
+
+
+def test_one_bad_peer_does_not_hide_the_others_token_files(tmp_path):
+    """sync refuses a peers.json with one bad entry; the mine guard must not."""
+    from types import SimpleNamespace
+
+    from mempalace import mine_scope
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "a.token").write_text("s\n", encoding="utf-8")
+    (palace / "peers.json").write_text(
+        json.dumps(
+            {
+                "peers": [
+                    {"url": "https://a.invalid", "token_file": str(keys / "a.token")},
+                    {"url": "https://b.invalid", "token": "x", "token_file": "b.token"},
+                    {"token_file": "c.token"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_peers(str(palace))
+    cfg = SimpleNamespace(palace_path=str(palace), config_dir=str(tmp_path / "config"))
+    assert "credential file" in mine_scope.mine_source_refusal(str(keys), cfg)
+    assert "credential file" in mine_scope.mine_source_refusal(str(keys / "a.token"), cfg)
+
+
+def test_a_rebuild_carries_a_peer_token_file_kept_in_the_palace(tmp_path):
+    from mempalace import repair
+
+    src = tmp_path / "palace"
+    (src / "keys").mkdir(parents=True)
+    (src / "keys" / "desktop.token").write_text(SECRET + "\n", encoding="utf-8")
+    outside = tmp_path / "outside.token"
+    outside.write_text(SECRET + "\n", encoding="utf-8")
+    (src / "peers.json").write_text(
+        json.dumps(
+            {
+                "peers": [
+                    {"url": "https://a.invalid", "token_file": "keys/desktop.token"},
+                    {"url": "https://b.invalid", "token_file": str(outside)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    dest = tmp_path / "rebuilt"
+    repair._preserve_logstream_and_replica(str(src), str(dest))
+
+    a, b = load_peers(str(dest))
+    assert peer_token(a) == SECRET
+    assert peer_token(b) == SECRET  # still read from where it always was
+    assert not (dest / "outside.token").exists()

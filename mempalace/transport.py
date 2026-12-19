@@ -90,9 +90,36 @@ def load_peers(palace_path: str) -> list[dict]:
             raise ValueError(f"{path}: peer {peer['url']!r} sets both 'token' and 'token_file'")
         token_file = str(peer.get("token_file") or "").strip()
         if token_file:
-            # Relative to peers.json, never to wherever the process started.
-            peer["token_file"] = str(path.parent / os.path.expanduser(token_file))
+            peer["token_file"] = _resolve_token_file(path, token_file)
     return peers
+
+
+def _resolve_token_file(peers_path: Path, token_file: str) -> str:
+    """A peer's ``token_file``, relative to peers.json, never to the process's cwd."""
+    return str(peers_path.parent / os.path.expanduser(token_file))
+
+
+def peer_token_files(palace_path: str) -> list[str]:
+    """Every ``token_file`` peers.json names, resolved as :func:`load_peers` does.
+
+    Lenient on purpose, unlike :func:`load_peers`: one malformed entry must
+    not hide the other peers' credential files from the code that keeps a
+    mine away from them or carries them through a rebuild.
+    """
+    path = Path(os.path.expanduser(palace_path)) / PEERS_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    peers = data.get("peers") if isinstance(data, dict) else None
+    if not isinstance(peers, list):
+        return []
+    found = []
+    for peer in peers:
+        token_file = str(peer.get("token_file") or "").strip() if isinstance(peer, dict) else ""
+        if token_file:
+            found.append(_resolve_token_file(path, token_file))
+    return found
 
 
 def peer_token(peer: dict) -> str:

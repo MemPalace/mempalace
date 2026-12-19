@@ -113,18 +113,16 @@ def _contains(parent: _Place, child: _Place) -> bool:
 
 
 def _peer_token_files(palace_path: str) -> list[str]:
-    """The ``token_file`` of every sync peer in the palace's peers.json."""
+    """The ``token_file`` of every sync peer in the palace's peers.json.
+
+    Read leniently: a peers.json that sync refuses for one bad entry still
+    names the other peers' credential files.
+    """
     if not palace_path:
         return []
-    from .transport import load_peers
+    from .transport import peer_token_files
 
-    try:
-        peers = load_peers(palace_path)
-    except (OSError, ValueError):
-        # A malformed peers.json fails sync loudly on its own; it must not
-        # stop a mine, and it names no file a mine could reach through it.
-        return []
-    return [str(p.get("token_file") or "") for p in peers if str(p.get("token_file") or "").strip()]
+    return peer_token_files(palace_path)
 
 
 def protected_paths(config, extra: Iterable = ()) -> list[tuple[str, _Place]]:
