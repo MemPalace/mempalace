@@ -386,7 +386,7 @@ def _get_collection(create=False):
                 # collections, the same way the backend layer does.
                 try:
                     raw = client.get_collection(_config.collection_name, **ef_kwargs)
-                except _ChromaNotFoundError:
+                except _chroma_not_found_errors():
                     raw = client.create_collection(
                         _config.collection_name,
                         metadata={

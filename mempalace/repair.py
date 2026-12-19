@@ -42,9 +42,8 @@ from contextlib import closing, suppress
 from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
 
-from chromadb.errors import NotFoundError as ChromaNotFoundError
-
 from . import paths
+from ._chroma_errors import not_found_errors
 from .backends._inproc_sqlite import (
     open_reader as open_palace_reader,
     open_writer as open_palace_writer,
@@ -346,7 +345,7 @@ def _delete_collection_if_exists(backend, palace_path: str, collection_name: str
         if _is_missing_collection_value_error(exc):
             return
         raise
-    except (FileNotFoundError, ChromaNotFoundError):
+    except (FileNotFoundError, *not_found_errors()):
         return
 
 
@@ -3739,3 +3738,12 @@ if __name__ == "__main__":
         prune_corrupt(palace_path=path, confirm=args.confirm)
     elif args.command == "rebuild":
         rebuild_index(palace_path=path)
+
+
+def __getattr__(name):
+    # ``repair.ChromaNotFoundError`` stays importable, but chromadb is loaded only when someone asks for it.
+    if name == "ChromaNotFoundError":
+        from chromadb.errors import NotFoundError
+
+        return NotFoundError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
