@@ -65,6 +65,12 @@ class TestLightMcpProtocol:
         props = coord_tool["inputSchema"]["properties"]
         for expected_prop in ("order", "limit", "preview", "since_created_at"):
             assert expected_prop in props, f"Missing {expected_prop} in palace_coordinate schema"
+        annotations = {t["name"]: t["annotations"] for t in tools}
+        assert annotations == {
+            "palace_query": {"openWorldHint": False, "readOnlyHint": True},
+            "palace_exec": {"openWorldHint": False},
+            "palace_coordinate": {"openWorldHint": False},
+        }
 
     def test_tools_list_read_only(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
@@ -255,8 +261,8 @@ class TestPalaceCoordinate:
     def test_task_create_and_event_list(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
         cmd = (
-            "TASK CREATE project:mempalace from:windows:antigravity:mempalace "
-            'to:windows:claude:mempalace goal:"Implement PQL query engine" '
+            "TASK CREATE project:mempalace from:example:planner:mempalace "
+            'to:example:coder:mempalace goal:"Implement PQL query engine" '
             'branch:feat/pql base:e4f5a6b7 done:"All unit tests pass"'
         )
         req = {
@@ -275,7 +281,7 @@ class TestPalaceCoordinate:
         # Append a second event
         second_cmd = (
             "EVENT APPEND type:status stream:project/mempalace room:status "
-            'from:windows:claude:mempalace to:windows:antigravity:mempalace body:"Task acknowledged"'
+            'from:example:coder:mempalace to:example:planner:mempalace body:"Task acknowledged"'
         )
         second_res = mcp_light_server.handle_light_request(
             {
@@ -313,7 +319,7 @@ class TestPalaceCoordinate:
             "method": "tools/call",
             "params": {
                 "name": "palace_coordinate",
-                "arguments": "EVENT INBOX to:windows:claude:mempalace",
+                "arguments": "EVENT INBOX to:example:coder:mempalace",
             },
         }
         inbox_res = mcp_light_server.handle_light_request(inbox_req)
