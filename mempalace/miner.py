@@ -34,7 +34,7 @@ from .fsio import atomic_write_json, encoding_metadata, move_aside, read_source_
 # ``mempalace.miner.compute_hallways_for_wing``. The integration call
 # lives at the end of _mine_impl, alongside the existing
 # ``_compute_topic_tunnels_for_wing`` post-mine block.
-from .hallways import compute_hallways_for_wing
+from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
 from .ids import ID_RECIPE, make_drawer_id_from_chunk
 from .metadata_types import is_bookkeeping
 from .palace import (
@@ -2173,6 +2173,35 @@ def _project_wing(raw, project_path: Path) -> str:
     return wing
 
 
+def _compute_hallways_after_mine(wing, collection, graph_config) -> None:
+    """Recompute the mined wing's hallways, capped by wing size.
+
+    Within-wing hallways link entities (people, projects, concepts) that
+    co-occur in drawers across this wing's rooms. Mirrors the tunnel-compute
+    fault-tolerance pattern — hallway computation must never fail a mine;
+    it's a derived analytic, not load-bearing for the drawer write that
+    already committed. A wing over ``hallway_auto_max_wing_drawers`` gets one
+    line naming the wing, the setting and the rebuild command, so its
+    hallways never go stale silently.
+    """
+    try:
+        hallways_created = compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=graph_config,
+            max_wing_drawers=graph_config.hallway_auto_max_wing_drawers,
+        )
+        if hallways_created:
+            print(f"\n  Hallways: +{len(hallways_created)} within-wing entity link(s)")
+    except WingTooLargeForHallways as e:
+        print(f"\n  {e}", file=sys.stderr)
+    except Exception as e:
+        print(
+            f"\n  WARNING: hallway computation skipped — {e}",
+            file=sys.stderr,
+        )
+
+
 def _mine_impl(
     project_dir: str,
     palace_path: str,
@@ -2329,25 +2358,7 @@ def _mine_impl(
                     file=sys.stderr,
                 )
 
-            # Within-wing hallways: link entities (people, projects, concepts)
-            # that co-occur in drawers across this wing's rooms. Mirrors the
-            # tunnel-compute fault-tolerance pattern — hallway computation
-            # must never fail a mine; it's a derived analytic, not load-bearing
-            # for the drawer write that already committed above.
-            try:
-                hallways_created = compute_hallways_for_wing(
-                    wing,
-                    col=collection,
-                    config=graph_config,
-                    max_wing_drawers=graph_config.hallway_auto_max_wing_drawers,
-                )
-                if hallways_created:
-                    print(f"\n  Hallways: +{len(hallways_created)} within-wing entity link(s)")
-            except Exception as e:
-                print(
-                    f"\n  WARNING: hallway computation skipped — {e}",
-                    file=sys.stderr,
-                )
+            _compute_hallways_after_mine(wing, collection, graph_config)
 
             # Cross-wing entity tunnels: derived from the hallway records
             # materialized just above. When an entity appears in hallways of

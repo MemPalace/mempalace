@@ -816,27 +816,100 @@ def _wing_file_keys(metadatas) -> dict[str, str]:
 _HALLWAY_KEYS = ("wing", "room", "entities", "is_sentinel")
 
 
+_SHELL_SAFE = re.compile(r"[A-Za-z0-9_./:\\-]+")
+
+
+def _shell_word(value: str) -> str:
+    """``value`` as one shell word: as is when it is plain, else double-quoted."""
+    return value if _SHELL_SAFE.fullmatch(value) else '"' + value.replace('"', '\\"') + '"'
+
+
+def rebuild_command(wing: str, palace_path: Optional[str] = None) -> str:
+    """The CLI command that recomputes ``wing``'s hallways on demand.
+
+    ``palace_path`` adds ``--palace`` for a palace other than the default
+    one, so the command rebuilds the palace that was mined.
+    """
+    palace = f"--palace {_shell_word(palace_path)} " if palace_path else ""
+    return f"mempalace {palace}hallways --rebuild --wing {_shell_word(wing)}"
+
+
+def _non_default_palace(config) -> Optional[str]:
+    """``config``'s palace path when it is not the default palace, else ``None``."""
+    palace_path = getattr(config, "palace_path", None)
+    if not palace_path:
+        return None
+    try:
+        from .config import MempalaceConfig
+
+        default = MempalaceConfig().palace_path
+    except Exception:
+        return str(palace_path)
+
+    def _norm(p) -> str:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(p))))
+
+    return None if _norm(palace_path) == _norm(default) else str(palace_path)
+
+
 class WingTooLargeForHallways(Exception):
     """A capped :func:`compute_hallways_for_wing` met a wing over its cap.
 
     Raised before anything is written, so the wing's stored hallways are kept
-    as they were. The mine callers already catch and print exceptions from
-    hallway computation, so the message is what the user sees.
+    as they were. Its message is the one line a mine prints for the skip: it
+    names the wing, the setting that moves the cap and the command that
+    recomputes the wing's hallways, so they never go stale silently.
     """
 
-    def __init__(self, wing: str, max_drawers: int):
+    def __init__(self, wing: str, max_drawers: int, palace_path: Optional[str] = None):
+        super().__init__(wing, max_drawers)
         self.wing = wing
         self.max_drawers = max_drawers
-        super().__init__(
-            f"wing {wing!r} has more than {max_drawers} drawers to scan "
-            "(hallway_auto_max_wing_drawers); its hallways were left as they were. "
-            f"Rebuild them with: mempalace hallways --rebuild --wing {wing}"
+        self.palace_path = palace_path
+
+    def __str__(self) -> str:
+        return (
+            f"Hallways not recomputed for wing {self.wing!r}: it has more than "
+            f"{self.max_drawers:,} drawers (cap: hallway_auto_max_wing_drawers in "
+            "config.json or MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS; 0 turns it off). "
+            "Its stored hallways are unchanged until you run: "
+            f"{rebuild_command(self.wing, self.palace_path)}"
         )
 
 
 def _check_cap(metadatas: list, wing: str, max_drawers: Optional[int]) -> None:
     if max_drawers and len(metadatas) > max_drawers:
         raise WingTooLargeForHallways(wing, max_drawers)
+
+
+def _check_wing_size_sqlite(col, wing: str, max_drawers: int) -> bool:
+    """Raise :class:`WingTooLargeForHallways` when Chroma holds more than
+    ``max_drawers`` drawers in ``wing``; ``False`` when there is no sqlite
+    stream to count with.
+
+    The cap counts every drawer in the wing, as the paged read does, not only
+    the drawers holding entities that the hallway pass reads: the same wing
+    is then capped the same way on every backend. Only the ``wing`` key is
+    read, scoped to the wing through the ``(key, string_value)`` index, and
+    the count stops at the first drawer past the cap.
+    """
+    from .palace import _fast_collection_metadata
+
+    rows = _fast_collection_metadata(col, ("wing",), equals={"wing": wing})
+    if rows is None:
+        return False
+    try:
+        seen = 0
+        for m in rows:
+            if isinstance(m, dict) and m.get("wing") == wing:
+                seen += 1
+                if seen > max_drawers:
+                    raise WingTooLargeForHallways(wing, max_drawers)
+    finally:
+        close = getattr(rows, "close", None)
+        if close is not None:
+            close()
+    return True
 
 
 def _wing_metadata_from_sqlite(col, wing: str, max_drawers: Optional[int] = None) -> Optional[list]:
@@ -856,15 +929,18 @@ def _wing_metadata_from_sqlite(col, wing: str, max_drawers: Optional[int] = None
     scoped read, stopped at its first row, tells it apart from a wing with no
     drawers at all.
 
-    With ``max_drawers``, the read stops at the first drawer past the cap and
-    raises :class:`WingTooLargeForHallways`, so an oversized wing costs about
-    ``max_drawers`` rows rather than the whole wing.
+    With ``max_drawers``, the wing's drawers are counted first, every one of
+    them as the paged read counts them, and a wing past the cap raises
+    :class:`WingTooLargeForHallways` after about ``max_drawers`` rows of one
+    key, before the entities are read.
     """
     from .backends.chroma_sqlite import MetadataRecoveryPending
     from .palace import _fast_collection_metadata
 
     scope = {"wing": wing}
     try:
+        if max_drawers and not _check_wing_size_sqlite(col, wing, max_drawers):
+            return None
         rows = _fast_collection_metadata(col, _HALLWAY_KEYS, require_key="entities", equals=scope)
         if rows is None:
             return None
@@ -873,7 +949,6 @@ def _wing_metadata_from_sqlite(col, wing: str, max_drawers: Optional[int] = None
             for m in rows:
                 if isinstance(m, dict) and m.get("wing") == wing:
                     metadatas.append(m)
-                    _check_cap(metadatas, wing, max_drawers)
         finally:
             close = getattr(rows, "close", None)
             if close is not None:
@@ -913,7 +988,8 @@ def _wing_metadata_paged(col, wing: str, max_drawers: Optional[int] = None) -> l
     stays as a guard for stores that ignore ``where``. The loop ends on a
     short page: count() counts every wing, so it cannot bound a scoped walk.
     With ``max_drawers``, a page that takes the wing past the cap raises
-    :class:`WingTooLargeForHallways` and no further page is read.
+    :class:`WingTooLargeForHallways` and no further page is read. Every
+    drawer of the wing counts, with entities or not, as on the sqlite path.
     """
     metadatas: list = []
     batch_size = 5000
@@ -989,7 +1065,8 @@ def compute_hallways_for_wing(
             the matching config so derived graph state cannot leak into the
             default palace.
         max_wing_drawers: if a positive integer, stop reading once the wing
-            yields more than this many drawers and raise
+            holds more than this many drawers (every drawer of the wing,
+            with entities or not, on every backend) and raise
             :class:`WingTooLargeForHallways` without writing, so the wing's
             stored hallways are kept. Pairs come from the whole wing, so the
             cost of a recompute grows with the wing, not with what a mine just
@@ -1035,7 +1112,8 @@ def compute_hallways_for_wing(
         metadatas = _wing_metadata_from_sqlite(col, wing, cap)
         if metadatas is None:
             metadatas = _wing_metadata_paged(col, wing, cap)
-    except WingTooLargeForHallways:
+    except WingTooLargeForHallways as exc:
+        exc.palace_path = _non_default_palace(config)
         raise
     except Exception:
         logger.warning(

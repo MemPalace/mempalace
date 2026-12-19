@@ -156,7 +156,7 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
+def test_mine_hallway_failure_does_not_crash_mine(monkeypatch, capsys):
     """If compute_hallways_for_wing raises, the mine must still complete.
 
     Mirrors the try/except wrap around the existing tunnel-computation block
@@ -165,7 +165,9 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
     """
     from mempalace import miner as miner_mod
 
-    def angry_compute(wing, col=None, min_count=2, config=None):
+    # Takes every argument the miner passes, so the mine meets the simulated
+    # failure rather than a TypeError from a stale stub signature.
+    def angry_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
         raise RuntimeError("simulated hallway-compute explosion")
 
     monkeypatch.setattr(miner_mod, "compute_hallways_for_wing", angry_compute)
@@ -190,6 +192,10 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
         palace_path = project_root / "palace"
         # Must NOT raise — the failure has to be caught + logged but not propagated.
         mine(str(project_root), str(palace_path))
+
+        # The mine reported the simulated failure itself.
+        err = capsys.readouterr().err
+        assert "hallway computation skipped — simulated hallway-compute explosion" in err
 
         # Drawer-write side of the mine still committed.
         client = chromadb.PersistentClient(path=str(palace_path))

@@ -111,6 +111,82 @@ class TestCapOnChromaSqlitePass:
         assert capped == uncapped and capped
 
 
+class TestCapCountsTheSameOnEveryPath:
+    """The cap counts every drawer of the wing, with entities or not.
+
+    The Chroma sqlite pass reads only the drawers that hold entities, while
+    paging reads them all; the cap has to count the same drawers on both, or
+    one wing is capped on one backend and recomputed on another.
+    """
+
+    # Wing ``w`` of the fixture: 11 drawers, one of them without an
+    # ``entities`` key at all.
+    WING_DRAWERS = 11
+
+    @pytest.fixture(params=["sqlite", "paged"])
+    def col(self, request, tmp_path, monkeypatch):
+        col = _chroma_fixture_palace(tmp_path)
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        if request.param == "paged":
+            monkeypatch.setattr(hallways_mod, "_wing_metadata_from_sqlite", lambda *_a: None)
+        return col
+
+    def test_one_under_the_wing_size_is_over_the_cap(self, col):
+        with pytest.raises(hallways_mod.WingTooLargeForHallways):
+            hallways_mod.compute_hallways_for_wing(
+                "w", col=col, min_count=1, max_wing_drawers=self.WING_DRAWERS - 1
+            )
+
+    def test_the_wing_size_is_within_the_cap(self, col):
+        assert hallways_mod.compute_hallways_for_wing(
+            "w", col=col, min_count=1, max_wing_drawers=self.WING_DRAWERS
+        )
+
+
+class TestSkipMessage:
+    def test_names_the_wing_the_setting_and_the_rebuild_command(self):
+        line = str(hallways_mod.WingTooLargeForHallways("big", 100_000))
+        assert "\n" not in line
+        assert "'big'" in line and "100,000" in line
+        assert "hallway_auto_max_wing_drawers" in line
+        assert "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS" in line
+        assert line.endswith("mempalace hallways --rebuild --wing big")
+
+    def test_rebuild_command_targets_a_non_default_palace(self, tmp_path):
+        from mempalace.config import MempalaceConfig
+
+        palace = tmp_path / "my palace"
+        exc = hallways_mod.WingTooLargeForHallways(
+            "big",
+            5,
+            palace_path=hallways_mod._non_default_palace(MempalaceConfig(palace_path=str(palace))),
+        )
+        assert str(exc).endswith(f'mempalace --palace "{palace}" hallways --rebuild --wing big')
+
+    def test_default_palace_needs_no_palace_flag(self):
+        from mempalace.config import MempalaceConfig
+
+        assert hallways_mod._non_default_palace(MempalaceConfig()) is None
+        assert hallways_mod._non_default_palace(None) is None
+
+    def test_wing_with_a_space_is_quoted(self):
+        assert hallways_mod.rebuild_command("my wing") == (
+            'mempalace hallways --rebuild --wing "my wing"'
+        )
+
+    def test_capped_compute_names_the_palace_it_read(self, tmp_path, monkeypatch):
+        from mempalace.config import MempalaceConfig
+
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        col, _ = _collection_that_counts_fetched_rows(_drawers(20))
+        config = MempalaceConfig(palace_path=str(tmp_path / "palace"))
+        with pytest.raises(hallways_mod.WingTooLargeForHallways) as exc:
+            hallways_mod.compute_hallways_for_wing(
+                "big", col=col, config=config, max_wing_drawers=10
+            )
+        assert "--palace" in str(exc.value) and str(tmp_path / "palace") in str(exc.value)
+
+
 class TestConfig:
     def _cfg(self, tmp_path, file_value=None):
         import json
@@ -155,8 +231,45 @@ class TestMineCallers:
             "big", col, drawers_filed=3, config=MempalaceConfig(palace_path=tmp_path / "palace")
         )
 
-        assert "hallways --rebuild --wing big" in capsys.readouterr().out
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if "hallways" in ln.lower()]
+        assert len(lines) == 1, lines
+        assert lines[0].strip().startswith("Hallways not recomputed for wing 'big'")
+        assert "hallways --rebuild --wing big" in lines[0]
         assert sum(c["served"] for c in calls) == 10_000
+
+    def test_project_mine_over_the_cap_prints_one_line(self, tmp_path, monkeypatch, capsys):
+        """A project mine of several files into an over-cap wing says so
+        once, naming the wing, the setting and the command for its palace."""
+        import yaml
+
+        from mempalace.miner import mine
+
+        monkeypatch.setenv("MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS", "1")
+        project = tmp_path / "proj"
+        for name in ("a.py", "b.py", "c.py"):
+            path = project / "backend" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"def {name[0]}():\n    print('hello world')\n" * 20)
+        (project / "mempalace.yaml").write_text(
+            yaml.dump(
+                {"wing": "capped_wing", "rooms": [{"name": "backend", "description": "code"}]}
+            )
+        )
+        palace = tmp_path / "palace"
+
+        mine(str(project), str(palace))
+
+        captured = capsys.readouterr()
+        lines = [
+            ln
+            for ln in (captured.out + captured.err).splitlines()
+            if "hallway" in ln.lower() and "capped_wing" in ln
+        ]
+        assert len(lines) == 1, lines
+        line = lines[0]
+        assert "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS" in line
+        assert "hallway_auto_max_wing_drawers" in line
+        assert f"--palace {palace} hallways --rebuild --wing capped_wing" in line
 
     def test_rebuild_command_is_uncapped(self):
         from pathlib import Path
