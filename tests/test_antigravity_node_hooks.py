@@ -209,20 +209,20 @@ def test_node_infer_wing_matches_python_corpus(node_probe: _NodeProbe) -> None:
 def test_node_parse_stdin_preserves_windows_drive_colons(
     tmp_path: Path, node_probe: _NodeProbe
 ) -> None:
-    """Windows paths like `C:\\Users\\me\\transcript.jsonl` and `p:/MemPalace/mempalace`
+    """Windows paths like `C:\\Users\\me\\transcript.jsonl` and `d:/work/mempalace`
     must keep their drive colons intact (regression test for bash colon-stripping bug).
     """
     payload = {
         "conversationId": "win-conv-42",
         "transcriptPath": r"C:\Users\me\brain\conv-42\transcript_full.jsonl",
-        "workspacePaths": [r"p:\MemPalace\mempalace\\"],
+        "workspacePaths": [r"d:\work\mempalace\\"],
         "fullyIdle": True,
         "invocationNum": 1,
     }
     parsed = node_probe.call("parseHookStdin", json.dumps(payload), str(tmp_path))
     res = {**parsed, "wing": node_probe.call("inferWing", parsed["workspacePath"])}
     assert res["transcriptPath"] == r"C:\Users\me\brain\conv-42\transcript_full.jsonl"
-    assert res["workspacePath"] == r"p:\MemPalace\mempalace\\"
+    assert res["workspacePath"] == r"d:\work\mempalace\\"
     assert res["wing"] == "mempalace"
 
 
