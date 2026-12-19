@@ -455,6 +455,16 @@ def main():
             "'light' (palace_query / palace_exec / palace_coordinate)"
         ),
     )
+    p_rules.add_argument(
+        "--coordination",
+        choices=["inline", "skill"],
+        default="inline",
+        help=(
+            "Where the logstream rules live: 'inline' (default, in the block) or "
+            "'skill' (the block keeps the memory rules and points at the "
+            "mempalace-logstream skill, loaded only when coordination starts)"
+        ),
+    )
 
     # repair
     p_repair = sub.add_parser(
