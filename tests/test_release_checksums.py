@@ -5,7 +5,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "write_release_checksums.py"
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "write_release_checksums.py"
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release-native.yml"
 
 
 def run_manifest(directory: Path) -> subprocess.CompletedProcess:
@@ -48,3 +52,29 @@ def test_unexpected_directory_is_not_silently_uploaded_without_a_checksum(tmp_pa
     assert result.returncode != 0
     assert "not a regular file" in result.stderr
     assert not (tmp_path / "SHA256SUMS").exists()
+
+
+def _publish_steps() -> list:
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["publish-assets"]
+    assert job["permissions"] == {"contents": "write"}
+    return job["steps"]
+
+
+def test_publish_checkout_does_not_leave_the_write_token_in_git_config() -> None:
+    # The job holds contents: write and uploads through gh with GH_TOKEN, so no
+    # later step needs git credentials persisted in .git/config.
+    checkouts = [s for s in _publish_steps() if s.get("uses", "").startswith("actions/checkout@")]
+    assert checkouts, "publish-assets must check out the release tag to run the script"
+    for step in checkouts:
+        assert step.get("with", {}).get("persist-credentials") == "false"
+
+
+def test_publish_runs_the_checksum_script_with_an_explicit_python3() -> None:
+    # The job installs no Python, so it must name the interpreter the runner
+    # image ships instead of relying on a bare `python` being on PATH.
+    runs = [s["run"] for s in _publish_steps() if "write_release_checksums.py" in s.get("run", "")]
+    assert len(runs) == 1
+    commands = [line.split()[0] for line in runs[0].splitlines() if "write_release" in line]
+    assert commands == ["python3"]
+    assert "sha256sum --check SHA256SUMS" in runs[0]

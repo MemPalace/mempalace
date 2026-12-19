@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **GitHub releases carry a `SHA256SUMS` file for the native wheels and
+  executables.** The release workflow hashes the staged assets, checks the
+  manifest with `sha256sum --check` before uploading, and attaches it beside
+  them. Check a download with `sha256sum --check SHA256SUMS` (macOS:
+  `shasum -a 256 -c SHA256SUMS`). The file checks integrity only; it does not
+  authenticate the release. Older releases do not have it.
+  ([#3116](https://github.com/MemPalace/mempalace/pull/3116))
+
 ### Bug Fixes
 
 - **`mempalace migrate` removes its staging folder on Windows even when a
