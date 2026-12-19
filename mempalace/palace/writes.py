@@ -588,9 +588,10 @@ def write_file_drawers(
     ``before_complete(count)``, given with ``prune``, builds what is derived
     from the file's drawers (the project miner's closets). Both paths call
     it before any completion stamp, when the filing rewrote or pruned a
-    drawer, left the file with none, or finishes a filing a crash left
-    unfinished; ``count`` is the file's drawer count. A re-file that changed
-    nothing keeps what it derived before.
+    drawer, changed a kept drawer's metadata (beyond the per-source stamps),
+    left the file with none, or finishes a filing a crash left unfinished;
+    ``count`` is the file's drawer count. A re-file that changed nothing
+    keeps what it derived before.
 
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
@@ -642,17 +643,23 @@ def write_file_drawers(
     unfinished = False
     written = []
     rewritten = []
+    # Drawers kept under their id and text whose metadata changed.
+    restated = False
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
         batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
         assert_no_collisions([(drawer_id, meta) for drawer_id, _, meta in batch], collection)
         prior: dict = {}
         to_embed, reuse, reuse_vectors = _split_unchanged(collection, batch, prior)
-        if (
-            prune
-            and before_complete
-            and any(meta.get("chunk_total") == total + 1 for _, meta in prior.values())
-        ):
-            unfinished = True
+        if prune and before_complete:
+            unfinished = unfinished or any(
+                meta.get("chunk_total") == total + 1 for _, meta in prior.values()
+            )
+            reused = {drawer_id for drawer_id, _, _ in reuse}
+            restated = restated or any(
+                any(_metadata_changes(prior[drawer_id][1], meta))
+                for drawer_id, _, meta in batch
+                if drawer_id in reused
+            )
         if preserving:
             _archive_prior_text(
                 palace_path,
@@ -706,7 +713,7 @@ def write_file_drawers(
         drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
     # Publish completeness only after the pointers to these drawers exist.
     # The next mine must finish the index even if it reuses every vector.
-    if before_complete and (unfinished or rewritten or stale or not written):
+    if before_complete and (unfinished or rewritten or restated or stale or not written):
         before_complete(len(written))
     for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
         batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
@@ -874,6 +881,8 @@ def _refile_changed(
 
     written: list = []
     rewritten: list = []
+    # Drawers kept under their id and text whose metadata changed.
+    restated: list = []
     # Unchanged drawers a crashed earlier pass left with its pending marker.
     restamp: list = []
     dimension_cache: dict = {}
@@ -929,6 +938,7 @@ def _refile_changed(
         written += [row[0] for row in reuse + to_embed + re_embed] + [u[0] for u in updates]
         # A vector repair keeps the drawer's text, so its summaries still fit.
         rewritten += [i for i, _, _ in to_embed if i not in unusable]
+        restated += [row[0] for row in repaired] + [drawer_id for drawer_id, _ in updates]
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
     kept = 0
@@ -967,7 +977,9 @@ def _refile_changed(
         drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
     # Publish completeness only after the pointers to these drawers exist:
     # both the per-row restamp and the record below are completion stamps.
-    if before_complete and (unfinished or rewritten or stale or not drawers):
+    # A metadata-only change counts too: closet pointers quote the first
+    # drawer's date and line range.
+    if before_complete and (unfinished or rewritten or restated or stale or not drawers):
         before_complete(total)
     finished = written + restamp
     # A second write, even for rows that only got a metadata update: they were

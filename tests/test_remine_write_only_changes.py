@@ -1168,6 +1168,68 @@ def test_an_unchanged_refile_keeps_the_closets_it_has(tmp_path, monkeypatch):
     assert _project_head(doc, palace).complete
 
 
+def _closet_text(doc, palace):
+    from mempalace.palace import get_closets_collection
+
+    got = get_closets_collection(palace).get(where={"source_file": str(doc)})
+    return "\n".join(got["documents"])
+
+
+def test_a_metadata_only_refile_rebuilds_closets_that_quote_the_old_metadata(tmp_path):
+    """A closet pointer carries the first drawer's date and line range.
+
+    A file with no date of its own is dated by its mtime, so touching it to
+    another day changes every drawer's ``content_date`` and nothing else: a
+    metadata-only re-file. Its closets must be rebuilt before the record
+    says it is mined, or they keep pointing at the old date.
+    """
+    import datetime
+    import os
+
+    src = (tmp_path / "proj").resolve()
+    src.mkdir()
+    doc = src / "notes.md"
+    _write_paragraphs(doc, range(3))
+    palace = str(tmp_path / "palace")
+
+    def dated(day):
+        stamp = datetime.datetime(2026, 1, day, 12, tzinfo=datetime.timezone.utc).timestamp()
+        os.utime(doc, (stamp, stamp))
+        return f"2026-01-{day:02d}:L"
+
+    old = dated(10)
+    _mine_project(doc, palace)
+    assert old in _closet_text(doc, palace)
+    ids = _drawer_ids(doc, palace)
+
+    new = dated(20)
+    _mine_project(doc, palace)
+
+    assert _drawer_ids(doc, palace) == ids
+    closets = _closet_text(doc, palace)
+    assert new in closets and old not in closets
+    assert _project_head(doc, palace).complete
+
+
+def test_a_metadata_only_refile_without_a_record_rebuilds_closets(palace):
+    """The same holds for the per-row re-file a caller without a store takes."""
+    calls = []
+    first = _drawers(["one", "two"], line_start=1)
+    second = _drawers(["one", "two"], "2:2:2", line_start=3)
+    for drawers in (first, second):
+        write_file_drawers(
+            get_collection(palace),
+            SOURCE,
+            drawers,
+            extract_mode="exchange",
+            owner="convo",
+            palace_path=palace,
+            prune_wing=WING,
+            before_complete=calls.append,
+        )
+    assert calls == [2, 2]
+
+
 def test_a_convo_mine_finishing_a_killed_pass_recomputes_hallways(convo, monkeypatch):
     from mempalace import convo_miner
 
