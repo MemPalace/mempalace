@@ -27,6 +27,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   briefly; a folder that still cannot be removed is named so it can be deleted
   by hand. The previous palace folder after a successful swap gets the same
   treatment.
+- **`mempalace mine` decides Python environments by their contents, not by
+  an `env/` or `venv/` name.** An ordinary folder called `env/` or `venv/`
+  (an `env/prod/` deployment layout, a `venv/scripts/` folder) used to be
+  skipped without a word, while a virtualenv or conda env under any other
+  name was mined. A directory is now skipped as an environment when it holds
+  `pyvenv.cfg`, `conda-meta/`, or the layout older virtualenv releases wrote
+  (an activate script next to `site-packages`), whatever it is called.
+  A virtualenv created inside a source folder (`virtualenv .` or
+  `python -m venv .` next to your own files) is not skipped whole: only its
+  `bin/`, `lib/`, `include/` and `Scripts/` are, and the folder's own files
+  are still mined. A folder the miner cannot read is passed over instead of
+  failing the mine. `mine --mode extract` follows the same rule (#3163).
 
 ## [3.13.0] — 2026-12-19
 
