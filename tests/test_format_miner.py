@@ -1790,3 +1790,15 @@ def test_an_unreadable_mined_set_aborts_the_format_mine(tmp_path, monkeypatch):
 
     assert palace.extracted == extracted
     assert palace.rows() == before
+
+
+def test_scan_formats_skips_legacy_virtualenvs(tmp_path: Path):
+    """virtualenv < 20 has no pyvenv.cfg; activate + site-packages marks it."""
+    legacy = tmp_path / "py27env"
+    (legacy / "bin").mkdir(parents=True)
+    (legacy / "bin" / "activate").write_text("# activate\n")
+    (legacy / "lib" / "python2.7" / "site-packages").mkdir(parents=True)
+    (legacy / "manual.pdf").write_bytes(b"pdf")
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert found == {"notes.pdf"}

@@ -4273,3 +4273,41 @@ def test_scan_project_skips_python_environments_by_content(tmp_path):
     write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
 
     assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_skips_legacy_virtualenvs_without_pyvenv_cfg(tmp_path):
+    # virtualenv < 20 wrote no pyvenv.cfg. Its POSIX (bin/activate +
+    # lib/pythonX.Y/site-packages) and Windows (Scripts/activate +
+    # Lib/site-packages) layouts are still environments, whatever the name.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", "py27env"):
+        write_file(project_root / name / "bin" / "activate", "# activate\n")
+        write_file(
+            project_root / name / "lib" / "python2.7" / "site-packages" / "six.py",
+            "print('six')\n" * 20,
+        )
+    write_file(project_root / "winenv" / "Scripts" / "activate", "# activate\n")
+    write_file(
+        project_root / "winenv" / "Lib" / "site-packages" / "six.py",
+        "print('six')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_mines_half_of_a_legacy_virtualenv_layout(tmp_path):
+    # An activate script alone, or a vendored site-packages alone, is project
+    # content: only both together mark a legacy virtualenv.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "env" / "bin" / "activate", "# activate\n")
+    write_file(project_root / "env" / "bin" / "deploy.sh", "echo stage\n" * 20)
+    write_file(
+        project_root / "vendor" / "lib" / "python3.12" / "site-packages" / "patched.py",
+        "print('patched')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "env/bin/deploy.sh",
+        "vendor/lib/python3.12/site-packages/patched.py",
+    ]

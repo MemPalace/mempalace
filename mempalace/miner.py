@@ -489,10 +489,10 @@ def should_skip_dir(dir_path: Path) -> bool:
       genuine ``src/worktrees`` Python package is NOT under ``.claude`` and
       still mines.
     - Python environments are recognised by their contents, not their name:
-      a directory holding ``pyvenv.cfg`` (PEP 405 virtualenv) or
-      ``conda-meta/`` (conda env) is skipped whatever it is called, while
-      ``env/`` or ``venv/`` without them (e.g. ``env/prod/`` Terraform) still
-      mines.
+      a directory holding ``pyvenv.cfg`` (PEP 405 virtualenv), ``conda-meta/``
+      (conda env) or the legacy virtualenv (< 20) layout is skipped whatever
+      it is called, while ``env/`` or ``venv/`` without them (e.g.
+      ``env/prod/`` Terraform) still mines.
     """
     dirname = dir_path.name
     if dirname in _CONTENT_CHECKED_ENV_DIRS:
@@ -510,8 +510,34 @@ _CONTENT_CHECKED_ENV_DIRS = frozenset({"env", "venv"})
 
 
 def _is_python_environment(dir_path: Path) -> bool:
-    """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``)."""
-    return (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir()
+    """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``).
+
+    virtualenv before 20 wrote no ``pyvenv.cfg``; its environments are
+    recognised by an activate script next to a ``site-packages`` directory
+    (``bin/activate`` + ``lib/python*/site-packages`` on POSIX,
+    ``Scripts/activate`` + ``Lib/site-packages`` on Windows). Both parts
+    are required, so a ``bin/`` of project scripts alone is still mined.
+    """
+    if (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir():
+        return True
+    return _is_legacy_virtualenv(dir_path)
+
+
+def _is_legacy_virtualenv(dir_path: Path) -> bool:
+    """True for a virtualenv < 20 layout, which has no ``pyvenv.cfg``."""
+    if (dir_path / "Scripts" / "activate").is_file() and (
+        dir_path / "Lib" / "site-packages"
+    ).is_dir():
+        return True
+    if not (dir_path / "bin" / "activate").is_file():
+        return False
+    try:
+        return any(
+            site_packages.is_dir()
+            for site_packages in (dir_path / "lib").glob("python*/site-packages")
+        )
+    except OSError:
+        return False
 
 
 def normalize_include_paths(include_ignored: list) -> set:
