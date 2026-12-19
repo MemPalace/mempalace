@@ -11,6 +11,8 @@ than sleeping and hoping a race lines up:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import sqlite3
 import subprocess
@@ -251,6 +253,117 @@ def test_hooks_in_separate_processes_enqueue_one_job_and_spawn_one_daemon(tmp_pa
     assert [j.state for j in queued] == ["queued"]
     assert queued[0].payload["rev"] in range(8)
     assert not spawn_log.exists(), "a hook started a daemon"
+
+
+def test_hook_firing_while_the_queue_is_created_does_not_wait_on_that_setup(tmp_path, monkeypatch):
+    """A hook that fires while another process is still creating the queue
+    file finds either no file or a finished one, never one half set up.
+
+    Created in place, the file is there before it is in WAL mode or has a
+    table, and the hook queues behind the creator's setup until its busy
+    budget runs out. The hook here fires from inside the creator's setup, so
+    that setup cannot finish before the hook does."""
+    path = tmp_path / "queue.sqlite3"
+    real_migrate = daemon_queue.QueueStore._migrate
+    hook_jobs = []
+
+    def migrate_with_a_hook_firing(conn):
+        if not hook_jobs:
+            hook_jobs.append(None)
+            hook = daemon_queue.QueueStore(path, timeout=0.15, wall_clock_busy=True)
+            hook_jobs[0] = hook.enqueue("mine", {"rev": 1}, dedupe_key="K")
+        real_migrate(conn)
+
+    with monkeypatch.context() as m:
+        m.setattr(daemon_queue.QueueStore, "_migrate", staticmethod(migrate_with_a_hook_firing))
+        creator = daemon_queue.QueueStore(path)
+
+    # The creator lost the race to the hook and kept the hook's queue.
+    assert [j.id for j in creator.list(10)] == [hook_jobs[0].id]
+    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".new")]
+    with contextlib.closing(sqlite3.connect(str(path))) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == daemon.QUEUE_SCHEMA_VERSION
+
+
+def test_queue_is_set_up_in_place_where_hard_links_are_refused(tmp_path, monkeypatch):
+    path = tmp_path / "queue.sqlite3"
+
+    def refuse(src, dst):
+        raise PermissionError(errno.EPERM, "hard links not supported", str(dst))
+
+    monkeypatch.setattr(daemon_queue.os, "link", refuse)
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    job = store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    assert [j.id for j in store.list(10)] == [job.id]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["queue.sqlite3"]
+
+
+def test_waiting_hook_keeps_a_finishing_writer_from_checkpointing(tmp_path, monkeypatch):
+    """A writer that commits and closes while a hook waits on it must not run
+    SQLite's close-time checkpoint.
+
+    The last connection to close on a WAL database checkpoints the WAL into
+    the main file and deletes it, holding an exclusive lock through the
+    fsyncs; every other process's tries fail as busy meanwhile, and on a
+    loaded disk that outlasts the hook's budget. Between two tries the hook
+    has no connection of its own open, so the writer it waits on would close
+    last, unless the hook keeps the file open across its retries."""
+    import types
+
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    wal = path.with_name(path.name + "-wal")
+    writer = sqlite3.connect(str(path))
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute(
+        "INSERT INTO jobs (id, kind, payload_json, state, created_at)"
+        " VALUES ('w', 'mine', '{}', 'succeeded', '2026-01-01T00:00:00')"
+    )
+    hook = daemon_queue.QueueStore(path, timeout=5.0, wall_clock_busy=True)
+    wal_after_writer_closed = []
+
+    def sleep(seconds):
+        if not wal_after_writer_closed:
+            writer.commit()
+            writer.close()
+            wal_after_writer_closed.append(wal.exists())
+
+    fake_time = types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep, time=time.time)
+    monkeypatch.setattr(daemon_queue, "time", fake_time)
+    job = hook.enqueue("mine", {"rev": 1}, dedupe_key="K")
+
+    assert wal_after_writer_closed == [True], "the writer checkpointed while the hook waited"
+    assert {j.id for j in daemon_queue.QueueStore(path).list(10)} == {"w", job.id}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_enqueue_syncs_the_wal_after_releasing_the_write_lock(tmp_path, monkeypatch):
+    """A burst of hooks must not queue behind one another's fsyncs: each
+    commit releases the write lock first, then its hook syncs the WAL, so the
+    job is still on disk before the hook returns."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    real_fsync = os.fsync
+    lock_free_during_sync = []
+
+    def fsync(fd):
+        probe = sqlite3.connect(str(path), timeout=0)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            lock_free_during_sync.append(True)
+            probe.rollback()
+        except sqlite3.OperationalError:
+            lock_free_during_sync.append(False)
+        finally:
+            probe.close()
+        real_fsync(fd)
+
+    monkeypatch.setattr(daemon_queue.os, "fsync", fsync)
+    job = daemon_queue.QueueStore(path, wall_clock_busy=True).enqueue("mine", {"rev": 1})
+
+    assert lock_free_during_sync == [True]
+    assert [j.id for j in daemon_queue.QueueStore(path).list(10)] == [job.id]
 
 
 # --- Running job plus one pending rerun ----------------------------------------
