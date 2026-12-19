@@ -336,7 +336,10 @@ def _finalize_candidate_hits(
             ),
         )
 
-    vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    try:
+        vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    except InvalidHybridRankFusionError as exc:
+        return [], _invalid_fusion_result(exc)
     ranked = _hybrid_rank(
         hits,
         query,
@@ -369,6 +372,16 @@ def _search_error_result(error: str, **extra) -> dict:
     out = {"error": error, "results": []}
     out.update(extra)
     return out
+
+
+def _invalid_fusion_result(error: InvalidHybridRankFusionError) -> dict:
+    return _search_error_result(
+        str(error),
+        hint=(
+            "Set MEMPALACE_HYBRID_FUSION or hybrid_rank_fusion in config.json "
+            "to weighted_linear (the default) or rrf, or remove it."
+        ),
+    )
 
 
 def _backend_mismatch_result(error: BackendMismatchError) -> dict:

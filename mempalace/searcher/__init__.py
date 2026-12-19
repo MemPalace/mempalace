@@ -44,6 +44,7 @@ from ..config import (
     DEFAULT_HYBRID_BM25_WEIGHT,
     DEFAULT_HYBRID_RANK_FUSION,
     DEFAULT_HYBRID_VECTOR_WEIGHT,
+    InvalidHybridRankFusionError,
     MempalaceConfig,
     wing_aliases,
 )

@@ -332,6 +332,14 @@ DEFAULT_HYBRID_RANK_FUSION = "weighted_linear"
 _HYBRID_RANK_FUSIONS = frozenset({"weighted_linear", "rrf"})
 
 
+class InvalidHybridRankFusionError(ValueError):
+    """``hybrid_rank_fusion`` / ``MEMPALACE_HYBRID_FUSION`` names no strategy.
+
+    Raised rather than falling back: someone who set ``rrf`` and misspelled it
+    would otherwise get the default ranking with nothing telling them so.
+    """
+
+
 def normalize_milvus_consistency_level(value) -> str:
     raw = str(value).strip() if value else DEFAULT_MILVUS_CONSISTENCY_LEVEL
     normalized = _MILVUS_CONSISTENCY_LEVELS.get(raw.lower())
@@ -1417,27 +1425,27 @@ class MempalaceConfig:
     def hybrid_rank_fusion(self) -> str:
         """Fusion strategy for the hybrid re-rank.
 
-        Read from env ``MEMPALACE_HYBRID_FUSION`` first, then
-        ``hybrid_rank_fusion`` in ``config.json``, then ``"weighted_linear"``.
-        Values are stripped and lower-cased. Invalid values warn and fall back
-        to the default rather than taking retrieval down.
+        Read from env ``MEMPALACE_HYBRID_FUSION`` first (a blank value counts
+        as unset), then ``hybrid_rank_fusion`` in ``config.json``, then
+        ``"weighted_linear"``, which is the ranking search used before the
+        setting existed. Values are stripped and lower-cased.
+
+        Raises :class:`InvalidHybridRankFusionError` for any other value,
+        naming where it came from and the accepted values. Search reports
+        that error instead of silently ranking with the default.
         """
         source = "MEMPALACE_HYBRID_FUSION"
         raw = env_str(source)
         if raw is None:
             source = "hybrid_rank_fusion"
             raw = self._file_config.get(source, DEFAULT_HYBRID_RANK_FUSION)
-        value = str(raw).strip().lower()
+        value = raw.strip().lower() if isinstance(raw, str) else None
         if value in _HYBRID_RANK_FUSIONS:
             return value
-        if first_time("config", "hybrid-rank-fusion", source, repr(raw)):
-            logger.warning(
-                "%s=%r is not a supported hybrid-rank fusion strategy; using %s.",
-                source,
-                raw,
-                DEFAULT_HYBRID_RANK_FUSION,
-            )
-        return DEFAULT_HYBRID_RANK_FUSION
+        allowed = ", ".join(sorted(_HYBRID_RANK_FUSIONS))
+        raise InvalidHybridRankFusionError(
+            f"{source}={raw!r} is not a hybrid-rank fusion strategy; use one of: {allowed}"
+        )
 
     def set_embedding_model(self, model: str) -> None:
         """Persist the embedding-model choice to ``config.json``.

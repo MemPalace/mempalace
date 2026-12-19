@@ -146,6 +146,25 @@ def test_hybrid_rank_edits_change_the_fingerprint(tmp_path, key, value):
     assert _fingerprint(tmp_path, {}) != _fingerprint(tmp_path, {key: value})
 
 
+def test_hub_and_cli_agree_on_equivalent_fusion_spellings(tmp_path):
+    """The fingerprint hashes the resolved strategy, so spellings that search
+    the same way match and a hub is not skipped for a cosmetic difference."""
+    unset = _fingerprint(tmp_path, {})
+    assert unset == _fingerprint(tmp_path, {"hybrid_rank_fusion": "weighted_linear"})
+    assert unset == _fingerprint(tmp_path, {"hybrid_rank_fusion": " Weighted_Linear "})
+    assert _fingerprint(tmp_path, {"hybrid_rank_fusion": "rrf"}) == _fingerprint(
+        tmp_path, {"hybrid_rank_fusion": " RRF "}
+    )
+
+
+def test_an_invalid_fusion_keeps_the_fingerprint_total(tmp_path):
+    payload = {"hybrid_rank_fusion": "rff"}
+    first = _fingerprint(tmp_path, payload)
+    assert first == _fingerprint(tmp_path, payload)
+    assert first != _fingerprint(tmp_path, {})
+    assert first != _fingerprint(tmp_path, {"hybrid_rank_fusion": "rrf"})
+
+
 def test_pgvector_shared_namespace_changes_the_fingerprint(monkeypatch, tmp_path):
     monkeypatch.setattr("mempalace.palace.resolve_backend_name", lambda _path: "pgvector")
     base = {"backend": "pgvector", "pgvector_dsn": "postgresql://localhost/mp"}

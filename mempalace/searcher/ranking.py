@@ -85,41 +85,55 @@ def _resolve_stop_words(lang: Optional[str]) -> frozenset:
 _RRF_K = 60
 
 
+def _hybrid_rank_config():
+    """A fresh ``MempalaceConfig``, or ``None`` when it cannot be loaded."""
+    try:
+        return MempalaceConfig()
+    except Exception:
+        logger.debug("hybrid rank config could not be loaded, using defaults", exc_info=True)
+        return None
+
+
+def _hybrid_rank_weights_from(cfg) -> tuple[float, float]:
+    """The vector/BM25 weights ``cfg`` resolves, or the defaults on any failure."""
+    if cfg is not None:
+        try:
+            return float(cfg.hybrid_rank_vector_weight), float(cfg.hybrid_rank_bm25_weight)
+        except Exception:
+            logger.debug("hybrid rank weight resolution failed, using defaults", exc_info=True)
+    return DEFAULT_HYBRID_VECTOR_WEIGHT, DEFAULT_HYBRID_BM25_WEIGHT
+
+
 def _resolve_hybrid_rank_settings() -> tuple[float, float, str]:
     """Resolve all hybrid-rank settings from one config instance.
 
     Reads ``MempalaceConfig().hybrid_rank_vector_weight`` /
     ``.hybrid_rank_bm25_weight`` — which themselves resolve env var
     (``MEMPALACE_HYBRID_VECTOR_WEIGHT`` / ``MEMPALACE_HYBRID_BM25_WEIGHT``)
-    > ``config.json`` > the built-in defaults (0.6 / 0.4). Any failure — a
-    config that cannot be read or a setting that failed validation — falls
-    back to the same defaults, so a bad config value never takes a search
-    down. Leaving the settings unset reproduces the previously-hardcoded
-    blend byte-for-byte.
+    > ``config.json`` > the built-in defaults (0.6 / 0.4) — and
+    ``.hybrid_rank_fusion`` (``MEMPALACE_HYBRID_FUSION`` > ``config.json`` >
+    ``weighted_linear``). A config that cannot be read or a weight that failed
+    validation falls back to the defaults, so those never take a search down.
+    Leaving everything unset reproduces the previously-hardcoded blend
+    byte-for-byte.
+
+    An unknown fusion strategy is the exception: it raises
+    :class:`InvalidHybridRankFusionError`, because ranking with a strategy the
+    caller did not choose would look like a working search.
     """
-    try:
-        cfg = MempalaceConfig()
-        vector_weight = float(cfg.hybrid_rank_vector_weight)
-        bm25_weight = float(cfg.hybrid_rank_bm25_weight)
-        fusion = cfg.hybrid_rank_fusion
-        return vector_weight, bm25_weight, fusion
-    except Exception:
-        logger.debug("hybrid rank setting resolution failed, using defaults", exc_info=True)
-        return (
-            DEFAULT_HYBRID_VECTOR_WEIGHT,
-            DEFAULT_HYBRID_BM25_WEIGHT,
-            DEFAULT_HYBRID_RANK_FUSION,
-        )
+    cfg = _hybrid_rank_config()
+    vector_weight, bm25_weight = _hybrid_rank_weights_from(cfg)
+    fusion = DEFAULT_HYBRID_RANK_FUSION if cfg is None else cfg.hybrid_rank_fusion
+    return vector_weight, bm25_weight, fusion
 
 
 def _resolve_hybrid_rank_weights() -> tuple:
     """Resolve the vector/BM25 weights for the hybrid re-rank."""
-    vector_weight, bm25_weight, _ = _resolve_hybrid_rank_settings()
-    return vector_weight, bm25_weight
+    return _hybrid_rank_weights_from(_hybrid_rank_config())
 
 
 def _resolve_hybrid_rank_fusion() -> str:
-    """Resolve the hybrid fusion strategy without letting config break search."""
+    """Resolve the hybrid fusion strategy; an unknown one raises."""
     _, _, fusion = _resolve_hybrid_rank_settings()
     return fusion
 

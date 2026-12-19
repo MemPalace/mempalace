@@ -466,3 +466,179 @@ def test_hybrid_rank_normalizes_fusion_and_rejects_unknown_values():
     assert _hybrid_rank([result], "alpha", fusion=" RrF ") == [result]
     with pytest.raises(ValueError, match="fusion must be one of"):
         _hybrid_rank([result], "alpha", fusion="bogus")
+
+
+# ── default-fusion parity ─────────────────────────────────────────────────
+# ``_reference_weighted_linear_rank`` is the re-rank exactly as it stood before
+# the fusion setting existed. The default (and explicit ``weighted_linear``)
+# must reproduce it bit for bit: same scores, same order, same bm25_score.
+
+
+def _reference_weighted_linear_rank(results, query, vector_weight, bm25_weight, metric):
+    import math
+
+    from mempalace.lexical import bm25_scores
+    from mempalace.search_util import (
+        _boosted_cosine_distance,
+        _distance_to_similarity,
+        _metric_scale_distance,
+    )
+    from mempalace.timeutil import recency_key
+
+    if not results:
+        return results
+    docs = [r.get("text", "") for r in results]
+    bm25_raw = bm25_scores(query, docs, stop_words=frozenset())
+    max_bm25 = max(bm25_raw) if bm25_raw else 0.0
+    bm25_norm = [s / max_bm25 for s in bm25_raw] if max_bm25 > 0 else [0.0] * len(bm25_raw)
+    scored = []
+    for r, raw, norm in zip(results, bm25_raw, bm25_norm):
+        distance = r.get("distance")
+        boost = r.get("closet_boost") or 0.0
+        if boost and distance is not None:
+            boosted = _boosted_cosine_distance(distance, boost, metric)
+            distance = _metric_scale_distance(boosted, metric)
+        vec_sim = _distance_to_similarity(distance, metric)
+        r["bm25_score"] = round(raw, 3)
+        scored.append((vector_weight * vec_sim + bm25_weight * norm, r))
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            -pair[1]["distance"] if pair[1].get("distance") is not None else -math.inf,
+            recency_key(
+                pair[1].get("authored_at") or pair[1].get("metadata", {}).get("authored_at")
+            ),
+        ),
+        reverse=True,
+    )
+    results[:] = [r for _, r in scored]
+    return results
+
+
+def _random_candidates(rng, metric):
+    words = ["auth", "jwt", "token", "kafka", "timeout", "postgres", "query", "zebra"]
+    candidates = []
+    for index in range(rng.randint(1, 12)):
+        text = " ".join(rng.choice(words) for _ in range(rng.randint(0, 6)))
+        if metric == "ip":
+            distance = rng.choice([None, round(rng.uniform(-0.5, 1.5), 2)])
+        else:
+            distance = rng.choice([None, round(rng.uniform(0.0, 2.0), 2), 0.5])
+        candidate = {"id": index, "text": text, "distance": distance}
+        if rng.random() < 0.3:
+            candidate["closet_boost"] = rng.choice([0.1, 0.4])
+        if rng.random() < 0.3:
+            candidate["authored_at"] = rng.choice(
+                ["2026-06-21T10:00:00Z", "2026-06-27T10:00:00Z", "2026-06-27T12:00:00+02:00"]
+            )
+        candidates.append(candidate)
+    return candidates
+
+
+@pytest.mark.parametrize("metric", ["cosine", "l2", "ip"])
+@pytest.mark.parametrize("weights", [{}, {"vector_weight": 0.2, "bm25_weight": 0.8}])
+@pytest.mark.parametrize("fusion", [{}, {"fusion": "weighted_linear"}])
+def test_default_fusion_is_bit_identical_to_the_pre_setting_rank(metric, weights, fusion):
+    import copy
+    import random
+
+    rng = random.Random(f"{metric}-{sorted(weights.items())}-{sorted(fusion.items())}")
+    query = "auth token timeout"
+    for _ in range(200):
+        candidates = _random_candidates(rng, metric)
+        expected = _reference_weighted_linear_rank(
+            copy.deepcopy(candidates),
+            query,
+            weights.get("vector_weight", 0.6),
+            weights.get("bm25_weight", 0.4),
+            metric,
+        )
+        actual = _hybrid_rank(copy.deepcopy(candidates), query, metric=metric, **weights, **fusion)
+        assert actual == expected
+
+
+def test_resolved_default_settings_are_the_pre_setting_blend(monkeypatch, tmp_path):
+    for name in (
+        "MEMPALACE_HYBRID_VECTOR_WEIGHT",
+        "MEMPALACE_HYBRID_BM25_WEIGHT",
+        "MEMPALACE_HYBRID_FUSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    settings = _resolve_hybrid_rank_settings()
+    assert settings == (0.6, 0.4, "weighted_linear")
+    assert [type(value) for value in settings] == [float, float, str]
+
+
+def test_rrf_scores_are_the_reciprocal_rank_sum():
+    """Each candidate scores 1/(60 + vector rank) + 1/(60 + BM25 rank)."""
+    query = "kafka timeout"
+    candidates = [
+        {"text": "kafka", "distance": 0.1},  # vector 1, BM25 2
+        {"text": "unrelated words", "distance": 0.2},  # vector 2, no BM25
+        {"text": "kafka timeout", "distance": 0.9},  # vector 3, BM25 1
+    ]
+    ranked = _hybrid_rank([dict(c) for c in candidates], query, fusion="rrf")
+
+    # kafka = 1/61 + 1/62 = 0.03252; kafka timeout = 1/63 + 1/61 = 0.03227;
+    # unrelated = 1/62 = 0.01613.
+    assert [r["text"] for r in ranked] == ["kafka", "kafka timeout", "unrelated words"]
+    assert all("bm25_score" in r for r in ranked)
+
+
+# ── an unknown fusion strategy is a clear error, never a silent default ──
+
+
+def test_resolve_hybrid_rank_settings_raises_on_unknown_fusion(monkeypatch):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+    with pytest.raises(InvalidHybridRankFusionError, match="MEMPALACE_HYBRID_FUSION='rff'"):
+        _resolve_hybrid_rank_settings()
+    # The weights alone still resolve: only the fusion choice is unusable.
+    assert _resolve_hybrid_rank_weights() == (0.6, 0.4)
+
+
+def test_search_memories_reports_an_unknown_fusion(tmp_path, monkeypatch):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+
+    result = search_memories("Kafka rebalance timeout", palace, n_results=3)
+
+    assert result["results"] == []
+    assert result["error"] == (
+        "MEMPALACE_HYBRID_FUSION='rff' is not a hybrid-rank fusion strategy; "
+        "use one of: rrf, weighted_linear"
+    )
+    assert "weighted_linear" in result["hint"]
+
+
+def test_cli_search_reports_an_unknown_fusion(tmp_path, monkeypatch, capsys):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+
+    with pytest.raises(searcher_mod.SearchError, match="MEMPALACE_HYBRID_FUSION='rff'"):
+        searcher_mod.search("Kafka rebalance timeout", palace, n_results=3)
+    assert "MEMPALACE_HYBRID_FUSION='rff'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fusion", ["weighted_linear", "rrf"])
+def test_search_memories_ranks_with_each_strategy(tmp_path, monkeypatch, fusion):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", fusion)
+    seen = []
+    real_hybrid_rank = searcher_mod._hybrid_rank
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs.get("fusion"))
+        return real_hybrid_rank(*args, **kwargs)
+
+    monkeypatch.setattr(searcher_mod, "_hybrid_rank", _spy)
+    result = _search("Kafka rebalance timeout", palace, n_results=3)
+
+    assert "error" not in result
+    assert "fixture_D4.md" in [h["source_file"] for h in result["results"]]
+    assert seen and set(seen) == {fusion}

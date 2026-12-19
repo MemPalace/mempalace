@@ -1434,34 +1434,33 @@ def test_hybrid_rank_fusion_normalizes_case_and_whitespace(tmp_path, monkeypatch
     assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == value.strip().lower()
 
 
-@pytest.mark.parametrize("bad", ["", "unknown", 7, None])
-def test_hybrid_rank_fusion_invalid_values_fall_back_to_default(tmp_path, monkeypatch, caplog, bad):
-    from mempalace import _once
+@pytest.mark.parametrize("bad", ["", "unknown", "rff", 7, None, ["rrf"]])
+def test_hybrid_rank_fusion_invalid_config_value_raises_a_clear_error(tmp_path, monkeypatch, bad):
+    from mempalace.config import InvalidHybridRankFusionError
 
-    _once.reset()
     _clear_hybrid_env(monkeypatch)
     with open(tmp_path / "config.json", "w") as f:
         json.dump({"hybrid_rank_fusion": bad}, f)
-    with caplog.at_level("WARNING", logger="mempalace.config"):
-        assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
-    assert any(
-        "hybrid_rank_fusion" in r.getMessage() and "not a supported" in r.getMessage()
-        for r in caplog.records
-    )
+    with pytest.raises(InvalidHybridRankFusionError) as exc_info:
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
+    message = str(exc_info.value)
+    assert f"hybrid_rank_fusion={bad!r}" in message
+    assert "use one of: rrf, weighted_linear" in message
+    assert isinstance(exc_info.value, ValueError)
 
 
-def test_hybrid_rank_fusion_invalid_env_warns_and_falls_back(tmp_path, monkeypatch, caplog):
-    from mempalace import _once
+def test_hybrid_rank_fusion_invalid_env_raises_naming_the_env_var(tmp_path, monkeypatch):
+    from mempalace.config import InvalidHybridRankFusionError
 
-    _once.reset()
     _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
     monkeypatch.setenv(_HYBRID_FUSION_ENV, "borda")
-    with caplog.at_level("WARNING", logger="mempalace.config"):
-        assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
-    assert any(
-        _HYBRID_FUSION_ENV in r.getMessage() and "not a supported" in r.getMessage()
-        for r in caplog.records
-    )
+    with pytest.raises(
+        InvalidHybridRankFusionError,
+        match=r"MEMPALACE_HYBRID_FUSION='borda' is not a hybrid-rank fusion strategy",
+    ):
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
 
 
 # --- XDG Base Directory ---

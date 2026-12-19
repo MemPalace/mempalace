@@ -18,7 +18,7 @@ Located at `~/.mempalace/config.json`:
 | `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
-| `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` or reciprocal-rank fusion (`rrf`, k=60) |
+| `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` (the ranking search has always used) or reciprocal-rank fusion (`rrf`, k=60). Any other value makes search fail with an error naming the setting and the accepted values |
 | `hybrid_rank_vector_weight` | `0.6` | Vector-similarity weight for `weighted_linear`; ignored by `rrf` |
 | `hybrid_rank_bm25_weight` | `0.4` | BM25 weight for `weighted_linear`; ignored by `rrf` |
 | `max_backups` | `10` | How many timestamped palace backups to keep before the oldest are pruned. Applies to `mempalace migrate` (`<palace>.pre-migrate.*`) and `mempalace repair max-seq-id` (`chroma.sqlite3.max-seq-id-backup-*`), which each write a full copy every run. Set to `0` to keep every backup (e.g. when an external retention policy manages cleanup). |
@@ -312,7 +312,7 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS` | Override `integrity_full_check_interval_hours` (`0` disables the interval trigger) |
 | `MEMPALACE_MIN_FREE_DISK_MB` | Override `min_free_disk_mb` (`0` disables the free-space check) |
 | `MEMPALACE_HNSW_MAX_LINK_RATIO` | Override `hnsw_max_link_ratio` (`0` disables the segment-growth check) |
-| `MEMPALACE_HYBRID_FUSION` | Override `hybrid_rank_fusion` (`weighted_linear` or `rrf`; default `weighted_linear`) |
+| `MEMPALACE_HYBRID_FUSION` | Override `hybrid_rank_fusion` (`weighted_linear` or `rrf`; default `weighted_linear`; any other value is an error) |
 | `MEMPALACE_HYBRID_VECTOR_WEIGHT` | Override `hybrid_rank_vector_weight` (default `0.6`; used only by `weighted_linear`) |
 | `MEMPALACE_HYBRID_BM25_WEIGHT` | Override `hybrid_rank_bm25_weight` (default `0.4`; used only by `weighted_linear`) |
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |

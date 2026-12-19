@@ -13,7 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
   `hybrid_rank_fusion` in `config.json`, selects the unchanged
   `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
-  weights apply only to `weighted_linear`. (#1553)
+  weights apply only to `weighted_linear`. Leaving it unset ranks exactly as
+  before. Any other value makes search fail with an error that names the
+  setting and the accepted values, instead of quietly ranking with the
+  default. A hub and the CLI compare the resolved strategy, so a CLI search
+  is only forwarded to a hub that ranks the same way. (#1553)
 
 ### Bug Fixes
 
