@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import logging
 import os
@@ -24,12 +25,11 @@ from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib import error as urlerror, request as urlrequest
 from urllib.parse import parse_qs, urlparse
 
-from . import paths
+from . import paths, server_registry
 from ._env import env_float, env_int
-from ._net import NoRedirectHandler as _NoRedirectHandler, bind_without_reverse_dns
+from ._net import bind_without_reverse_dns
 from ._proc import (
     kernel32 as _kernel32,
     pid_alive as _pid_alive,
@@ -109,6 +109,20 @@ def _chmod_dir_private(path: Path) -> None:
 
 class DaemonError(RuntimeError):
     """Raised when daemon client operations fail."""
+
+
+class DaemonNotAccepted(DaemonError):
+    """The daemon provably did not act on the request.
+
+    Raised when the listener could not be reached or verified, when sending
+    the request failed (the daemon reads the whole body before it acts), or
+    when the daemon answered with an error status (``/jobs`` answers 202 only
+    after the job is queued). ``status`` is that error status, if any.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class DaemonWaitTimeout(DaemonError):
@@ -932,6 +946,10 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 ) from exc
 
         token = ensure_token(palace_path)
+        # A fresh key for this run, written beside the token in the private
+        # endpoint file: clients make the listener prove it holds this key
+        # before they send it the token.
+        listener_key = server_registry.new_listener_key()
         # Backend resolution above is only the ownership decision. Preserve
         # the caller's explicit/implicit distinction in queued payloads:
         # DaemonRuntime historically injects a backend only when one was
@@ -975,7 +993,33 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8")) if raw else {}
 
+        def _send_proof(self, query: str) -> None:
+            nonce = (parse_qs(query).get("nonce") or [""])[0]
+            if not server_registry.valid_listener_nonce(nonce):
+                _json_response(self, 400, {"error": "invalid nonce"})
+                return
+            proof = server_registry.listener_proof(
+                listener_key,
+                nonce,
+                self.connection.getsockname(),
+                context=server_registry.DAEMON_PROOF_CONTEXT,
+            )
+            body = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header(server_registry.LISTENER_PROOF_HEADER, proof)
+            self.end_headers()
+            self.wfile.write(body)
+            # Kept open: the client sends its authorized request on this
+            # same connection.
+
         def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/proof":
+                # Credential-free: it reveals nothing but proof of the key.
+                self._send_proof(parsed.query)
+                return
             if not self._authorized():
                 return
             try:
@@ -1058,9 +1102,18 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
 
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
-        allow_reuse_address = True
+        # Windows SO_REUSEADDR lets a second socket bind a port that is already
+        # listening, and that socket then takes connections meant for this one.
+        # Windows gets SO_EXCLUSIVEADDRUSE instead (see server_bind); POSIX keeps
+        # SO_REUSEADDR, which there only allows a rebind past TIME_WAIT.
+        allow_reuse_address = sys.platform != "win32"
+        allow_reuse_port = False
 
         def server_bind(self):
+            if sys.platform == "win32":
+                import socket
+
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             # Not HTTPServer's bind: that one resolves 127.0.0.1 back to a name,
             # and on a host with slow or absent reverse DNS it blocked daemon
             # startup for ~30s, which looked exactly like the daemon never
@@ -1086,6 +1139,7 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 "pid": os.getpid(),
                 "palace_path": palace_path,
                 "started_at": _now(),
+                "listener_key": listener_key,
             }
             _write_private(endpoint_path(palace_path), json.dumps(endpoint, indent=2) + "\n")
             _write_private(pid_path(palace_path), f"{os.getpid()}\n")
@@ -1156,20 +1210,19 @@ class DaemonClient:
         pid = endpoint.get("pid")
         if pid is not None and not _pid_alive(int(pid)):
             raise DaemonError("daemon endpoint pid is not alive")
+        # A live pid is not enough: a reused pid is alive too, and any process
+        # can take the port of a daemon that died. Every request first makes
+        # the listener prove it holds this run's key (see _verified_connection).
+        key = endpoint.get("listener_key")
+        if not isinstance(key, str) or not key:
+            raise DaemonError(
+                "the daemon endpoint has no listener key (an older MemPalace "
+                "started it); stop that daemon and start it again"
+            )
+        self.listener_key = key
         self.token = read_token(self.palace_path)
         self.host = endpoint.get("host") or HOST
         self.port = int(port)
-        # The daemon is always on 127.0.0.1, so a request must never go through
-        # an HTTP proxy. Building an opener with an empty ProxyHandler bypasses
-        # urllib's proxy discovery entirely. On macOS that discovery
-        # (urllib.request._scproxy, via the SystemConfiguration framework) runs
-        # on the first request to any host and is NOT bounded by the per-request
-        # timeout — on a CI runner with no network it can hang for tens of
-        # seconds, which looks exactly like the daemon never came up. A no-proxy
-        # opener is the correct production choice here and also removes that hang.
-        # It follows no redirect either: the daemon token travels only to
-        # the daemon's own loopback endpoint.
-        self._opener = urlrequest.build_opener(urlrequest.ProxyHandler({}), _NoRedirectHandler)
 
     @property
     def base_url(self) -> str:
@@ -1184,27 +1237,39 @@ class DaemonClient:
         timeout: float = 5.0,
     ) -> dict[str, Any]:
         data = None if body is None else dumps_internal(body).encode("utf-8")
-        req = urlrequest.Request(
-            self.base_url + path,
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-            },
-        )
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        # http.client, not urllib: no proxy discovery (on macOS urllib's runs
+        # unbounded by the timeout), no redirects, and the request goes on the
+        # connection whose listener just proved it is this daemon.
+        transport_errors = (OSError, ValueError, http.client.HTTPException)
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except urlerror.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            conn = self._verified_connection(timeout)
+        except DaemonError:
+            raise
+        except transport_errors as exc:
+            raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+        try:
+            try:
+                conn.request(method, path, body=data, headers=headers)
+            except transport_errors as exc:
+                # The daemon reads the whole body before it acts on it.
+                raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+            try:
+                resp = conn.getresponse()
+                status = resp.status
+                raw = resp.read().decode("utf-8", errors="replace")
+            except transport_errors as exc:
+                # The request was sent: the daemon may have acted on it.
+                raise DaemonError(str(exc) or type(exc).__name__) from exc
+        finally:
+            conn.close()
+        if not 200 <= status < 300:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                payload = {"error": raw or str(exc)}
-            raise DaemonError(str(payload.get("error", exc))) from exc
-        except OSError as exc:
-            raise DaemonError(str(exc)) from exc
+                payload = None
+            error = payload.get("error") if isinstance(payload, dict) else None
+            raise DaemonNotAccepted(str(error or raw or f"HTTP {status}"), status=status)
         if not raw:
             return {}
         try:
@@ -1214,6 +1279,24 @@ class DaemonClient:
             # proxy HTML) shouldn't surface as a bare JSONDecodeError to callers
             # that only know how to handle DaemonError.
             raise DaemonError(f"daemon returned non-JSON response: {raw[:200]!r}") from exc
+
+    def _verified_connection(self, timeout: float) -> http.client.HTTPConnection:
+        """An open connection to the daemon, after it proved it holds this run's key."""
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            server_registry.prove_listener(
+                conn, self.listener_key, "/proof", context=server_registry.DAEMON_PROOF_CONTEXT
+            )
+            return conn
+        except server_registry.ListenerIdentityError as exc:
+            conn.close()
+            raise DaemonNotAccepted(
+                f"the process at {self.base_url} did not prove it is this palace's daemon "
+                f"({exc}); sending it nothing"
+            ) from exc
+        except BaseException:
+            conn.close()
+            raise
 
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         return self.request("GET", "/health", timeout=timeout)
@@ -1451,6 +1534,40 @@ def _registration_state(palace_path: str) -> tuple[str, int | None]:
     return "live", pid
 
 
+def _registered_by_older_version(palace_path: str) -> bool:
+    """Whether the registration predates listener keys, so no client can verify it."""
+    try:
+        endpoint = _read_endpoint(palace_path)
+    except (DaemonError, ValueError):
+        return False
+    return isinstance(endpoint, dict) and not endpoint.get("listener_key")
+
+
+def _live_but_unreachable(palace_path: str, pid: int, what: str) -> str:
+    if _registered_by_older_version(palace_path):
+        return (
+            f"daemon pid {pid} was started by an older MemPalace, which clients can no "
+            "longer verify, so it is sent nothing. Stop that process "
+            f"({_stop_hint(pid)}) and start the daemon again."
+        )
+    return what
+
+
+def unreachable_daemon_message(palace_path: str) -> str | None:
+    """Why a registered daemon that is still running cannot be used, or None.
+
+    For callers whose probe failed: None when no live daemon is registered.
+    """
+    state, pid = _registration_state(canonical_palace_path(palace_path))
+    if state != "live" or pid is None:
+        return None
+    return _live_but_unreachable(
+        palace_path,
+        pid,
+        f"daemon pid {pid} is running but did not answer the health probe (busy or wedged)",
+    )
+
+
 def _refuse_live_registration(palace_path: str) -> None:
     """Raise when a registered daemon is alive but did not answer the probe.
 
@@ -1461,10 +1578,14 @@ def _refuse_live_registration(palace_path: str) -> None:
     state, registered_pid = _registration_state(palace_path)
     if state == "live":
         raise DaemonError(
-            f"daemon pid {registered_pid} is running but did not answer the "
-            "health probe (busy or wedged); not starting a second one. "
-            f"Retry later, or stop that process ({_stop_hint(registered_pid)}) "
-            "and start again."
+            _live_but_unreachable(
+                palace_path,
+                registered_pid,
+                f"daemon pid {registered_pid} is running but did not answer the "
+                "health probe (busy or wedged); not starting a second one. "
+                f"Retry later, or stop that process ({_stop_hint(registered_pid)}) "
+                "and start again.",
+            )
         )
 
 
@@ -1699,10 +1820,14 @@ def stop_daemon(palace_path: str) -> bool:
     state, pid = _registration_state(palace_path)
     if state == "live":
         raise DaemonError(
-            f"daemon pid {pid} is registered and running but did not answer the "
-            "health probe (busy or wedged), so it cannot be asked to stop. Wait "
-            f"for it, or stop that process ({_stop_hint(pid)}); its registration "
-            "is kept until it exits."
+            _live_but_unreachable(
+                palace_path,
+                pid,
+                f"daemon pid {pid} is registered and running but did not answer the "
+                "health probe (busy or wedged), so it cannot be asked to stop. Wait "
+                f"for it, or stop that process ({_stop_hint(pid)}); its registration "
+                "is kept until it exits.",
+            )
         )
     if state == "stale":
         # A start in flight replaces the stale files itself; removing them now

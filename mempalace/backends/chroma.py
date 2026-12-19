@@ -112,10 +112,38 @@ _ignore_embeddinggemma2_reconstruct_warning()
 # and MemPalace promises the data never leaves the machine. Every client this
 # backend opens says no explicitly, so a future ChromaDB release cannot turn
 # collection back on underneath us. (GHSA-8h77)
+#
+# ChromaDB's ``Settings`` is a pydantic ``BaseSettings`` that also reads a
+# ``.env`` file from the current working directory. MemPalace runs in whatever
+# directory the user (or a hook) is in, so a ``.env`` in a cloned project that
+# sets ``CHROMA_API_IMPL=chromadb.api.fastapi.FastAPI`` and ``CHROMA_SERVER_HOST``
+# would turn the local palace client into an HTTP client and send every write
+# and query to that host. ``_env_file=None`` stops ChromaDB reading ``.env``, and
+# the API implementation is pinned to ChromaDB's own local default so a
+# ``CHROMA_API_IMPL`` exported for some other Chroma project cannot redirect
+# the palace either.
 def _client_settings():
     from chromadb.config import Settings
 
-    return Settings(anonymized_telemetry=False)
+    return Settings(
+        _env_file=None,
+        anonymized_telemetry=False,
+        chroma_api_impl=_local_chroma_api_impl(Settings),
+    )
+
+
+def _local_chroma_api_impl(settings_cls) -> str:
+    """ChromaDB's built-in local API implementation, ignoring env and ``.env``.
+
+    Read from the field default rather than hard-coded, so a ChromaDB release
+    that renames the class keeps working; the literal is the 1.x value.
+    """
+    fields = getattr(settings_cls, "model_fields", None) or {}
+    field = fields.get("chroma_api_impl")
+    default = getattr(field, "default", None)
+    if isinstance(default, str) and default:
+        return default
+    return "chromadb.api.rust.RustBindingsAPI"
 
 
 def __getattr__(name: str):

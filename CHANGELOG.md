@@ -10,6 +10,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- **A loopback hub now requires its bearer token.** `mempalace serve` and
+  `mempalace-mcp --transport http` on `127.0.0.1` reuse or create the palace's
+  stored `0600` token, as a network bind already did. The CLI, the save hooks,
+  the stdio and light proxies and the palace sidecar read that token, so they
+  need nothing new. An HTTP client you configured by hand against
+  `http://127.0.0.1:8765/mcp` or `/mcp/light` with no `Authorization` header
+  now gets 401: add the token from the path `serve` prints. `--no-token` is
+  the explicit opt-out on a plain loopback bind.
+- **A hub other machines can reach mines only under allowed roots.** List them
+  in `config.json` `mine_allowed_roots` or `MEMPALACE_MINE_ALLOWED_ROOTS`
+  (separated by `os.pathsep`) on the hub's host. With none listed, such a hub
+  refuses every mine, including the ones the CLI, save hooks, stdio and light
+  agents on its own host hand to it, so list their project and transcript
+  directories. Once listed, the roots confine every `mempalace_mine` call.
+  List them too for a loopback hub behind a proxy that adds no forwarding
+  headers (nginx's plain `proxy_pass`, `ssh -R`, `socat`). Entries must be
+  absolute paths; while any is not, every mine is refused.
+- **`mempalace_mine` refuses a source that contains MemPalace's own data**,
+  such as `~` with the default `~/.mempalace` layout, or a folder holding the
+  palace. Mine a narrower directory.
+- **Restart `mempalace serve` after upgrading.** Local clients now check that
+  the hub proves who it is before they send it anything, using a key the hub
+  writes into its `serverinfo.json`. A hub started by an older MemPalace
+  writes no key, so until it restarts the CLI, hooks and proxies treat it as
+  unreachable and say so. The same goes for a palace daemon: stop one an
+  older version started (`mempalace daemon stop` names the process to end)
+  and start it again.
+
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
   differently spelled wing are not moved automatically. Re-mining the same
@@ -551,6 +579,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- **A loopback hub no longer serves every tool to any local process.** It
+  required no token, so another process or OS user on the machine could call
+  every tool, delete and diary tools included, and mine any directory the hub
+  could read, then read it back through search. The hub now requires the
+  palace's stored token on loopback too (`--no-token` opts out).
+- **`mempalace_mine` no longer reads MemPalace's own data or, for a caller on
+  another machine, anything outside the allowed roots.** A mine source inside
+  the palace (whose `peers.json` holds peer tokens), the config directory,
+  `~/.mempalace` (hub and daemon tokens), the daemon state root, the hub's TLS
+  files or the files holding its token or Qdrant key, or one containing them, is refused
+  on every transport, whatever its spelling (`\\?\`, UNC or case variants
+  are compared by file identity), and `include_ignored` entries must stay
+  inside the source. A hub other machines can reach, or a request that
+  carries proxy headers or comes from another address, mines only under
+  `mine_allowed_roots`, so a token holder can no longer read the host's files.
+- **Local clients no longer hand the hub token to a process that took the
+  hub's port.** They trusted `serverinfo.json` whenever its recorded process
+  ID was alive, and a reused ID counts as alive. A hub stopped by force left
+  that record behind, so another local user who bound the recorded port
+  received the stored token and the payload of every forwarded call, such as
+  diary entries. Each hub run now writes a fresh key into its private
+  `serverinfo.json`, and a client sends a request only after the listener has
+  proved knowledge of that key over a fresh nonce and the exact socket
+  address, on the same connection. That also stops a process that answers on
+  another address the recorded host name resolves to (`localhost` reaching
+  `::1`).
+- **The palace daemon's token goes only to the daemon that registered.**
+  Its clients trusted `endpoint.json` whenever the recorded process ID was
+  alive, so a process that took the port of a daemon that had died received
+  the daemon token, even on the health probe, and every queued payload. The
+  daemon now writes a fresh key into its private `endpoint.json`, and clients
+  send a request only on a connection whose listener proved knowledge of that
+  key. On Windows the daemon also stops sharing its port: it bound with
+  `SO_REUSEADDR`, which let a second socket bind the same port and take its
+  connections, and now takes it exclusively.
+- **Extract-mode mines stay inside their source on Windows.** The scan
+  descended into NTFS junctions, so a junction under the source pulled in
+  documents from wherever it pointed.
 - **The Cursor hooks no longer run Python code from the workspace.** Cursor
   starts the hooks in the open project, and `python -c` puts that directory
   first on `sys.path`, so a `json.py` in a cloned repository ran as the user
@@ -558,6 +624,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   inline helper drops the working-directory entry before its first import,
   which also covers Python 3.10, where the variable is ignored. Run
   `hooks/cursor/install.sh` again to copy the fixed scripts into place.
+- **A `.env` file in the working directory can no longer redirect the
+  palace.** ChromaDB's settings read `.env` from the current directory, and
+  MemPalace runs wherever the user or a hook is. A `.env` in a cloned
+  project that set `CHROMA_API_IMPL` and `CHROMA_SERVER_HOST` turned the
+  local palace client into an HTTP client, so mines, searches and writes went
+  to that host. Every client the Chroma backend opens now ignores `.env` and
+  pins ChromaDB's local API, which also stops a `CHROMA_API_IMPL` exported for
+  another Chroma project from taking over the palace.
 
 ## [3.12.0] — 2026-11-12
 

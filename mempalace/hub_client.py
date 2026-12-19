@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import logging
 import os
 import urllib.error
-import urllib.request
 from typing import Mapping
+from urllib.parse import urlsplit
 
-from . import _net
 from ._env import env_bool, env_str
 from .stored_text import EXACT_WIRE_HEADER, dumps_internal
 
@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 HUB_FORWARD_ENV = "MEMPALACE_HUB_FORWARD"
 HUB_PROXY_TIMEOUT_S = 600.0
 HUB_HEALTH_TIMEOUT_S = 0.75
+# Upper bound for the listener check that opens every forwarded request; the
+# request itself then gets its own, longer timeout.
+HUB_VERIFY_TIMEOUT_S = 30.0
 # A hook-budgeted caller cannot wait the proxy's 600 s, but a palace write
 # queues behind whatever the hub is already running, so this is long enough
 # that a slow-but-live hub is not mistaken for a dead one.
@@ -154,6 +157,11 @@ FORWARD_ERRORS = (
 )
 
 
+def sent_nothing(exc: BaseException) -> bool:
+    """Whether the request was refused before any byte of it was sent."""
+    return isinstance(exc, HubIdentityError)
+
+
 def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
     """The JSON-RPC error for a request the hub may have run but did not answer.
 
@@ -161,30 +169,68 @@ def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
     """
     if request.get("id") is None:
         return None
+    if getattr(exc, "code", None) == 401:
+        # The auth gate refused it before dispatch: nothing ran.
+        hint = (
+            "The palace hub refused this client's bearer token. Local clients send "
+            "the token stored under ~/.mempalace/server/; run as the user that "
+            "started the hub, or set MEMPALACE_MCP_HTTP_TOKEN to the hub's token."
+        )
+    else:
+        hint = (
+            "The palace hub did not complete this request. Mutating tools "
+            "are not replayed locally — the hub may still be executing the "
+            "call. Check the hub process, then retry."
+        )
     return {
         "jsonrpc": "2.0",
         "id": request.get("id"),
         "error": {
             "code": -32000,
             "message": f"palace hub proxy failed: {exc}",
-            "data": {
-                "hub": base_url,
-                "hint": (
-                    "The palace hub did not complete this request. Mutating tools "
-                    "are not replayed locally — the hub may still be executing the "
-                    "call. Check the hub process, then retry."
-                ),
-            },
+            "data": {"hub": base_url, "hint": hint},
         },
     }
+
+
+class HubIdentityError(ConnectionError):
+    """The process at the recorded address did not prove it is the palace's hub.
+
+    Raised before any credential or payload is sent. A ``ConnectionError``, so
+    every caller treats it as a hub that is not there.
+    """
+
+
+class _Reply:
+    """A fully read hub response, closed with its connection."""
+
+    def __init__(self, status: int, headers, body: bytes):
+        self.status = status
+        self.headers = headers
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class HubClient:
     """The live hub serving one palace on this machine, and the way to call it.
 
-    Every request carries the exact-wire header. The bearer token comes from
-    the palace's local token candidates; a hub serving loopback without a
-    token gets none.
+    Every request first checks, on the connection it then uses, that the
+    listener proves knowledge of the key in the hub's private serverinfo, so a
+    process that took over the recorded port gets neither the token nor the
+    payload. Every request carries the exact-wire header. The bearer token
+    comes from the palace's local token candidates; a hub started with
+    ``--no-token`` gets none.
     """
 
     def __init__(self, palace_path: str, info: Mapping):
@@ -227,13 +273,55 @@ class HubClient:
         return bool(self.info.get("read_only"))
 
     def healthy(self, timeout: float = HUB_HEALTH_TIMEOUT_S) -> bool:
-        """Whether ``/healthz`` answers 200 within ``timeout``."""
-        request = urllib.request.Request(f"{self.base_url}/healthz", headers=hub_request_headers())
+        """Whether the hub answers ``/healthz`` within ``timeout`` and proves who it is."""
         try:
-            with _net.urlopen(request, timeout=timeout) as response:
-                return response.status == 200
-        except (urllib.error.URLError, OSError, ValueError):
+            self._verified_connection(timeout).close()
+            return True
+        except HubIdentityError as exc:
+            logger.warning("%s", exc)
             return False
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+
+    def _connection(self, timeout: float) -> http.client.HTTPConnection:
+        parts = urlsplit(self.base_url)
+        if parts.scheme == "https":
+            import ssl
+
+            return http.client.HTTPSConnection(
+                parts.hostname, parts.port, timeout=timeout, context=ssl.create_default_context()
+            )
+        return http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+
+    def _verified_connection(self, timeout: float) -> http.client.HTTPConnection:
+        """An open connection to the listener, after it proved it is this hub.
+
+        The proof covers a fresh nonce and the exact address the connection
+        reached, and the caller sends its request on this same connection, so
+        nothing reaches a process that took the port or answers on another
+        address the host name resolves to.
+        """
+        from . import server_registry
+
+        key = self.info.get("listener_key")
+        if not isinstance(key, str) or not key:
+            raise HubIdentityError(
+                f"the hub record for {self.base_url} has no listener key (an older MemPalace "
+                "wrote it); restart `mempalace serve` so local clients can verify it"
+            )
+        conn = self._connection(timeout)
+        try:
+            try:
+                server_registry.prove_listener(conn, key, "/healthz", headers=hub_request_headers())
+            except server_registry.ListenerIdentityError as exc:
+                raise HubIdentityError(
+                    f"the process answering at {self.base_url} did not prove it is this "
+                    f"palace's hub ({exc}); sending it nothing"
+                ) from exc
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def post(self, request: Mapping, *, timeout: float = HUB_PROXY_TIMEOUT_S):
         """POST one JSON-RPC request to ``/mcp``; None for an empty body (a notification)."""
@@ -257,33 +345,43 @@ class HubClient:
         )
 
     def _open(self, url: str, body: bytes, timeout: float):
-        """Open one request, retrying only a pre-acceptance HTTP 401.
+        """Send one request to the verified hub, retrying only a pre-acceptance HTTP 401.
 
         At most two distinct local credentials exist. A 401 means the hub's
         authentication gate rejected the request before dispatch, so trying
         the second credential is safe even for mutating calls. Every other
-        failure is raised at once and never replayed.
+        failure is raised at once and never replayed. A non-2xx reply raises
+        ``urllib.error.HTTPError``, as ``urlopen`` did; no redirect is
+        followed, so the token never travels past the verified hub.
         """
         from . import server_registry
 
-        *earlier, last = server_registry.load_server_tokens(self.palace_path) or ("",)
-        # ``_net.urlopen`` follows no redirect: the token travels only to the
-        # hub recorded in serverinfo.json, never to wherever a reply points.
-        for token in earlier:
+        tokens = server_registry.load_server_tokens(self.palace_path) or ("",)
+        path = urlsplit(url).path or "/"
+        for index, token in enumerate(tokens):
+            conn = self._verified_connection(min(timeout, HUB_VERIFY_TIMEOUT_S))
             try:
-                return _net.urlopen(self._request(url, body, token), timeout=timeout)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 401:
-                    raise
-                exc.close()
-        return _net.urlopen(self._request(url, body, last), timeout=timeout)
+                conn.sock.settimeout(timeout)
+                conn.request("POST", path, body=body, headers=self._headers(token))
+                response = conn.getresponse()
+                data = response.read()
+            finally:
+                conn.close()
+            if response.status == 401 and index < len(tokens) - 1:
+                continue
+            if not 200 <= response.status < 300:
+                raise urllib.error.HTTPError(
+                    url, response.status, response.reason, response.headers, io.BytesIO(data)
+                )
+            return _Reply(response.status, response.headers, data)
+        raise AssertionError("unreachable: the last token always returns or raises")
 
     @staticmethod
-    def _request(url: str, body: bytes, token: str):
+    def _headers(token: str) -> dict:
         headers = hub_request_headers()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        return urllib.request.Request(url, data=body, headers=headers)
+        return headers
 
 
 def tool_result(payload: Mapping):
@@ -330,6 +428,10 @@ def forward_tool_call(
         if exc.code == 401:
             return False, None
         return True, {"success": False, "error": f"hub refused {tool_name} ({exc.code})"}
+    except HubIdentityError as exc:
+        # Raised before anything was sent, so the write is still the caller's.
+        logger.warning("%s", exc)
+        return False, None
     except Exception:
         logger.debug("hub tool call %s did not complete", tool_name, exc_info=True)
         return True, None
