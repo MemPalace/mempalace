@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`mempalace rules --coordination skill` keeps only the memory rules in the
+  system prompt.** The rendered block keeps the agent identity, the memory
+  rules and the declared-idle rule, and points at the new
+  `mempalace-logstream` skill for the inbox, watcher, ack, topic, delegation
+  and patch rules, so an agent loads them only when it starts coordinating.
+  The default, `--coordination inline`, renders the same block as before.
+
 - **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
   `hybrid_rank_fusion` in `config.json`, selects the unchanged
   `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid

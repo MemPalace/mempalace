@@ -8,14 +8,17 @@ from pathlib import Path
 import pytest
 
 from mempalace.instructions_cli import (
+    COORDINATION_SKILL_POINTER,
     MCP_LIGHT_SUBSTITUTIONS,
     SHARED_BRAIN_RULES_FILE,
+    apply_coordination_shape,
     apply_mcp_shape,
     render_shared_brain_rules,
 )
 
 REPO_ROOT = Path(__file__).parent.parent
 PROTOCOL_DOC = REPO_ROOT / "integrations" / "shared" / "coordination-protocol.md"
+LOGSTREAM_SKILL = REPO_ROOT / "skills" / "mempalace-logstream" / "SKILL.md"
 
 
 def _snippet_from_protocol_doc() -> str:
@@ -93,6 +96,7 @@ class TestRenderSharedBrainRules:
 
         light = render_shared_brain_rules("windows", "grok", "mempalace", mcp="light")
         assert "palace_coordinate EVENT LIST" in light
+        assert "--mcp light" in light.splitlines()[0]
 
     def test_light_mcp_swaps_tool_tokens_only(self):
         full = render_shared_brain_rules("mac", "claude", "myapp", mcp="full")
@@ -101,7 +105,13 @@ class TestRenderSharedBrainRules:
         assert "mempalace_event_list" not in light
         assert "mempalace logstream watch" in light
         assert "mempalace logstream watch" in full
-        assert _strip_tool_tokens(full) == _strip_tool_tokens(light)
+        # The start marker records --mcp light so a re-render keeps the same
+        # tool names; the body prose otherwise stays identical.
+        assert "--mcp light" in light.splitlines()[0]
+        assert "--mcp light" not in full.splitlines()[0]
+        assert _strip_tool_tokens(full.split("\n", 1)[1]) == _strip_tool_tokens(
+            light.split("\n", 1)[1]
+        )
 
     def test_apply_mcp_shape_rejects_unknown(self):
         with pytest.raises(ValueError, match="full"):
@@ -129,7 +139,101 @@ class TestRenderSharedBrainRules:
             render_shared_brain_rules("windows", "grok", bad)
 
 
+class TestCoordinationSkillMode:
+    def test_default_is_inline_and_unchanged(self):
+        default = render_shared_brain_rules("mac", "claude", "myapp")
+        assert default == render_shared_brain_rules("mac", "claude", "myapp", coordination="inline")
+        assert "--coordination" not in default
+        assert "mempalace-logstream" not in default
+        assert "mempalace_event_list" in default
+
+    def test_skill_mode_keeps_memory_and_points_at_the_skill(self):
+        rendered = render_shared_brain_rules("mac", "claude", "myapp", coordination="skill")
+        # Identity and memory rules stay in the always-loaded block.
+        assert "mac:claude:<project>" in rendered
+        assert "mempalace_search" in rendered
+        assert "mempalace_add_drawer" in rendered
+        # The declared-idle rule stays verbatim; the protocol detail moves to the skill.
+        collapsed = " ".join(rendered.lower().split())
+        assert "do not arm a background watcher at session start" in collapsed
+        assert "engage the logstream when collaborating, delegating" in collapsed
+        assert "load the `mempalace-logstream` skill" in collapsed
+        assert "mempalace_event_list" not in rendered
+        assert "mempalace logstream watch" not in rendered
+        assert "mempalace_patch_submit" not in rendered
+        assert rendered.splitlines()[-1] == "<!-- mempalace-shared-brain:end -->"
+
+    def test_skill_mode_marker_reproduces_the_render(self):
+        """A later in-place re-render must not silently restore the inline section."""
+        first_line = render_shared_brain_rules(
+            "mac", "claude", "myapp", coordination="skill"
+        ).splitlines()[0]
+        assert "--host mac --harness claude --project myapp --coordination skill" in first_line
+
+    def test_skill_mode_composes_with_light_mcp(self):
+        light = render_shared_brain_rules(
+            "mac", "claude", "myapp", mcp="light", coordination="skill"
+        )
+        assert "palace_query FIND" in light
+        assert "mempalace_search" not in light
+        assert "mempalace-logstream" in light
+        first_line = light.splitlines()[0]
+        assert "--mcp light --coordination skill" in first_line
+
+    def test_rejects_unknown_coordination(self):
+        with pytest.raises(ValueError, match="inline"):
+            apply_coordination_shape("x", "plugin")
+
+    def test_rejects_template_without_the_section(self):
+        with pytest.raises(ValueError, match="Coordination"):
+            apply_coordination_shape("no heading here\n", "skill")
+
+    def test_rejects_template_without_the_inbox_rule(self):
+        with pytest.raises(ValueError, match="inbox"):
+            apply_coordination_shape("Coordination (logstream):\n- idle only\n", "skill")
+
+    def test_logstream_skill_carries_the_section_the_block_drops(self):
+        """Skill mode removes these rules from the system prompt, so the skill
+        must hold them exactly: every bullet after the declared-idle rule,
+        with only the identity placeholder made generic."""
+        template = SHARED_BRAIN_RULES_FILE.read_text(encoding="utf-8")
+        dropped = template[template.index("- Inbox:") :]
+        dropped = dropped.replace("<HOST>:<HARNESS>:<project>", "<host>:<harness>:<project>")
+        assert "<HOST>" not in dropped
+        assert dropped in LOGSTREAM_SKILL.read_text(encoding="utf-8")
+
+    def test_pointer_names_the_shipped_skill(self):
+        assert LOGSTREAM_SKILL.is_file()
+        assert "`mempalace-logstream`" in COORDINATION_SKILL_POINTER
+        assert "name: mempalace-logstream" in LOGSTREAM_SKILL.read_text(encoding="utf-8")
+
+
 class TestRulesCli:
+    def test_cli_renders_coordination_skill(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mempalace.cli",
+                "rules",
+                "--host",
+                "mac",
+                "--harness",
+                "claude",
+                "--project",
+                "myapp",
+                "--coordination",
+                "skill",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert result.returncode == 0
+        assert "mempalace-logstream" in result.stdout
+        assert "mempalace_event_list" not in result.stdout
+        assert "--coordination skill" in result.stdout
+
     def test_cli_renders_rules(self):
         result = subprocess.run(
             [
