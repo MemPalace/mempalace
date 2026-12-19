@@ -428,6 +428,10 @@ class QueueStore:
                 # The last close checkpoints the WAL into ``tmp`` and deletes
                 # the sidecars, so the one file holds the whole queue.
                 conn.close()
+            if self.path.exists():
+                # Another hook of the burst published first: skip the fsync
+                # this copy would only be thrown away after.
+                return
             _chmod_private(tmp)
             fd = os.open(str(tmp), os.O_RDWR)
             try:
