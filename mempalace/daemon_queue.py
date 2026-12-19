@@ -699,7 +699,7 @@ class QueueStore:
         released at once -- and the hook fsyncs the WAL and its directory
         itself before it returns: the commit may have created or restarted
         the WAL, and nothing synced its directory entry. The fsyncs of a
-        burst then run side by side, and the hook still returns only once
+        burst then run side by side (and a hook's two fsyncs too), and the hook still returns only once
         its job is on disk, as with ``FULL``. A missing WAL file was
         checkpointed into the main file and deleted (when no pin could be
         taken); no connection checkpoints at OFF (see ``_connect``), and a
@@ -715,6 +715,10 @@ class QueueStore:
             fd = os.open(str(wal), os.O_RDONLY)
         except FileNotFoundError:
             return
+        # Side by side: on a busy disk each sync waits out a device cache
+        # flush, and one after the other the hook would wait out two.
+        dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
+        dir_sync.start()
         try:
             os.fsync(fd)
         except OSError as exc:
@@ -722,7 +726,7 @@ class QueueStore:
                 raise
         finally:
             os.close(fd)
-        fsync_directory(self.path.parent)
+            dir_sync.join()
 
     def _enqueue_once(
         self,

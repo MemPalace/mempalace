@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -346,17 +347,19 @@ def test_hook_enqueue_syncs_the_wal_after_releasing_the_write_lock(tmp_path, mon
     daemon_queue.QueueStore(path)
     real_fsync = os.fsync
     lock_free_during_sync = []
+    one_probe = threading.Lock()  # the WAL and directory syncs run side by side
 
     def fsync(fd):
-        probe = sqlite3.connect(str(path), timeout=0)
-        try:
-            probe.execute("BEGIN IMMEDIATE")
-            lock_free_during_sync.append(True)
-            probe.rollback()
-        except sqlite3.OperationalError:
-            lock_free_during_sync.append(False)
-        finally:
-            probe.close()
+        with one_probe:
+            probe = sqlite3.connect(str(path), timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                lock_free_during_sync.append(True)
+                probe.rollback()
+            except sqlite3.OperationalError:
+                lock_free_during_sync.append(False)
+            finally:
+                probe.close()
         real_fsync(fd)
 
     monkeypatch.setattr(daemon_queue.os, "fsync", fsync)
