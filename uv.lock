@@ -1907,7 +1907,7 @@ requires-dist = [
     { name = "sentence-transformers", extras = ["image"], marker = "extra == 'multimodal'", specifier = ">=6.1.0" },
     { name = "soundfile", marker = "extra == 'multimodal'", specifier = ">=0.13.1" },
     { name = "striprtf", marker = "extra == 'extract'", specifier = ">=0.0.27" },
-    { name = "tokenizers", specifier = ">=0.15" },
+    { name = "tokenizers", specifier = ">=0.15,<2" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0.0" },
     { name = "torch", marker = "extra == 'embeddinggemma2'", specifier = ">=2.14.0" },
     { name = "torch", marker = "extra == 'multimodal'", specifier = ">=2.14.0" },

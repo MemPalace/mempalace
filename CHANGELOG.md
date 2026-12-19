@@ -10,6 +10,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- **A loopback hub now requires its bearer token.** `mempalace serve` and
+  `mempalace-mcp --transport http` on `127.0.0.1` reuse or create the palace's
+  stored `0600` token, as a network bind already did. The CLI, the save hooks,
+  the stdio and light proxies and the palace sidecar read that token, so they
+  need nothing new. An HTTP client you configured by hand against
+  `http://127.0.0.1:8765/mcp` or `/mcp/light` with no `Authorization` header
+  now gets 401: add the token from the path `serve` prints. `--no-token` is
+  the explicit opt-out on a plain loopback bind.
+- **A hub other machines can reach mines only under allowed roots.** List them
+  in `config.json` `mine_allowed_roots` or `MEMPALACE_MINE_ALLOWED_ROOTS`
+  (separated by `os.pathsep`) on the hub's host. With none listed, such a hub
+  refuses every mine, including the ones the CLI, save hooks, stdio and light
+  agents on its own host hand to it, so list their project and transcript
+  directories. Once listed, the roots confine every `mempalace_mine` call.
+  List them too for a loopback hub behind a proxy that adds no forwarding
+  headers (nginx's plain `proxy_pass`, `ssh -R`, `socat`). Entries must be
+  absolute paths; while any is not, every mine is refused.
+- **`mempalace_mine` refuses a source that contains MemPalace's own data**,
+  such as `~` with the default `~/.mempalace` layout, or a folder holding the
+  palace. Mine a narrower directory.
+- **Restart `mempalace serve` after upgrading.** Local clients now check that
+  the hub proves who it is before they send it anything, using a key the hub
+  writes into its `serverinfo.json`. A hub started by an older MemPalace
+  writes no key, so until it restarts the CLI, hooks and proxies treat it as
+  unreachable and say so. The same goes for a palace daemon: stop one an
+  older version started (`mempalace daemon stop` names the process to end)
+  and start it again.
+
 - Explicit `mine --mode convos --wing` now normalizes valid names to a
   canonical spelling (`A B` and `a-b` become `a_b`). Existing drawers in a
   differently spelled wing are not moved automatically. Re-mining the same
@@ -88,6 +116,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **MCP tools state `openWorldHint: false`, and additive writers state `destructiveHint: false`.**
+  - **Defaults:** MCP defaults both hints to `true`, so every tool used to look
+    open-world and every writer destructive. The spec names a memory store as
+    its example of a closed world.
+  - **Non-destructive tools:** the tools that never overwrite or delete what
+    they did not just create now say `destructiveHint: false`: `add_drawer`,
+    `checkpoint`, `diary_write`, `event_append`, `task_create`,
+    `artifact_put`, `patch_submit` and `reconnect`.
+  - **Still destructive:** deleting and updating tools keep the default, as do
+    `kg_add` and `create_tunnel`, which can update an existing record.
+  - **Light server:** its three tools carry the same hints.
 - **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
   It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
   embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
@@ -253,17 +292,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **The Claude Code plugin hooks run on Windows again.**
+  - **The problem:** the Stop, SessionEnd and PreCompact commands wrapped the
+    hook script in `bash -c '...'`. When a Windows program starts the shell,
+    the command line is parsed once more on the way in, the nested quoting
+    falls apart, and the script path reaches bash with every `\` and `/`
+    removed. Every hook failed with "No such file or directory", under
+    PowerShell and under Git Bash alike, so nothing was saved (#3167).
+  - **The fix:** the commands are back to `bash "${CLAUDE_PLUGIN_ROOT}/hooks/<script>.sh"`.
+    Claude Code passes the path with forward slashes under Git Bash and with
+    backslashes under PowerShell, and bash opens both. A test now runs each
+    command through bash and, on Windows, through PowerShell.
+- **A wrong hub or daemon token is reported as one, not as a dropped
+  connection.** The hub and the palace daemon refused a request before reading
+  its body, and closing a socket that still held unread data reset the
+  connection on Windows; the reset could reach the client before the 401 did.
+  The client then reported "connection aborted", skipped its retry with the
+  next stored token, and a refused daemon submit looked as if the daemon might
+  have taken it. Both servers now read a body of up to 1 MiB before refusing.
+  For a larger one, such as a request over the hub's 16 MiB cap, the hub
+  sends its refusal, stops sending, and reads for up to a second before it
+  closes, so the client gets the 413 instead of a reset.
 - **Wake-up still shows recent memories when a retry delay exhausts the
-  reader’s budget.** Layer 1 now falls back to the collection after a failed
+  reader's budget.** Layer 1 now falls back to the collection after a failed
   read if time remains in the hook. A read that is still running at its
   deadline continues to stop wake-up from starting a second read.
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted
     `mobile.events.data.microsoft.com` five times in 90 s.
-  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`
-    before anything imports `onnxruntime`. `setdefault` lets an exported value
-    win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
+  - **The fix:** importing `mempalace` now sets `ORT_DISABLE_TELEMETRY=1`.
+    It applies to the ONNX-backed embedders (`minilm`, `embeddinggemma`) when
+    `mempalace` is imported before `onnxruntime`, as every MemPalace entry
+    point does; a host application that loaded ONNX Runtime first has already
+    started its telemetry. `embeddinggemma2` runs on PyTorch and
+    `openai-compat` on an endpoint. `setdefault` lets an exported value,
+    including `0`, win, as `ANONYMIZED_TELEMETRY` already does for chromadb.
   - **Why the variable:** `onnxruntime.disable_telemetry_events()` does not
     stop these uploads.
 - **A stdio MCP session that fell back to local serving once no longer exits
@@ -278,6 +342,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   does not load the local server.
   ([#3094](https://github.com/MemPalace/mempalace/issues/3094))
 
+- **Windows: hook transcript ingest runs again under Claude Code.** Since
+  3.12.0 the Stop hook's detached checkpoint child started the transcript
+  mine from inside a job object that forbids breakaway, so the spawn failed
+  with `WinError 5` and the error was dropped: checkpoints saved, but no
+  transcript drawers were filed and nothing was logged. The spawn is now
+  retried once without the breakaway flag, and a spawn that still fails is
+  written to `hook.log`.
+  ([#3137](https://github.com/MemPalace/mempalace/issues/3137))
+- **A hook transcript ingest that finds the palace lock held now waits for
+  it instead of being dropped.** On the direct (non-daemon) hook path the
+  background `mempalace mine` failed at once when another session's mine
+  held the lock. `hook.log` still said `Transcript ingest started`, the
+  refusal was an untimestamped line that named no file, and nothing retried:
+  if that was the session's last Stop hook, the end of the transcript was
+  never mined. The background mine now waits up to 5 minutes for the lock
+  (`MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS`; `0` restores fail-fast). The wait
+  happens only in the detached process, never in the hook. If the lock is
+  still held when the wait ends, `hook.log` gets a timestamped
+  `Transcript ingest refused (lock held by PID N, waited Ns): <file>` line.
+  A manual `mempalace mine` still fails fast. A Stop hook that finds this
+  session's checkpoint still running no longer starts a second ingest of the
+  same transcript, because that checkpoint mines it after its diary write;
+  the redundant ingest only produced a lock refusal in the log.
+  ([#3124](https://github.com/MemPalace/mempalace/issues/3124))
 - **EmbeddingGemma loads from a pinned model commit.**
   - **Before:** the model, its weights and the tokenizer were downloaded from
     the repo's moving `main`. A palace, which records only the model name,
@@ -555,6 +643,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- **A loopback hub no longer serves every tool to any local process.** It
+  required no token, so another process or OS user on the machine could call
+  every tool, delete and diary tools included, and mine any directory the hub
+  could read, then read it back through search. The hub now requires the
+  palace's stored token on loopback too (`--no-token` opts out).
+- **`mempalace_mine` no longer reads MemPalace's own data or, for a caller on
+  another machine, anything outside the allowed roots.** A mine source inside
+  the palace (whose `peers.json` holds peer tokens), the config directory,
+  `~/.mempalace` (hub and daemon tokens), the daemon state root, the hub's TLS
+  files or the files holding its token or Qdrant key, or one containing them, is refused
+  on every transport, whatever its spelling (`\\?\`, UNC or case variants
+  are compared by file identity), and `include_ignored` entries must stay
+  inside the source. A hub other machines can reach, or a request that
+  carries proxy headers or comes from another address, mines only under
+  `mine_allowed_roots`, so a token holder can no longer read the host's files.
+- **Local clients no longer hand the hub token to a process that took the
+  hub's port.** They trusted `serverinfo.json` whenever its recorded process
+  ID was alive, and a reused ID counts as alive. A hub stopped by force left
+  that record behind, so another local user who bound the recorded port
+  received the stored token and the payload of every forwarded call, such as
+  diary entries. Each hub run now writes a fresh key into its private
+  `serverinfo.json`, and a client sends a request only after the listener has
+  proved knowledge of that key over a fresh nonce and the exact socket
+  address, on the same connection. That also stops a process that answers on
+  another address the recorded host name resolves to (`localhost` reaching
+  `::1`).
+- **The palace daemon's token goes only to the daemon that registered.**
+  Its clients trusted `endpoint.json` whenever the recorded process ID was
+  alive, so a process that took the port of a daemon that had died received
+  the daemon token, even on the health probe, and every queued payload. The
+  daemon now writes a fresh key into its private `endpoint.json`, and clients
+  send a request only on a connection whose listener proved knowledge of that
+  key. On Windows the daemon also stops sharing its port: it bound with
+  `SO_REUSEADDR`, which let a second socket bind the same port and take its
+  connections, and now takes it exclusively.
+- **Extract-mode mines stay inside their source on Windows.** The scan
+  descended into NTFS junctions, so a junction under the source pulled in
+  documents from wherever it pointed.
 - **The Cursor hooks no longer run Python code from the workspace.** Cursor
   starts the hooks in the open project, and `python -c` puts that directory
   first on `sys.path`, so a `json.py` in a cloned repository ran as the user
@@ -562,6 +688,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   inline helper drops the working-directory entry before its first import,
   which also covers Python 3.10, where the variable is ignored. Run
   `hooks/cursor/install.sh` again to copy the fixed scripts into place.
+- **A `.env` file in the working directory can no longer redirect the
+  palace.** ChromaDB's settings read `.env` from the current directory, and
+  MemPalace runs wherever the user or a hook is. A `.env` in a cloned
+  project that set `CHROMA_API_IMPL` and `CHROMA_SERVER_HOST` turned the
+  local palace client into an HTTP client, so mines, searches and writes went
+  to that host. Every client the Chroma backend opens now ignores `.env` and
+  pins ChromaDB's local API, which also stops a `CHROMA_API_IMPL` exported for
+  another Chroma project from taking over the palace.
 
 ## [3.12.0] — 2026-11-12
 

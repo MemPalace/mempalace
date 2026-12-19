@@ -445,8 +445,12 @@ class Layer1:
         self.palace_path = palace_path or cfg.palace_path
         self.wing = wing
 
-    def _fetch_candidates(self, col, *, budget=_RECENT_READ_BUDGET) -> tuple[list, list]:
+    def _fetch_candidates(self, col, *, budget=None) -> tuple[list, list]:
         """The L1 candidate window: the MAX_SCAN most recently filed drawers."""
+        # The budget is read at call time, as _fetch_top does; a default
+        # bound here or in fetch_recent_window would be fixed at import.
+        if budget is None:
+            budget = _RECENT_READ_BUDGET
         return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN, budget=budget)
 
     def _fetch_top(self, reader) -> list:
@@ -488,11 +492,13 @@ class Layer1:
         """Pull top drawers from the palace and format as compact L1 text."""
         # Both opens run on this thread, outside the read budget, so a broken
         # install (an ImportError while loading the backend) fails wake-up
-        # here whatever the timing.
-        hook_deadline = time.monotonic() + _HOOK_BUDGET
+        # here whatever the timing. The hook budget counts read time only: a
+        # cold open can take longer than the whole budget on its own.
         top = None
+        fallback_budget = _RECENT_READ_BUDGET
         reader = _open_recent_reader(self.palace_path)
         if reader is not None:
+            read_started = time.monotonic()
             try:
                 top = self._fetch_top(reader)
             except ImportError:
@@ -501,8 +507,12 @@ class Layer1:
                 # The budget is spent; a second read would only overrun it.
                 return f"## L1 — {recent_read_failure(exc)}"
             except Exception as exc:
-                # Only open the collection if the hook still has time to use it.
-                if time.monotonic() >= hook_deadline:
+                # A failed reader and the collection must not each spend the
+                # read budget: the collection gets what the hook has left.
+                fallback_budget = min(
+                    _RECENT_READ_BUDGET, _HOOK_BUDGET - (time.monotonic() - read_started)
+                )
+                if fallback_budget <= 0:
                     return f"## L1 — {recent_read_failure(exc)}"
 
         if top is None:
@@ -515,11 +525,7 @@ class Layer1:
                 return message if message.startswith("## ") else f"## L1 — {message}"
 
             try:
-                # A failed reader and the collection must not each spend 300 ms.
-                budget = _RECENT_READ_BUDGET
-                if reader is not None:
-                    budget = min(budget, hook_deadline - time.monotonic())
-                docs, metas = self._fetch_candidates(col, budget=budget)
+                docs, metas = self._fetch_candidates(col, budget=fallback_budget)
             except ImportError:
                 raise  # a broken install, not a palace read: fail like develop did
             except Exception as exc:

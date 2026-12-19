@@ -58,7 +58,10 @@ Full stdio alternative, not another writer:
 openclaw mcp set mempalace '{"command":"mempalace-mcp","args":[]}'
 ```
 
-Existing local hub HTTP alternative:
+Existing local hub HTTP alternative. The hub requires its bearer token, stored
+at the path `mempalace serve` prints, so this command alone gets 401: add an
+`Authorization: Bearer <token>` header through the running version's
+secret-backed header fields before using it.
 
 ```bash
 openclaw mcp set mempalace '{"url":"http://127.0.0.1:8765/mcp","transport":"streamable-http"}'
