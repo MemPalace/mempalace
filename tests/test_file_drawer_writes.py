@@ -342,7 +342,11 @@ def _mined_at_current_state(convo):
     from mempalace._source_state import source_fingerprint
 
     prefetched = prefetch_mined_set(
-        col, extract_mode="exchange", source_files=[str(convo.doc)], source_fingerprints=True
+        col,
+        extract_mode="exchange",
+        source_files=[str(convo.doc)],
+        source_fingerprints=True,
+        wing="chats",
     ).get(str(convo.doc))
     return current, prefetched == source_fingerprint(convo.doc.stat())
 
@@ -369,10 +373,13 @@ def test_convo_remine_of_an_appended_transcript_writes_only_its_new_exchanges(
 
     rows = convo.rows()
     assert len(rows) == 6
-    assert not [kind for kind, _ in writes if kind == "update"], writes
-    written = [drawer_id for _, ids in writes for drawer_id in ids]
-    assert len([i for i in written if not i.startswith("_reg_")]) == 2, writes
-    assert written[-1].startswith("_reg_"), "the completion row is written last"
+    upserted = [i for kind, ids in writes if kind == "upsert" for i in ids]
+    updated = [i for kind, ids in writes if kind == "update" for i in ids]
+    assert len(upserted) == 2, writes
+    # The only update settles the chunk_total of the drawers just written.
+    assert sorted(updated) == sorted(upserted), writes
+    # The source record completes the filing; no registry row is needed.
+    assert not [i for i in upserted if i.startswith("_reg_")], writes
     # The exchanges the transcript already had keep their filing as it was.
     for doc, meta in rows:
         if doc in before:
@@ -424,10 +431,9 @@ def test_convo_remine_whose_last_exchange_changed_room_writes_only_what_changed(
     upserted = [i for kind, ids in writes if kind == "upsert" for i in ids]
     updated = [i for kind, ids in writes if kind == "update" for i in ids]
     changed = [i for i in upserted if not i.startswith("_reg_")]
-    assert len(changed) == 3, writes
+    assert changed == upserted and len(changed) == 3, writes
     # Only the drawers it wrote are settled after the stale one is gone.
     assert sorted(updated) == sorted(changed), writes
-    assert upserted[-1].startswith("_reg_"), "the completion row is written last"
     assert len(deletes) == 1 and len(deletes[0]) == 1, deletes
     # The exchanges that did not change keep their filing as it was.
     for index in range(3):
@@ -437,7 +443,91 @@ def test_convo_remine_whose_last_exchange_changed_room_writes_only_what_changed(
     assert _mined_at_current_state(convo) == (True, True)
 
 
-def test_convo_remine_killed_before_its_completion_row_is_redone(tmp_path, monkeypatch):
+def test_convo_remine_killed_before_its_completion_is_redone(tmp_path, monkeypatch):
+    from mempalace.palace.source_state import SourceStateStore
+
+    convo = _Convo(tmp_path)
+    convo.write(range(3))
+    convo.mine()
+
+    convo.write(range(5))
+    _touch(convo.doc)
+    real_complete = SourceStateStore.mark_complete
+
+    def killed_at_completion(self, *args, **kwargs):
+        raise OSError("killed before the source record completes")
+
+    monkeypatch.setattr(SourceStateStore, "mark_complete", killed_at_completion)
+    with pytest.raises(MineFileErrors):
+        convo.mine()
+    assert len(convo.rows()) == 5
+    assert _mined_at_current_state(convo) == (False, False)
+
+    monkeypatch.setattr(SourceStateStore, "mark_complete", real_complete)
+    convo.mine()
+    assert len(convo.rows()) == 5
+    assert _mined_at_current_state(convo) == (True, True)
+
+
+def test_convo_remine_rewrites_an_exchange_whose_text_changed(tmp_path, monkeypatch):
+    convo = _Convo(tmp_path)
+    convo.write(range(3))
+    convo.mine()
+
+    body = convo.doc.read_text(encoding="utf-8").replace("> question 1 ", "> question one ")
+    convo.doc.write_text(body, encoding="utf-8")
+    _touch(convo.doc)
+    writes = _record_writes(monkeypatch, convo.palace)
+    convo.mine()
+
+    written = {i for _, ids in writes for i in ids}
+    assert len(written) == 1, writes
+    assert any("question one" in doc for doc, _ in convo.rows())
+    assert _mined_at_current_state(convo) == (True, True)
+
+
+@pytest.fixture
+def no_source_record(monkeypatch):
+    """Mine as on a backend that names no palace directory: no source record.
+
+    The convo miner then completes a filing with its registry row, written
+    last, instead of the record.
+    """
+    import mempalace.palace as palace
+
+    monkeypatch.setattr("mempalace.convo_miner.SourceStateStore", lambda *a, **k: None)
+    monkeypatch.setattr(palace, "_collection_palace_path", lambda collection: None)
+
+
+def test_convo_remine_without_a_record_writes_only_new_exchanges(
+    tmp_path, monkeypatch, no_source_record
+):
+    convo = _Convo(tmp_path)
+    convo.write(range(4))
+    convo.mine()
+    before = {doc: meta for doc, meta in convo.rows()}
+    assert len(before) == 4
+
+    convo.write(range(6))
+    _touch(convo.doc)
+    writes = _record_writes(monkeypatch, convo.palace)
+    convo.mine()
+
+    rows = convo.rows()
+    assert len(rows) == 6
+    assert not [kind for kind, _ in writes if kind == "update"], writes
+    written = [drawer_id for _, ids in writes for drawer_id in ids]
+    assert len([i for i in written if not i.startswith("_reg_")]) == 2, writes
+    assert written[-1].startswith("_reg_"), "the completion row is written last"
+    for doc, meta in rows:
+        if doc in before:
+            assert meta == before[doc]
+    assert _mined_at_current_state(convo) == (True, True)
+
+
+def test_convo_remine_without_a_record_killed_before_its_completion_row_is_redone(
+    tmp_path, monkeypatch, no_source_record
+):
     convo = _Convo(tmp_path)
     convo.write(range(3))
     convo.mine()
@@ -461,23 +551,6 @@ def test_convo_remine_killed_before_its_completion_row_is_redone(tmp_path, monke
     monkeypatch.setattr(cls, "upsert", real_upsert)
     convo.mine()
     assert len(convo.rows()) == 5
-    assert _mined_at_current_state(convo) == (True, True)
-
-
-def test_convo_remine_rewrites_an_exchange_whose_text_changed(tmp_path, monkeypatch):
-    convo = _Convo(tmp_path)
-    convo.write(range(3))
-    convo.mine()
-
-    body = convo.doc.read_text(encoding="utf-8").replace("> question 1 ", "> question one ")
-    convo.doc.write_text(body, encoding="utf-8")
-    _touch(convo.doc)
-    writes = _record_writes(monkeypatch, convo.palace)
-    convo.mine()
-
-    written = [i for _, ids in writes for i in ids if not i.startswith("_reg_")]
-    assert len(written) == 1, writes
-    assert any("question one" in doc for doc, _ in convo.rows())
     assert _mined_at_current_state(convo) == (True, True)
 
 

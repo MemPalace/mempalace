@@ -2251,13 +2251,22 @@ def _rebuild_index_under_lease(
         progress(e.message)
         return
 
-    # Back up ONLY the SQLite database, not the bloated HNSW files
+    # Back up ONLY the SQLite database, not the bloated HNSW files. The
+    # per-source mining records in source_state.sqlite3 are not copied: each
+    # stores a digest of the drawer text it vouches for and where each
+    # drawer sits, so restoring this backup alone makes the next mine re-file
+    # any source whose drawers it rolled back instead of trusting a record
+    # written for newer drawers.
     sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
     backup_path = _unique_backup_path(sqlite_path, "backup")
     if os.path.exists(sqlite_path):
         progress(f"  Backing up chroma.sqlite3 ({os.path.getsize(sqlite_path) / 1e6:.0f} MB)...")
         _copy_file_no_follow(sqlite_path, backup_path)
         progress(f"  Backup: {backup_path}")
+        progress(
+            "  (Restoring it alone is safe: the next mine re-files any source whose "
+            "drawers it rolls back. Delete source_state.sqlite3 too to re-check every source.)"
+        )
 
     # Rebuild with correct HNSW settings
     progress("  Rebuilding collection with hnsw:space=cosine...")
