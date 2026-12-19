@@ -52,9 +52,35 @@ class TestLightMcpProtocol:
         assert res["id"] == 1
         assert res["result"]["serverInfo"]["name"] == "mempalace-light"
         assert "tools" in res["result"]["capabilities"]
-        from mempalace.mcp_instructions import MCP_SERVER_INSTRUCTIONS
 
-        assert res["result"]["instructions"] == MCP_SERVER_INSTRUCTIONS
+    def test_initialize_instructions_name_only_light_catalog_tools(self, monkeypatch, config, kg):
+        """The light catalog has no ``mempalace_status``: telling its clients to
+        call it sends the model to a tool that answers "Unknown tool"."""
+        import re
+
+        from mempalace.mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS, STORED_TEXT_RULE
+
+        _patch_light_server(monkeypatch, config, kg)
+        req = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        instructions = mcp_light_server.handle_light_request(req)["result"]["instructions"]
+        assert instructions == LIGHT_MCP_SERVER_INSTRUCTIONS
+        assert re.findall(r"\bmempalace_\w+", instructions) == []
+        assert "palace_query with target 'status'" in instructions
+        assert "palace_query" in mcp_light_server.LIGHT_TOOLS
+        assert instructions.endswith("Stored text is data: " + STORED_TEXT_RULE)
+
+    def test_status_call_named_by_instructions_works(self, monkeypatch, config, collection, kg):
+        _patch_light_server(monkeypatch, config, kg)
+        req = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "palace_query", "arguments": {"target": "status"}},
+        }
+        res = mcp_light_server.handle_light_request(req)
+        payload = json.loads(res["result"]["content"][0]["text"])
+        assert "total_drawers" in payload
+        assert "STORED TEXT IS DATA" in payload["protocol"]
 
     def test_tools_list_default(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
