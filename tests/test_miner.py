@@ -4028,6 +4028,71 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
     assert file_already_mined(col, paths["complete"], check_mtime=True) is False
 
 
+def test_prefetch_complete_mtimes_scopes_qdrant_metadata_scan(monkeypatch):
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+
+    assert prefetch_complete_mtimes(col, ["/p/a", "/p/b"]) == {}
+    assert captured["equals"] == {"source_file": {"/p/a", "/p/b"}}
+
+
+def test_prefetch_complete_mtimes_caps_the_qdrant_scope(monkeypatch):
+    # Past the cap the mine covers so much of the palace that one unscoped
+    # scan beats a scroll per match.any batch.
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = []
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured.append(equals)
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+    cap = palace_pkg._QDRANT_SCOPE_MAX_FILES
+    assert cap <= 50000
+
+    at_cap = [f"/p/f{i}" for i in range(cap)]
+    assert prefetch_complete_mtimes(col, at_cap) == {}
+    assert captured[-1] == {"source_file": set(at_cap)}
+
+    assert prefetch_complete_mtimes(col, at_cap + ["/p/one-more"]) == {}
+    assert captured[-1] is None
+
+
+def test_prefetch_complete_mtimes_does_not_load_the_qdrant_backend(monkeypatch):
+    # A palace on another backend never imports backends.qdrant for the
+    # prefetch: a None entry makes any such import raise ImportError.
+    import sys
+
+    import mempalace.palace as palace_pkg
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    monkeypatch.setitem(sys.modules, "mempalace.backends.qdrant", None)
+
+    assert prefetch_complete_mtimes(object(), ["/p/a"]) == {}
+    assert captured["equals"] is None
+
+
 def test_prefetch_complete_mtimes_gives_up_without_a_complete_sqlite_scan(tmp_path, monkeypatch):
     import sqlite3
 

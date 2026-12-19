@@ -17,6 +17,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and patch rules, so an agent loads them only when it starts coordinating.
   The default, `--coordination inline`, renders the same block as before.
 
+### Performance
+
+- **A mine on a Qdrant palace reads only the drawers of the files it is
+  mining.** The project miner's skip check streamed every drawer of the
+  palace before each mine. It now asks Qdrant for the drawers of the files
+  being mined, at most 1,024 file paths per request so a large project never
+  sends an oversized filter, and falls back to one full scan above 50,000
+  files ([#3173](https://github.com/MemPalace/mempalace/pull/3173)).
+
 ### Bug Fixes
 
 - **`mempalace migrate` removes its staging folder on Windows even when a
