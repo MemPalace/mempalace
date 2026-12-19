@@ -691,6 +691,36 @@ with mine_palace_lock(sys.argv[1]):
         # Silence unused-var lint.
         assert real_call_llm is not None
 
+    @pytest.mark.parametrize(
+        "sources",
+        [
+            ("api/README.md", "cli/README.md"),
+            ("a" * 30 + "-one.md", "a" * 30 + "-two.md"),
+        ],
+        ids=["same-basename", "same-prefix"],
+    )
+    def test_regen_keeps_distinct_source_pointers(self, tmp_path, sources):
+        """Regenerating one source must not overwrite another file's index."""
+        from mempalace.palace import get_closets_collection, get_collection
+
+        palace = str(tmp_path / "palace")
+        drawers = get_collection(palace, create=True)
+        drawers.upsert(
+            ids=["d1", "d2"],
+            documents=["first", "second"],
+            metadatas=[{"wing": "w", "room": "r", "source_file": src} for src in sources],
+        )
+        cfg = LLMConfig(endpoint="http://127.0.0.1:11434/v1", model="m")
+        closets = get_closets_collection(palace)
+        with patch("mempalace.closet_llm._call_llm", return_value=({"topics": ["topic"]}, None)):
+            for _ in range(2):
+                result = regenerate_closets(palace, cfg=cfg)
+                assert result["processed"] == 2
+                assert closets.count() == 2
+                for src, drawer_id in zip(sources, ["d1", "d2"]):
+                    rows = closets.get(where={"source_file": src}, include=["documents"])
+                    assert rows["documents"] == [f"topic||→{drawer_id}"]
+
     def test_regen_uses_basename_not_split_slash(self, tmp_path, monkeypatch):
         """Regression: the old closet_id base used ``source.split('/')[-1]``
         which silently degrades on Windows paths (``C:\\proj\\a.md`` →

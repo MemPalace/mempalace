@@ -16,6 +16,7 @@ All call sites use the named helpers below; no module should inline
 from __future__ import annotations
 
 import hashlib
+import os
 
 # Recipe tag written to every drawer's metadata under this module's helpers.
 # Audits compare like-for-like: drawers without ``id_recipe`` are treated
@@ -51,6 +52,13 @@ def _delimited_sha256(parts: tuple[object, ...], truncate: int) -> str:
     """
     key = "".join(f"{len(part)}:{part}" for part in map(str, parts)).encode()
     return hashlib.sha256(key).hexdigest()[:truncate]
+
+
+def make_llm_closet_id_base(wing: str, room: str, source_file: str) -> str:
+    """Keep the readable filename prefix but key the index by the full source."""
+    label = os.path.basename(source_file)[:30]
+    digest = _delimited_sha256((wing, room, source_file), _HASH_TRUNC_DRAWER)
+    return f"closet_{wing}_{room}_{label}_{digest}"
 
 
 def make_drawer_id_from_chunk(wing: str, room: str, source_file: str, chunk_index: int) -> str:
