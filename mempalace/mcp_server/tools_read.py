@@ -655,8 +655,6 @@ def tool_search(
             unsupported_controls.append("candidate_strategy")
         if min_similarity is not None:
             unsupported_controls.append("min_similarity")
-        if max_distance is not None:
-            unsupported_controls.append("max_distance")
         if context is not None:
             unsupported_controls.append("context")
         if unsupported_controls:
@@ -699,6 +697,9 @@ def tool_search(
                         since=since,
                         before=before,
                         collection=collection,
+                        # ``mempalace search --max-distance``: the CLI applies
+                        # the same cosine-scale cutoff, so it is forwarded as is.
+                        max_distance=max_distance,
                     )
                 )
         except SearchError as exc:
