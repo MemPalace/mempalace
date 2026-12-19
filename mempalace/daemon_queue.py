@@ -170,6 +170,12 @@ _NO_FSYNC_ERRNOS = tuple(
 )
 
 
+class _NeedsSyncedCommit(Exception):
+    """A hook commit planned at ``synchronous=OFF`` found, with the write lock
+    held, that the WAL is not an empty file: rolled back, and run again at
+    ``synchronous=NORMAL`` (see ``QueueStore._connect``)."""
+
+
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
@@ -208,6 +214,9 @@ class QueueStore:
         # there, without delete sharing, makes another process's close-time
         # WAL deletion fail and retry.
         self._sync_after_commit = wall_clock_busy and os.name != "nt"
+        # Set by a hook commit made at synchronous=OFF: the WAL file it wrote
+        # into may be new, so ``_sync_wal`` syncs its directory too.
+        self._wal_dir_unsynced = False
         self._init_db()
 
     @contextlib.contextmanager
@@ -217,16 +226,37 @@ class QueueStore:
         ``unsynced_commit`` (hook enqueues, see ``_sync_wal``): the commit
         makes no fsync at all while it holds the write lock -- not even the
         one SQLite makes for the WAL header (and its directory) when the
-        commit starts a new WAL file or restarts one, which
-        ``synchronous=NORMAL`` still does. ``synchronous=OFF`` is safe here
-        only because this connection never checkpoints: a checkpoint at OFF
-        copies frames into the database file without syncing either file,
-        and a later WAL restart then overwrites frames the database file may
-        not hold on disk yet -- a real corruption path on power loss. So
-        automatic checkpoints are turned off before anything can commit, and
-        ``synchronous`` goes back to FULL before the close, whose checkpoint
-        (when this is the last connection) then syncs the WAL before and the
-        database file after it copies.
+        commit writes frame 1 of a WAL, which ``synchronous=NORMAL`` still
+        does. The caller asks for it only when the WAL is an empty file or
+        missing, and the commit happens only if that is still true with the
+        write lock held; otherwise the transaction rolls back and
+        ``_NeedsSyncedCommit`` tells the caller to run it again at NORMAL.
+
+        Both halves matter. The header sync guards a WAL *restart*: a commit
+        that finds every frame checkpointed writes a new header and new
+        frames over the old ones. Unsynced, the frames can reach the disk
+        before the header, and a power loss then leaves the old header with
+        some old frames still valid: recovery replays them over a database
+        file that already holds newer pages, and acknowledged jobs vanish or
+        the file is malformed. A WAL that is empty under the write lock has
+        no old frame to bring back: no other connection can append to it,
+        delete it (this one has it open) or restart it until the commit
+        ends, and ``cache_spill=OFF`` keeps this transaction's own frames out
+        of it until then. An empty file can still hold old frames on disk
+        when a truncation was never synced, so nothing may truncate the
+        queue's WAL: no ``wal_checkpoint(TRUNCATE)``, ``journal_size_limit``
+        or persistent WAL. A missing WAL under the lock means the file is
+        not in WAL mode at all, and gets the synced commit too.
+
+        ``synchronous=OFF`` is also safe only because this connection never
+        checkpoints: a checkpoint at OFF copies frames into the database
+        file without syncing either file, and a later WAL restart then
+        overwrites frames the database file may not hold on disk yet -- the
+        same corruption on power loss. So automatic checkpoints are turned
+        off before anything can commit, and ``synchronous`` goes back to FULL
+        before the close, whose checkpoint (when this is the last
+        connection) then syncs the WAL before and the database file after it
+        copies.
 
         Invariant: never set ``synchronous=OFF`` on a connection that may
         checkpoint -- the daemon's, the CLI's, or a pin.
@@ -243,12 +273,18 @@ class QueueStore:
             conn.row_factory = sqlite3.Row
             if unsynced_commit:
                 # In this order: no commit may happen at OFF with
-                # autocheckpoint still on.
+                # autocheckpoint still on, or spill frames before the check.
                 conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("PRAGMA cache_spill=OFF")
                 conn.execute("PRAGMA synchronous=OFF")
             yield conn
+            # A transaction that wrote holds the write lock until it ends.
+            if unsynced_commit and conn.in_transaction and self._wal_size() != 0:
+                raise _NeedsSyncedCommit
             conn.commit()
-        except Exception:
+        except BaseException:
+            # BaseException too: a KeyboardInterrupt must not leave the
+            # transaction open, where the restore below cannot run.
             conn.rollback()
             raise
         finally:
@@ -260,6 +296,13 @@ class QueueStore:
                     conn.execute("PRAGMA synchronous=FULL")
             finally:
                 conn.close()
+
+    def _wal_size(self) -> int | None:
+        """Size of the queue's WAL file in bytes, or None when it is missing."""
+        try:
+            return os.stat(self.path.with_name(self.path.name + "-wal")).st_size
+        except FileNotFoundError:
+            return None
 
     def _retry_busy(self, attempt, *, then=None):
         """Run ``attempt`` (one whole transaction), retrying while SQLite is
@@ -690,21 +733,31 @@ class QueueStore:
         With SQLite's default ``synchronous=FULL`` every commit fsyncs the
         WAL while it still holds the write lock, so a burst of hooks queues
         up behind one fsync after another, and on a busy disk the last hook
-        runs out of its busy budget waiting for the others' fsyncs. Even
-        ``synchronous=NORMAL`` fsyncs the WAL header, and its directory, in
-        the lock when the commit creates the WAL or restarts it -- the usual
-        case for the first hook of a burst. A hook's enqueue commits with
-        ``synchronous=OFF`` instead (see ``_connect``) -- the frames, and the
-        WAL header when there is a new one, are written and the lock is
-        released at once -- and the hook fsyncs the WAL and its directory
-        itself before it returns: the commit may have created or restarted
-        the WAL, and nothing synced its directory entry. The fsyncs of a
-        burst then run side by side (and a hook's two fsyncs too), and the hook still returns only once
-        its job is on disk, as with ``FULL``. A missing WAL file was
-        checkpointed into the main file and deleted (when no pin could be
-        taken); no connection checkpoints at OFF (see ``_connect``), and a
-        checkpoint at FULL syncs the WAL before and the main file after it
-        copies the frames, so the job is on disk already.
+        runs out of its busy budget waiting for the others' fsyncs. A hook's
+        enqueue commits with ``synchronous=NORMAL`` instead -- the frames are
+        written to the WAL and the lock is released at once -- and the hook
+        fsyncs the WAL itself before it returns. The fsyncs of a burst then
+        run side by side, and the hook still returns only once its job is on
+        disk, as with ``FULL``.
+
+        Even NORMAL fsyncs the WAL header (and, for a WAL file it created, its
+        directory) in the lock when the commit writes frame 1 of the WAL --
+        the usual case for the first hook of a burst, since the last close
+        between bursts deletes the WAL. When the WAL is an empty file or
+        missing, the hook commits at ``synchronous=OFF`` instead (see
+        ``_connect`` for why that is safe only then), and syncs the WAL's
+        directory here as well: the commit may have written into a WAL file
+        that nothing synced the directory entry of. A WAL that held frames
+        already was written first by an earlier commit, the one that had its
+        directory entry to sync, so the hook syncs the WAL alone.
+
+        A missing WAL file was checkpointed into the main file and deleted
+        (when no pin could be taken); no connection checkpoints at OFF (see
+        ``_connect``), and a checkpoint at FULL or NORMAL syncs the WAL
+        before and the main file after it copies the frames, so the job is
+        on disk already. Any other failed fsync is raised: the hook must not
+        report a job durable that may not be, and a retry is harmless
+        because enqueues coalesce.
 
         Opening the WAL here is safe for SQLite's own locks: on POSIX they sit
         on the database and ``-shm`` files, never on the WAL, so closing this
@@ -715,10 +768,12 @@ class QueueStore:
             fd = os.open(str(wal), os.O_RDONLY)
         except FileNotFoundError:
             return
-        # Side by side: on a busy disk each sync waits out a device cache
-        # flush, and one after the other the hook would wait out two.
-        dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
-        dir_sync.start()
+        dir_sync = None
+        if self._wal_dir_unsynced:
+            # Side by side: on a busy disk each sync waits out a device cache
+            # flush, and one after the other the hook would wait out two.
+            dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
+            dir_sync.start()
         try:
             os.fsync(fd)
         except OSError as exc:
@@ -726,7 +781,8 @@ class QueueStore:
                 raise
         finally:
             os.close(fd)
-            dir_sync.join()
+            if dir_sync is not None:
+                dir_sync.join()
 
     def _enqueue_once(
         self,
@@ -737,50 +793,83 @@ class QueueStore:
         settle: float,
         max_wait: float,
     ) -> Job:
-        with self._connect(unsynced_commit=self._sync_after_commit) as conn:
-            now = float(self.clock())
-            if dedupe_key:
-                row = self._coalesce(
-                    conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
-                )
-                if row is not None:
-                    return self._row_to_job(row)
-            job_id = uuid.uuid4().hex
-            deadline = now + max_wait
-            run_after = min(deadline, now + settle)
+        args = (kind, payload_json, dedupe_key, priority, settle, max_wait)
+        if not self._sync_after_commit:
+            with self._connect() as conn:
+                return self._enqueue_in(conn, *args)
+        # A hook: the commit skips every fsync in the write lock that it can
+        # skip safely, and ``_sync_wal`` makes it durable after.
+        self._wal_dir_unsynced = False
+        if not self._wal_size():
             try:
-                conn.execute(
-                    """
-                    INSERT INTO jobs (
-                        id, kind, payload_json, state, priority, dedupe_key, created_at,
-                        attempts, run_after, deadline
-                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        kind,
-                        payload_json,
-                        int(priority),
-                        dedupe_key,
-                        _now(),
-                        run_after,
-                        deadline,
-                    ),
-                )
-            except sqlite3.IntegrityError:
-                # A queued row for this key appeared between our UPDATE and
-                # INSERT (an older client that SELECTs first, or no write lock
-                # held yet). The index is the source of truth: coalesce into it.
-                if not dedupe_key:
-                    raise
-                row = self._coalesce(
-                    conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
-                )
-                if row is None:
-                    raise
+                with self._connect(unsynced_commit=True) as conn:
+                    job = self._enqueue_in(conn, *args)
+            except _NeedsSyncedCommit:
+                pass  # another commit got into the WAL first
+            else:
+                self._wal_dir_unsynced = True
+                return job
+        with self._connect() as conn:
+            # No checkpoint in the hook's budget; the daemon and the last
+            # close checkpoint.
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            return self._enqueue_in(conn, *args)
+
+    def _enqueue_in(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        payload_json: str,
+        dedupe_key: str | None,
+        priority: int,
+        settle: float,
+        max_wait: float,
+    ) -> Job:
+        """One enqueue inside ``conn``'s transaction, committed by the caller."""
+        now = float(self.clock())
+        if dedupe_key:
+            row = self._coalesce(
+                conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
+            )
+            if row is not None:
                 return self._row_to_job(row)
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        job_id = uuid.uuid4().hex
+        deadline = now + max_wait
+        run_after = min(deadline, now + settle)
+        try:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, kind, payload_json, state, priority, dedupe_key, created_at,
+                    attempts, run_after, deadline
+                ) VALUES (?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    job_id,
+                    kind,
+                    payload_json,
+                    int(priority),
+                    dedupe_key,
+                    _now(),
+                    run_after,
+                    deadline,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # A queued row for this key appeared between our UPDATE and
+            # INSERT (an older client that SELECTs first, or no write lock
+            # held yet). The index is the source of truth: coalesce into it.
+            if not dedupe_key:
+                raise
+            row = self._coalesce(
+                conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
+            )
+            if row is None:
+                raise
             return self._row_to_job(row)
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row)
 
     @staticmethod
     def _coalesce(

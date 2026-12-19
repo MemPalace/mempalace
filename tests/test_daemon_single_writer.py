@@ -456,9 +456,10 @@ def _hook_log(logs):
 
 @pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
 def test_hook_commits_never_checkpoint(tmp_path):
-    """A hook commits with synchronous=OFF, so it must never checkpoint: a
+    """A hook may commit with synchronous=OFF, so it must never checkpoint: a
     checkpoint at OFF copies frames into the queue file without syncing it,
-    and a later WAL restart overwrites the only durable copy."""
+    and a later WAL restart overwrites the only durable copy. Hooks that
+    commit at NORMAL leave checkpoints to the daemon too."""
     path = tmp_path / "queue.sqlite3"
     daemon_queue.QueueStore(path)
     holder = sqlite3.connect(str(path))  # no close-time checkpoint meanwhile
@@ -488,6 +489,7 @@ def test_hook_connection_closes_at_full_sync(tmp_path, monkeypatch):
     log = _hook_log(logs)
     off = log.index("PRAGMA synchronous=OFF")
     assert "PRAGMA wal_autocheckpoint=0" in log[:off]
+    assert "PRAGMA cache_spill=OFF" in log[:off]
     assert "COMMIT" in log[off:]
     assert log[off:].index("PRAGMA synchronous=FULL") < log[off:].index("CLOSE")
     assert log[-1] == "CLOSE"
@@ -516,3 +518,163 @@ def test_hook_restore_failure_still_closes(tmp_path, monkeypatch):
     log = _hook_log(logs)
     assert log[-1] == "CLOSE"
     assert all(c[-1] == "CLOSE" for c in logs), "a connection was left open"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_interrupted_in_its_transaction_rolls_back_before_the_restore(tmp_path, monkeypatch):
+    """A KeyboardInterrupt inside the transaction must roll it back, so the
+    restore to FULL runs (it cannot inside a transaction) and the interrupt,
+    not the restore's error, reaches the caller."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+    real_coalesce = daemon_queue.QueueStore._coalesce
+
+    def interrupted(*args, **kwargs):
+        real_coalesce(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    log = _hook_log(logs)
+    assert "COMMIT" not in log
+    assert log[-3:] == ["ROLLBACK", "PRAGMA synchronous=FULL", "CLOSE"]
+
+
+def _committed_log(logs):
+    (log,) = [log for log in logs if "COMMIT" in log]
+    return log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commit_at_off_needs_an_empty_wal_with_the_write_lock_held(tmp_path, monkeypatch):
+    """The WAL was empty when the hook connected, but another commit got into
+    it before the hook took the write lock: the hook must not commit at OFF
+    over frames it could restart, so it rolls back and commits at NORMAL."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+    real_coalesce = daemon_queue.QueueStore._coalesce
+    raced = []
+
+    def racing(*args, **kwargs):
+        if not raced:
+            raced.append(daemon_queue.QueueStore(path).enqueue("mine", {"other": 1}))
+        return real_coalesce(*args, **kwargs)
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(racing))
+    job = store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+
+    off_log = _hook_log(logs)
+    assert "COMMIT" not in off_log
+    assert "ROLLBACK" in off_log
+    hook_logs = [log for log in logs if "PRAGMA wal_autocheckpoint=0" in log]
+    assert len(hook_logs) == 2
+    assert "PRAGMA synchronous=NORMAL" in hook_logs[1]
+    assert "COMMIT" in hook_logs[1]
+    assert store._wal_dir_unsynced is False
+    jobs = daemon_queue.QueueStore(path).list(10)
+    assert sorted(j.id for j in jobs) == sorted([job.id, raced[0].id])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commit_on_a_queue_out_of_wal_mode_is_synced(tmp_path, monkeypatch):
+    """No WAL file under the write lock means no WAL mode: the hook's commit
+    goes to the rollback journal, which only a synced commit makes durable."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    conn = sqlite3.connect(str(path))
+    assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    conn.close()
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+
+    store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    assert "COMMIT" not in _hook_log(logs)
+    assert "PRAGMA synchronous=NORMAL" in _committed_log(logs)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_syncs_the_directory_only_after_a_commit_at_off(tmp_path, monkeypatch):
+    """Only a commit at OFF may have written into a WAL whose directory entry
+    nothing synced; a hook appending to a WAL with frames syncs the WAL alone."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # keeps the WAL between the hooks
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    synced_dirs = []
+    monkeypatch.setattr(daemon_queue, "fsync_directory", synced_dirs.append)
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        store.enqueue("mine", {"rev": 1}, dedupe_key="a")  # empty WAL: OFF
+        assert synced_dirs == [path.parent]
+        store.enqueue("mine", {"rev": 1}, dedupe_key="b")  # WAL with frames
+    finally:
+        holder.close()
+    assert synced_dirs == [path.parent]
+
+
+def _wal_layout(wal: bytes):
+    """Frame size and the indexes of the commit frames of a WAL file."""
+    page_size = int.from_bytes(wal[8:12], "big")
+    frame = 24 + page_size
+    count = (len(wal) - 32) // frame
+    commits = [
+        i
+        for i in range(count)
+        if int.from_bytes(wal[32 + i * frame + 4 : 32 + i * frame + 8], "big")
+    ]
+    return frame, commits
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_power_loss_in_a_hook_commit_that_restarts_the_wal_keeps_acked_jobs(tmp_path, monkeypatch):
+    """A hook commit that restarts a fully checkpointed WAL writes a new
+    header and new frames over the old ones. Unless the header is synced
+    first, a power loss can keep new frames past an old commit frame while
+    the old header and the frames before it survive: recovery then replays
+    the old frames over a database file that holds newer pages, and an
+    acknowledged job is gone. Builds the worst on-disk state the commit's
+    synchronous level allows and checks that both earlier jobs survive."""
+    path = tmp_path / "queue.sqlite3"
+    wal = tmp_path / "queue.sqlite3-wal"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # keeps the WAL file across the hooks
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        for key in ("kA", "kB"):  # both acknowledged: each hook synced the WAL
+            store.enqueue("mine", {"pad": key * 1500}, dedupe_key=key)
+        busy, frames, backfilled = holder.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert busy == 0 and frames == backfilled > 0  # the next commit restarts
+        # On disk: the checkpoint synced the database file, the hooks the WAL.
+        durable_db, durable_wal = path.read_bytes(), wal.read_bytes()
+        logs = _trace_connections(monkeypatch)
+        store.enqueue("mine", {"pad": "c" * 40000}, dedupe_key="kC")
+        new_wal = wal.read_bytes()
+    finally:
+        holder.close()
+
+    frame, commits = _wal_layout(durable_wal)
+    assert len(commits) == 2  # kA's commit frame, then kB's
+    cut = 32 + (commits[0] + 1) * frame  # just past kA's commit frame
+    assert new_wal[16:24] != durable_wal[16:24]  # new salts: the WAL restarted
+    assert len(new_wal) > len(durable_wal)  # kC's frames reach past kB's
+    header_synced_first = "PRAGMA synchronous=OFF" not in _committed_log(logs)
+
+    image = bytearray(durable_wal)
+    if header_synced_first:
+        image[:32] = new_wal[:32]
+    image[cut:] = new_wal[cut:]  # kC's frames past kA's commit, nothing before
+    crash = tmp_path / "crash"
+    crash.mkdir()
+    (crash / "queue.sqlite3").write_bytes(durable_db)
+    (crash / "queue.sqlite3-wal").write_bytes(bytes(image))
+    conn = sqlite3.connect(str(crash / "queue.sqlite3"))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        keys = {row[0] for row in conn.execute("SELECT dedupe_key FROM jobs")}
+    finally:
+        conn.close()
+    assert {"kA", "kB"} <= keys
