@@ -34,7 +34,12 @@ dependencies = [
     # needs no extra pip command. The 300 MB ONNX model itself is
     # lazy-downloaded on first use, not at install time.
     "huggingface_hub>=0.20",
-    "tokenizers>=0.15",
+    # Both 0.x and 1.x work: embedding._prepare_tokenizer bridges 1.0's
+    # compile()/padding/truncation API and the 0.x enable_* methods, for the
+    # embeddinggemma path and for chromadb's MiniLM embedder. 1.x needs
+    # Python 3.11+, so 3.10 resolves to 0.x. Capped below 2 in case the next
+    # major breaks the API again.
+    "tokenizers>=0.15,<2",
     "numpy>=1.24",
     # Tier 6a content-date extraction uses dateutil for natural-language
     # date parsing (filename + content body branches). It happens to install

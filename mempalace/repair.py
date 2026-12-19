@@ -3477,7 +3477,7 @@ def _read_sidecar_seq_ids(sidecar_path: str) -> dict[str, int]:
     if not os.path.isfile(sidecar_path):
         raise FileNotFoundError(f"Sidecar database not found: {sidecar_path}")
     out: dict[str, int] = {}
-    with sqlite3.connect(sidecar_path) as conn:
+    with closing(connect_sqlite_read(sidecar_path)) as conn:
         rows = conn.execute("SELECT segment_id, seq_id, typeof(seq_id) FROM max_seq_id").fetchall()
     for segment_id, seq_id, kind in rows:
         if kind == "blob":

@@ -151,16 +151,20 @@ def test_concurrent_starts_settle_on_the_token_on_disk(isolated_home, leftover):
     assert tokens == {path.read_text().strip()}
 
 
-def test_loopback_serve_needs_no_token_by_default(isolated_home, capture_exec, capsys):
+def test_loopback_serve_requires_the_stored_token_by_default(isolated_home, capture_exec, capsys):
+    """Any process or OS user on this machine can reach loopback, so it needs a token."""
     with pytest.raises(_ExecCalled):
         cli.cmd_serve(_serve_args(isolated_home, host="127.0.0.1"))
     env = capture_exec["env"]
+    path = server_token_path(str(isolated_home / "palace"))
+    assert env.get("MEMPALACE_MCP_HTTP_TOKEN_FILE") == str(path)
     assert "MEMPALACE_MCP_HTTP_TOKEN" not in env
     assert "MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN" not in env
-    assert not server_token_path(str(isolated_home / "palace")).exists()
+    token = path.read_text().strip()
+    assert token
     out = capsys.readouterr().out
-    assert "none (loopback bind)" in out
-    assert "Authorization" not in out
+    assert "Authorization: Bearer <token>" in out
+    assert token not in out
 
 
 def test_loopback_serve_keeps_an_explicit_token(isolated_home, capture_exec, capsys):
@@ -184,12 +188,16 @@ def test_proxied_loopback_serve_generates_a_token(isolated_home, capture_exec, m
     assert path.read_text().strip()
 
 
-def test_no_token_is_a_no_op_on_loopback(isolated_home, capture_exec):
+def test_no_token_opts_a_loopback_bind_out(isolated_home, capture_exec, capsys):
     with pytest.raises(_ExecCalled):
         cli.cmd_serve(_serve_args(isolated_home, host="127.0.0.1", no_token=True))
     env = capture_exec["env"]
     assert "MEMPALACE_MCP_HTTP_TOKEN" not in env
+    assert "MEMPALACE_MCP_HTTP_TOKEN_FILE" not in env
+    # Without it the server would mint the stored token itself.
+    assert env.get("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN") == "1"
     assert not server_token_path(str(isolated_home / "palace")).exists()
+    assert "none (--no-token)" in capsys.readouterr().out
 
 
 def test_no_token_is_refused_on_a_network_bind(isolated_home, capture_exec):

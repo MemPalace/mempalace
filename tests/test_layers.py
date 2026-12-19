@@ -1408,6 +1408,18 @@ def test_layer3_lock_conflict_is_not_reported_as_missing_palace():
 # ── Layer1 on the backend's recent reader ───────────────────────────────
 
 
+@pytest.fixture
+def roomy_read_budget(monkeypatch):
+    """A read budget no healthy read overruns, for tests that compare real reads.
+
+    These tests check which drawers L1 prints, not how fast a read is. Under
+    the real 300 ms budget, a slow CI runner can time a read out, and L1 then
+    prints the "could not be read" line instead. The budget's own behaviour
+    is tested with blocked reads elsewhere in this file.
+    """
+    monkeypatch.setattr("mempalace.layers._RECENT_READ_BUDGET", 30.0)
+
+
 def _real_palace(tmp_path, total=40):
     """A Chroma palace with more drawers than L1 shows, plus bookkeeping rows."""
     from mempalace.backends import PalaceRef, chroma
@@ -1444,6 +1456,7 @@ def _real_palace(tmp_path, total=40):
     return path
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 @pytest.mark.parametrize("wing", [None, "acme_app", "acme-app", "nobody"])
 def test_layer1_reader_text_equals_the_collection_text(tmp_path, wing):
     """The two-stage read through the recent reader picks and prints exactly
@@ -1460,6 +1473,7 @@ def test_layer1_reader_text_equals_the_collection_text(tmp_path, wing):
         assert "memory number 38" not in through_reader  # registry row
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     """Stage one asks for the scoring keys of the window and no documents;
     stage two fetches the chosen drawers, at most MAX_DRAWERS of them."""
@@ -1492,6 +1506,7 @@ def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     assert len(chosen["ids"]) == Layer1.MAX_DRAWERS
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 def test_layer1_falls_back_to_the_collection_when_the_reader_cannot_answer(tmp_path):
     path = _real_palace(tmp_path)
 

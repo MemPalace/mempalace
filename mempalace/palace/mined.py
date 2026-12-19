@@ -345,10 +345,16 @@ def prefetch_mined_set(
     # some group is complete, and never while any of its rows is unprovable.
     groups: dict[str, dict] = {}
     unprovable: set = set()
+    # Per source_file: the state its registry row names. A re-file that left
+    # an appended transcript's settled drawers alone (see write_file_drawers)
+    # can leave an older state complete too; the registry row, written last,
+    # names the one the file was last filed at.
+    marked: dict = {}
 
     def _reset():
         groups.clear()
         unprovable.clear()
+        marked.clear()
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
@@ -376,6 +382,8 @@ def prefetch_mined_set(
             entry[2] = True
         else:
             entry[1] = max(entry[1], chunk_total)
+        if meta.get("ingest_mode") == "registry":
+            marked[src] = state_key
 
     def _scan_all():
         _scan_collection_metadata(collection, _MINED_SCAN_KEYS, _absorb, _reset)
@@ -407,6 +415,10 @@ def prefetch_mined_set(
     mined: dict[str, Optional[Union[float, str]]] = {}
     for src, by_state in groups.items():
         if src in unprovable:
+            continue
+        if src in marked:
+            # A registry row makes its own state complete: it carries no chunk_total.
+            mined[src] = marked[src]
             continue
         for state_key, (count, largest, untracked) in by_state.items():
             # Legacy / registry rows carry no completion marker: trusted.

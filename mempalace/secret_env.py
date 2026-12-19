@@ -27,7 +27,8 @@ class SecretEnvError(ValueError):
 
 
 # Every credential MemPalace reads from the environment. Each one also accepts
-# ``<NAME>_FILE``; tests/test_secret_env.py checks every entry at its read site.
+# ``<NAME>_FILE``; tests/test_secret_file_coverage.py checks every entry at its
+# read site, and mempalace_mine never reads a file one of them names.
 SECRET_ENV_VARS = (
     "MEMPALACE_MCP_HTTP_TOKEN",
     "MEMPALACE_QDRANT_API_KEY",

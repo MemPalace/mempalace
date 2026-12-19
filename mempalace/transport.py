@@ -88,6 +88,10 @@ def load_peers(palace_path: str) -> list[dict]:
             raise ValueError(f"{path}: every peer needs at least a 'url'")
         if str(peer.get("token") or "").strip() and str(peer.get("token_file") or "").strip():
             raise ValueError(f"{path}: peer {peer['url']!r} sets both 'token' and 'token_file'")
+        token_file = str(peer.get("token_file") or "").strip()
+        if token_file:
+            # Relative to peers.json, never to wherever the process started.
+            peer["token_file"] = str(path.parent / os.path.expanduser(token_file))
     return peers
 
 
