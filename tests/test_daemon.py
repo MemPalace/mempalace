@@ -11,6 +11,7 @@ import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
 from mempalace import daemon, service
+from tests._daemon_fakes import DaemonListener
 
 _LOCK_CONTENDER = """
 from mempalace.palace import MineAlreadyRunning, mine_palace_lock
@@ -1989,7 +1990,8 @@ def _fake_registration(tmp_path, monkeypatch, pid):
     sd = daemon.state_dir(str(palace))
     sd.mkdir(parents=True, exist_ok=True)
     daemon.endpoint_path(str(palace)).write_text(
-        json.dumps({"host": "127.0.0.1", "port": 1, "pid": pid}), encoding="utf-8"
+        json.dumps({"host": "127.0.0.1", "port": 1, "pid": pid, "listener_key": "k" * 43}),
+        encoding="utf-8",
     )
     daemon.pid_path(str(palace)).write_text(f"{pid}\n", encoding="utf-8")
     # The registered daemon is busy: the health probe times out.
@@ -2175,3 +2177,123 @@ def test_start_daemon_replaces_a_dead_registration(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="stop here"):
         daemon.start_daemon(str(palace), timeout=0.05)
     assert spawned
+
+
+# --- The client sends the token only to the daemon that registered ---
+
+
+def _register(tmp_path, monkeypatch, port, **extra):
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir(exist_ok=True)
+    daemon.ensure_token(str(palace))
+    record = {"host": "127.0.0.1", "port": port, "pid": os.getpid(), **extra}
+    daemon.endpoint_path(str(palace)).write_text(json.dumps(record), encoding="utf-8")
+    return palace
+
+
+@pytest.mark.parametrize(
+    "catcher_kwargs",
+    [
+        {},  # gives no proof at all
+        {"proof_key": "a-key-the-daemon-never-had"},  # proves the wrong key
+    ],
+    ids=["no-proof", "wrong-key"],
+)
+def test_a_process_on_the_daemons_port_is_never_sent_the_token(
+    tmp_path, monkeypatch, catcher_kwargs
+):
+    """A stale endpoint whose pid looks alive: the port now belongs to someone else."""
+    catcher = DaemonListener(**catcher_kwargs)
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key="k" * 43)
+        assert daemon.get_client_if_running(str(palace)) is None
+        client = daemon.DaemonClient(str(palace))
+        with pytest.raises(daemon.DaemonError, match="did not prove"):
+            client.submit("mcp_tool", {"tool": "mempalace_diary_write"})
+    finally:
+        catcher.stop()
+    assert all(auth is None for auth in catcher.tokens), catcher.caught
+
+
+def test_a_hub_proof_never_stands_in_for_a_daemon_proof(tmp_path, monkeypatch):
+    """The same key under the hub's context proves nothing to a daemon client."""
+    from mempalace import server_registry
+
+    key = "k" * 43
+    catcher = DaemonListener(proof_key=key, context=b"mempalace-hub-listener-proof-v1")
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
+        with pytest.raises(daemon.DaemonError, match="did not prove"):
+            daemon.DaemonClient(str(palace)).health()
+    finally:
+        catcher.stop()
+    assert server_registry.DAEMON_PROOF_CONTEXT != b"mempalace-hub-listener-proof-v1"
+    assert all(auth is None for auth in catcher.tokens)
+
+
+def test_the_client_sends_the_token_on_the_connection_that_proved_itself(tmp_path, monkeypatch):
+    key = "k" * 43
+    catcher = DaemonListener(proof_key=key)
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
+        assert daemon.DaemonClient(str(palace)).health()["ok"] is True
+    finally:
+        catcher.stop()
+    (proof_from, proof_auth), (request_from, request_auth) = catcher.caught
+    # The proof request carries no credential; the request after it does,
+    # from the very socket whose listener just proved the key.
+    assert proof_auth is None
+    assert request_auth == f"Bearer {daemon.read_token(str(palace))}"
+    assert request_from == proof_from
+
+
+def test_an_endpoint_without_a_listener_key_is_not_trusted(tmp_path, monkeypatch):
+    catcher = DaemonListener()
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port)
+        with pytest.raises(daemon.DaemonError, match="older MemPalace"):
+            daemon.DaemonClient(str(palace))
+        assert daemon.get_client_if_running(str(palace)) is None
+    finally:
+        catcher.stop()
+    assert catcher.caught == []
+
+
+def test_start_and_stop_name_a_daemon_an_older_version_started(tmp_path, monkeypatch):
+    """Not "busy or wedged": it answers, but clients can no longer verify it."""
+    palace = _register(tmp_path, monkeypatch, 1)
+    daemon.pid_path(str(palace)).write_text(f"{os.getpid()}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        daemon.subprocess,
+        "Popen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not spawn")),
+    )
+    with pytest.raises(daemon.DaemonError, match="started by an older MemPalace"):
+        daemon.stop_daemon(str(palace))
+    with pytest.raises(daemon.DaemonError, match="started by an older MemPalace"):
+        daemon.start_daemon(str(palace), timeout=0.05)
+    assert daemon.endpoint_path(str(palace)).exists()
+
+
+def test_daemon_registers_a_listener_key_and_owns_its_port(tmp_path, monkeypatch):
+    """The real daemon proves its key, and no second socket can share its port."""
+    import socket
+
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda k, p: {"success": True}
+    )
+    try:
+        record = json.loads(daemon.endpoint_path(str(palace)).read_text(encoding="utf-8"))
+        assert len(record["listener_key"]) >= 32
+        assert client.listener_key == record["listener_key"]
+        assert client.health()["ok"] is True
+        intruder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            intruder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError):
+                intruder.bind(("127.0.0.1", client.port))
+        finally:
+            intruder.close()
+    finally:
+        _stop_server(client, thread, holders)

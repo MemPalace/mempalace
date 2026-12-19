@@ -440,7 +440,11 @@ class Layer1:
 
     def _fetch_candidates(self, col) -> tuple[list, list]:
         """The L1 candidate window: the MAX_SCAN most recently filed drawers."""
-        return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN)
+        # Passed explicitly so both L1 paths read the budget at call time, as
+        # _fetch_top does; fetch_recent_window's default is fixed at import.
+        return fetch_recent_window(
+            col, wing=self.wing, max_scan=self.MAX_SCAN, budget=_RECENT_READ_BUDGET
+        )
 
     def _fetch_top(self, reader) -> list:
         """``(metadata, document)`` of the drawers L1 shows, best first.

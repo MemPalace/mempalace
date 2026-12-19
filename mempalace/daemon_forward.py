@@ -82,12 +82,17 @@ def lease_holder_is_daemon(palace_path: Optional[str], holder_pid: Optional[int]
 def _submit_not_accepted(exc: BaseException) -> bool:
     """Whether a failed submit provably left nothing queued.
 
-    ``urllib`` raises URLError only while connecting or sending, before the
-    daemon has the whole body, and HTTPError when it answered with an error
-    status; ``/jobs`` answers 202 only after the job is queued. Anything else
-    (a timeout or reset while waiting for the reply, a reply that cannot be
-    read) may follow a successful enqueue.
+    The client raises ``DaemonNotAccepted`` when the listener was not reached
+    or did not prove it is the daemon, when sending failed before the daemon
+    had the whole body, and when it answered with an error status; ``/jobs``
+    answers 202 only after the job is queued. Anything else (a timeout or
+    reset while waiting for the reply, a reply that cannot be read) may follow
+    a successful enqueue. A urllib connect or HTTP error means the same.
     """
+    from . import daemon
+
+    if isinstance(exc, daemon.DaemonNotAccepted):
+        return True
     cause = exc.__cause__ if exc.__cause__ is not None else exc
     return isinstance(cause, urllib.error.URLError)
 
