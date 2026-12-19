@@ -313,6 +313,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   For a larger one, such as a request over the hub's 16 MiB cap, the hub
   sends its refusal, stops sending, and reads for up to a second before it
   closes, so the client gets the 413 instead of a reset.
+- **Wake-up still shows recent memories when a retry delay exhausts the
+  reader's budget.** Layer 1 now falls back to the collection after a failed
+  read if time remains in the hook. A read that is still running at its
+  deadline continues to stop wake-up from starting a second read.
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted
