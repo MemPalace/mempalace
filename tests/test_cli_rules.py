@@ -96,6 +96,7 @@ class TestRenderSharedBrainRules:
 
         light = render_shared_brain_rules("windows", "grok", "mempalace", mcp="light")
         assert "palace_coordinate EVENT LIST" in light
+        assert "--mcp light" in light.splitlines()[0]
 
     def test_light_mcp_swaps_tool_tokens_only(self):
         full = render_shared_brain_rules("mac", "claude", "myapp", mcp="full")
@@ -104,7 +105,13 @@ class TestRenderSharedBrainRules:
         assert "mempalace_event_list" not in light
         assert "mempalace logstream watch" in light
         assert "mempalace logstream watch" in full
-        assert _strip_tool_tokens(full) == _strip_tool_tokens(light)
+        # The start marker records --mcp light so a re-render keeps the same
+        # tool names; the body prose otherwise stays identical.
+        assert "--mcp light" in light.splitlines()[0]
+        assert "--mcp light" not in full.splitlines()[0]
+        assert _strip_tool_tokens(full.split("\n", 1)[1]) == _strip_tool_tokens(
+            light.split("\n", 1)[1]
+        )
 
     def test_apply_mcp_shape_rejects_unknown(self):
         with pytest.raises(ValueError, match="full"):
@@ -146,9 +153,10 @@ class TestCoordinationSkillMode:
         assert "mac:claude:<project>" in rendered
         assert "mempalace_search" in rendered
         assert "mempalace_add_drawer" in rendered
-        # The declared-idle rule stays; the protocol detail moves to the skill.
+        # The declared-idle rule stays verbatim; the protocol detail moves to the skill.
         collapsed = " ".join(rendered.lower().split())
         assert "do not arm a background watcher at session start" in collapsed
+        assert "engage the logstream when collaborating, delegating" in collapsed
         assert "load the `mempalace-logstream` skill" in collapsed
         assert "mempalace_event_list" not in rendered
         assert "mempalace logstream watch" not in rendered
@@ -169,6 +177,8 @@ class TestCoordinationSkillMode:
         assert "palace_query FIND" in light
         assert "mempalace_search" not in light
         assert "mempalace-logstream" in light
+        first_line = light.splitlines()[0]
+        assert "--mcp light --coordination skill" in first_line
 
     def test_rejects_unknown_coordination(self):
         with pytest.raises(ValueError, match="inline"):
@@ -177,6 +187,10 @@ class TestCoordinationSkillMode:
     def test_rejects_template_without_the_section(self):
         with pytest.raises(ValueError, match="Coordination"):
             apply_coordination_shape("no heading here\n", "skill")
+
+    def test_rejects_template_without_the_inbox_rule(self):
+        with pytest.raises(ValueError, match="inbox"):
+            apply_coordination_shape("Coordination (logstream):\n- idle only\n", "skill")
 
     def test_logstream_skill_carries_the_section_the_block_drops(self):
         """Skill mode removes these rules from the system prompt, so the skill

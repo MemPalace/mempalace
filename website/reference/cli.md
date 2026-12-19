@@ -298,10 +298,10 @@ mempalace rules --host mac --harness claude --project myapp --coordination skill
 `--mcp light` names the 3-tool triad. Prose is identical.
 
 `--coordination inline` (default) renders the whole block. `--coordination
-skill` keeps the identity and memory rules in the block and replaces the
-logstream rules with a pointer to the `mempalace-logstream` skill, so an
-agent loads them only when it starts coordinating. Install that skill
-before using it.
+skill` keeps the identity, memory rules and declared-idle rule in the block
+and replaces the rest of the logstream rules with a pointer to the
+`mempalace-logstream` skill, so an agent loads them only when it starts
+coordinating. Install that skill before using it.
 
 ## `mempalace logstream`
 

@@ -60,7 +60,7 @@ The repository exposes four skills: `mempalace` for guided installation and
 operations, `mempalace-recall` for search-before-answer recall,
 `mempalace-task` for logstream delegation, and `mempalace-logstream` for the
 coordination rules of agents that keep only the memory rules in their system
-prompt. Installing a skill does not by
+prompt (`mempalace rules --coordination skill`). Installing a skill does not by
 itself install the MemPalace CLI or MCP server; the setup skill guides the
 agent through those system changes and verifies the live connection.
 

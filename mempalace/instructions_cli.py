@@ -57,17 +57,17 @@ _RULES_MARKER_START = (
 _RULES_MARKER_END = "<!-- mempalace-shared-brain:end -->"
 
 _COORDINATION_HEADING = "Coordination (logstream):\n"
+_INBOX_RULE = "- Inbox:"
 
-# What `--coordination skill` leaves in the system prompt: the declared-idle
-# rule and a pointer. The rest of the section ships as the mempalace-logstream
-# skill, which tests pin to the template so the two cannot drift.
+# What `--coordination skill` leaves in the system prompt after the
+# declared-idle rule from the template. The rest of the section ships as the
+# mempalace-logstream skill, which tests pin to the template so the two
+# cannot drift.
 COORDINATION_SKILL_POINTER = (
-    "- Chat sessions are declared-idle until a coordination loop starts.\n"
-    "  Do not arm a background watcher at session start. Focus on the user's\n"
-    "  request first. When the user asks you to listen, coordinate or\n"
-    "  delegate, or you accept a task, load the `mempalace-logstream` skill\n"
-    "  before any logstream event call: it holds the inbox, watcher, ack,\n"
-    "  topic, delegation and patch rules.\n"
+    "- When the user asks you to listen, coordinate or delegate, or you\n"
+    "  accept a task, load the `mempalace-logstream` skill before any\n"
+    "  logstream event call: it holds the inbox, watcher, ack, topic,\n"
+    "  delegation and patch rules.\n"
 )
 
 
@@ -99,10 +99,13 @@ def apply_coordination_shape(body: str, coordination: str) -> str:
         return body
     if coordination != "skill":
         raise ValueError("--coordination must be 'inline' or 'skill'")
-    head, heading, _section = body.partition(_COORDINATION_HEADING)
+    head, heading, section = body.partition(_COORDINATION_HEADING)
     if not heading:
         raise ValueError("rules template lost its 'Coordination (logstream):' section")
-    return head + heading + COORDINATION_SKILL_POINTER
+    idle, inbox, _rest = section.partition(_INBOX_RULE)
+    if not inbox:
+        raise ValueError("rules template lost its logstream inbox rule")
+    return head + heading + idle + COORDINATION_SKILL_POINTER
 
 
 def render_shared_brain_rules(
@@ -137,7 +140,12 @@ def render_shared_brain_rules(
     body = body.replace("<HOST>", host).replace("<HARNESS>", harness).replace("<PROJECT>", project)
     body = apply_coordination_shape(body, coordination)
     body = apply_mcp_shape(body, mcp)
-    flags = " --coordination skill" if coordination == "skill" else ""
+    flag_parts = []
+    if mcp == "light":
+        flag_parts.append("--mcp light")
+    if coordination == "skill":
+        flag_parts.append("--coordination skill")
+    flags = f" {' '.join(flag_parts)}" if flag_parts else ""
     return "\n".join(
         [
             _RULES_MARKER_START.format(host=host, harness=harness, project=project, flags=flags),
