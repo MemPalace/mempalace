@@ -240,9 +240,28 @@ class QueueStore:
                 time.sleep(min(pause, remaining))
                 pause = min(pause * 2, BUSY_RETRY_MAX_SLEEP_SECONDS)
 
-    def _schema_version(self) -> int:
+    @staticmethod
+    def _schema_current(conn: sqlite3.Connection) -> bool:
+        """True when the file is at ``QUEUE_SCHEMA_VERSION`` with no legacy
+        index left on it.
+
+        ``user_version`` alone is not enough: an older MemPalace opening the
+        file (a downgrade, or the ``daemon jobs`` CLI of a second install)
+        re-creates ``idx_jobs_dedupe_active`` and leaves the version at 2.
+        That index makes queueing a rerun for a running source fail, so its
+        presence sends the open through ``_migrate`` again, which drops it.
+        """
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != QUEUE_SCHEMA_VERSION:
+            return False
+        legacy = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_dedupe_active'"
+        ).fetchone()
+        return legacy is None
+
+    def _schema_is_current(self) -> bool:
         with self._connect() as conn:
-            return int(conn.execute("PRAGMA user_version").fetchone()[0])
+            return self._schema_current(conn)
 
     def _init_db(self) -> None:
         # Fast path for the hook: a queue already at the current schema needs
@@ -250,8 +269,7 @@ class QueueStore:
         # is a write transaction with its own fsync.
         if self.path.exists():
             try:
-                version = self._retry_busy(self._schema_version)
-                if version == QUEUE_SCHEMA_VERSION:
+                if self._retry_busy(self._schema_is_current):
                     self._harden_files()
                     return
             except sqlite3.Error as exc:
@@ -279,7 +297,7 @@ class QueueStore:
                         raise
                     time.sleep(0.005 * (attempt + 1))
             conn.execute("BEGIN IMMEDIATE")
-            if int(conn.execute("PRAGMA user_version").fetchone()[0]) == QUEUE_SCHEMA_VERSION:
+            if self._schema_current(conn):
                 # Another process finished the setup while this one waited.
                 conn.commit()
                 self._harden_files()

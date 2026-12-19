@@ -23,9 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   key now covers queued jobs only, so a source that is being mined can have
   one rerun queued. An older MemPalace rebuilds its wider index on that file.
   It cannot open the queue while a source has both a running and a queued
-  job, and otherwise its index stays after the next upgrade and makes those
-  reruns fail to queue. Before downgrading, wait until `mempalace daemon
-  status` shows no queued or running job, stop the daemon, and delete
+  job. The next time this version opens the file it drops that index again,
+  so running an older `mempalace daemon jobs` alongside does no lasting harm.
+  Before downgrading, wait until `mempalace daemon status` shows no queued
+  or running job, stop the daemon, and delete
   `queue.sqlite3` and its `-wal` and `-shm` files from the palace's daemon
   state directory (`daemon/<palace key>/` in the MemPalace state directory, or
   under `MEMPALACE_DAEMON_STATE_ROOT`). The older version creates a new one.
