@@ -19,9 +19,11 @@ blocking on a FIFO, and decoded so that no byte is lost (see
 
 import codecs
 import errno
+import gc
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -120,6 +122,28 @@ def open_new_temp_file(directory: PathLike, prefix: str, suffix: str = "", *, mo
     raise FileExistsError(
         errno.EEXIST,
         f"no usable temporary file name found in {directory} after {TEMP_NAME_ATTEMPTS} attempts",
+    )
+
+
+def make_new_temp_dir(parent: PathLike, prefix: str, *, mode: int = 0o700) -> str:
+    """Create one new directory under ``parent`` and return its path.
+
+    The directory counterpart of :func:`open_new_temp_file`, in place of
+    ``tempfile.mkdtemp``, which retries a ``PermissionError`` as if it were a
+    name collision. Only ``FileExistsError`` is retried, ``TEMP_NAME_ATTEMPTS``
+    times; ``EPERM``, ``EACCES`` and ``EROFS`` propagate at once.
+    """
+    parent = str(parent)
+    for _ in range(TEMP_NAME_ATTEMPTS):
+        candidate = os.path.join(parent, f"{prefix}{os.urandom(6).hex()}")
+        try:
+            os.mkdir(candidate, mode)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        errno.EEXIST,
+        f"no usable temporary directory name found in {parent} after {TEMP_NAME_ATTEMPTS} attempts",
     )
 
 
@@ -229,6 +253,30 @@ def replace_with_retry(tmp: PathLike, path: PathLike) -> None:
                 raise
         time.sleep(delay)
     os.replace(tmp, str(path))
+
+
+def remove_tree_with_retry(path: PathLike) -> bool:
+    """Remove a directory tree, riding out handles that close a moment later.
+
+    On Windows a file whose handle is still open cannot be deleted: a SQLite
+    connection waiting for garbage collection, or an antivirus scan of a file
+    just written. Each retry collects garbage first and waits a little longer.
+    Returns True when nothing is left at ``path``.
+    """
+    path = str(path)
+    for delay in (0.0,) + _REPLACE_BACKOFF:
+        if delay:
+            gc.collect()
+            time.sleep(delay)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        if not os.path.lexists(path):
+            return True
+    return not os.path.lexists(path)
 
 
 def read_published_bytes(path: PathLike) -> bytes:
