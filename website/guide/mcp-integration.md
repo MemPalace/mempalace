@@ -43,6 +43,14 @@ MemPalace works with any tool that supports MCP:
 - **Cursor** — native MCP support
 - **Gemini CLI** — see [Gemini CLI guide](/guide/gemini-cli)
 
+### Community example: local recall with SMURF
+
+[SMURF – MemPalace Connector](https://github.com/KeilerHirschLabs/smurf_mempalace_connector) is an independently maintained community plugin (EUPL-1.2). It runs locally and adds read-only lexical search across the wings you allowlist. Results include drawer IDs and, when available, source files and line ranges.
+
+Retrieved snippets and source metadata are returned to the invoking AI host and may be transmitted to its provider. Only allowlist wings whose contents you are willing to share with that host.
+
+[SMURF Full 0.4.6 Beta](https://github.com/KeilerHirschLabs/smurf_mempalace_connector/releases/tag/v0.4.6) was tested in native Codex on Windows. Read-only recall was also verified with 0.4.5 in ChatGPT Plus Work with a connected local executor. Full defaults to read-only. Optional capture uses MemPalace’s native writer and requires explicit configuration and a host with trusted lifecycle hooks. The separate Recall-only package omits the writer and hooks and is awaiting directory submission.
+
 ## Memory Protocol
 
 When the AI first calls `mempalace_status`, it receives the **Memory Protocol** — a behavior guide that teaches it to:
