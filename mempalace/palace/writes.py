@@ -112,6 +112,20 @@ _SOURCE_STAMP_KEYS = frozenset(
     }
 )
 
+# Drawer metadata that what ``before_complete`` derives quotes: a project
+# closet pointer carries the first drawer's ``content_date`` and line range
+# (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``). A kept drawer whose text
+# is unchanged but one of these changed must have that rebuilt; a change in
+# any other key (a ``normalize_version`` bump, say) leaves it as it is.
+_DERIVED_KEYS = frozenset({"content_date", "line_start", "line_end"})
+
+
+def _changes_derived(old_meta: dict, meta: dict) -> bool:
+    """True when re-filing ``old_meta`` as ``meta`` changes a :data:`_DERIVED_KEYS` value."""
+    changed, removed = _metadata_changes(old_meta, meta)
+    return bool((set(changed) | removed) & _DERIVED_KEYS)
+
+
 # Keys a backend writes on its own; a re-filed drawer never names them.
 _BACKEND_DERIVED_KEYS = frozenset({"last_modified", "_repaired_empty_meta"})
 
@@ -588,8 +602,8 @@ def write_file_drawers(
     ``before_complete(count)``, given with ``prune``, builds what is derived
     from the file's drawers (the project miner's closets). Both paths call
     it before any completion stamp, when the filing rewrote or pruned a
-    drawer, changed a kept drawer's metadata (beyond the per-source stamps),
-    left the file with none, or finishes a filing a crash left unfinished;
+    drawer, changed a kept drawer's ``content_date`` or line range (which a
+    closet pointer quotes), left the file with none, or finishes a filing a crash left unfinished;
     ``count`` is the file's drawer count. A re-file that changed nothing
     keeps what it derived before.
 
@@ -643,7 +657,8 @@ def write_file_drawers(
     unfinished = False
     written = []
     rewritten = []
-    # Drawers kept under their id and text whose metadata changed.
+    # A kept drawer whose text is unchanged but whose metadata changed what
+    # ``before_complete`` derives from it (see _DERIVED_KEYS).
     restated = False
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
         batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
@@ -656,7 +671,7 @@ def write_file_drawers(
             )
             reused = {drawer_id for drawer_id, _, _ in reuse}
             restated = restated or any(
-                any(_metadata_changes(prior[drawer_id][1], meta))
+                _changes_derived(prior[drawer_id][1], meta)
                 for drawer_id, _, meta in batch
                 if drawer_id in reused
             )
@@ -881,7 +896,8 @@ def _refile_changed(
 
     written: list = []
     rewritten: list = []
-    # Drawers kept under their id and text whose metadata changed.
+    # Kept drawers whose metadata changed what ``before_complete`` derives
+    # from them (see _DERIVED_KEYS).
     restated: list = []
     # Unchanged drawers a crashed earlier pass left with its pending marker.
     restamp: list = []
@@ -909,6 +925,8 @@ def _refile_changed(
                     journal.append((drawer_id, old_doc, old_meta))
                 continue
             changed, removed = _metadata_changes(old_meta, meta)
+            if (set(changed) | removed) & _DERIVED_KEYS:
+                restated.append(drawer_id)
             if removed:
                 repaired.append((drawer_id, doc, full))
                 continue
@@ -938,7 +956,6 @@ def _refile_changed(
         written += [row[0] for row in reuse + to_embed + re_embed] + [u[0] for u in updates]
         # A vector repair keeps the drawer's text, so its summaries still fit.
         rewritten += [i for i, _, _ in to_embed if i not in unusable]
-        restated += [row[0] for row in repaired] + [drawer_id for drawer_id, _ in updates]
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
     kept = 0
@@ -977,8 +994,7 @@ def _refile_changed(
         drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
     # Publish completeness only after the pointers to these drawers exist:
     # both the per-row restamp and the record below are completion stamps.
-    # A metadata-only change counts too: closet pointers quote the first
-    # drawer's date and line range.
+    # A metadata-only change counts too when it is one closet pointers quote.
     if before_complete and (unfinished or rewritten or restated or stale or not drawers):
         before_complete(total)
     finished = written + restamp

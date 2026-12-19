@@ -56,8 +56,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now re-mines with zero Chroma writes, so the post-mine `quick_check` and
   the conversation miner's hallway recompute are skipped; the project miner
   recomputes hallways on every mine, as before. A project file keeps its
-  closets unless its drawers or their metadata changed, and they are rebuilt
-  before its record says it is mined. A project file whose `content_date`
+  closets unless its drawers changed, or the date or line range a closet
+  pointer quotes did, and they are rebuilt before its record says it is
+  mined. A project file whose `content_date`
   falls back to its mtime still gets a metadata update when touched to
   another day, because that date really changed, and its closets are rebuilt
   with it, since their pointers quote that date.
