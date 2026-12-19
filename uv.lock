@@ -1779,7 +1779,7 @@ wheels = [
 
 [[package]]
 name = "mempalace"
-version = "3.12.0"
+version = "3.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "chromadb" },

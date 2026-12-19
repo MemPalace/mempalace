@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.13.0] — 2026-12-19
+
+The hub is closed to other processes and users on the same machine: a
+loopback hub now requires its token, and local clients send that token, or
+any request, only to a hub or daemon that proves it is the one they
+registered. `mempalace_mine` no longer reads MemPalace's own data, and a hub
+other machines can reach mines only under the roots you allow. A `.env`
+file in the working directory can no longer point the palace at a remote
+Chroma server. The Claude Code plugin hooks run on Windows again, a hook
+ingest that finds the palace lock held waits instead of dropping the
+transcript, and a wrong token is reported as one. Every credential can come
+from a file through `<NAME>_FILE`. Searches, drawer listings,
+logstream pages and every command start faster. Restart `mempalace serve`
+and any palace daemon after upgrading; the upgrade notes list the behavior
+changes.
+
 ### Upgrade notes
 
 - **Setting both `<NAME>` and `<NAME>_FILE` is now an error for six more
@@ -719,6 +735,130 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to that host. Every client the Chroma backend opens now ignores `.env` and
   pins ChromaDB's local API, which also stops a `CHROMA_API_IMPL` exported for
   another Chroma project from taking over the palace.
+
+### Pull requests merged since 3.12.0
+
+- [#172](https://github.com/MemPalace/mempalace/pull/172) feat: add Aider chat history markdown normalizer
+- [#285](https://github.com/MemPalace/mempalace/pull/285) docs: add software engineering memory example
+- [#547](https://github.com/MemPalace/mempalace/pull/547) test: make search_no_results assertion deterministic
+- [#948](https://github.com/MemPalace/mempalace/pull/948) fix(kg): harden KnowledgeGraph for multi-process SQLite access
+- [#1139](https://github.com/MemPalace/mempalace/pull/1139) fix(knowledge_graph): backfill NULL metadata on duplicate add_triple
+- [#1444](https://github.com/MemPalace/mempalace/pull/1444) test(kg): cover invalidate interval bounds
+- [#1549](https://github.com/MemPalace/mempalace/pull/1549) docs: point benchmark reproduction note to BENCHMARKS.md
+- [#1713](https://github.com/MemPalace/mempalace/pull/1713) fix: call Claude plugin hooks directly on Windows
+- [#1939](https://github.com/MemPalace/mempalace/pull/1939) fix: re-key hallways/tunnels on wing-name migration so the graph follows renamed wings
+- [#2077](https://github.com/MemPalace/mempalace/pull/2077) docs: fix recovery search commands
+- [#2243](https://github.com/MemPalace/mempalace/pull/2243) fix: decode git subprocess output as UTF-8 regardless of locale
+- [#2261](https://github.com/MemPalace/mempalace/pull/2261) feat(devin): add MCP PreToolUse validation hook
+- [#2436](https://github.com/MemPalace/mempalace/pull/2436) test(mcp): e2e regression guard for #2413 — two sequential writes over HTTP both succeed
+- [#2458](https://github.com/MemPalace/mempalace/pull/2458) fix(kg): return source_file from query_entity
+- [#2507](https://github.com/MemPalace/mempalace/pull/2507) docs: add a macOS LaunchAgent template and document ProcessType
+- [#2533](https://github.com/MemPalace/mempalace/pull/2533) fix(convo): preserve live transcript snapshots across appends and rewrites
+- [#2559](https://github.com/MemPalace/mempalace/pull/2559) fix(hooks): treat null transcript paths as absent
+- [#2606](https://github.com/MemPalace/mempalace/pull/2606) fix(embedding): co-locate ONNX external data when the HF cache shards blobs
+- [#2628](https://github.com/MemPalace/mempalace/pull/2628) fix(repair): retry a readonly quick_check refusal on a writable connection
+- [#2695](https://github.com/MemPalace/mempalace/pull/2695) fix(chroma): hide reserved chroma metadata in lexical search
+- [#2712](https://github.com/MemPalace/mempalace/pull/2712) fix(hooks): skip subagent hand-backs and the resume notice in the checkpoint
+- [#2716](https://github.com/MemPalace/mempalace/pull/2716) fix(convo_miner): skip Claude Code workflow state and classifier dumps
+- [#2735](https://github.com/MemPalace/mempalace/pull/2735) fix(repair): add offline SQLite header salvage
+- [#2784](https://github.com/MemPalace/mempalace/pull/2784) fix(search): keep vector distances for union BM25 hits
+- [#2891](https://github.com/MemPalace/mempalace/pull/2891) fix: baseline HNSW staleness against each segment's own last write
+- [#2930](https://github.com/MemPalace/mempalace/pull/2930) fix(search): extract a question followed by more text on the same line
+- [#2973](https://github.com/MemPalace/mempalace/pull/2973) fix(llm): drop response_format when the endpoint rejects it
+- [#2975](https://github.com/MemPalace/mempalace/pull/2975) fix(cli): fail closed when a matching live Hub is unhealthy or rejects auth
+- [#2979](https://github.com/MemPalace/mempalace/pull/2979) fix(hub): serve queued readers during hallway CPU work without admitting writers
+- [#2986](https://github.com/MemPalace/mempalace/pull/2986) fix(convo): classify exchange rooms per chunk and demote generic technical tokens
+- [#2998](https://github.com/MemPalace/mempalace/pull/2998) fix(sqlite): bound logical drawer lookups on large palaces
+- [#3005](https://github.com/MemPalace/mempalace/pull/3005) chore(deps): bump docker/login-action from 4.7.0 to 4.8.0
+- [#3006](https://github.com/MemPalace/mempalace/pull/3006) chore(deps): bump actions/setup-python from 7.0.0 to 7.1.0
+- [#3011](https://github.com/MemPalace/mempalace/pull/3011) fix(kg): kg_invalidate reports when no active fact matched
+- [#3012](https://github.com/MemPalace/mempalace/pull/3012) fix(diary): write the diary_ingest state file atomically
+- [#3015](https://github.com/MemPalace/mempalace/pull/3015) docs(rfc): RFC 007 — source revision publication (#2793)
+- [#3016](https://github.com/MemPalace/mempalace/pull/3016) fix(mine): journal conversation and diary text before a re-mine replaces it (#2793)
+- [#3021](https://github.com/MemPalace/mempalace/pull/3021) fix(antigravity): proxy sidecar to hub and lazy-load vectors (#3019)
+- [#3022](https://github.com/MemPalace/mempalace/pull/3022) fix(perf): cap BLAS threads at import and keep light MCP server lazy (#3020)
+- [#3024](https://github.com/MemPalace/mempalace/pull/3024) fix(mcp): say a file is a file when mine rejects it in a directory-only mode
+- [#3025](https://github.com/MemPalace/mempalace/pull/3025) feat(mcp): serve the lightweight catalog over hub HTTP
+- [#3028](https://github.com/MemPalace/mempalace/pull/3028) fix(mcp): follow entity/topic tunnels by validating rooms the way create_tunnel writes them
+- [#3031](https://github.com/MemPalace/mempalace/pull/3031) fix(perf): cap BLAS threads in server entry points only; backfill CHANGELOG
+- [#3032](https://github.com/MemPalace/mempalace/pull/3032) test: fix the Windows Node cold-start and macOS watchdog CI flakes
+- [#3035](https://github.com/MemPalace/mempalace/pull/3035) fix(hooks): file linked git worktree sessions under the main checkout
+- [#3037](https://github.com/MemPalace/mempalace/pull/3037) fix(wake-up): read recent drawers without opening the Chroma collection
+- [#3038](https://github.com/MemPalace/mempalace/pull/3038) perf(startup): cache bytecode for the split-package fragments
+- [#3040](https://github.com/MemPalace/mempalace/pull/3040) fix(wings): resolve .worktrees keys in wings split
+- [#3042](https://github.com/MemPalace/mempalace/pull/3042) fix(spellcheck): load known names from the registry's people
+- [#3044](https://github.com/MemPalace/mempalace/pull/3044) fix: canonicalize explicit conversation mining wing (#3033)
+- [#3048](https://github.com/MemPalace/mempalace/pull/3048) fix(sqlite_exact): join parent-key lookups with UNION ALL
+- [#3059](https://github.com/MemPalace/mempalace/pull/3059) fix(repair): carry the journal and .mempalace into rebuilt palaces
+- [#3061](https://github.com/MemPalace/mempalace/pull/3061) perf(mine): scope the post-mine integrity check and run it in a child process
+- [#3062](https://github.com/MemPalace/mempalace/pull/3062) perf(hooks): count Stop-hook messages from a verified append cursor
+- [#3063](https://github.com/MemPalace/mempalace/pull/3063) fix(miner,diary): closets before completion and an idempotent checkpoint write (1/4)
+- [#3067](https://github.com/MemPalace/mempalace/pull/3067) fix(spellcheck): keep registered project names too
+- [#3071](https://github.com/MemPalace/mempalace/pull/3071) fix(repair): carry peers.json into rebuilt palaces
+- [#3075](https://github.com/MemPalace/mempalace/pull/3075) fix(hermes): kg_invalidate reports when no active fact matched
+- [#3076](https://github.com/MemPalace/mempalace/pull/3076) fix(cli): say a file is a file when mine runs in a directory-only mode
+- [#3079](https://github.com/MemPalace/mempalace/pull/3079) fix: split CJK runs into bigrams for BM25 matching
+- [#3081](https://github.com/MemPalace/mempalace/pull/3081) feat(secret-env): Docker-secret file support for MCP HTTP token + Qdrant key (#2626)
+- [#3083](https://github.com/MemPalace/mempalace/pull/3083) fix(convos): report transcripts the miner cannot open instead of dropping them
+- [#3085](https://github.com/MemPalace/mempalace/pull/3085) fix(embedding): turn the CPU memory arena off for EmbeddingGemma sessions
+- [#3086](https://github.com/MemPalace/mempalace/pull/3086) perf(sqlite_exact): stream the full vector load into a preallocated matrix
+- [#3087](https://github.com/MemPalace/mempalace/pull/3087) fix(search): union dedup keeps drawers that share a source_file
+- [#3088](https://github.com/MemPalace/mempalace/pull/3088) test(mcp): cover server/discover bypassing the HTTP request lock
+- [#3093](https://github.com/MemPalace/mempalace/pull/3093) fix(embedding): preload the CUDA DLLs before the first CUDA session
+- [#3095](https://github.com/MemPalace/mempalace/pull/3095) fix(http): answer GET and DELETE on /mcp with 405 Allow: POST
+- [#3098](https://github.com/MemPalace/mempalace/pull/3098) docs(mcp): explain SSH and Docker stdio lifecycle
+- [#3100](https://github.com/MemPalace/mempalace/pull/3100) fix(pgvector): don't retry a cancelled statement as a lost connection
+- [#3101](https://github.com/MemPalace/mempalace/pull/3101) fix(embedding): pin the EmbeddingGemma model to one commit
+- [#3104](https://github.com/MemPalace/mempalace/pull/3104) fix(closet): stop retrying truncated model responses
+- [#3105](https://github.com/MemPalace/mempalace/pull/3105) fix(closet): count token usage across request attempts
+- [#3106](https://github.com/MemPalace/mempalace/pull/3106) docs(cursor): fix the commands in the MCP PATH troubleshooting step
+- [#3107](https://github.com/MemPalace/mempalace/pull/3107) fix(benchmarks): keep the ranking when the rerank reply is cut off
+- [#3108](https://github.com/MemPalace/mempalace/pull/3108) feat(deploy): Windows scheduled-task autostart for the hub
+- [#3109](https://github.com/MemPalace/mempalace/pull/3109) fix(chroma): report the index as diverged when quarantine loses vectors
+- [#3112](https://github.com/MemPalace/mempalace/pull/3112) fix(chroma): refuse writes when an HNSW segment runs away or the disk is nearly full
+- [#3113](https://github.com/MemPalace/mempalace/pull/3113) feat(repair): add --mode fts-rebuild to rebuild only the FTS5 index
+- [#3114](https://github.com/MemPalace/mempalace/pull/3114) fix(mcp): forward writes refused by a daemon-held lease to the daemon
+- [#3117](https://github.com/MemPalace/mempalace/pull/3117) fix(windows): run the scheduled hub task at normal priority
+- [#3120](https://github.com/MemPalace/mempalace/pull/3120) perf(mcp): bound drawer pagination by page size
+- [#3121](https://github.com/MemPalace/mempalace/pull/3121) perf(logstream): index selective pages by append order
+- [#3126](https://github.com/MemPalace/mempalace/pull/3126) test(windows): bump PowerShell subprocess timeout in hub task tests
+- [#3127](https://github.com/MemPalace/mempalace/pull/3127) fix(exporter): preserve drawers when export paths collide
+- [#3128](https://github.com/MemPalace/mempalace/pull/3128) fix(mcp): preserve literal text in structured palace searches
+- [#3131](https://github.com/MemPalace/mempalace/pull/3131) feat(secrets): accept <NAME>_FILE for every credential and token_file for peers
+- [#3135](https://github.com/MemPalace/mempalace/pull/3135) fix(windows): allocate temporary files and directories without the tempfile name sweep
+- [#3138](https://github.com/MemPalace/mempalace/pull/3138) fix(privacy): turn off ONNX Runtime's 1DS telemetry on import
+- [#3139](https://github.com/MemPalace/mempalace/pull/3139) ci(dependabot): track uv.lock, Cargo.lock and the website's bun.lock
+- [#3140](https://github.com/MemPalace/mempalace/pull/3140) ci: least-privilege token, no persisted checkout credentials, no sccache on release builds
+- [#3141](https://github.com/MemPalace/mempalace/pull/3141) feat(mcp): state openWorldHint false and destructiveHint false on additive tools
+- [#3142](https://github.com/MemPalace/mempalace/pull/3142) test: stop tiny-anchor cursor property test from generating undetectable edits
+- [#3143](https://github.com/MemPalace/mempalace/pull/3143) fix(hooks): retry detached mine without job breakaway, log ingest spawn failures
+- [#3144](https://github.com/MemPalace/mempalace/pull/3144) docs(changelog): fill in Unreleased ahead of 3.13.0
+- [#3145](https://github.com/MemPalace/mempalace/pull/3145) perf(search): match a small collection from its own text, not the shared FTS table
+- [#3146](https://github.com/MemPalace/mempalace/pull/3146) fix(mcp): count hub-forwarded requests as activity for the proxy idle watchdog
+- [#3147](https://github.com/MemPalace/mempalace/pull/3147) fix(cursor): keep the workspace off sys.path in every hook interpreter
+- [#3148](https://github.com/MemPalace/mempalace/pull/3148) fix(hooks): wait for a held palace lock in hook-spawned mines
+- [#3149](https://github.com/MemPalace/mempalace/pull/3149) train: batch 9 verified bug fixes and doc updates (2026-12-10 #1)
+- [#3150](https://github.com/MemPalace/mempalace/pull/3150) fix(spellcheck): keep quoted and bracketed names as written
+- [#3152](https://github.com/MemPalace/mempalace/pull/3152) docs(privacy): scope the ONNX Runtime telemetry opt-out to its real reach
+- [#3159](https://github.com/MemPalace/mempalace/pull/3159) fix(wake-up): preserve reader errors when retry backoff runs out of time
+- [#3160](https://github.com/MemPalace/mempalace/pull/3160) fix(chroma): reject impossible HNSW metadata memo indexes
+- [#3161](https://github.com/MemPalace/mempalace/pull/3161) chore(train): batch 10 community bugfixes, tests & docs (#3150, #2716, #2986, #3127, #1444, #547, #3142, #3106, #2559, #2712)
+- [#3162](https://github.com/MemPalace/mempalace/pull/3162) feat(tools): add multi-layer integration train pipeline (`tools/pipeline`)
+- [#3165](https://github.com/MemPalace/mempalace/pull/3165) chore(train): batch 11 community bugfixes, perf & tests (#3160, #3121, #3120, #3107, #3088, #3028, #3012, #2784, #2606, #2458, #2243)
+- [#3170](https://github.com/MemPalace/mempalace/pull/3170) fix(repair): close SQLite connection in `_read_sidecar_seq_ids`
+- [#3176](https://github.com/MemPalace/mempalace/pull/3176) fix(plugin): run Claude Code hooks with plain bash on Windows (#3167)
+- [#3177](https://github.com/MemPalace/mempalace/pull/3177) fix(deps): cap tokenizers below 1.0
+- [#3178](https://github.com/MemPalace/mempalace/pull/3178) chore(tools): take local setup details out of tools/pipeline
+- [#3179](https://github.com/MemPalace/mempalace/pull/3179) chore(benchmarks): remove local-setup details from benchmark files
+- [#3182](https://github.com/MemPalace/mempalace/pull/3182) chore: remove remaining local-setup details outside benchmark results
+- [#3185](https://github.com/MemPalace/mempalace/pull/3185) fix(embedding): support the tokenizers 1.0 API
+- [#3186](https://github.com/MemPalace/mempalace/pull/3186) test(layers): keep the 300 ms read budget out of real-read L1 tests
+- [#3192](https://github.com/MemPalace/mempalace/pull/3192) fix(http): read the request body before refusing it
+- [#3196](https://github.com/MemPalace/mempalace/pull/3196) fix(convo): re-mine an appended transcript without rewriting its old drawers
+- [#3206](https://github.com/MemPalace/mempalace/pull/3206) chore: sync main into develop for 3.13.0
+- [#3207](https://github.com/MemPalace/mempalace/pull/3207) chore(release): 3.13.0
+
+---
 
 ## [3.12.0] — 2026-11-12
 
@@ -3427,7 +3567,8 @@ Initial public release.
 
 ---
 
-[Unreleased]: https://github.com/MemPalace/mempalace/compare/v3.12.0...HEAD
+[Unreleased]: https://github.com/MemPalace/mempalace/compare/v3.13.0...HEAD
+[3.13.0]: https://github.com/MemPalace/mempalace/compare/v3.12.0...v3.13.0
 [3.12.0]: https://github.com/MemPalace/mempalace/compare/v3.11.0...v3.12.0
 [3.11.0]: https://github.com/MemPalace/mempalace/compare/v3.10.0...v3.11.0
 [3.10.0]: https://github.com/MemPalace/mempalace/compare/v3.9.0...v3.10.0
