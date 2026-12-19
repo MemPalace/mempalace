@@ -546,6 +546,10 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                         "backend": runtime.backend,
                         "active_job_id": runtime.active_job_id,
                         "counts": runtime.store.counts(),
+                        # Hooks queue straight into this daemon's queue file
+                        # only when it runs their schema; any other daemon gets
+                        # its jobs over HTTP (daemon_queue.hook_queue_compatible).
+                        "queue_schema": QUEUE_SCHEMA_VERSION,
                     },
                 )
                 return

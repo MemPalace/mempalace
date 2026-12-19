@@ -8,13 +8,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mempalace import hooks_cli
+from mempalace import daemon_queue, hooks_cli
 from mempalace.write_routing import (
     ResolvedWriteRoutingPolicy,
     WriteRoutingError,
     WriteRoutingPolicy,
     WriteRoutingTarget,
 )
+
+# What a daemon running this build's queue schema answers on /health.
+_DAEMON_HEALTH = {"ok": True, "queue_schema": daemon_queue.QUEUE_SCHEMA_VERSION}
 
 
 class _HookConfig:
@@ -101,7 +104,7 @@ def test_direct_policy_does_not_probe_daemon():
             return_value=config,
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
+            "mempalace.hooks_cli._probe_daemon",
             side_effect=AssertionError("direct must not probe daemon"),
         ),
     ):
@@ -147,8 +150,8 @@ def test_hook_route_decision_matrix(policy, available, target):
             return_value=config,
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=available,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=_DAEMON_HEALTH if available else None,
         ),
     ):
         routing = hooks_cli._compute_hook_write_routing()
@@ -157,6 +160,53 @@ def test_hook_route_decision_matrix(policy, available, target):
     assert routing.decision.target is target
     assert routing.use_daemon is (target is WriteRoutingTarget.DAEMON)
     assert routing.blocked is (target is WriteRoutingTarget.BLOCKED)
+
+
+@pytest.mark.parametrize(
+    ("health", "queue"),
+    [
+        (_DAEMON_HEALTH, True),
+        # A daemon from before the hook queue: no version in its reply.
+        ({"ok": True, "worker_alive": True}, False),
+        ({"ok": True, "queue_schema": daemon_queue.QUEUE_SCHEMA_VERSION - 1}, False),
+        # A newer schema is not assumed to keep the hook contract.
+        ({"ok": True, "queue_schema": daemon_queue.QUEUE_SCHEMA_VERSION + 1}, False),
+        ({"ok": True, "queue_schema": str(daemon_queue.QUEUE_SCHEMA_VERSION)}, False),
+        ({"ok": True, "queue_schema": True}, False),
+    ],
+)
+def test_hooks_queue_directly_only_for_a_daemon_on_this_queue_schema(health, queue):
+    config = _HookConfig(WriteRoutingPolicy.PREFER)
+
+    with (
+        patch("mempalace.hooks_cli.MempalaceConfig", return_value=config),
+        patch("mempalace.hooks_cli._probe_daemon", return_value=health),
+        patch("mempalace.hooks_cli._log"),
+    ):
+        routing = hooks_cli._compute_hook_write_routing()
+
+    assert routing.use_daemon is True
+    assert routing.daemon_queue is queue
+
+
+def test_an_old_daemon_gets_the_hook_mine_over_http():
+    config = _HookConfig(WriteRoutingPolicy.PREFER)
+
+    with (
+        patch("mempalace.hooks_cli.MempalaceConfig", return_value=config),
+        patch("mempalace.hooks_cli._get_mine_targets", return_value=[("/project", "projects")]),
+        patch("mempalace.hooks_cli._probe_daemon", return_value={"ok": True}),
+        patch("mempalace.hooks_cli._submit_daemon_job") as queue_submit,
+        patch("mempalace.hooks_cli._submit_legacy_daemon_job") as http_submit,
+        patch("mempalace.hooks_cli._spawn_mine") as spawn,
+        patch("mempalace.hooks_cli._log"),
+    ):
+        hooks_cli._maybe_auto_ingest()
+
+    queue_submit.assert_not_called()
+    spawn.assert_not_called()
+    http_submit.assert_called_once()
+    assert http_submit.call_args.kwargs["wait"] is False
 
 
 def test_invalid_policy_blocks_instead_of_falling_back_direct():
@@ -170,7 +220,7 @@ def test_invalid_policy_blocks_instead_of_falling_back_direct():
             return_value=config,
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
+            "mempalace.hooks_cli._probe_daemon",
         ) as probe,
         patch("mempalace.hooks_cli._log"),
     ):
@@ -190,7 +240,7 @@ def test_unrelated_config_failure_preserves_historical_direct_fallback():
             side_effect=RuntimeError("config unreadable"),
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
+            "mempalace.hooks_cli._probe_daemon",
             side_effect=AssertionError("direct fallback must not probe daemon"),
         ),
         patch("mempalace.hooks_cli._log") as log,
@@ -213,8 +263,8 @@ def test_context_reuses_one_daemon_probe_for_whole_hook_fire():
             return_value=config,
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=True,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=_DAEMON_HEALTH,
         ) as probe,
         patch("mempalace.hooks_cli._log"),
     ):
@@ -253,8 +303,8 @@ def test_project_auto_ingest_applies_policy(
             return_value=[("/project", "projects")],
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=available,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=_DAEMON_HEALTH if available else None,
         ),
         patch(
             "mempalace.hooks_cli._submit_daemon_job",
@@ -298,8 +348,8 @@ def test_require_unavailable_blocks_every_direct_hook_write_path(
             return_value=[("/project", "projects")],
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=False,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=None,
         ) as probe,
         patch(
             "mempalace.hooks_cli._submit_daemon_job",
@@ -351,8 +401,8 @@ def test_daemon_submission_failure_never_falls_back_to_direct():
             return_value=[("/project", "projects")],
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=True,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=_DAEMON_HEALTH,
         ),
         patch(
             "mempalace.hooks_cli._submit_daemon_job",
@@ -385,8 +435,8 @@ def test_session_start_warns_when_required_daemon_unavailable(
         ),
         patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=False,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=None,
         ),
         patch("mempalace.hooks_cli._log"),
     ):
@@ -420,8 +470,8 @@ def test_stop_require_unavailable_warns_and_does_not_advance_marker(
         ),
         patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=False,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=None,
         ),
         patch(
             "mempalace.hooks_cli._save_diary_direct",
@@ -469,8 +519,8 @@ def test_precompact_require_unavailable_skips_all_writes(
             return_value=config,
         ),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=False,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=None,
         ),
         patch(
             "mempalace.hooks_cli._ingest_transcript",
@@ -516,8 +566,8 @@ def test_session_end_require_unavailable_skips_all_writes_and_cleans_marker(
         ),
         patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=False,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=None,
         ),
         patch(
             "mempalace.hooks_cli._save_diary_direct",
@@ -577,8 +627,8 @@ def test_stop_uses_one_daemon_probe_for_all_write_helpers(
         ),
         patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
         patch(
-            "mempalace.hooks_cli._daemon_available",
-            return_value=True,
+            "mempalace.hooks_cli._probe_daemon",
+            return_value=_DAEMON_HEALTH,
         ) as probe,
         patch(
             "mempalace.hooks_cli._save_diary_direct",

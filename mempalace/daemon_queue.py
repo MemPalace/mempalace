@@ -945,15 +945,38 @@ def _registered_pid(palace_path: str) -> int | None:
         return None
 
 
-def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
-    """True when the registered daemon answers ``GET /health`` within ``timeout``.
+def hook_queue_compatible(health: dict[str, Any] | None) -> bool:
+    """Whether hooks may queue straight into the daemon that sent ``health``.
+
+    A hook writes its jobs into the queue file itself and leaves the diary ack
+    to the daemon (``hook_ack``). Only a daemon running this queue schema
+    reads both: an older daemon ignores ``hook_ack``, so the session's save
+    marker never moves and every Stop files the checkpoint again, and the
+    hook's in-place migration would rebuild the unique index under it. A
+    daemon that does not advertise ``queue_schema`` predates it. A newer
+    schema is not assumed to keep this contract either. Every mismatch falls
+    back to the HTTP submit, which works against any daemon.
+    """
+    if not isinstance(health, dict):
+        return False
+    version = health.get("queue_schema")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return False
+    return version == QUEUE_SCHEMA_VERSION
+
+
+def probe_daemon(palace_path: str, *, timeout: float = 0.15) -> dict[str, Any] | None:
+    """The registered daemon's ``GET /health`` reply, or None.
 
     The hook-side counterpart of ``daemon.get_client_if_running``, on
     ``http.client`` instead of ``urllib.request`` (which costs ~100 ms to
     import). A plain connection never consults proxies and never follows a
-    redirect, so the bearer token only ever reaches the loopback endpoint.
-    The token is not read for a registration whose pid is dead, whose port may
-    since belong to an unrelated process.
+    redirect. Before the token is sent, the listener must prove it holds the
+    key this daemon run recorded in its endpoint file, on the same connection
+    (``server_registry.prove_listener``): a live pid is not enough, since any
+    process can take the port of a daemon that died. A registration with no
+    listener key (an older daemon), a dead pid, a failed proof, a timeout or a
+    non-200 reply all yield None. ``timeout`` bounds each socket operation.
     """
     from ._proc import pid_alive
 
@@ -962,21 +985,38 @@ def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
         port = int(endpoint["port"])
         pid = endpoint.get("pid")
         if pid is not None and not pid_alive(int(pid)):
-            return False
+            return None
+        listener_key = endpoint.get("listener_key")
+        if not isinstance(listener_key, str) or not listener_key:
+            return None
         token = read_published_bytes(state_dir(palace_path) / "token").decode("utf-8").strip()
     except (DaemonError, OSError, KeyError, TypeError, ValueError):
-        return False
+        return None
     # Imported only once there is a live registration to probe: http.client
     # costs ~50 ms, which the common no-daemon hook should not pay.
     import http.client
 
+    from . import server_registry
+
     conn = http.client.HTTPConnection(endpoint.get("host") or "127.0.0.1", port, timeout=timeout)
     try:
+        server_registry.prove_listener(
+            conn, listener_key, "/proof", context=server_registry.DAEMON_PROOF_CONTEXT
+        )
         conn.request("GET", "/health", headers={"Authorization": f"Bearer {token}"})
         resp = conn.getresponse()
-        resp.read()
-        return resp.status == 200
-    except (OSError, http.client.HTTPException):
-        return False
+        raw = resp.read()
+        if resp.status != 200:
+            return None
+        health = json.loads(raw.decode("utf-8")) if raw else {}
+        return health if isinstance(health, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        # ListenerIdentityError is a ConnectionError, so an OSError.
+        return None
     finally:
         conn.close()
+
+
+def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
+    """True when the registered daemon proves itself and answers ``/health``."""
+    return probe_daemon(palace_path, timeout=timeout) is not None
