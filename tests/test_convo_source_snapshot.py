@@ -41,6 +41,41 @@ def _recorded(palace, source, wing="snapshot", mode="exchange"):
     )
 
 
+def _filed_at_current_state(palace, source) -> bool:
+    """Whether the transcript reads as filed at the bytes it holds now.
+
+    A re-mine re-stamps only the drawers whose text or filing changed; the
+    ones an appended transcript already had keep the state they were filed
+    at. The source record, completed last, names the state the whole file
+    was filed at, and both mined-set checks must agree on it.
+    """
+    current = source_fingerprint(source.stat())
+    col = get_collection(str(palace))
+    rows = col.get(where={"source_file": str(source)}, include=["metadatas"])
+    head = _recorded(palace, source)
+    return (
+        head is not None
+        and head.complete
+        and head.source_fingerprint == current
+        and all(meta.get("source_fingerprint") for meta in rows["metadatas"])
+        and file_already_mined(
+            col,
+            str(source),
+            extract_mode="exchange",
+            check_source_fingerprint=True,
+            wing="snapshot",
+        )
+        and prefetch_mined_set(
+            col,
+            extract_mode="exchange",
+            source_files=[str(source)],
+            source_fingerprints=True,
+            wing="snapshot",
+        ).get(str(source))
+        == current
+    )
+
+
 def _documents(palace):
     # Mining may close cached backend handles; reopen after each completed run.
     rows = get_collection(str(palace)).get(include=["documents", "metadatas"])
@@ -227,7 +262,7 @@ def test_atomic_replacement_with_same_size_and_mtime_is_remined(tmp_path):
     assert any("NEW_REPLACE_MARKER" in doc for doc in docs)
     assert not any("OLD_REPLACE_MARKER" in doc for doc in docs)
     replaced_rows = get_collection(str(palace)).get(
-        where={"source_file": str(source)}, include=["metadatas"]
+        where={"source_file": str(source)}, include=["documents", "metadatas"]
     )
     assert replaced_rows["ids"]
     assert all(m.get("source_dir_ino") == directory_identity for m in replaced_rows["metadatas"])
@@ -235,6 +270,15 @@ def test_atomic_replacement_with_same_size_and_mtime_is_remined(tmp_path):
     assert head.complete
     assert head.source_fingerprint == source_fingerprint(replaced_stat)
     assert head.source_fingerprint not in original_fingerprints
+    # The replaced exchange is re-stamped; the file is filed at its new state.
+    replaced = [
+        m
+        for m, doc in zip(replaced_rows["metadatas"], replaced_rows["documents"])
+        if "NEW_REPLACE_MARKER" in doc
+    ]
+    assert replaced
+    assert all(m["source_fingerprint"] not in original_fingerprints for m in replaced)
+    assert _filed_at_current_state(palace, source)
 
 
 @pytest.mark.parametrize("rewrite", [False, True], ids=["unchanged", "same-size-rewrite"])
@@ -974,6 +1018,7 @@ def test_lossless_decoding_keeps_snapshot_freshness(
     assert any(expected in doc for doc in rows["documents"])
     assert all(meta["source_encoding"] == encoding for meta in rows["metadatas"])
     assert _recorded(palace, source).source_fingerprint == source_fingerprint(source.stat())
+    assert _filed_at_current_state(palace, source)
 
 
 @pytest.mark.parametrize("field", ["st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"])
@@ -1050,6 +1095,8 @@ def test_failed_source_retries_each_pass_and_recovers_without_source_change(
     rows = _rows(palace)
     assert rows
     assert _recorded(palace, source).source_fingerprint == source_fingerprint(snapshot)
+    assert source_fingerprint(source.stat()) == source_fingerprint(snapshot)
+    assert _filed_at_current_state(palace, source)
     if already_mined:
         assert any("APPENDED_TURN_MARKER" in doc for doc, _ in rows.values())
     with monkeypatch.context() as unchanged:

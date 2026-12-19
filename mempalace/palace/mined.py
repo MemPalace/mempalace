@@ -450,8 +450,14 @@ def _prefetched_mined(
     wing,
     source_files,
     source_fingerprints: bool,
+    marked: Optional[dict] = None,
 ) -> dict:
-    """Decide :func:`prefetch_mined_set`'s answer from its scanned rows."""
+    """Decide :func:`prefetch_mined_set`'s answer from its scanned rows.
+
+    ``marked`` maps a source to the state its convo registry row names; see
+    :func:`prefetch_mined_set`.
+    """
+    marked = marked or {}
     heads: dict = {}
     if source_state is not None:
         try:
@@ -470,6 +476,13 @@ def _prefetched_mined(
     backfill = []
     for src, by_state in groups.items():
         if src in unprovable or src in heads:
+            continue
+        if src in marked:
+            # A registry row makes its own state complete: it carries no
+            # chunk_total. Its group cannot say how many drawers the file
+            # has, so no record is backfilled from it; the next re-file
+            # writes one.
+            mined[src] = marked[src]
             continue
         for state_key, (count, largest, untracked) in by_state.items():
             # Legacy / registry rows carry no completion marker: trusted.
@@ -551,11 +564,17 @@ def prefetch_mined_set(
     groups: dict[str, dict] = {}
     unprovable: set = set()
     in_scope: dict[str, int] = {}
+    # Per source_file: the state its registry row names. A re-file that left
+    # an appended transcript's settled drawers alone (see write_file_drawers)
+    # can leave an older state complete too; the registry row, written last,
+    # names the one the file was last filed at.
+    marked: dict = {}
 
     def _reset():
         groups.clear()
         unprovable.clear()
         in_scope.clear()
+        marked.clear()
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
@@ -584,6 +603,8 @@ def prefetch_mined_set(
             entry[2] = True
         else:
             entry[1] = max(entry[1], chunk_total)
+        if meta.get("ingest_mode") == "registry":
+            marked[src] = state_key
 
     def _scan_all():
         _scan_collection_metadata(collection, _MINED_SCAN_KEYS, _absorb, _reset)
@@ -621,6 +642,7 @@ def prefetch_mined_set(
         wing=wing,
         source_files=source_files,
         source_fingerprints=source_fingerprints,
+        marked=marked,
     )
 
 
