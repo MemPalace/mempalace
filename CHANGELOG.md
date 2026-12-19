@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Upgrade every hook install together.** Conversation and project re-mines
+  now write only the drawers that changed and keep each source's
+  `chunk_total`, snapshot and completion state in one record per source
+  (`source_state.sqlite3` in the palace directory) instead of on every drawer
+  (#3055). A drawer whose text and metadata are unchanged is not rewritten,
+  so it keeps its old per-row `source_fingerprint`, `chunk_total`, `filed_at`
+  and `authored_at`. An older binary reads those per-row stamps, sees an
+  incomplete set and re-mines the file. It does redundant work but never
+  loses data. `file_already_mined`, `prefetch_mined_set` and
+  `prefetch_complete_mtimes` read the palace's record even when called
+  without `source_state`; only a collection whose palace path is unknown
+  falls back to the per-row stamps, and then reads such a source as not
+  mined. `mempalace_delete_by_source` also deletes the source's records.
+
 ### Added
 
 - **`mempalace rules --coordination skill` keeps only the memory rules in the
@@ -27,6 +43,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   briefly; a folder that still cannot be removed is named so it can be deleted
   by hand. The previous palace folder after a successful swap gets the same
   treatment.
+
+### Performance
+
+- **A re-mine writes only the drawers that changed (#3055).** New drawers are
+  added. Drawers whose text changed are rewritten, a conversation
+  transcript's after its prior text is journaled. Drawers whose metadata
+  changed get a metadata-only update; a difference only in the file-wide
+  stamps (`filed_at`, `authored_at`, `added_by`, `source_mtime`,
+  `source_fingerprint`, `transforms`, `source_encoding`) is not a change.
+  Unchanged drawers are not written at all. A touched but unchanged source
+  now re-mines with zero Chroma writes, so the post-mine `quick_check` and
+  the conversation miner's hallway recompute are skipped; the project miner
+  recomputes hallways on every mine, as before. A project file keeps its
+  closets unless its drawers changed, and they are rebuilt before its record
+  says it is mined. A project file whose `content_date` falls back to its
+  mtime still gets a metadata update when touched, because that date really
+  changed.
+- **Unchanged drawers keep their original `authored_at` and `filed_at` on
+  re-mine.** A re-mine no longer restamps drawers whose text did not change,
+  so within one transcript those values can now differ from drawer to
+  drawer. The ranking tie-break and the Layer 1 wake-up read them per drawer.
 
 ## [3.13.0] — 2026-12-19
 
@@ -119,19 +156,6 @@ changes.
   remain intact. Resolving a transient read failure allows the next pass to
   recover without a source edit. Oversized files are retried until they fit
   the reader's size limit.
-- **Upgrade every hook install together.** Conversation and project re-mines
-  now write only the drawers that changed and keep each source's
-  `chunk_total`, snapshot and completion state in one record per source
-  (`source_state.sqlite3` in the palace directory) instead of on every drawer
-  (#3055). A drawer whose text and metadata are unchanged is not rewritten,
-  so it keeps its old per-row `source_fingerprint`, `chunk_total`, `filed_at`
-  and `authored_at`. An older binary reads those per-row stamps, sees an
-  incomplete set and re-mines the file. It does redundant work but never
-  loses data. `file_already_mined`, `prefetch_mined_set` and
-  `prefetch_complete_mtimes` read the palace's record even when called
-  without `source_state`; only a collection whose palace path is unknown
-  falls back to the per-row stamps, and then reads such a source as not
-  mined. `mempalace_delete_by_source` also deletes the source's records.
 - **Behavior change: `mempalace_kg_invalidate` returns `success: false` when
   no active fact matches.** It used to answer `success: true` with an `ended`
   date even when the subject, predicate and object matched nothing (a typo,
@@ -272,20 +296,6 @@ changes.
 
 ### Performance
 
-- **A re-mine writes only the drawers that changed (#3055).** New drawers are
-  added. Drawers whose text changed are rewritten, a conversation
-  transcript's after its prior text is journaled. Drawers whose metadata
-  changed get a metadata-only update. Unchanged drawers are not written at
-  all. Previously every drawer of a grown transcript was upserted with its
-  stored vector and then updated again for `chunk_total`. A touched but
-  unchanged source now re-mines with zero Chroma writes, so the post-mine
-  `quick_check` and the conversation miner's hallway recompute are skipped;
-  the project miner recomputes hallways on every mine, as before. A project
-  file keeps its closets unless its drawers changed, and they are rebuilt
-  before its record says it is mined. Unchanged drawers now
-  keep their original `authored_at` and `filed_at` on re-mine, which the
-  ranking tie-break and Layer 1 wake-up read per drawer. A project file whose
-  `content_date` falls back to its mtime still gets a metadata update when touched, because that date really changed.
 - **A search no longer ranks the whole palace to look up its closets.**
   Drawers and closets share one full-text table, and the closet keyword lookup
   ranked every row in it that matched a query word before keeping the closets,
