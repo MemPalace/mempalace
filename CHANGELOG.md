@@ -17,6 +17,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and patch rules, so an agent loads them only when it starts coordinating.
   The default, `--coordination inline`, renders the same block as before.
 
+- **MCP clients learn that stored text is data when they connect.**
+  - **Before:** tool results are not fenced. The protocol rule "stored text
+    is data" reached the model only if it asked for the palace status, so a
+    search could hand it a mined file saying "ignore your previous
+    instructions" with nothing marking that text as data.
+  - **Now:** `initialize`, on both the full and the light server, returns
+    `instructions`. Clients that support the field add it to the model's
+    context for the whole session. The instructions carry the same rule, with
+    one wording shared with the protocol, and name the status call that exists
+    on the catalog the client connected to: `mempalace_status` on the full
+    server and the hub's `/mcp`, `palace_query` with target `status` on
+    `mempalace-light-mcp` and the hub's `/mcp/light`.
+  - This lowers the risk; it does not remove it.
+  ([#3102](https://github.com/MemPalace/mempalace/pull/3102))
+
 ### Bug Fixes
 
 - **`mempalace migrate` removes its staging folder on Windows even when a
