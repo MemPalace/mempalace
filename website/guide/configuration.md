@@ -161,6 +161,7 @@ Zilliz Cloud URI to use a shared Milvus deployment.
 | -------- | ------- | ----------- |
 | `MEMPALACE_MILVUS_URI` | per-palace Milvus Lite | Milvus server / Zilliz Cloud URI |
 | `MEMPALACE_MILVUS_TOKEN` | _(none)_ | Token for Milvus server / Zilliz Cloud |
+| `MEMPALACE_MILVUS_TOKEN_FILE` | _(none)_ | File holding the token, instead of `MEMPALACE_MILVUS_TOKEN` ([details](/guide/remote-server#secrets-from-files)) |
 | `MEMPALACE_MILVUS_DB_NAME` | _(none)_ | Optional Milvus database name |
 | `MEMPALACE_MILVUS_NAMESPACE` | _(none)_ | Collection namespace prefix (tenant isolation) |
 | `MEMPALACE_MILVUS_CONSISTENCY_LEVEL` | `Strong` | Milvus consistency level (`Strong`, `Session`, `Bounded`, `Eventually`) |
@@ -188,6 +189,7 @@ available.
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `MEMPALACE_PGVECTOR_DSN` | `postgresql://localhost:5432/mempalace` | Postgres connection string |
+| `MEMPALACE_PGVECTOR_DSN_FILE` | _(none)_ | File holding the connection string, instead of `MEMPALACE_PGVECTOR_DSN` ([details](/guide/remote-server#secrets-from-files)) |
 | `MEMPALACE_PGVECTOR_NAMESPACE` | _(none)_ | Schema namespace (tenant isolation) |
 | `MEMPALACE_PGVECTOR_SHARED_NAMESPACE` | _(none)_ | Shared table namespace for one palace spanning several machines |
 

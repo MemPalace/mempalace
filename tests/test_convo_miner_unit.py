@@ -855,7 +855,9 @@ class TestFileChunksLocked:
         assert drawers == 5
         assert dict(room_counts) == {}
         assert skipped is False
-        assert col.batch_sizes == [2, 2, 1]
+        # The drawers in bounded batches, then the registry row that marks
+        # the transcript filed.
+        assert col.batch_sizes == [2, 2, 1, 1]
 
     def test_populates_entities_metadata(self, monkeypatch):
         import mempalace.convo_miner as convo_miner
@@ -937,8 +939,11 @@ class TestFileChunksLocked:
         assert col.update_called is False, "the new drawers were marked finished"
 
     def test_stamps_chunk_total_for_completion_check(self, monkeypatch):
-        """Every convo drawer of one pass must carry chunk_total (#2183),
-        written one too high and then set to the real count."""
+        """Every convo drawer of one pass must carry chunk_total (#2183).
+
+        With nothing to prune it is the real count, and the registry row,
+        written last, is what marks the pass complete: a mid-file crash
+        leaves fewer drawers of the new state than their chunk_total."""
         import mempalace.convo_miner as convo_miner
 
         class FakeCol:
@@ -969,12 +974,15 @@ class TestFileChunksLocked:
 
         _file_chunks_locked(col, "chat.txt", chunks, "wing", "general", "agent", "exchange")
 
-        assert len(col.metas) == 5
-        assert all(m.get("chunk_total") == 6 for m in col.metas), (
-            "not every convo chunk was written marked unfinished — a mid-file "
-            "crash would leave mtime-stamped partials that skip forever (#2183)"
+        assert len(col.metas) == 6
+        drawers, registry = col.metas[:5], col.metas[5]
+        assert all(m.get("chunk_total") == 5 for m in drawers), (
+            "not every convo chunk carries chunk_total — a mid-file crash "
+            "would leave mtime-stamped partials that skip forever (#2183)"
         )
-        assert [m["chunk_total"] for m in col.updated] == [5] * 5
+        assert registry["ingest_mode"] == "registry"
+        assert "chunk_total" not in registry
+        assert col.updated == [], "a re-file with nothing to prune takes one pass"
 
     def test_a_failed_batch_leaves_its_drawers_marked_unfinished(self, monkeypatch, tmp_path):
         """A failed later batch leaves what it wrote marked unfinished, so the
@@ -1042,7 +1050,9 @@ class TestFileChunksLocked:
         with pytest.raises(RuntimeError, match="second-batch failure"):
             _file_chunks_locked(col, str(source), chunks, "wing", "general", "agent", "exchange")
 
-        assert [r["metadata"]["chunk_total"] for r in col.records] == [4, 4]
+        # Two of three drawers and no registry row: unfinished.
+        assert [r["metadata"]["chunk_total"] for r in col.records] == [3, 3]
+        assert not any(r["id"].startswith("_reg_") for r in col.records)
         assert col.deleted_ids == []
         assert not file_already_mined(col, str(source), check_mtime=True, extract_mode="exchange")
 

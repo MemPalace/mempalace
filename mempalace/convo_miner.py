@@ -235,6 +235,35 @@ def _register_file(
     extended) is correctly detected as changed on the next mine instead of
     being skipped forever by this sentinel.
     """
+    write_file_drawers(
+        collection,
+        source_file,
+        [_registry_row(source_file, wing, agent, extract_mode, source_mtime, source_metadata)],
+        extract_mode=extract_mode,
+        prune=False,
+        owner="convo",
+    )
+
+
+def _registry_row(
+    source_file: str,
+    wing: str,
+    agent: str,
+    extract_mode: str,
+    source_mtime: Optional[float] = None,
+    source_metadata: Optional[dict] = None,
+    file_stamps: Optional[dict] = None,
+) -> tuple:
+    """The file's registry row: ``(drawer_id, document, metadata)``.
+
+    It holds no text, only the source state a mine finished filing. A file
+    with no chunks has nothing else; for one with drawers it is the
+    completion marker ``write_file_drawers`` writes last, so drawers an
+    appended transcript already had need not be rewritten to carry the new
+    source state. ``file_stamps`` are the facts about the whole file its
+    drawers carry too (how it decoded, what its parse did, where it was read
+    from), so the row describes the file as it was last filed.
+    """
     sentinel_id = make_convo_sentinel_id(source_file, extract_mode)
     meta = {
         "wing": wing,
@@ -253,14 +282,8 @@ def _register_file(
     if source_mtime is not None:
         meta["source_mtime"] = source_mtime
     meta.update(source_metadata or {})
-    write_file_drawers(
-        collection,
-        source_file,
-        [(sentinel_id, f"[registry] {source_file}", meta)],
-        extract_mode=extract_mode,
-        prune=False,
-        owner="convo",
-    )
+    meta.update(file_stamps or {})
+    return (sentinel_id, f"[registry] {source_file}", meta)
 
 
 # =============================================================================
@@ -808,6 +831,18 @@ def _file_chunks_locked(
         # ingest timestamp. Prefer the mtime captured with the read: a fresh
         # stat here can observe an append that this pass did not ingest.
         filed_at = utc_now_iso()
+        # Facts about the whole file, on each drawer and on its registry row.
+        file_stamps = {"authored_at": authored_at if authored_at is not None else filed_at}
+        if transforms:
+            # Every drawer of a file whose parse changed its text: the
+            # RFC 002 transformations it applied.
+            file_stamps["transforms"] = transforms
+        file_stamps.update(encoding_metadata(source_encoding))
+        if source_dir_ino:
+            # Which directory this transcript was read from, so ``sync``
+            # can tell a neighbour in the same directory from one on a
+            # volume mounted there since.
+            file_stamps["source_dir_ino"] = source_dir_ino
         drawers = []
         for chunk in chunks:
             if extract_mode == "general":
@@ -827,7 +862,6 @@ def _file_chunks_locked(
                 "added_by": agent,
                 "filed_at": filed_at,
                 "entities": entities_metadata(chunk["content"]),
-                "authored_at": authored_at if authored_at is not None else filed_at,
                 "ingest_mode": "convos",
                 "extract_mode": extract_mode,
                 "normalize_version": NORMALIZE_VERSION,
@@ -839,16 +873,7 @@ def _file_chunks_locked(
             if source_mtime is not None:
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
-            if transforms:
-                # Every drawer of a file whose parse changed its text: the
-                # RFC 002 transformations it applied.
-                meta["transforms"] = transforms
-            meta.update(encoding_metadata(source_encoding))
-            if source_dir_ino:
-                # Which directory this transcript was read from, so ``sync``
-                # can tell a neighbour in the same directory from one on a
-                # volume mounted there since.
-                meta["source_dir_ino"] = source_dir_ino
+            meta.update(file_stamps)
             drawer_id = make_convo_drawer_id(
                 wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
             )
@@ -862,6 +887,9 @@ def _file_chunks_locked(
             owner="convo",
             palace_path=palace_path,
             prune_wing=wing,
+            completion=_registry_row(
+                source_file, wing, agent, extract_mode, source_mtime, source_metadata, file_stamps
+            ),
         )
     return drawers_added, room_counts_delta, False
 

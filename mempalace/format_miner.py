@@ -432,6 +432,25 @@ def extract_text(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _is_junction(path: Path) -> bool:
+    check = getattr(os.path, "isjunction", None)
+    if check is not None:
+        return check(path)
+    try:
+        # Before 3.12: a junction is a reparse point whose target differs.
+        return path.is_dir() and os.path.realpath(path) != os.path.abspath(path)
+    except OSError:
+        return False
+
+
+def _within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def scan_formats(directory: Union[Path, str]) -> list[Path]:
     """Walk ``directory`` recursively and return supported files, sorted.
 
@@ -459,7 +478,14 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
         # Mutate dirnames in place to prune the walk. Uses the project
         # miner's should_skip_dir so both mine modes skip the same
         # directories.
-        dirnames[:] = [d for d in dirnames if not should_skip_dir(Path(dirpath) / d)]
+        # os.walk does not follow symlinked directories, but on Windows it
+        # descends into NTFS junctions (os.path.islink is False for them), so
+        # prune those too.
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not should_skip_dir(Path(dirpath) / d) and not _is_junction(Path(dirpath) / d)
+        ]
         for name in filenames:
             if name in _SKIP_FILENAMES:
                 continue
@@ -470,6 +496,10 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
             if p.is_symlink():
                 continue
             if p.suffix.lower() not in SUPPORTED_FORMATS:
+                continue
+            # A file reached through any other link must still sit under the
+            # root, as the project and conversation miners require.
+            if not _within_root(p, root):
                 continue
             found.append(p)
 
