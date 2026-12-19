@@ -5,7 +5,7 @@ Builds an in-memory graph of `mempalace/`, `tests/`, and `crates/` in under 1 se
 - Import and reverse-caller graph across repository modules
 - Deterministic test-impact mapping (touched source files -> minimal pytest targets)
 - Subsystem classification matching MemPalace's architecture
-- Surgical context packer (packs 4K-15K token bundles for Qwen4 / Neon workers)
+- Surgical context packer (packs 4K-15K token bundles for LLM / reviewer workers)
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from tools.pipeline.core.models import ContextBundle, RiskTier
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
-# High-risk path prefixes that trigger elevated risk tiering / Neon audit
+# High-risk path prefixes that trigger elevated risk tiering / review audit
 HIGH_RISK_PREFIXES = (
     "mempalace/backends/",
     "mempalace/repair.py",
