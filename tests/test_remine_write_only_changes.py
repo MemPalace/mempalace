@@ -436,6 +436,78 @@ def test_drawers_deleted_behind_the_record_read_as_not_mined(palace, monkeypatch
     assert SOURCE not in mined
 
 
+def _registry_meta(fingerprint="1:1:1"):
+    """A convo registry row's metadata: bookkeeping with no text."""
+    return {
+        "wing": WING,
+        "room": "_registry",
+        "source_file": SOURCE,
+        "ingest_mode": "registry",
+        "extract_mode": "exchange",
+        "normalize_version": NORMALIZE_VERSION,
+        "convo_chunker_version": 2,
+        "source_fingerprint": fingerprint,
+        "source_mtime": 100.0,
+    }
+
+
+def test_a_registry_row_never_stands_in_for_a_deleted_drawer(palace):
+    """A registry row in scope is not a drawer the record's count can rely on.
+
+    A filing completed without a record (a backend that names no palace
+    directory, or a binary that predates the record) leaves its registry row
+    next to the drawers. Counted as a drawer, it would hide one deleted
+    behind the record's back.
+    """
+    from mempalace.palace import prefetch_mined_set
+
+    _file(palace, _drawers(["one", "two"]))
+    collection = get_collection(palace)
+    collection.upsert(
+        ids=["_reg_session"], documents=[f"[registry] {SOURCE}"], metadatas=[_registry_meta()]
+    )
+    store = SourceStateStore(palace)
+    assert file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+
+    collection.delete(ids=["drawer_1"])
+
+    assert not file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+    mined = prefetch_mined_set(
+        collection, extract_mode="exchange", source_fingerprints=True, wing=WING, source_state=store
+    )
+    assert SOURCE not in mined
+
+
+def test_a_record_with_no_drawers_is_proven_by_its_registry_row(palace):
+    """A transcript filed with no chunks has only its registry row."""
+    from mempalace.palace import prefetch_mined_set
+
+    collection = get_collection(palace)
+    write_file_drawers(
+        collection,
+        SOURCE,
+        [("_reg_session", f"[registry] {SOURCE}", _registry_meta())],
+        extract_mode="exchange",
+        prune=False,
+        owner="convo",
+        prune_wing=WING,
+        source_state=SourceStateStore(palace),
+    )
+    store = SourceStateStore(palace)
+    assert store.get(_stream()).chunk_total is None
+    assert file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+    mined = prefetch_mined_set(
+        collection, extract_mode="exchange", source_fingerprints=True, wing=WING, source_state=store
+    )
+    assert mined == {SOURCE: "1:1:1"}
+
+
 @pytest.mark.parametrize("field", ["normalize_version", "chunker_version"])
 def test_a_record_from_an_older_normalizer_or_chunker_reads_as_not_mined(palace, field):
     from mempalace.palace import CHUNKER_VERSIONS, prefetch_mined_set

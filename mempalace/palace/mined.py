@@ -172,6 +172,7 @@ def _head_proves_mined(
     extract_mode: Optional[str],
     rows: int,
     *,
+    registry_rows: int = 0,
     fingerprint: Optional[str] = None,
     mtime: Optional[float] = None,
 ) -> bool:
@@ -180,9 +181,11 @@ def _head_proves_mined(
     The record must be complete and written by the current normalizer and
     chunker, its snapshot must match the one given (``fingerprint`` or
     ``mtime``; neither checks no snapshot), and the stream must still hold
-    ``rows`` >= the record's ``chunk_total`` current drawers (at least one
-    when the record has no total), so drawers removed behind the record's
-    back read as "not mined".
+    ``rows`` >= the record's ``chunk_total`` current drawers, so drawers
+    removed behind the record's back read as "not mined". ``rows`` counts
+    content drawers only: a convo registry row (``registry_rows``) holds no
+    text, so it never stands in for a missing drawer. A record with no total
+    (a file filed with no chunks) needs at least one row of either kind.
     """
     if not head.complete:
         return False
@@ -199,8 +202,9 @@ def _head_proves_mined(
         not _is_plain_number(head.source_mtime) or abs(head.source_mtime - mtime) >= 0.001
     ):
         return False
-    needed = head.chunk_total if head.chunk_total is not None else 1
-    return rows >= needed
+    if head.chunk_total is None:
+        return rows + registry_rows >= 1
+    return rows >= head.chunk_total
 
 
 def _backfill_fields(state_key, largest, untracked, *, fingerprints: bool, extract_mode) -> dict:
@@ -339,6 +343,7 @@ def file_already_mined(
     groups: dict = {}
     unprovable = False
     in_scope = 0
+    registry_rows = 0
     offset = 0
     source_state = _palace_source_state(collection, source_state)
     head = None
@@ -380,7 +385,10 @@ def file_already_mined(
                 continue
             if not _meta_is_current(meta, extract_mode):
                 continue
-            in_scope += 1
+            if meta.get("ingest_mode") == "registry":
+                registry_rows += 1
+            else:
+                in_scope += 1
             stored_mtime = meta.get("source_mtime")
             if check_source_fingerprint:
                 if meta.get("source_fingerprint") != current_fingerprint:
@@ -408,6 +416,7 @@ def file_already_mined(
             head,
             extract_mode,
             in_scope,
+            registry_rows=registry_rows,
             fingerprint=current_fingerprint,
             mtime=current_mtime,
         )
@@ -471,7 +480,9 @@ def _prefetched_mined(
             ) from exc
     mined: dict[str, Optional[Union[float, str]]] = {}
     for src, head in heads.items():
-        if src not in unprovable and _head_proves_mined(head, extract_mode, in_scope.get(src, 0)):
+        if src not in unprovable and _head_proves_mined(
+            head, extract_mode, in_scope.get(src, 0), registry_rows=int(src in marked)
+        ):
             mined[src] = head.source_fingerprint if source_fingerprints else head.source_mtime
     backfill = []
     for src, by_state in groups.items():
@@ -590,7 +601,8 @@ def prefetch_mined_set(
             return
         if not _meta_is_current(meta, extract_mode):
             return
-        in_scope[src] = in_scope.get(src, 0) + 1
+        if meta.get("ingest_mode") != "registry":
+            in_scope[src] = in_scope.get(src, 0) + 1
         if source_fingerprints:
             state_key = meta.get("source_fingerprint")
         else:
