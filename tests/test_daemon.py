@@ -2297,3 +2297,37 @@ def test_daemon_registers_a_listener_key_and_owns_its_port(tmp_path, monkeypatch
             intruder.close()
     finally:
         _stop_server(client, thread, holders)
+
+
+@pytest.mark.parametrize(
+    "path, authorized, status",
+    [("/jobs", False, 401), ("/nowhere", True, 404)],
+    ids=["unauthorized", "not-found"],
+)
+def test_daemon_answers_a_post_only_after_reading_its_body(
+    tmp_path, monkeypatch, path, authorized, status
+):
+    """A reply sent before the body is read can be overtaken by a connection reset."""
+    import socket
+
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda k, p: {"success": True}
+    )
+    try:
+        token = daemon.read_token(str(palace)) if authorized else "wrong"
+        body = b'{"kind": "mcp_tool", "payload": {}}'
+        head = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", client.port), timeout=5) as sock:
+            sock.sendall(head.encode("ascii"))
+            sock.settimeout(0.5)
+            with pytest.raises(socket.timeout):
+                sock.recv(1)
+            sock.settimeout(5)
+            sock.sendall(body)
+            status_line = sock.makefile("rb").readline().decode("ascii")
+        assert f" {status} " in status_line
+    finally:
+        _stop_server(client, thread, holders)
