@@ -60,9 +60,10 @@ cp "$PALACE/chroma.sqlite3" "$PALACE/chroma.sqlite3.pre-recovery-$(date +%Y%m%d-
 The drawers live in `chroma.sqlite3`; `source_state.sqlite3` beside it keeps
 one record per mined source (its snapshot, drawer count and completion
 state). Rolling `chroma.sqlite3` back to this snapshot on its own is safe:
-each record stores a digest of the drawer text it vouches for, so a source
-whose drawers the rollback changed no longer matches its record and the
-next mine files it again. To have the next mine re-check every source
+each record stores a digest of the drawer text it vouches for and where
+each drawer sits in the source, so a source whose drawers the rollback
+changed or moved no longer matches its record and the next mine files it
+again. To have the next mine re-check every source
 instead, delete `source_state.sqlite3` too; the mine rebuilds it.
 
 ### 3. Move any "fresh empty" replacement segment dir aside

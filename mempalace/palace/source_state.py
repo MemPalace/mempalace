@@ -28,13 +28,14 @@ by source, a wing move, a recreated palace) still read as "not mined".
 
 The record is also bound to the drawer text it proves. Every content drawer
 the record path writes carries :data:`TEXT_HASH_KEY`, the SHA-256 of its
-text, and a complete record stores ``drawer_digest``, a digest of those
-hashes over the stream's drawers (:class:`DrawerDigest`). The readers fold
-the same digest from the metadata they already scan and require it to
-match. The records and the drawers live in different files, so restoring
-``chroma.sqlite3`` from a backup can roll the drawers back underneath a
-record; the digest then no longer matches and the source is filed again
-instead of being vouched for with the old text. A complete record without a
+text, and a complete record stores ``drawer_digest``, a digest over the
+stream's drawers of each hash bound to the drawer's place in the source
+(:class:`DrawerDigest`). The readers fold the same digest from the metadata
+they already scan and require it to match. The records and the drawers live
+in different files, so restoring ``chroma.sqlite3`` from a backup can roll
+the drawers back underneath a record; the digest then no longer matches and
+the source is filed again instead of being vouched for with the old text,
+or with the right text at its old chunk index or line range. A complete record without a
 digest (a backfill, or one from before the digest) never decides alone: the
 per-row stamps do, as they did before records existed.
 
@@ -107,6 +108,13 @@ _COLUMNS = (
 # back with the drawers when ``chroma.sqlite3`` is restored on its own.
 TEXT_HASH_KEY = "text_sha256"
 
+# The drawer metadata each digest term binds the text hash to: where the
+# drawer sits in its source, and the date its closet pointers quote. An edit
+# that only moves chunk-aligned text keeps the set of drawer texts, so a
+# digest of the hashes alone would still match drawers restored to their old
+# places. Every mined-set reader must scan these keys.
+DIGEST_BOUND_KEYS = ("chunk_index", "line_start", "line_end", "content_date")
+
 _DIGEST_MODULUS = 1 << 256
 
 
@@ -118,15 +126,22 @@ def text_sha256(document) -> Optional[str]:
 
 
 class DrawerDigest:
-    """Order-independent digest of one stream's content drawer text hashes.
+    """Order-independent digest of one stream's content drawers.
 
-    The value is ``"<count>:<sum>"``: how many drawers were folded and the sum
-    of their hashes modulo 2**256, so a reader folds drawers in whatever
-    order its metadata scan yields them, keeping one integer per source
-    instead of every hash. The sum keeps duplicates (two drawers with the same
-    text both count), and the count keeps an extra drawer from cancelling.
-    It detects drawers rolled back or swapped underneath a record; it is not
-    an integrity seal against someone who can write the palace.
+    Each drawer contributes one term: the SHA-256 of its text hash together
+    with its :data:`DIGEST_BOUND_KEYS` values, so the same text at another
+    chunk index or line range is another term. The value is
+    ``"<count>:<sum>"``: how many drawers were folded and the sum of their
+    terms modulo 2**256, so a reader folds drawers in whatever order its
+    metadata scan yields them, keeping one integer per source instead of
+    every hash. The sum keeps duplicates, and the count keeps an extra
+    drawer from cancelling. It detects drawers rolled back or moved
+    underneath a record; it is not an integrity seal against someone who can
+    write the palace.
+
+    :meth:`add` takes the drawer's metadata with its declared types applied
+    (``mempalace.metadata_types.coerce_metadata_types``), as the backends
+    store it, so the writer and the readers fold the same values.
 
     A drawer without a well-formed hash makes the digest unknown (``None``),
     which matches no record: such a source is filed again and its drawers get
@@ -140,17 +155,23 @@ class DrawerDigest:
         self._sum = 0
         self.unhashed = False
 
-    def add(self, text_hash) -> None:
+    def add(self, meta) -> None:
+        text_hash = meta.get(TEXT_HASH_KEY)
         if not isinstance(text_hash, str) or len(text_hash) != 64:
             self.unhashed = True
             return
         try:
-            value = int(text_hash, 16)
+            int(text_hash, 16)
         except ValueError:
             self.unhashed = True
             return
+        # repr of a tuple of str / int / float / None values is unambiguous
+        # (a string's quotes and escapes delimit it) and costs half a JSON dump.
+        term = repr((text_hash.lower(), *[meta.get(key) for key in DIGEST_BOUND_KEYS]))
         self.count += 1
-        self._sum += value
+        self._sum += int.from_bytes(
+            hashlib.sha256(term.encode("utf-8", "surrogatepass")).digest(), "big"
+        )
 
     @property
     def value(self) -> Optional[str]:

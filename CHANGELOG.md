@@ -30,13 +30,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Each record is bound to the drawer text it proves.** Every drawer a
   project or conversation re-mine writes now carries `text_sha256`, the
   SHA-256 of its text, and a complete record stores a digest of those
-  hashes. Unlike the `content_sha256` key an earlier draft wrote and nobody
+  hashes, each bound to its drawer's chunk index, line range and content
+  date. Unlike the `content_sha256` key an earlier draft wrote and nobody
   read, this one has a reader: the mined-set checks fold the same digest
   from the metadata they already scan and trust the record only when it
   matches. Restoring
   `chroma.sqlite3` from a backup without `source_state.sqlite3` therefore no
-  longer leaves a file's edited text unindexed: the rolled-back drawers no
-  longer match their record and the next mine files the file again. A
+  longer leaves a file's edited text unindexed, nor moved text indexed at
+  its old chunk index or line range: the rolled-back drawers no longer match
+  their record and the next mine files the file again. A
   record without a digest (backfilled from drawers filed before records)
   never decides alone; the per-row stamps do, as before, so an existing
   palace is not rewritten to add the hash. A drawer filed before the hash

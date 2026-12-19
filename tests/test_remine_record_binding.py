@@ -25,6 +25,7 @@ from mempalace.palace import (
     write_file_drawers,
 )
 from mempalace.palace.source_state import (
+    DIGEST_BOUND_KEYS,
     SOURCE_STATE_FILENAME,
     TEXT_HASH_KEY,
     DrawerDigest,
@@ -204,20 +205,50 @@ def test_a_legacy_project_palace_is_not_rewritten_to_add_the_hash(tmp_path):
 # -- the digest -------------------------------------------------------------------
 
 
+def _drawer(text, chunk_index=0, **meta):
+    return {TEXT_HASH_KEY: text_sha256(text), "chunk_index": chunk_index, **meta}
+
+
+def _digest(*metas):
+    digest = DrawerDigest()
+    for meta in metas:
+        digest.add(meta)
+    return digest.value
+
+
 def test_the_drawer_digest_ignores_order_and_counts_duplicates():
-    one, two = text_sha256("one"), text_sha256("two")
+    one, two = _drawer("one"), _drawer("two")
 
-    def value(*hashes):
-        digest = DrawerDigest()
-        for text_hash in hashes:
-            digest.add(text_hash)
-        return digest.value
+    assert _digest(one, two) == _digest(two, one)
+    assert _digest(one, one) != _digest(one)
+    assert _digest(one, two) != _digest(one, one)
+    assert _digest(one, {TEXT_HASH_KEY: None}) is None
+    assert _digest(one, {TEXT_HASH_KEY: "not a hash"}) is None
 
-    assert value(one, two) == value(two, one)
-    assert value(one, one) != value(one)
-    assert value(one, two) != value(one, one)
-    assert value(one, None) is None
-    assert value(one, "not a hash") is None
+
+def test_the_drawer_digest_binds_each_text_to_its_place():
+    swapped = _digest(_drawer("b", 0), _drawer("a", 1))
+    assert _digest(_drawer("a", 0), _drawer("b", 1)) != swapped
+    assert _digest(_drawer("a", 1), _drawer("b", 0)) == swapped
+    base = _drawer("a", 0, line_start=1, line_end=4, content_date="2026-01-15")
+    for key, value in [
+        ("chunk_index", 1),
+        ("line_start", 2),
+        ("line_end", 5),
+        ("content_date", "2026-01-16"),
+    ]:
+        assert key in DIGEST_BOUND_KEYS
+        assert _digest({**base, key: value}) != _digest(base)
+    # Keys outside the binding (the per-source stamps) do not change it.
+    assert _digest({**base, "source_mtime": 1.0, "chunk_total": 9}) == _digest(base)
+
+
+def test_every_mined_set_reader_scans_the_keys_the_digest_binds():
+    from mempalace.palace import _MINED_SCAN_KEYS, _PROJECT_MINED_KEYS
+
+    for keys in (_MINED_SCAN_KEYS, _PROJECT_MINED_KEYS):
+        assert TEXT_HASH_KEY in keys
+        assert set(DIGEST_BOUND_KEYS) <= set(keys)
 
 
 def test_an_older_source_state_table_gets_the_digest_column(tmp_path):
@@ -457,3 +488,131 @@ def test_a_later_drawers_line_shift_keeps_llm_closets(tmp_path, monkeypatch):
     assert shifted and all(before[i][1] > 1 for i in shifted)
     got = closets.get(where={"source_file": str(doc)}, include=["metadatas"])
     assert [m.get("generated_by") for m in got["metadatas"]] == ["llm:test"]
+
+
+# -- the digest binds each drawer's text to its place -----------------------------
+
+
+def _restore_chroma(palace, backup):
+    _close_handles(palace)
+    shutil.copy2(backup, os.path.join(palace, "chroma.sqlite3"))
+
+
+def _backup_chroma(palace, tmp_path):
+    _close_handles(palace)
+    backup = tmp_path / "chroma.sqlite3.backup"
+    shutil.copy2(os.path.join(palace, "chroma.sqlite3"), backup)
+    return backup
+
+
+def _project_layout(palace, doc):
+    got = get_collection(palace).get(
+        where={"source_file": str(doc)}, include=["documents", "metadatas"]
+    )
+    return sorted(
+        (m["chunk_index"], m.get("line_start"), m.get("line_end"), d)
+        for d, m in zip(got["documents"], got["metadatas"])
+    )
+
+
+def _project_reads_mined(palace, doc):
+    store = SourceStateStore(palace)
+    collection = get_collection(palace)
+    one = file_already_mined(
+        collection, str(doc), check_mtime=True, owner="project", source_state=store
+    )
+    bulk = str(doc) in (prefetch_complete_mtimes(collection, [str(doc)], source_state=store) or {})
+    return one, bulk
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        # The same chunk texts in another order.
+        lambda doc: _write_paragraphs(doc, [1, 0, 2]),
+        # The same chunk texts at the same indexes, on other lines.
+        lambda doc: _write_paragraphs(doc, range(3), gap_after=(1, "\n\n\n\n\n")),
+    ],
+    ids=["reordered", "moved_lines"],
+)
+def test_a_record_does_not_vouch_for_drawers_restored_to_other_places(tmp_path, monkeypatch, edit):
+    """The digest binds each drawer's text to its chunk index and line range.
+
+    An edit that only moves chunk-aligned text keeps the set of drawer texts.
+    Restoring chroma.sqlite3 alone then brings back every text at its old
+    place: a digest of the texts alone still matches, and the file would be
+    skipped for good with stale chunk indexes, line ranges and closets.
+    """
+    from mempalace.config import MempalaceConfig
+
+    monkeypatch.setattr(MempalaceConfig, "chunk_overlap", property(lambda self: 0))
+    doc, palace = _project(tmp_path, range(3))
+    _set_mtime(doc, 1_700_000_000)
+    _mine_project(doc, palace)
+    before = _project_layout(palace, doc)
+    assert len(before) == 3
+    backup = _backup_chroma(palace, tmp_path)
+
+    edit(doc)
+    _set_mtime(doc, 1_700_100_000)
+    _mine_project(doc, palace)
+    edited = _project_layout(palace, doc)
+    assert edited != before
+    assert sorted(d for *_, d in edited) == sorted(d for *_, d in before)
+    assert _project_reads_mined(palace, doc) == (True, True)
+
+    _restore_chroma(palace, backup)
+    assert _project_layout(palace, doc) == before
+    assert _project_reads_mined(palace, doc) == (False, False)
+
+    _mine_project(doc, palace)
+    assert _project_layout(palace, doc) == edited
+    assert _project_reads_mined(palace, doc) == (True, True)
+
+
+def test_a_transcript_reordered_then_restored_under_its_record_is_filed_again(tmp_path):
+    src = tmp_path / "chats"
+    src.mkdir()
+    chat = src / "a.txt"
+    palace = str(tmp_path / "palace")
+
+    def mine():
+        convo_miner.mine_convos(str(src), palace, wing="chats", extract_mode="exchange")
+
+    def layout():
+        got = get_collection(palace).get(
+            where={"source_file": str(chat)}, include=["documents", "metadatas"]
+        )
+        return sorted((m["chunk_index"], d) for d, m in zip(got["documents"], got["metadatas"]))
+
+    def reads_mined():
+        store = SourceStateStore(palace)
+        kwargs = dict(extract_mode="exchange", wing="chats", source_state=store)
+        one = file_already_mined(
+            get_collection(palace), str(chat), check_source_fingerprint=True, **kwargs
+        )
+        bulk = str(chat) in prefetch_mined_set(
+            get_collection(palace), source_files=[str(chat)], source_fingerprints=True, **kwargs
+        )
+        return one, bulk
+
+    chat.write_text(_convo_text([0, 1, 2], "answer") + "\n", encoding="utf-8")
+    _set_mtime(chat, 1_700_000_000)
+    mine()
+    before = layout()
+    backup = _backup_chroma(palace, tmp_path)
+
+    chat.write_text(_convo_text([1, 0, 2], "answer") + "\n", encoding="utf-8")
+    _set_mtime(chat, 1_700_100_000)
+    mine()
+    edited = layout()
+    assert edited != before and sorted(d for _, d in edited) == sorted(d for _, d in before)
+    assert reads_mined() == (True, True)
+
+    _restore_chroma(palace, backup)
+    assert layout() == before
+    assert reads_mined() == (False, False)
+
+    mine()
+    assert layout() == edited
+    assert reads_mined() == (True, True)

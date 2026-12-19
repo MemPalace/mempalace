@@ -194,14 +194,18 @@ def _with_text_hashes(drawers: list) -> list:
 
 
 def _drawer_digest(drawers: list, owner: str) -> Optional[str]:
-    """The ``drawer_digest`` a complete record of ``drawers`` stores."""
-    from .source_state import TEXT_HASH_KEY, DrawerDigest
+    """The ``drawer_digest`` a complete record of ``drawers`` stores.
+
+    Folded from the metadata as the backend stores it (declared types
+    applied), which is what the readers fold.
+    """
+    from .source_state import DrawerDigest
 
     digest = DrawerDigest()
     in_digest = _digest_filter(owner)
     for _, _, meta in drawers:
         if in_digest(meta):
-            digest.add(meta.get(TEXT_HASH_KEY))
+            digest.add(coerce_metadata_types(meta))
     return digest.value
 
 
@@ -932,8 +936,9 @@ def _refile_changed(
     Every drawer written carries its text hash
     (:data:`~mempalace.palace.source_state.TEXT_HASH_KEY`); a kept drawer
     filed before the hash gets it as a one-key metadata update. The complete
-    record stores the digest of those hashes, which binds it to this
-    generation of drawer text.
+    record stores the digest of those hashes, each bound to its drawer's
+    place (:data:`~mempalace.palace.source_state.DIGEST_BOUND_KEYS`), which
+    binds it to this generation of drawers.
 
     The record goes pending before the first write and complete, in one
     transaction, only after the drawers are written and the stale ones

@@ -76,6 +76,11 @@ _MINED_SCAN_KEYS = (
     "general_extractor_version",
     "wing",
     "text_sha256",
+    # source_state.DIGEST_BOUND_KEYS: the drawer_digest binds each hash to them.
+    "chunk_index",
+    "line_start",
+    "line_end",
+    "content_date",
 )
 
 
@@ -202,8 +207,9 @@ def _head_proves_mined(
 
     ``digest`` is the :class:`~mempalace.palace.source_state.DrawerDigest`
     value of the stream's drawers as stored now; a record with a
-    ``drawer_digest`` needs it to match, so drawer text rolled back under the
-    record (``chroma.sqlite3`` restored on its own) reads as "not mined".
+    ``drawer_digest`` needs it to match, so drawer text rolled back or moved
+    under the record (``chroma.sqlite3`` restored on its own) reads as "not
+    mined".
     """
     if not head.complete:
         return False
@@ -323,8 +329,9 @@ def file_already_mined(
     pending record for this source stream, or a complete one with a drawer
     digest, the record decides (see :func:`_head_proves_mined`): its
     completion state, snapshot and versions, plus a count of the stream's
-    current drawers and the digest of their text hashes, so drawers rolled
-    back underneath the record read as "not mined". Per-row ``chunk_total``
+    current drawers and the digest of their text hashes bound to their
+    places, so drawers rolled back underneath the record read as "not
+    mined". Per-row ``chunk_total``
     and snapshot stamps are then ignored, since a re-file that wrote only
     what changed leaves unchanged drawers with their old stamps. Without
     such a record the per-row rules below apply, and a source they prove
@@ -445,7 +452,7 @@ def file_already_mined(
             else:
                 in_scope += 1
             if in_digest(meta):
-                digest.add(meta.get("text_sha256"))
+                digest.add(meta)
             stored_mtime = meta.get("source_mtime")
             if check_source_fingerprint:
                 if meta.get("source_fingerprint") != current_fingerprint:
@@ -682,7 +689,7 @@ def prefetch_mined_set(
             digest = digests.get(src)
             if digest is None:
                 digest = digests[src] = _new_digest()
-            digest.add(meta.get("text_sha256"))
+            digest.add(meta)
         if source_fingerprints:
             state_key = meta.get("source_fingerprint")
         else:
@@ -752,6 +759,11 @@ _PROJECT_MINED_KEYS = (
     "adapter_name",
     "id_recipe",
     "text_sha256",
+    # source_state.DIGEST_BOUND_KEYS: the drawer_digest binds each hash to them.
+    "chunk_index",
+    "line_start",
+    "line_end",
+    "content_date",
 )
 
 
@@ -835,7 +847,7 @@ def prefetch_complete_mtimes(
             digest = digests.get(src)
             if digest is None:
                 digest = digests[src] = _new_digest()
-            digest.add(meta.get("text_sha256"))
+            digest.add(meta)
             if stored_mtime is None:
                 continue
             entry = groups.setdefault(src, {}).setdefault(stored_mtime, [0, 0, False])
