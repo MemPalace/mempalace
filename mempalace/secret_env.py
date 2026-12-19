@@ -26,9 +26,19 @@ class SecretEnvError(ValueError):
     """
 
 
-# Every secret MemPalace reads through read_secret_env. Their ``_FILE``
-# variables name credential files that mempalace_mine must never read.
-SECRET_ENV_NAMES = ("MEMPALACE_MCP_HTTP_TOKEN", "MEMPALACE_QDRANT_API_KEY")
+# Every credential MemPalace reads from the environment. Each one also accepts
+# ``<NAME>_FILE``; tests/test_secret_file_coverage.py checks every entry at its
+# read site, and mempalace_mine never reads a file one of them names.
+SECRET_ENV_VARS = (
+    "MEMPALACE_MCP_HTTP_TOKEN",
+    "MEMPALACE_QDRANT_API_KEY",
+    "MEMPALACE_MILVUS_TOKEN",
+    "MEMPALACE_PGVECTOR_DSN",
+    "MEMPALACE_EMBEDDING_API_KEY",
+    "MEMPALACE_LLM_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+)
 
 
 def secret_file_env(name: str) -> str:
@@ -55,13 +65,22 @@ def read_secret_env(name: str) -> Optional[str]:
         return os.environ.get(name)
     if os.environ.get(name, "").strip():
         raise SecretEnvError(f"both {name} and {file_var} are set; set only one")
+    return read_secret_file(path, file_var)
+
+
+def read_secret_file(path: str, label: str) -> str:
+    """Return the secret held in the file at ``path``.
+
+    ``label`` names the setting in error messages (``NAME_FILE``, or a
+    ``peers.json`` field). Same rules as :func:`read_secret_env`: trailing
+    newlines removed; unreadable, non-UTF-8 or empty files raise
+    :class:`SecretEnvError` without quoting the contents.
+    """
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
     except OSError as exc:
-        raise SecretEnvError(
-            f"{file_var}={path!r} could not be read: {exc.strerror or exc}"
-        ) from exc
+        raise SecretEnvError(f"{label}={path!r} could not be read: {exc.strerror or exc}") from exc
     try:
         value = raw.decode("utf-8").rstrip("\r\n")
     except UnicodeDecodeError:
@@ -69,7 +88,7 @@ def read_secret_env(name: str) -> Optional[str]:
     if value is None:
         # Raised outside the handler: the decode error holds bytes of the
         # secret, and `from None` would still leave it on __context__.
-        raise SecretEnvError(f"{file_var}={path!r} is not valid UTF-8")
+        raise SecretEnvError(f"{label}={path!r} is not valid UTF-8")
     if not value.strip():
-        raise SecretEnvError(f"{file_var}={path!r} is empty")
+        raise SecretEnvError(f"{label}={path!r} is empty")
     return value

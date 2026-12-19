@@ -25,6 +25,13 @@ changes.
 
 ### Upgrade notes
 
+- **Setting both `<NAME>` and `<NAME>_FILE` is now an error for six more
+  credentials:** `MEMPALACE_MILVUS_TOKEN`, `MEMPALACE_PGVECTOR_DSN`,
+  `MEMPALACE_EMBEDDING_API_KEY`, `MEMPALACE_LLM_KEY`, `OPENAI_API_KEY` and
+  `ANTHROPIC_API_KEY`. Their `_FILE` variants used to be ignored, so an
+  environment that set both kept working on the variable; it now fails to
+  start with a message naming the two settings. Keep one of them.
+  ([#3131](https://github.com/MemPalace/mempalace/pull/3131))
 - **A loopback hub now requires its bearer token.** `mempalace serve` and
   `mempalace-mcp --transport http` on `127.0.0.1` reuse or create the palace's
   stored `0600` token, as a network bind already did. The CLI, the save hooks,
@@ -156,6 +163,22 @@ changes.
   only way to reach the heal on purpose was an empty `mine --mode convos`.
   See [CLI reference](website/reference/cli.md#rebuilding-only-the-full-text-index).
   ([#3113](https://github.com/MemPalace/mempalace/pull/3113))
+- **Every credential accepts `<NAME>_FILE`, and sync peers accept `token_file`.**
+  - **Before:** only the hub token and the Qdrant API key could come from a
+    file. The Milvus token, the pgvector DSN, the embedding API key,
+    `MEMPALACE_LLM_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` were read
+    from the environment only. Their `_FILE` variants were silently ignored;
+    for pgvector that meant falling back to the default local DSN.
+  - **Now:** all of them go through the same reader, with the same rules:
+    setting both forms is refused, and an unreadable or empty file is an
+    error. A `_FILE` setting keeps a search local, as the variable does.
+  - **Peers:** an entry in `peers.json` can name `token_file` instead of
+    carrying `token`. Every sync round reads it, and a relative path is
+    resolved against the directory that holds `peers.json`.
+  - `mempalace_mine` refuses every file these settings and `token_file`
+    name, as it already did for the hub token and the Qdrant key.
+  - A test fails when a new credential is read without the reader.
+  ([#3131](https://github.com/MemPalace/mempalace/pull/3131))
 - **Windows autostart for the hub.** `deploy/windows/install-hub-task.ps1`
   registers a per-user scheduled task that runs `mempalace serve` on loopback
   at logon with no console window, through a runner that restarts it after any
@@ -328,6 +351,10 @@ changes.
   For a larger one, such as a request over the hub's 16 MiB cap, the hub
   sends its refusal, stops sending, and reads for up to a second before it
   closes, so the client gets the 413 instead of a reset.
+- **Wake-up still shows recent memories when a retry delay exhausts the
+  reader's budget.** Layer 1 now falls back to the collection after a failed
+  read if time remains in the hook. A read that is still running at its
+  deadline continues to stop wake-up from starting a second read.
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted
