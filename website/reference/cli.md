@@ -291,10 +291,17 @@ component from the current workspace.
 ```bash
 mempalace rules --host mac --harness claude --project myapp
 mempalace rules --host windows --harness grok --project mempalace --mcp light
+mempalace rules --host mac --harness claude --project myapp --coordination skill
 ```
 
 `--mcp full` (default) names the 47-tool `mempalace-mcp` tools.
 `--mcp light` names the 3-tool triad. Prose is identical.
+
+`--coordination inline` (default) renders the whole block. `--coordination
+skill` keeps the identity, memory rules and declared-idle rule in the block
+and replaces the rest of the logstream rules with a pointer to the
+`mempalace-logstream` skill, so an agent loads them only when it starts
+coordinating. Install that skill before using it.
 
 ## `mempalace logstream`
 
