@@ -117,13 +117,13 @@ _SOURCE_STAMP_KEYS = frozenset(
 # (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``). A kept drawer whose text
 # is unchanged but one of these changed must have that rebuilt; a change in
 # any other key (a ``normalize_version`` bump, say) leaves it as it is.
-_DERIVED_KEYS = frozenset({"content_date", "line_start", "line_end"})
+_CLOSET_QUOTED_KEYS = frozenset({"content_date", "line_start", "line_end"})
 
 
 def _changes_derived(old_meta: dict, meta: dict) -> bool:
-    """True when re-filing ``old_meta`` as ``meta`` changes a :data:`_DERIVED_KEYS` value."""
+    """True when re-filing ``old_meta`` as ``meta`` changes a :data:`_CLOSET_QUOTED_KEYS` value."""
     changed, removed = _metadata_changes(old_meta, meta)
-    return bool((set(changed) | removed) & _DERIVED_KEYS)
+    return bool((set(changed) | removed) & _CLOSET_QUOTED_KEYS)
 
 
 # Keys a backend writes on its own; a re-filed drawer never names them.
@@ -603,9 +603,9 @@ def write_file_drawers(
     from the file's drawers (the project miner's closets). Both paths call
     it before any completion stamp, when the filing rewrote or pruned a
     drawer, changed a kept drawer's ``content_date`` or line range (which a
-    closet pointer quotes), left the file with none, or finishes a filing a crash left unfinished;
-    ``count`` is the file's drawer count. A re-file that changed nothing
-    keeps what it derived before.
+    closet pointer quotes), left the file with none, or finishes a filing a
+    crash left unfinished; ``count`` is the file's drawer count. A re-file
+    that changed nothing keeps what it derived before.
 
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
@@ -658,7 +658,7 @@ def write_file_drawers(
     written = []
     rewritten = []
     # A kept drawer whose text is unchanged but whose metadata changed what
-    # ``before_complete`` derives from it (see _DERIVED_KEYS).
+    # ``before_complete`` derives from it (see _CLOSET_QUOTED_KEYS).
     restated = False
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
         batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
@@ -897,7 +897,7 @@ def _refile_changed(
     written: list = []
     rewritten: list = []
     # Kept drawers whose metadata changed what ``before_complete`` derives
-    # from them (see _DERIVED_KEYS).
+    # from them (see _CLOSET_QUOTED_KEYS).
     restated: list = []
     # Unchanged drawers a crashed earlier pass left with its pending marker.
     restamp: list = []
@@ -925,7 +925,7 @@ def _refile_changed(
                     journal.append((drawer_id, old_doc, old_meta))
                 continue
             changed, removed = _metadata_changes(old_meta, meta)
-            if (set(changed) | removed) & _DERIVED_KEYS:
+            if (set(changed) | removed) & _CLOSET_QUOTED_KEYS:
                 restated.append(drawer_id)
             if removed:
                 repaired.append((drawer_id, doc, full))
