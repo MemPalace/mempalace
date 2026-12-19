@@ -28,7 +28,7 @@ $settings = & ([scriptblock]::Create($commands[0].Extent.Text))
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=20,
+        timeout=90,
         check=True,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )

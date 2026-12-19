@@ -2665,6 +2665,25 @@ def _preserve_logstream_and_replica(source_palace: str, dest_palace: str) -> lis
             _copy_file_no_follow(src, os.path.join(dest_palace, filename), replace=True)
             copied.append(filename)
 
+    # A peer token file kept inside the palace (a relative token_file
+    # resolves there) goes with peers.json, or sync to that peer breaks.
+    from .transport import peer_token_files
+
+    source_root = os.path.abspath(source_palace)
+    for token_file in peer_token_files(source_palace):
+        src = os.path.abspath(token_file)
+        try:
+            inside = os.path.commonpath([source_root, src]) == source_root and src != source_root
+        except ValueError:  # another drive
+            inside = False
+        if not inside or os.path.islink(src) or not os.path.isfile(src):
+            continue
+        rel = os.path.relpath(src, source_root)
+        dst = os.path.join(dest_palace, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        _copy_file_no_follow(src, dst, replace=True)
+        copied.append(rel)
+
     if copied:
         print(" Preserved logstream, replica identity and peers: " + ", ".join(copied))
 
@@ -3477,7 +3496,7 @@ def _read_sidecar_seq_ids(sidecar_path: str) -> dict[str, int]:
     if not os.path.isfile(sidecar_path):
         raise FileNotFoundError(f"Sidecar database not found: {sidecar_path}")
     out: dict[str, int] = {}
-    with sqlite3.connect(sidecar_path) as conn:
+    with closing(connect_sqlite_read(sidecar_path)) as conn:
         rows = conn.execute("SELECT segment_id, seq_id, typeof(seq_id) FROM max_seq_id").fetchall()
     for segment_id, seq_id, kind in rows:
         if kind == "blob":
