@@ -114,9 +114,12 @@ _SOURCE_STAMP_KEYS = frozenset(
 
 # Drawer metadata that what ``before_complete`` derives quotes: a project
 # closet pointer carries the first drawer's ``content_date`` and line range
-# (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``). A kept drawer whose text
-# is unchanged but one of these changed must have that rebuilt; a change in
-# any other key (a ``normalize_version`` bump, say) leaves it as it is.
+# (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``; see
+# ``closets._build_date_line_segment``). When the first drawer's text is
+# unchanged but one of these changed, that must be rebuilt; the same change
+# on a later drawer, or a change in any other key (a ``normalize_version``
+# bump, say), leaves it as it is, since the rebuild also drops the file's
+# LLM-generated closets.
 _CLOSET_QUOTED_KEYS = frozenset({"content_date", "line_start", "line_end"})
 
 
@@ -145,6 +148,61 @@ def _metadata_changes(old_meta: dict, meta: dict) -> tuple:
     if not removed and all(key in _SOURCE_STAMP_KEYS for key in changed):
         return {}, set()
     return {key: meta[key] for key in changed}, removed
+
+
+def _kept_drawer_changes(old_meta: dict, meta: dict, extract_mode) -> tuple:
+    """``(changed, removed, restamp)`` for a drawer the record path keeps.
+
+    Like :func:`_metadata_changes`, plus two rules of the record path:
+
+    - A stored drawer with a stamp the mined-set checks cannot compare (a
+      non-numeric ``source_mtime`` or ``chunk_total``; see ``_is_comparable``)
+      makes its whole source unprovable, so it gets fresh stamps even when
+      nothing else changed. Left alone, its source would read as not mined,
+      and be re-filed, on every mine.
+    - A drawer that lacks only its text hash (filed before the hash, see
+      :data:`~mempalace.palace.source_state.TEXT_HASH_KEY`) gets a
+      metadata-only update of that one key: its text and stamps are as
+      filed, so it needs no ``chunk_total`` marker and no second write
+      (``restamp`` is False).
+    """
+    from .source_state import TEXT_HASH_KEY
+
+    old = coerce_metadata_types(dict(old_meta or {}))
+    new = coerce_metadata_types(dict(meta))
+    differ = {key for key, value in new.items() if old.get(key) != value}
+    removed = set(old) - set(new) - _SOURCE_STAMP_KEYS - _BACKEND_DERIVED_KEYS
+    substantive = differ - _SOURCE_STAMP_KEYS
+    if removed or substantive - {TEXT_HASH_KEY} or not _is_comparable(old, extract_mode):
+        return {key: meta[key] for key in differ}, removed, True
+    if substantive:
+        return {TEXT_HASH_KEY: meta[TEXT_HASH_KEY]}, set(), False
+    return {}, set(), False
+
+
+def _with_text_hashes(drawers: list) -> list:
+    """``drawers`` with :data:`~mempalace.palace.source_state.TEXT_HASH_KEY` stamped."""
+    from .source_state import TEXT_HASH_KEY, text_sha256
+
+    out = []
+    for drawer_id, doc, meta in drawers:
+        text_hash = text_sha256(doc)
+        out.append(
+            (drawer_id, doc, meta if text_hash is None else {**meta, TEXT_HASH_KEY: text_hash})
+        )
+    return out
+
+
+def _drawer_digest(drawers: list, owner: str) -> Optional[str]:
+    """The ``drawer_digest`` a complete record of ``drawers`` stores."""
+    from .source_state import TEXT_HASH_KEY, DrawerDigest
+
+    digest = DrawerDigest()
+    in_digest = _digest_filter(owner)
+    for _, _, meta in drawers:
+        if in_digest(meta):
+            digest.add(meta.get(TEXT_HASH_KEY))
+    return digest.value
 
 
 def _reusable_vector(vector, dimension: int) -> bool:
@@ -602,8 +660,8 @@ def write_file_drawers(
     ``before_complete(count)``, given with ``prune``, builds what is derived
     from the file's drawers (the project miner's closets). Both paths call
     it before any completion stamp, when the filing rewrote or pruned a
-    drawer, changed a kept drawer's ``content_date`` or line range (which a
-    closet pointer quotes), left the file with none, or finishes a filing a
+    drawer, changed the first drawer's ``content_date`` or line range (which
+    a closet pointer quotes), left the file with none, or finishes a filing a
     crash left unfinished; ``count`` is the file's drawer count. A re-file
     that changed nothing keeps what it derived before.
 
@@ -657,9 +715,10 @@ def write_file_drawers(
     unfinished = False
     written = []
     rewritten = []
-    # A kept drawer whose text is unchanged but whose metadata changed what
-    # ``before_complete`` derives from it (see _CLOSET_QUOTED_KEYS).
+    # The first drawer kept with its text unchanged but with metadata changed
+    # that ``before_complete`` derives from it (see _CLOSET_QUOTED_KEYS).
     restated = False
+    first_id = drawers[0][0] if drawers else None
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
         batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
         assert_no_collisions([(drawer_id, meta) for drawer_id, _, meta in batch], collection)
@@ -673,7 +732,7 @@ def write_file_drawers(
             restated = restated or any(
                 _changes_derived(prior[drawer_id][1], meta)
                 for drawer_id, _, meta in batch
-                if drawer_id in reused
+                if drawer_id == first_id and drawer_id in reused
             )
         if preserving:
             _archive_prior_text(
@@ -747,11 +806,14 @@ def _source_stream_of(source_file, owner, extract_mode, wing):
     return source_stream(source_file, owner=owner, extract_mode=extract_mode, wing=wing)
 
 
-def _source_fields(drawers: list, extract_mode: Optional[str], chunk_total) -> dict:
+def _source_fields(
+    drawers: list, extract_mode: Optional[str], chunk_total, digest: Optional[str] = None
+) -> dict:
     """The record fields of one filing, read off the drawers it files."""
     meta = drawers[0][2] if drawers else {}
     fields = {
         "chunk_total": chunk_total,
+        "drawer_digest": digest,
         "source_fingerprint": meta.get("source_fingerprint"),
         "source_mtime": meta.get("source_mtime"),
         "normalize_version": meta.get("normalize_version"),
@@ -761,9 +823,9 @@ def _source_fields(drawers: list, extract_mode: Optional[str], chunk_total) -> d
     return fields
 
 
-def _mark_source(mark, stream, drawers, extract_mode, chunk_total) -> None:
+def _mark_source(mark, stream, drawers, extract_mode, chunk_total, digest=None) -> None:
     try:
-        mark(stream, **_source_fields(drawers, extract_mode, chunk_total))
+        mark(stream, **_source_fields(drawers, extract_mode, chunk_total, digest))
     except (OSError, sqlite3.Error) as exc:
         raise SourceStateUnavailable(
             f"could not record the mining state of {stream.source_file!r} ({exc!r}); "
@@ -863,7 +925,15 @@ def _refile_changed(
     - metadata changed: a metadata-only ``update`` of the changed keys (no
       document, no vector), or, when a key was dropped, an upsert that
       reuses the stored vector, since an update cannot remove a key;
-    - only the per-source stamps differ (``_SOURCE_STAMP_KEYS``): nothing.
+    - only the per-source stamps differ (``_SOURCE_STAMP_KEYS``): nothing,
+      unless a stored stamp is one the mined-set checks cannot compare,
+      which is replaced (see :func:`_kept_drawer_changes`).
+
+    Every drawer written carries its text hash
+    (:data:`~mempalace.palace.source_state.TEXT_HASH_KEY`); a kept drawer
+    filed before the hash gets it as a one-key metadata update. The complete
+    record stores the digest of those hashes, which binds it to this
+    generation of drawer text.
 
     The record goes pending before the first write and complete, in one
     transaction, only after the drawers are written and the stale ones
@@ -881,6 +951,8 @@ def _refile_changed(
     says the source is mined.
     """
     total = len(drawers)
+    drawers = _with_text_hashes(drawers)
+    digest = _drawer_digest(drawers, stream.owner)
     try:
         prior_head = source_state.get(stream)
     except (OSError, sqlite3.Error) as exc:
@@ -895,10 +967,14 @@ def _refile_changed(
     from ..backends.embedding_wrapper import _metadata_title
 
     written: list = []
+    # Drawers written with the pending chunk_total marker, so set to the
+    # real count once the prune is done.
+    marked: list = []
     rewritten: list = []
-    # Kept drawers whose metadata changed what ``before_complete`` derives
-    # from them (see _CLOSET_QUOTED_KEYS).
+    # The first drawer, kept, when its metadata changed what
+    # ``before_complete`` derives from it (see _CLOSET_QUOTED_KEYS).
     restated: list = []
+    first_id = drawers[0][0] if drawers else None
     # Unchanged drawers a crashed earlier pass left with its pending marker.
     restamp: list = []
     dimension_cache: dict = {}
@@ -910,6 +986,8 @@ def _refile_changed(
             meta.get("chunk_total") == total + 1 for _, meta in stored.values()
         )
         to_embed, journal, updates, repaired, kept_rows = [], [], [], [], []
+        # Kept drawers updated with their text hash alone, stamps untouched.
+        hash_only = set()
         for drawer_id, doc, meta in batch:
             if drawer_id not in stored:
                 to_embed.append((drawer_id, doc, meta))
@@ -924,20 +1002,22 @@ def _refile_changed(
                 if old_doc != doc:
                     journal.append((drawer_id, old_doc, old_meta))
                 continue
-            changed, removed = _metadata_changes(old_meta, meta)
-            if (set(changed) | removed) & _CLOSET_QUOTED_KEYS:
+            changed, removed, stamps = _kept_drawer_changes(old_meta, meta, extract_mode)
+            if drawer_id == first_id and (set(changed) | removed) & _CLOSET_QUOTED_KEYS:
                 restated.append(drawer_id)
             if removed:
                 repaired.append((drawer_id, doc, full))
                 continue
             if changed:
                 updates.append((drawer_id, changed))
+                if not stamps:
+                    hash_only.add(drawer_id)
             kept_rows.append((drawer_id, doc, full, old_meta))
         unusable = _unusable_vectors(collection, [row[0] for row in kept_rows], dimension_cache)
         if unusable:
             to_embed += [(i, doc, full) for i, doc, full, _ in kept_rows if i in unusable]
             updates = [update for update in updates if update[0] not in unusable]
-        updated = {drawer_id for drawer_id, _ in updates}
+        updated = {drawer_id for drawer_id, _ in updates if drawer_id not in hash_only}
         restamp += [
             i
             for i, _, _, old_meta in kept_rows
@@ -954,6 +1034,7 @@ def _refile_changed(
                 metadatas=[changed for _, changed in updates],
             )
         written += [row[0] for row in reuse + to_embed + re_embed] + [u[0] for u in updates]
+        marked += [row[0] for row in reuse + to_embed + re_embed] + list(updated)
         # A vector repair keeps the drawer's text, so its summaries still fit.
         rewritten += [i for i, _, _ in to_embed if i not in unusable]
 
@@ -997,14 +1078,14 @@ def _refile_changed(
     # A metadata-only change counts too when it is one closet pointers quote.
     if before_complete and (unfinished or rewritten or restated or stale or not drawers):
         before_complete(total)
-    finished = written + restamp
+    finished = marked + restamp
     # A second write, even for rows that only got a metadata update: they were
     # written with chunk_total one too high, so a reader of per-row stamps
     # (an older binary) never sees a complete set before the prune is done.
     for start in range(0, len(finished), DRAWER_UPSERT_BATCH_SIZE):
         batch = finished[start : start + DRAWER_UPSERT_BATCH_SIZE]
         collection.update(ids=batch, metadatas=[{"chunk_total": total}] * len(batch))
-    _mark_source(source_state.mark_complete, stream, drawers, extract_mode, total)
+    _mark_source(source_state.mark_complete, stream, drawers, extract_mode, total, digest)
     filed = FiledDrawers(len(written))
     filed.unchanged = bool(drawers) and not rewritten and not stale
     filed.pruned = len(stale)

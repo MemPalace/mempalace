@@ -26,6 +26,18 @@ A record never proves a source mined on its own. The readers in
 ``chunk_total`` of them, so drawers deleted behind the record's back (delete
 by source, a wing move, a recreated palace) still read as "not mined".
 
+The record is also bound to the drawer text it proves. Every content drawer
+the record path writes carries :data:`TEXT_HASH_KEY`, the SHA-256 of its
+text, and a complete record stores ``drawer_digest``, a digest of those
+hashes over the stream's drawers (:class:`DrawerDigest`). The readers fold
+the same digest from the metadata they already scan and require it to
+match. The records and the drawers live in different files, so restoring
+``chroma.sqlite3`` from a backup can roll the drawers back underneath a
+record; the digest then no longer matches and the source is filed again
+instead of being vouched for with the old text. A complete record without a
+digest (a backfill, or one from before the digest) never decides alone: the
+per-row stamps do, as they did before records existed.
+
 Records live in ``source_state.sqlite3`` in the palace directory, beside the
 drawers and in the same privacy domain. Each call opens and closes its own
 connection: concurrent hook mines file different sources into the same
@@ -34,6 +46,7 @@ database, and a lingering handle keeps files locked on Windows.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import sqlite3
@@ -63,9 +76,13 @@ CREATE TABLE IF NOT EXISTS source_head (
     normalize_version INTEGER,
     chunker_version INTEGER,
     updated_at TEXT NOT NULL,
+    drawer_digest TEXT,
     PRIMARY KEY (source_file, owner, extract_mode, wing)
 );
 """
+
+# Added after the first records were written; _connect adds it to an older table.
+_DIGEST_COLUMN = "drawer_digest"
 
 _COLUMNS = (
     "source_file",
@@ -79,7 +96,68 @@ _COLUMNS = (
     "normalize_version",
     "chunker_version",
     "updated_at",
+    "drawer_digest",
 )
+
+# Drawer metadata key: the hex SHA-256 of the drawer's text as the miner filed
+# it. Unlike an earlier unread hash key, this one has a reader: the mined-set
+# checks fold it into a DrawerDigest and compare that with the source
+# record's ``drawer_digest``. Written only with the text it hashes (or, once,
+# as a metadata-only stamp on a legacy drawer a re-file keeps), so it rolls
+# back with the drawers when ``chroma.sqlite3`` is restored on its own.
+TEXT_HASH_KEY = "text_sha256"
+
+_DIGEST_MODULUS = 1 << 256
+
+
+def text_sha256(document) -> Optional[str]:
+    """The :data:`TEXT_HASH_KEY` value for ``document``; None for a non-string."""
+    if not isinstance(document, str):
+        return None
+    return hashlib.sha256(document.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class DrawerDigest:
+    """Order-independent digest of one stream's content drawer text hashes.
+
+    The value is ``"<count>:<sum>"``: how many drawers were folded and the sum
+    of their hashes modulo 2**256, so a reader folds drawers in whatever
+    order its metadata scan yields them, keeping one integer per source
+    instead of every hash. The sum keeps duplicates (two drawers with the same
+    text both count), and the count keeps an extra drawer from cancelling.
+    It detects drawers rolled back or swapped underneath a record; it is not
+    an integrity seal against someone who can write the palace.
+
+    A drawer without a well-formed hash makes the digest unknown (``None``),
+    which matches no record: such a source is filed again and its drawers get
+    their hashes.
+    """
+
+    __slots__ = ("count", "_sum", "unhashed")
+
+    def __init__(self):
+        self.count = 0
+        self._sum = 0
+        self.unhashed = False
+
+    def add(self, text_hash) -> None:
+        if not isinstance(text_hash, str) or len(text_hash) != 64:
+            self.unhashed = True
+            return
+        try:
+            value = int(text_hash, 16)
+        except ValueError:
+            self.unhashed = True
+            return
+        self.count += 1
+        self._sum += value
+
+    @property
+    def value(self) -> Optional[str]:
+        if self.unhashed:
+            return None
+        return f"{self.count}:{self._sum % _DIGEST_MODULUS:064x}"
+
 
 # The producer each conversation-style extract mode belongs to, so a reader
 # that scopes by extract mode alone (the convo miner passes no owner to its
@@ -126,14 +204,15 @@ class SourceHead:
     normalize_version: Optional[int]
     chunker_version: Optional[int]
     updated_at: str
+    drawer_digest: Optional[str] = None
 
     @property
     def complete(self) -> bool:
         return self.state == COMPLETE
 
 
-def _head(row) -> SourceHead:
-    values = dict(zip(_COLUMNS, row))
+def _head(values: dict) -> SourceHead:
+    values = {column: values.get(column) for column in _COLUMNS}
     stream = SourceStream(
         values.pop("source_file"),
         values.pop("owner"),
@@ -167,6 +246,7 @@ class SourceStateStore:
             conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(_DDL)
+            _add_digest_column(conn)
         else:
             uri = Path(os.path.abspath(self.path)).as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)
@@ -174,11 +254,14 @@ class SourceStateStore:
         return conn
 
     def _read(self, sql: str, params: tuple) -> list:
+        """Rows as ``{column: value}``; a column an older table lacks is absent."""
         conn = self._connect(write=False)
         if conn is None:
             return []
         try:
-            return conn.execute(sql, params).fetchall()
+            cursor = conn.execute(sql, params)
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, row)) for row in cursor.fetchall()]
         except sqlite3.OperationalError as exc:
             # A writer creates the file before its table.
             if "no such table" in str(exc):
@@ -206,7 +289,7 @@ class SourceStateStore:
 
     def get(self, stream: SourceStream) -> Optional[SourceHead]:
         rows = self._read(
-            f"SELECT {', '.join(_COLUMNS)} FROM source_head "
+            "SELECT * FROM source_head "
             "WHERE source_file = ? AND owner = ? AND extract_mode = ? AND wing = ?",
             (stream.source_file, stream.owner, stream.extract_mode, stream.wing),
         )
@@ -223,8 +306,7 @@ class SourceStateStore:
         """``source_file -> record`` for every stream in one scope."""
         scope = source_stream("", owner=owner, extract_mode=extract_mode, wing=wing)
         rows = self._read(
-            f"SELECT {', '.join(_COLUMNS)} FROM source_head "
-            "WHERE owner = ? AND extract_mode = ? AND wing = ?",
+            "SELECT * FROM source_head WHERE owner = ? AND extract_mode = ? AND wing = ?",
             (scope.owner, scope.extract_mode, scope.wing),
         )
         wanted = None if source_files is None else {str(path) for path in source_files}
@@ -251,6 +333,7 @@ class SourceStateStore:
             fields.get("normalize_version"),
             fields.get("chunker_version"),
             utc_now_iso(),
+            fields.get("drawer_digest"),
         )
 
     _UPSERT = f"INSERT OR REPLACE INTO source_head ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})"
@@ -264,7 +347,9 @@ class SourceStateStore:
         """Record a finished filing, in one transaction.
 
         Call only after the stream's drawers are written and its stale ones
-        pruned.
+        pruned. ``drawer_digest`` (see :class:`DrawerDigest`) binds the record
+        to the drawer text it proves; without one the record never decides
+        on its own.
         """
         self._write(self._UPSERT, [self._row(stream, COMPLETE, fields)])
 
@@ -300,3 +385,20 @@ class SourceStateStore:
             return max(cursor.rowcount, 0)
         finally:
             conn.close()
+
+
+def _add_digest_column(conn: sqlite3.Connection) -> None:
+    """Give a table created before ``drawer_digest`` the column.
+
+    Its records keep no digest, so they never decide alone (see the module
+    docstring). Two writers may race here; the loser's duplicate-column error
+    is the same outcome.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(source_head)")}
+    if _DIGEST_COLUMN in columns:
+        return
+    try:
+        conn.execute(f"ALTER TABLE source_head ADD COLUMN {_DIGEST_COLUMN} TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc):
+            raise

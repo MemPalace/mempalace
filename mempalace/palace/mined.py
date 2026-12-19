@@ -75,6 +75,7 @@ _MINED_SCAN_KEYS = (
     "convo_chunker_version",
     "general_extractor_version",
     "wing",
+    "text_sha256",
 )
 
 
@@ -167,6 +168,17 @@ _SOURCE_STATE_HINT = (
 )
 
 
+def _head_decides(head) -> bool:
+    """True when ``head`` answers for its stream instead of the per-row stamps.
+
+    A pending record always does (it reads as "not mined"). A complete one
+    does only with a ``drawer_digest``: without one (a backfill, or a record
+    from before the digest) nothing binds it to the drawers it describes, so
+    the per-row stamps decide, as they did before records existed.
+    """
+    return head is not None and (not head.complete or head.drawer_digest is not None)
+
+
 def _head_proves_mined(
     head,
     extract_mode: Optional[str],
@@ -175,6 +187,7 @@ def _head_proves_mined(
     registry_rows: int = 0,
     fingerprint: Optional[str] = None,
     mtime: Optional[float] = None,
+    digest: Optional[str] = None,
 ) -> bool:
     """True when a source record proves its stream filed from this snapshot.
 
@@ -186,8 +199,15 @@ def _head_proves_mined(
     content drawers only: a convo registry row (``registry_rows``) holds no
     text, so it never stands in for a missing drawer. A record with no total
     (a file filed with no chunks) needs at least one row of either kind.
+
+    ``digest`` is the :class:`~mempalace.palace.source_state.DrawerDigest`
+    value of the stream's drawers as stored now; a record with a
+    ``drawer_digest`` needs it to match, so drawer text rolled back under the
+    record (``chroma.sqlite3`` restored on its own) reads as "not mined".
     """
     if not head.complete:
+        return False
+    if head.drawer_digest is not None and head.drawer_digest != digest:
         return False
     version = head.normalize_version
     if not _is_plain_number(version) or version < NORMALIZE_VERSION:
@@ -231,16 +251,25 @@ def _collection_palace_path(collection) -> Optional[str]:
     return path if isinstance(path, str) and os.path.isdir(path) else None
 
 
-def _palace_source_state(collection, source_state):
+# The producers whose filings keep a source record (the project and
+# conversation miners). Another producer's stream never has one to read.
+_RECORDING_OWNERS = frozenset({"project", "convo"})
+
+
+def _palace_source_state(collection, source_state, owner: str):
     """``source_state``, or else the store of ``collection``'s palace.
 
     A caller that passes no store still reads the palace's records, since a
     re-file with a store leaves unchanged drawers with their old stamps.
-    The store opened here is read-only (it never backfills). ``None`` only
-    when no palace path is known; the per-row stamps then decide.
+    The store opened here is read-only (it never backfills). ``None`` when
+    no palace path is known, or when ``owner`` (the stream's producer) never
+    keeps a record: the per-row stamps then decide, and a damaged
+    ``source_state.sqlite3`` cannot stop a mine that has nothing in it.
     """
     if source_state is not None or collection is None:
         return source_state
+    if owner not in _RECORDING_OWNERS:
+        return None
     path = _collection_palace_path(collection)
     if path is None:
         return None
@@ -253,6 +282,27 @@ def _stream(source_file, owner, extract_mode, wing):
     from .source_state import source_stream
 
     return source_stream(source_file, owner=owner, extract_mode=extract_mode, wing=wing)
+
+
+def _digest_filter(owner: str):
+    """``meta -> bool``: whether a stream's drawer belongs in its ``drawer_digest``.
+
+    Writer and readers apply the same rule: content rows (never a registry
+    row) that the stream's producer files. A row another producer filed under
+    the same path is not the writer's to hash, so it is left out rather than
+    making the digest unknown forever. Built once per scan: it runs per row.
+    """
+    from ..retention import OWNERS, owns
+
+    if owner in OWNERS:
+        return lambda meta: meta.get("ingest_mode") != "registry" and owns(owner, meta)
+    return lambda meta: meta.get("ingest_mode") != "registry"
+
+
+def _new_digest():
+    from .source_state import DrawerDigest
+
+    return DrawerDigest()
 
 
 def file_already_mined(
@@ -270,15 +320,18 @@ def file_already_mined(
 
     ``source_state`` is the palace's
     :class:`~mempalace.palace.source_state.SourceStateStore`. When it holds a
-    record for this source stream, the record decides (see
-    :func:`_head_proves_mined`): its completion state, snapshot and versions,
-    plus a count of the stream's current drawers. Per-row ``chunk_total`` and
-    snapshot stamps are then ignored, since a re-file that wrote only what
-    changed leaves unchanged drawers with their old stamps. Without a record
-    the per-row rules below apply, and a source they prove filed gets a
-    record backfilled. ``None`` reads the store of the collection's palace
-    (read-only, no backfill); only when no palace path is known do the
-    per-row rules alone decide.
+    pending record for this source stream, or a complete one with a drawer
+    digest, the record decides (see :func:`_head_proves_mined`): its
+    completion state, snapshot and versions, plus a count of the stream's
+    current drawers and the digest of their text hashes, so drawers rolled
+    back underneath the record read as "not mined". Per-row ``chunk_total``
+    and snapshot stamps are then ignored, since a re-file that wrote only
+    what changed leaves unchanged drawers with their old stamps. Without
+    such a record the per-row rules below apply, and a source they prove
+    filed that has no record at all gets one backfilled. ``None`` reads the
+    store of the collection's palace (read-only, no backfill) for the
+    producers that keep records (project, convo); for any other producer, or
+    when no palace path is known, the per-row rules alone decide.
 
     ``owner`` (see :mod:`mempalace.retention`) counts only the drawers that
     miner filed: a conversation or format drawer stored under the same path
@@ -345,10 +398,12 @@ def file_already_mined(
     in_scope = 0
     registry_rows = 0
     offset = 0
-    source_state = _palace_source_state(collection, source_state)
+    stream = _stream(source_file, owner, extract_mode, wing)
+    digest = _new_digest()
+    in_digest = _digest_filter(stream.owner)
+    source_state = _palace_source_state(collection, source_state, stream.owner)
     head = None
     if source_state is not None:
-        stream = _stream(source_file, owner, extract_mode, wing)
         try:
             head = source_state.get(stream)
         except (OSError, sqlite3.Error) as exc:
@@ -389,6 +444,8 @@ def file_already_mined(
                 registry_rows += 1
             else:
                 in_scope += 1
+            if in_digest(meta):
+                digest.add(meta.get("text_sha256"))
             stored_mtime = meta.get("source_mtime")
             if check_source_fingerprint:
                 if meta.get("source_fingerprint") != current_fingerprint:
@@ -411,7 +468,7 @@ def file_already_mined(
         offset += len(ids)
     if unprovable:
         return False
-    if head is not None:
+    if _head_decides(head):
         return _head_proves_mined(
             head,
             extract_mode,
@@ -419,13 +476,15 @@ def file_already_mined(
             registry_rows=registry_rows,
             fingerprint=current_fingerprint,
             mtime=current_mtime,
+            digest=digest.value,
         )
     complete = [
         (state_key, largest, untracked)
         for state_key, (seen, largest, untracked) in groups.items()
         if untracked or seen >= largest
     ]
-    if complete and source_state is not None and check_mtime:
+    # A record without a digest stays as it is: a backfill never replaces one.
+    if complete and source_state is not None and check_mtime and head is None:
         state_key, largest, untracked = complete[0]
         source_state.backfill(
             [
@@ -460,13 +519,16 @@ def _prefetched_mined(
     source_files,
     source_fingerprints: bool,
     marked: Optional[dict] = None,
+    digests: Optional[dict] = None,
 ) -> dict:
     """Decide :func:`prefetch_mined_set`'s answer from its scanned rows.
 
     ``marked`` maps a source to the state its convo registry row names; see
-    :func:`prefetch_mined_set`.
+    :func:`prefetch_mined_set`. ``digests`` maps a source to the
+    :class:`~mempalace.palace.source_state.DrawerDigest` of its drawers.
     """
     marked = marked or {}
+    digests = digests or {}
     heads: dict = {}
     if source_state is not None:
         try:
@@ -480,13 +542,20 @@ def _prefetched_mined(
             ) from exc
     mined: dict[str, Optional[Union[float, str]]] = {}
     for src, head in heads.items():
+        if not _head_decides(head):
+            continue
+        digest = digests[src].value if src in digests else _new_digest().value
         if src not in unprovable and _head_proves_mined(
-            head, extract_mode, in_scope.get(src, 0), registry_rows=int(src in marked)
+            head,
+            extract_mode,
+            in_scope.get(src, 0),
+            registry_rows=int(src in marked),
+            digest=digest,
         ):
             mined[src] = head.source_fingerprint if source_fingerprints else head.source_mtime
     backfill = []
     for src, by_state in groups.items():
-        if src in unprovable or src in heads:
+        if src in unprovable or _head_decides(heads.get(src)):
             continue
         if src in marked:
             # A registry row makes its own state complete: it carries no
@@ -499,7 +568,7 @@ def _prefetched_mined(
             # Legacy / registry rows carry no completion marker: trusted.
             if untracked or count >= largest:
                 mined[src] = state_key
-                if state_key is not None:
+                if state_key is not None and src not in heads:
                     fields = _backfill_fields(
                         state_key,
                         largest,
@@ -563,12 +632,15 @@ def prefetch_mined_set(
     from one full scan than from many filtered queries.
 
     ``source_state`` is read the way :func:`file_already_mined` reads it: a
-    source with a record is listed with the record's snapshot when the record
-    proves it filed and omitted otherwise; sources without one follow the
-    per-row rules and get a record backfilled when those prove them filed.
+    source whose record decides is listed with the record's snapshot when the
+    record proves it filed and omitted otherwise; other sources follow the
+    per-row rules, and one with no record gets one backfilled when those
+    prove it filed.
     ``None`` reads the palace's store, as in :func:`file_already_mined`.
     """
-    source_state = _palace_source_state(collection, source_state)
+    owner = _stream("", None, extract_mode, wing).owner
+    source_state = _palace_source_state(collection, source_state, owner)
+    in_digest = _digest_filter(owner)
     # Per source_file: per source-state group -> [count, largest chunk_total,
     # whether some drawer has no chunk_total]. A source is only "mined" once
     # some group is complete, and never while any of its rows is unprovable.
@@ -580,12 +652,15 @@ def prefetch_mined_set(
     # can leave an older state complete too; the registry row, written last,
     # names the one the file was last filed at.
     marked: dict = {}
+    # Per source_file: the DrawerDigest of its content drawers.
+    digests: dict = {}
 
     def _reset():
         groups.clear()
         unprovable.clear()
         in_scope.clear()
         marked.clear()
+        digests.clear()
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
@@ -603,6 +678,11 @@ def prefetch_mined_set(
             return
         if meta.get("ingest_mode") != "registry":
             in_scope[src] = in_scope.get(src, 0) + 1
+        if in_digest(meta):
+            digest = digests.get(src)
+            if digest is None:
+                digest = digests[src] = _new_digest()
+            digest.add(meta.get("text_sha256"))
         if source_fingerprints:
             state_key = meta.get("source_fingerprint")
         else:
@@ -655,6 +735,7 @@ def prefetch_mined_set(
         source_files=source_files,
         source_fingerprints=source_fingerprints,
         marked=marked,
+        digests=digests,
     )
 
 
@@ -670,6 +751,7 @@ _PROJECT_MINED_KEYS = (
     "type",
     "adapter_name",
     "id_recipe",
+    "text_sha256",
 )
 
 
@@ -696,12 +778,13 @@ def prefetch_complete_mtimes(
     Chroma's sqlite stream, or when the stream fails, so the caller keeps
     the per-file check for every file.
 
-    With ``source_state``, a source that has a project record is listed with
-    the record's mtime only when the record proves it filed (see
-    :func:`_head_proves_mined`); its per-row stamps are not read. ``None``
-    reads the palace's store, as in :func:`file_already_mined`.
+    With ``source_state``, a source whose project record decides (see
+    :func:`_head_decides`) is listed with the record's mtime only when the
+    record proves it filed (see :func:`_head_proves_mined`); its per-row
+    stamps are not read. ``None`` reads the palace's store, as in
+    :func:`file_already_mined`.
     """
-    source_state = _palace_source_state(collection, source_state)
+    source_state = _palace_source_state(collection, source_state, "project")
     wanted = set(source_files)
     from ..backends.sqlite_exact import SQLiteExactCollection
 
@@ -723,6 +806,7 @@ def prefetch_complete_mtimes(
     groups: dict[str, dict] = {}
     unprovable: set = set()
     in_scope: dict[str, int] = {}
+    digests: dict = {}
     from ..backends.chroma_sqlite import MetadataRecoveryPending
     from ..retention import owns
 
@@ -746,6 +830,12 @@ def prefetch_complete_mtimes(
                 # file_already_mined() skips this drawer without counting it.
                 continue
             in_scope[src] = in_scope.get(src, 0) + 1
+            # Owned by the project miner (checked above), which files no
+            # registry rows: every such drawer is in the digest.
+            digest = digests.get(src)
+            if digest is None:
+                digest = digests[src] = _new_digest()
+            digest.add(meta.get("text_sha256"))
             if stored_mtime is None:
                 continue
             entry = groups.setdefault(src, {}).setdefault(stored_mtime, [0, 0, False])
@@ -776,14 +866,17 @@ def prefetch_complete_mtimes(
             return None
     complete: dict[str, tuple] = {}
     for src, head in heads.items():
+        if not _head_decides(head):
+            continue
+        digest = digests[src].value if src in digests else _new_digest().value
         if (
             src not in unprovable
             and _is_plain_number(head.source_mtime)
-            and _head_proves_mined(head, None, in_scope.get(src, 0))
+            and _head_proves_mined(head, None, in_scope.get(src, 0), digest=digest)
         ):
             complete[src] = (float(head.source_mtime),)
     for src, by_mtime in groups.items():
-        if src in heads:
+        if _head_decides(heads.get(src)):
             continue
         mtimes = tuple(
             float(mtime)

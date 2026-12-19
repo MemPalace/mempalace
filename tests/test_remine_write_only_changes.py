@@ -269,9 +269,14 @@ def test_legacy_rows_refile_with_no_write_when_unchanged(palace, monkeypatch):
 
     _file(palace, _drawers(["one", "two"], "2:2:2"))
 
-    assert spy.names() == []
+    # The one write is the text hash the record's digest needs, as a
+    # metadata-only update of that key alone: no upsert, no restamp.
+    assert spy.names() == ["update"]
+    assert [set(meta) for meta in spy.calls[0][1]["metadatas"]] == [{"text_sha256"}] * 2
     assert SourceStateStore(palace).get(_stream()).complete
-    assert all("content_sha256" not in m for _, m in _rows(palace).values())
+    rows = _rows(palace)
+    assert all("content_sha256" not in m for _, m in rows.values())
+    assert {m["chunk_total"] for _, m in rows.values()} == {2}
 
 
 # -- the miners, end to end ----------------------------------------------------
@@ -563,6 +568,9 @@ def test_a_record_from_an_older_normalizer_or_chunker_reads_as_not_mined(palace,
         )
         return one, SOURCE in bulk
 
+    # The digest that binds the record to these drawers, as the filing wrote it.
+    current["drawer_digest"] = store.get(_stream()).drawer_digest
+    assert current["drawer_digest"]
     store.mark_complete(_stream(), **current)
     assert mined() == (True, True)
 
@@ -933,10 +941,15 @@ def test_an_older_binary_re_mines_after_a_new_one_appended_and_nothing_is_lost(t
     assert _mined(palace, path, store=True)
     assert not _mined(palace, path, store=False)
 
-    # The older binary's re-mine rewrites every row; nothing is lost.
+    # The older binary's re-mine rewrites every row; nothing is lost. Its
+    # rows no longer carry the text hashes, so the record no longer vouches
+    # for them: the new binary re-files once, stamping only the hashes.
     _file_at(palace, path, ["one", "two", "three"], second, store=False)
     assert _mined(palace, path, store=False)
+    assert not _mined(palace, path, store=True)
+    assert _file_at(palace, path, ["one", "two", "three"], second, store=True) == 3
     assert _mined(palace, path, store=True)
+    assert _mined(palace, path, store=False)
     rows = get_collection(palace).get(where={"source_file": path}, include=["documents"])
     assert sorted(rows["documents"]) == ["one", "three", "two"]
 
@@ -962,8 +975,10 @@ def test_a_new_binary_re_mines_a_source_an_older_one_filed_after_it(tmp_path, mo
     spy = _WriteSpy(monkeypatch, get_collection(palace))
     filed = _file_at(palace, path, ["one", "two", "three"], second, store=True)
 
-    # The older binary already wrote everything: the new one only restamps.
-    assert filed == 0 and "upsert" not in spy.names()
+    # The older binary already wrote everything, dropping the text hashes
+    # it does not know: the new one only stamps those back, one key each.
+    assert filed == 3 and spy.names() == ["update"]
+    assert [set(meta) for meta in spy.calls[0][1]["metadatas"]] == [{"text_sha256"}] * 3
     assert _mined(palace, path, store=True)
     rows = get_collection(palace).get(where={"source_file": path}, include=["documents"])
     assert sorted(rows["documents"]) == ["one", "three", "two"]
