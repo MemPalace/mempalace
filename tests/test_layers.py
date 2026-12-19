@@ -1530,10 +1530,19 @@ def test_layer1_falls_back_when_retry_sleep_exhausts_reader_budget(tmp_path):
     path = _real_palace(tmp_path)
     reader = MagicMock(_palace_path=path)
     reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+    budgets = []
+    real_fetch = layers.fetch_recent_window
+
+    def fetch_inline(col, **kwargs):
+        # Record the budget L1 computed, then read with no deadline: under
+        # the frozen clock the deadline would become a real 0.1 s join on a
+        # real Chroma read, which a slow CI runner can overrun.
+        budgets.append(kwargs["budget"])
+        return real_fetch(col, **{**kwargs, "budget": None})
 
     with (
         patch("mempalace.layers._open_recent_reader", return_value=reader),
-        patch("mempalace.layers.fetch_recent_window", wraps=layers.fetch_recent_window) as fetch,
+        patch("mempalace.layers.fetch_recent_window", side_effect=fetch_inline),
         patch("mempalace.layers.time") as clock,
     ):
         clock.monotonic.return_value = 0.0
@@ -1546,7 +1555,7 @@ def test_layer1_falls_back_when_retry_sleep_exhausts_reader_budget(tmp_path):
 
     assert "memory number" in text
     assert reader.get_recent.call_count == 2
-    assert fetch.call_args.kwargs["budget"] == pytest.approx(0.1)
+    assert budgets == [pytest.approx(0.1)]
 
 
 @pytest.mark.usefixtures("roomy_read_budget")
