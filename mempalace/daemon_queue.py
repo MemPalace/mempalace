@@ -211,8 +211,25 @@ class QueueStore:
         self._init_db()
 
     @contextlib.contextmanager
-    def _connect(self):
+    def _connect(self, *, unsynced_commit: bool = False):
         """Open a short-lived sqlite3 connection and close it on exit.
+
+        ``unsynced_commit`` (hook enqueues, see ``_sync_wal``): the commit
+        makes no fsync at all while it holds the write lock -- not even the
+        one SQLite makes for the WAL header (and its directory) when the
+        commit starts a new WAL file or restarts one, which
+        ``synchronous=NORMAL`` still does. ``synchronous=OFF`` is safe here
+        only because this connection never checkpoints: a checkpoint at OFF
+        copies frames into the database file without syncing either file,
+        and a later WAL restart then overwrites frames the database file may
+        not hold on disk yet -- a real corruption path on power loss. So
+        automatic checkpoints are turned off before anything can commit, and
+        ``synchronous`` goes back to FULL before the close, whose checkpoint
+        (when this is the last connection) then syncs the WAL before and the
+        database file after it copies.
+
+        Invariant: never set ``synchronous=OFF`` on a connection that may
+        checkpoint -- the daemon's, the CLI's, or a pin.
 
         The bare ``with sqlite3.connect(...)`` context manager only manages the
         transaction (commit/rollback) — it does NOT close the connection, so every
@@ -224,13 +241,25 @@ class QueueStore:
         conn = sqlite3.connect(str(self.path), timeout=timeout)
         try:
             conn.row_factory = sqlite3.Row
+            if unsynced_commit:
+                # In this order: no commit may happen at OFF with
+                # autocheckpoint still on.
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("PRAGMA synchronous=OFF")
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         finally:
-            conn.close()
+            try:
+                if unsynced_commit:
+                    # Outside any transaction this only sets the pager's
+                    # flags; the close-time checkpoint (if this is the last
+                    # connection) must sync.
+                    conn.execute("PRAGMA synchronous=FULL")
+            finally:
+                conn.close()
 
     def _retry_busy(self, attempt, *, then=None):
         """Run ``attempt`` (one whole transaction), retrying while SQLite is
@@ -419,8 +448,10 @@ class QueueStore:
         try:
             conn = sqlite3.connect(str(tmp))
             try:
-                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                # Before the switch to WAL, which is itself a synced
+                # rollback-journal write.
                 conn.execute("PRAGMA synchronous=OFF")
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
                 conn.execute("BEGIN IMMEDIATE")
                 self._create_schema(conn)
                 conn.commit()
@@ -659,15 +690,21 @@ class QueueStore:
         With SQLite's default ``synchronous=FULL`` every commit fsyncs the
         WAL while it still holds the write lock, so a burst of hooks queues
         up behind one fsync after another, and on a busy disk the last hook
-        runs out of its busy budget waiting for the others' fsyncs. A hook's
-        enqueue commits with ``synchronous=NORMAL`` instead -- the frames are
-        written to the WAL and the lock is released at once -- and the hook
-        fsyncs the WAL itself before it returns. The fsyncs of a burst then
-        run side by side, and the hook still returns only once its job is on
-        disk, as with ``FULL``. A missing WAL file was checkpointed into the
-        main file and deleted (when no pin could be taken); a checkpoint syncs
-        the WAL before and the main file after it copies the frames, so the
-        job is on disk already.
+        runs out of its busy budget waiting for the others' fsyncs. Even
+        ``synchronous=NORMAL`` fsyncs the WAL header, and its directory, in
+        the lock when the commit creates the WAL or restarts it -- the usual
+        case for the first hook of a burst. A hook's enqueue commits with
+        ``synchronous=OFF`` instead (see ``_connect``) -- the frames, and the
+        WAL header when there is a new one, are written and the lock is
+        released at once -- and the hook fsyncs the WAL and its directory
+        itself before it returns: the commit may have created or restarted
+        the WAL, and nothing synced its directory entry. The fsyncs of a
+        burst then run side by side, and the hook still returns only once
+        its job is on disk, as with ``FULL``. A missing WAL file was
+        checkpointed into the main file and deleted (when no pin could be
+        taken); no connection checkpoints at OFF (see ``_connect``), and a
+        checkpoint at FULL syncs the WAL before and the main file after it
+        copies the frames, so the job is on disk already.
 
         Opening the WAL here is safe for SQLite's own locks: on POSIX they sit
         on the database and ``-shm`` files, never on the WAL, so closing this
@@ -685,6 +722,7 @@ class QueueStore:
                 raise
         finally:
             os.close(fd)
+        fsync_directory(self.path.parent)
 
     def _enqueue_once(
         self,
@@ -695,9 +733,7 @@ class QueueStore:
         settle: float,
         max_wait: float,
     ) -> Job:
-        with self._connect() as conn:
-            if self._sync_after_commit:
-                conn.execute("PRAGMA synchronous=NORMAL")
+        with self._connect(unsynced_commit=self._sync_after_commit) as conn:
             now = float(self.clock())
             if dedupe_key:
                 row = self._coalesce(

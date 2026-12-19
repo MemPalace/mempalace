@@ -337,11 +337,11 @@ def test_waiting_hook_keeps_a_finishing_writer_from_checkpointing(tmp_path, monk
     assert {j.id for j in daemon_queue.QueueStore(path).list(10)} == {"w", job.id}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
 def test_hook_enqueue_syncs_the_wal_after_releasing_the_write_lock(tmp_path, monkeypatch):
     """A burst of hooks must not queue behind one another's fsyncs: each
-    commit releases the write lock first, then its hook syncs the WAL, so the
-    job is still on disk before the hook returns."""
+    commit releases the write lock first, then its hook syncs the WAL and its
+    directory, so the job is still on disk before the hook returns. Windows
+    hooks keep synchronous=FULL and sync nothing themselves."""
     path = tmp_path / "queue.sqlite3"
     daemon_queue.QueueStore(path)
     real_fsync = os.fsync
@@ -362,7 +362,8 @@ def test_hook_enqueue_syncs_the_wal_after_releasing_the_write_lock(tmp_path, mon
     monkeypatch.setattr(daemon_queue.os, "fsync", fsync)
     job = daemon_queue.QueueStore(path, wall_clock_busy=True).enqueue("mine", {"rev": 1})
 
-    assert lock_free_during_sync == [True]
+    expected = [] if os.name == "nt" else [True, True]  # WAL, then its directory
+    assert lock_free_during_sync == expected
     assert [j.id for j in daemon_queue.QueueStore(path).list(10)] == [job.id]
 
 
@@ -401,3 +402,114 @@ def test_rerun_keeps_the_latest_payload_through_retry_and_supersede(tmp_path):
     assert store.get(rerun.id).state == "running"
     store.finish(rerun.id, state="succeeded", result={"success": True})
     assert store.counts() == {"cancelled": 1, "succeeded": 1}
+
+
+# --- Hook commits at synchronous=OFF -------------------------------------------
+
+
+class _Traced:
+    """A sqlite3 connection that logs its SQL and its close to ``log``, and
+    can fail one statement."""
+
+    def __init__(self, conn, log, fail_on=None):
+        conn.set_trace_callback(log.append)
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_log", log)
+        object.__setattr__(self, "_fail_on", fail_on)
+
+    def execute(self, sql, *args):
+        if sql == self._fail_on:
+            raise sqlite3.OperationalError("injected failure")
+        return self._conn.execute(sql, *args)
+
+    def close(self):
+        self._log.append("CLOSE")
+        self._conn.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._conn, name, value)
+
+
+def _trace_connections(monkeypatch, fail_on=None):
+    """Patch the queue's ``sqlite3.connect``; one SQL log per connection."""
+    logs = []
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        logs.append([])
+        return _Traced(real_connect(*args, **kwargs), logs[-1], fail_on)
+
+    monkeypatch.setattr(daemon_queue.sqlite3, "connect", connect)
+    return logs
+
+
+def _hook_log(logs):
+    (log,) = [log for log in logs if "PRAGMA synchronous=OFF" in log]
+    return log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commits_never_checkpoint(tmp_path):
+    """A hook commits with synchronous=OFF, so it must never checkpoint: a
+    checkpoint at OFF copies frames into the queue file without syncing it,
+    and a later WAL restart overwrites the only durable copy."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # no close-time checkpoint meanwhile
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        for i in range(80):  # about 1200 WAL frames, past the autocheckpoint
+            store.enqueue("mine", {"pad": "x" * 60000, "i": i}, dedupe_key=f"k{i}")
+        # Frames in the WAL since its last restart. A hook that checkpointed
+        # past 1000 frames would have let the next commit restart the WAL.
+        _, frames, _ = holder.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    finally:
+        holder.close()
+    assert frames > 1000
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_connection_closes_at_full_sync(tmp_path, monkeypatch):
+    """Autocheckpoint goes off before the hook's connection can commit at
+    OFF, and FULL comes back before its close, whose checkpoint (when it is
+    the last connection) must sync -- also when the enqueue fails."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+
+    store.enqueue("mine", {"rev": 1})
+    log = _hook_log(logs)
+    off = log.index("PRAGMA synchronous=OFF")
+    assert "PRAGMA wal_autocheckpoint=0" in log[:off]
+    assert "COMMIT" in log[off:]
+    assert log[off:].index("PRAGMA synchronous=FULL") < log[off:].index("CLOSE")
+    assert log[-1] == "CLOSE"
+
+    def broken_coalesce(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(broken_coalesce))
+    logs.clear()
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        store.enqueue("mine", {"rev": 2}, dedupe_key="K")
+    log = _hook_log(logs)
+    assert "COMMIT" not in log
+    assert log[-2:] == ["PRAGMA synchronous=FULL", "CLOSE"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_restore_failure_still_closes(tmp_path, monkeypatch):
+    """A failed restore to FULL is reported, and the connection still closes."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch, fail_on="PRAGMA synchronous=FULL")
+
+    with pytest.raises(sqlite3.OperationalError, match="injected failure"):
+        store.enqueue("mine", {"rev": 1})
+    log = _hook_log(logs)
+    assert log[-1] == "CLOSE"
+    assert all(c[-1] == "CLOSE" for c in logs), "a connection was left open"
