@@ -19,7 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and `authored_at`. An older binary reads those per-row stamps: for a
   source that was touched but not changed, they name an older snapshot than
   the file on disk, so it re-mines the source once as a snapshot mismatch.
-  That is one redundant re-file, never data loss. `file_already_mined`,
+  For an edited source it sees the kept drawers' old stamps next to the
+  rewritten ones, reads an incomplete set and re-files once. Either way that
+  is one redundant re-file, never data loss. `file_already_mined`,
   `prefetch_mined_set` and `prefetch_complete_mtimes` read the palace's
   record for project and conversation sources even when called without
   `source_state`; only a collection whose palace path is unknown falls back
