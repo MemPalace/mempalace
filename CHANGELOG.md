@@ -27,7 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `stats`/`bench`/`search` failed with `SQLITE_CANTOPEN` and the in-process
   native index silently lost its speed-up to the Python fallback. The state is
   now probed the way `config.connect_sqlite_read` probes it (#2490) and only
-  that case takes a read-write open (#2521).
+  that case takes a read-write open (#2521). That read-write open skips
+  `mmap`, because mapping updates `st_ctime` on macOS and made every native
+  load look like a concurrent writer change to immutable readers.
 - **`mempalace migrate` removes its staging folder on Windows even when a
   file in it is still held open for a moment.** A refused or failed
   migration used to leave a `.mempalace_migrate_*` folder beside the palace

@@ -196,7 +196,8 @@ impl VectorIndex {
         // A WAL database without sidecars cannot be read through a read-only
         // connection on every SQLite build; mirror config.connect_sqlite_read
         // and take a normal open, which creates the sidecars (#2521).
-        let flags = if is_wal_without_sidecars(path) {
+        let wal_without_sidecars = is_wal_without_sidecars(path);
+        let flags = if wal_without_sidecars {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -204,9 +205,16 @@ impl VectorIndex {
         let conn = Connection::open_with_flags(path, flags)?;
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
-             PRAGMA mmap_size=1073741824;
              PRAGMA cache_size=-131072;",
         )?;
+        // Mapping the read-write handle updates st_ctime on macOS, and
+        // SQLiteExact's immutable reader compares ctime to notice completed
+        // writer cycles: mapping here made every native load look like a
+        // concurrent commit and fail the query with "Palace changed
+        // repeatedly". Only the read-only path keeps the mapping.
+        if !wal_without_sidecars {
+            conn.execute_batch("PRAGMA mmap_size=1073741824;")?;
+        }
 
         // The public default is the verbatim drawer collection, never an
         // unscoped scan that mixes drawers, closets, and embedding dimensions.
