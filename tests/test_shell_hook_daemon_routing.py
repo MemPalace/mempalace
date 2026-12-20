@@ -1,4 +1,4 @@
-"""Legacy hooks probe once, keep Stop detached, and preserve both mine targets."""
+"""Editor shell hooks must use the hooks policy even when CLI policy differs."""
 
 import json
 import os
@@ -10,55 +10,84 @@ from pathlib import Path
 
 import pytest
 
-from mempalace import hook_shell
+from mempalace import cli, daemon, hooks_cli
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    "policy, available, expected",
+    [
+        ("direct", True, "direct"),
+        ("prefer", False, "direct"),
+        ("prefer", True, "daemon"),
+        ("require", True, "daemon"),
+        ("require", False, "blocked"),
+        ("invalid", True, "blocked"),
+        ("require", True, "failed"),
+    ],
+)
+def test_hook_mine_policy(monkeypatch, tmp_path, policy, available, expected):
+    probes = []
+    submissions = []
+    direct = []
+    target = str(tmp_path / "quoted ' target")
+    monkeypatch.setenv("MEMPALACE_HOOK_WRITE_ROUTING", policy)
+    monkeypatch.setattr(hooks_cli, "_log", lambda message: None)
+    monkeypatch.setattr(
+        cli, "_resolve_cli_write_routing_or_exit", lambda *a: pytest.fail("CLI policy")
+    )
+    monkeypatch.setattr(
+        cli, "_forward_mine_to_hub", lambda args, *a, **kw: direct.append(args.dir) or True
+    )
+
+    def probe(palace, *, health_timeout):
+        probes.append(health_timeout)
+        return object() if available else None
+
+    def submit(kind, payload, **kwargs):
+        submissions.append((kind, payload, kwargs))
+        if expected == "failed":
+            raise daemon.DaemonError("lost reply")
+        return {"state": "succeeded", "result": {"success": True}}
+
+    monkeypatch.setattr(daemon, "get_client_if_running", probe)
+    monkeypatch.setattr(daemon, "submit_job", submit)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mempalace", "mine", target, "--mode", "convos", "--wing", "demo", "--hook-routing"],
+    )
+    if expected in {"blocked", "failed"}:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+    else:
+        cli.main()
+    assert probes == ([] if policy in {"direct", "invalid"} else [daemon.HOOK_PROBE_TIMEOUT])
+    assert direct == ([target] if expected == "direct" else [])
+    assert len(submissions) == int(expected in {"daemon", "failed"})
+    if submissions:
+        kind, payload, options = submissions[0]
+        assert kind == "mine"
+        assert payload["source"] == target
+        assert payload["wing"] == "demo"
+        assert payload["mode"] == "convos"
+        assert options["auto_start"] is False
+        assert options["wait"] is True
+
+
 HOOKS = [
-    "mempal_save_hook.sh",
-    "mempal_precompact_hook.sh",
     "cursor/mempal_save_hook_cursor.sh",
     "cursor/mempal_precompact_hook_cursor.sh",
     "antigravity/mempal_save_hook_antigravity.sh",
 ]
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_shell_probe_uses_single_bounded_health_check(monkeypatch, available):
-    from mempalace import daemon
-
-    calls = []
-
-    def probe(palace, *, health_timeout):
-        calls.append(health_timeout)
-        return object() if available else None
-
-    monkeypatch.setattr(daemon, "get_client_if_running", probe)
-    assert hook_shell.main(["daemon-available"]) == (0 if available else 1)
-    assert calls == [daemon.HOOK_PROBE_TIMEOUT]
-
-
-@pytest.mark.parametrize("exit_code", [0, 1])
-def test_console_hook_probe_dispatches_without_reading_stdin(monkeypatch, exit_code):
-    from mempalace import cli
-
-    calls = []
-
-    def probe(argv):
-        calls.append(argv)
-        return exit_code
-
-    monkeypatch.setattr(hook_shell, "main", probe)
-    monkeypatch.setattr(sys, "argv", ["mempalace", "hook", "daemon-available"])
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-    assert exc.value.code == exit_code
-    assert calls == [["daemon-available"]]
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell hooks")
 @pytest.mark.parametrize("hook", HOOKS)
-@pytest.mark.parametrize("available", [True, False])
-def test_shell_hooks_probe_once_and_route_mines(tmp_path, hook, available):
+@pytest.mark.parametrize("override", [True, False])
+def test_shell_hook_mines(tmp_path, hook, override):
     home = tmp_path / "home"
     (home / ".mempalace").mkdir(parents=True)
     (home / ".mempalace/config.json").write_text("{}")
@@ -66,30 +95,24 @@ def test_shell_hooks_probe_once_and_route_mines(tmp_path, hook, available):
     transcript.write_text(
         (json.dumps({"message": {"role": "user", "content": "remember"}}) + "\n") * 15
     )
-    project = tmp_path / "project"
+    project = tmp_path / "project with spaces"
     project.mkdir()
     calls = tmp_path / "calls"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # These shims intercept the routing protocol, while real Python handles
-    # payload parsing and counters. Blocking the probe on a gate detects a Stop
-    # regression without depending on network timing or installed packages.
+    # Keep Stop blocked until its caller has received the hook response.
     shim = r"""#!/bin/sh
-case "$*" in
-    *daemon-available*)
-        echo probe >> "$ROUTING_CALLS"
+case " $* " in
+    *" mine "*)
         while [ ! -f "$PROBE_GATE" ]; do sleep 0.05; done
-        exit "$PROBE_RC" ;;
-    *daemon\ status*)
-        echo unbounded-probe >> "$ROUTING_CALLS"
-        while [ ! -f "$PROBE_GATE" ]; do sleep 0.05; done
-        exit "$PROBE_RC" ;;
-    *mine*) echo "mine $*" >> "$ROUTING_CALLS"; exit 0 ;;
-    *--version*) exit 0 ;;
+        while [ "$1" != mine ]; do shift; done
+        echo "${0##*/} $*" >> "$ROUTING_CALLS"
+        exit 0 ;;
+    *" --version "*) exit 0 ;;
 esac
 exec REAL_PYTHON "$@"
 """.replace("REAL_PYTHON", shlex.quote(sys.executable))
-    for name in ("python", "mempalace"):
+    for name in ("python", "mempalace", "python3"):
         script = bin_dir / name
         script.write_text(shim)
         script.chmod(0o755)
@@ -107,22 +130,13 @@ exec REAL_PYTHON "$@"
         **os.environ,
         "HOME": str(home),
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-        "MEMPAL_PYTHON": str(bin_dir / "python"),
+        "MEMPAL_PYTHON": str(bin_dir / "python") if override or "antigravity" in hook else "",
         "MEMPAL_SAVE_INTERVAL": "1",
         "MEMPAL_DIR": str(project),
         "ROUTING_CALLS": str(calls),
-        "PROBE_RC": "0" if available else "1",
         "PROBE_GATE": str(tmp_path / "probe-gate"),
     }
     hook_path = ROOT / "hooks" / hook
-    if "/" not in hook:
-        # Claude's project target is configured by editing the script.
-        hook_path = tmp_path / Path(hook).name
-        hook_path.write_text(
-            (ROOT / "hooks" / hook)
-            .read_text()
-            .replace('MEMPAL_DIR=""', "MEMPAL_DIR=" + shlex.quote(str(project)))
-        )
     gate = Path(env["PROBE_GATE"])
     if "precompact" in hook:
         gate.touch()
@@ -143,11 +157,37 @@ exec REAL_PYTHON "$@"
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         lines = calls.read_text().splitlines() if calls.exists() else []
-        mines = [line for line in lines if line.startswith("mine ")]
-        if len(mines) == expected_mines:
+        if len(lines) >= expected_mines:
             break
         time.sleep(0.02)
-    assert lines.count("probe") == 1
-    assert "unbounded-probe" not in lines
-    assert len(mines) == expected_mines
-    assert all(("--daemon" in mine.split()) == available for mine in mines)
+    assert len(lines) == expected_mines
+    launcher = "python" if override or "antigravity" in hook else "mempalace"
+    assert all(
+        line.startswith(launcher + " ") and "--hook-routing" in line.split() for line in lines
+    )
+    assert any("--mode convos" in line for line in lines)
+    if expected_mines == 2:
+        assert any(str(project) in line and "--mode projects" in line for line in lines)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell hooks")
+def test_precompact_does_not_claim_capture_when_blocked(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n")
+    result = subprocess.run(
+        ["bash", str(ROOT / "hooks/cursor/mempal_precompact_hook_cursor.sh")],
+        input=json.dumps({"conversation_id": "blocked", "transcript_path": str(transcript)}),
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "MEMPAL_PYTHON": sys.executable,
+            "MEMPALACE_HOOK_WRITE_ROUTING": "require",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    log = tmp_path / ".mempalace/hook_state/cursor_hook.log"
+    assert "no direct ChromaDB fallback" in log.read_text()
+    assert "snapshotted" not in json.loads(result.stdout)["user_message"]

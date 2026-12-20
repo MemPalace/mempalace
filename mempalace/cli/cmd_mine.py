@@ -35,10 +35,19 @@ def cmd_mine(args):
     if source_adapter:
         payload["source_adapter"] = source_adapter
 
-    routing = _resolve_cli_write_routing_or_exit(
-        args,
-        "mine",
-    )
+    if getattr(args, "hook_routing", False):
+        # Editor hooks use the hooks policy, including its bounded probe and
+        # no-auto-start decision. Never re-resolve a direct route as a CLI write.
+        from ..hooks_cli import _current_hook_write_routing
+
+        if args.daemon or args.direct or args.background or args.palace:
+            sys.exit("--hook-routing cannot override the route, wait mode or palace")
+        routing = _current_hook_write_routing()
+        if routing.blocked:
+            print(routing.notice, file=sys.stderr)
+            sys.exit(1)
+    else:
+        routing = _resolve_cli_write_routing_or_exit(args, "mine")
     if routing.use_daemon:
         _submit_daemon_cli_job(
             "mine",
