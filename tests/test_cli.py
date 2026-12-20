@@ -1210,7 +1210,7 @@ def _mismatch_errors():
         EmbedderIdentityMismatchError,
         EmbeddingFunctionMismatchError,
     )
-    from mempalace.embedding import EmbeddingAPIError
+    from mempalace.embedding import EmbeddingAPIError, EmbeddingModelDownloadError
 
     return [
         EmbedderIdentityMismatchError(
@@ -1222,11 +1222,19 @@ def _mismatch_errors():
             "Embedding API request to http://127.0.0.1:9/v1/embeddings failed: "
             "<urlopen error [Errno 111] Connection refused>."
         ),
+        EmbeddingModelDownloadError(
+            "all-MiniLM-L6-v2",
+            "https://example.invalid/onnx.tar.gz",
+            "/fake/cache/all-MiniLM-L6-v2",
+            ConnectionError("[Errno 61] Connection refused"),
+        ),
     ]
 
 
 @pytest.mark.parametrize(
-    "error_index", [0, 1, 2, 3], ids=["identity", "dimension", "chroma-ef", "dead-endpoint"]
+    "error_index",
+    [0, 1, 2, 3, 4],
+    ids=["identity", "dimension", "chroma-ef", "dead-endpoint", "model-download"],
 )
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_mine_prints_model_mismatch_cleanly(mock_config_cls, capsys, error_index):
