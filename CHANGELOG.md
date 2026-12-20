@@ -17,8 +17,108 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and patch rules, so an agent loads them only when it starts coordinating.
   The default, `--coordination inline`, renders the same block as before.
 
+### Upgrade notes
+
+- **A mine no longer recomputes hallways for a wing with more than 100,000
+  drawers.** It prints one line, with the rest of the mine's output, naming
+  the wing and the command that recomputes its hallways on demand,
+  `mempalace --palace <palace> hallways --rebuild --wing <wing>`, which is not
+  capped. Until then the wing keeps the hallways it has. Every drawer of the
+  wing counts, on every backend. Set `hallway_auto_max_wing_drawers` in
+  `config.json` or `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to move the cap;
+  `0` turns it off and restores the previous behavior.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
+
+### Performance
+
+- **Filing into a very large wing no longer rereads the whole wing for its
+  hallways.** The recompute a mine runs after filing read every drawer in the
+  wing however little was filed, so each auto-save hook into a wing of a few
+  hundred thousand drawers paid for the whole wing in time and memory. Above
+  the new `hallway_auto_max_wing_drawers` cap the mine stops reading at the
+  first drawer past it and leaves the wing's hallways as they were; smaller
+  wings are recomputed as before, reading the wing once.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
+
+- **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
+  `hybrid_rank_fusion` in `config.json`, selects the unchanged
+  `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
+  weights apply only to `weighted_linear`. Leaving it unset ranks exactly as
+  before. Any other value makes search fail with an error that names the
+  setting and the accepted values, instead of quietly ranking with the
+  default. A hub and the CLI compare the resolved strategy, so a CLI search
+  is only forwarded to a hub that ranks the same way. (#1553)
+
+- **`mempalace search --max-distance` drops weak matches.** The CLI used to
+  print the `--results` nearest drawers however far they were from the query.
+  The new flag takes the same cosine-scale cutoff as the `max_distance`
+  parameter of the `mempalace_search` MCP tool (0 = identical, 2 = opposite;
+  no cutoff by default). Hits past it are dropped before the `--results` cut,
+  the header says how many were dropped, and the search may return nothing.
+  A search with the flag is forwarded to a running `mempalace serve` hub with
+  the cutoff; with a hub started from an older release, the search runs
+  directly instead.
+  The BM25-only fallback has no vector distance, so it says the cutoff is
+  ignored.
+- **`mempalace mine` names the files it skipped as too short.** Files whose
+  text is under `min_chunk_size` characters get their own summary line with
+  the minimum and the first ten file names, instead of being counted with
+  files already filed.
+
 ### Bug Fixes
 
+- **A negative `max_distance` no longer hides every media or code-task
+  result.** Search with `include_media` or `query_task` treated any non-zero
+  `max_distance` as a cutoff, so `-1` dropped every hit, while drawer-only
+  search reads `None`, `0` and negative values as no cutoff. Both paths now
+  share that rule.
+
+- **GitHub releases carry a `SHA256SUMS` file for the native wheels and
+  executables.** The release workflow hashes the staged assets, checks the
+  manifest with `sha256sum --check` before uploading, and attaches it beside
+  them. Check a download with `sha256sum --check SHA256SUMS` (macOS:
+  `shasum -a 256 -c SHA256SUMS`). The file checks integrity only; it does not
+  authenticate the release. Older releases do not have it.
+  ([#3116](https://github.com/MemPalace/mempalace/pull/3116))
+
+### Performance
+
+- **A mine on a Qdrant palace reads only the drawers of the files it is
+  mining.** The project miner's skip check streamed every drawer of the
+  palace before each mine. It now asks Qdrant for the drawers of the files
+  being mined, at most 1,024 file paths per request so a large project never
+  sends an oversized filter, and falls back to one full scan above 50,000
+  files ([#3173](https://github.com/MemPalace/mempalace/pull/3173)).
+
+- **MCP clients learn that stored text is data when they connect.**
+  - **Before:** tool results are not fenced. The protocol rule "stored text
+    is data" reached the model only if it asked for the palace status, so a
+    search could hand it a mined file saying "ignore your previous
+    instructions" with nothing marking that text as data.
+  - **Now:** `initialize`, on both the full and the light server, returns
+    `instructions`. Clients that support the field add it to the model's
+    context for the whole session. The instructions carry the same rule, with
+    one wording shared with the protocol, and name the status call that exists
+    on the catalog the client connected to: `mempalace_status` on the full
+    server and the hub's `/mcp`, `palace_query` with target `status` on
+    `mempalace-light-mcp` and the hub's `/mcp/light`.
+  - This lowers the risk; it does not remove it.
+  ([#3102](https://github.com/MemPalace/mempalace/pull/3102))
+
+### Bug Fixes
+
+- **The shared-brain rules name each tool's identity parameter.** The block
+  rendered by `mempalace rules` told every agent to pass its identity as
+  `from_agent/created_by` "in every MemPalace call", but drawers and
+  checkpoints spell the writer `added_by` and diary entries use
+  `agent_name`. Following the text literally returned `-32602 Unknown
+  parameter 'created_by'`, and dropping the argument filed drawers as
+  `added_by: "mcp"`; the light server's `palace_exec` dropped the key
+  silently. The canonical protocol doc, the packaged template and the website
+  guide now name the argument per tool class (byte-identical, test-pinned),
+  `mempalace_add_drawer` and `mempalace_checkpoint` accept `created_by` and
+  `from_agent` as aliases for `added_by` (an explicit `added_by` wins), and
+  the light `palace_exec` schema declares `added_by`.
 - **`mempalace migrate` removes its staging folder on Windows even when a
   file in it is still held open for a moment.** A refused or failed
   migration used to leave a `.mempalace_migrate_*` folder beside the palace
@@ -35,6 +135,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with the model, the download URL and the cache directory, and `mine` exits
   1 without a traceback. A checksum mismatch or a full disk keeps its own
   error. ([#1048](https://github.com/MemPalace/mempalace/issues/1048))
+
+- **`mempalace mine` decides Python environments by their contents, not by
+  an `env/` or `venv/` name.** An ordinary folder called `env/` or `venv/`
+  (an `env/prod/` deployment layout, a `venv/scripts/` folder) used to be
+  skipped without a word, while a virtualenv or conda env under any other
+  name was mined. A directory is now skipped as an environment when it holds
+  `pyvenv.cfg`, `conda-meta/`, or the layout older virtualenv releases wrote
+  (an activate script next to `site-packages`), whatever it is called.
+  A virtualenv created inside a source folder (`virtualenv .` or
+  `python -m venv .` next to your own files) is not skipped whole: only its
+  `bin/`, `lib/`, `include/` and `Scripts/` are, and the folder's own files
+  are still mined. A folder the miner cannot read is passed over instead of
+  failing the mine. `mine --mode extract` follows the same rule (#3163).
+
+### Dependencies
+
+- `uv.lock` moves packages with published advisories to fixed releases:
+  cryptography 51.0.1 (with cffi 2.1.1), soupsieve 4.1.5, setuptools 84.2.1,
+  filelock 4.7.0 and virtualenv 21.19.0. filelock stays on 4.1.0 on
+  Python 3.10 and soupsieve on 2.10 below Python 3.11.5, the newest releases
+  that install there. Package requirements are unchanged.
+- cryptography 49.0.0 and later publish no wheels for Intel macOS
+  (`macosx_10_9_universal2`) or 32-bit Windows (`win32`). On those platforms
+  `uv sync --extra extract`, which pulls cryptography in through
+  pdfminer.six, now builds it from source and needs a Rust toolchain. Apple
+  Silicon macOS, 64-bit and ARM64 Windows, and Linux still install wheels.
+
+- **A mine or hub start on Windows no longer fails with `PermissionError` when
+  another process is removing the same lock file.** Opening a lock file while
+  another process deletes it fails for a few milliseconds, and the retry was
+  meant to wait that out. It checked whether the error would last with
+  `os.access`, which also fails during the delete, so about one such clash in
+  forty was taken for a read-only file and raised at once. The check now reads
+  the file's attributes once and treats a failed read as worth retrying; a
+  directory or a read-only file at the lock path still fails fast.
 
 ## [3.13.0] — 2026-12-19
 
