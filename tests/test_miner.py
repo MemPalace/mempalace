@@ -4244,3 +4244,161 @@ def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, 
     after = get_collection(palace).get(include=["documents"])
     assert sorted(after.ids) == sorted(original.ids)
     assert get_closets_collection(palace).count() > 0
+
+
+def test_scan_project_mines_content_dirs_named_env_or_venv(tmp_path):
+    # #3163: env/<stage>/ is a common Terraform/Ansible layout and venv/ can be
+    # an ordinary folder. Without a pyvenv.cfg or conda-meta/ they are content.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    write_file(project_root / "env" / "prod" / "README.md", "# prod stage\n" * 20)
+    write_file(project_root / "venv" / "scripts" / "deploy.sh", "echo deploy\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "env/prod/README.md",
+        "venv/scripts/deploy.sh",
+    ]
+
+
+def test_scan_project_skips_python_environments_by_content(tmp_path):
+    # #3163: a virtualenv (PEP 405 pyvenv.cfg) or conda env (conda-meta/) is
+    # skipped whatever its name, including the default env/venv names.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", ".venv", "env2", ".env-py312"):
+        write_file(project_root / name / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(project_root / name / "lib" / "site.py", "print('site')\n" * 20)
+    write_file(project_root / "condaenv" / "conda-meta" / "history", "==> init <==\n")
+    write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_skips_legacy_virtualenvs_without_pyvenv_cfg(tmp_path):
+    # virtualenv < 20 wrote no pyvenv.cfg. Its POSIX (bin/activate +
+    # lib/pythonX.Y/site-packages) and Windows (Scripts/activate +
+    # Lib/site-packages) layouts are still environments, whatever the name.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", "py27env"):
+        write_file(project_root / name / "bin" / "activate", "# activate\n")
+        write_file(
+            project_root / name / "lib" / "python2.7" / "site-packages" / "six.py",
+            "print('six')\n" * 20,
+        )
+    write_file(project_root / "winenv" / "Scripts" / "activate", "# activate\n")
+    write_file(
+        project_root / "winenv" / "Lib" / "site-packages" / "six.py",
+        "print('six')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_mines_half_of_a_legacy_virtualenv_layout(tmp_path):
+    # An activate script alone, or a vendored site-packages alone, is project
+    # content: only both together mark a legacy virtualenv.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "env" / "bin" / "activate", "# activate\n")
+    write_file(project_root / "env" / "bin" / "deploy.sh", "echo stage\n" * 20)
+    write_file(
+        project_root / "vendor" / "lib" / "python3.12" / "site-packages" / "patched.py",
+        "print('patched')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "env/bin/deploy.sh",
+        "vendor/lib/python3.12/site-packages/patched.py",
+    ]
+
+
+def test_scan_project_mines_a_folder_holding_an_in_place_virtualenv(tmp_path):
+    # ``virtualenv .`` (old tutorials) or ``python -m venv .`` run inside a
+    # source folder puts the environment next to the user's own files. Only
+    # the environment's internals are pruned; app.py and models.py still mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    legacy = project_root / "backend"
+    write_file(legacy / "bin" / "activate", "# activate\n")
+    write_file(legacy / "lib" / "python2.7" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(legacy / "include" / "python2.7" / "Python.h", "/* h */\n" * 20)
+    write_file(legacy / "app.py", "print('app')\n" * 20)
+    write_file(legacy / "models.py", "print('models')\n" * 20)
+    modern = project_root / "service"
+    write_file(modern / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(modern / "lib" / "python3.12" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(modern / "Scripts" / "activate.ps1", "# activate\n" * 20)
+    write_file(modern / "server.py", "print('server')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "backend/app.py",
+        "backend/models.py",
+        "service/server.py",
+    ]
+
+
+def test_scan_project_prunes_internals_when_the_project_root_is_a_virtualenv(tmp_path):
+    # The mine root itself can be the in-place environment; its own files mine
+    # and its site-packages does not.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(project_root / "lib" / "python3.12" / "site-packages" / "six.py", "x = 1\n" * 20)
+    write_file(project_root / "bin" / "activate.sh", "# activate\n" * 20)
+    write_file(project_root / "app.py", "print('app')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["app.py"]
+
+
+def test_scan_project_skips_dedicated_virtualenv_with_package_data(tmp_path):
+    # share/, etc/ and the uv/virtualenv marker files are written by the
+    # environment itself, so they do not make it look like a source folder.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    env = project_root / "tools-env"
+    write_file(env / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    write_file(env / ".gitignore", "*\n")
+    write_file(env / "share" / "jupyter" / "kernel.json", "{}\n" * 20)
+    write_file(env / "etc" / "jupyter" / "config.json", "{}\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_survives_a_directory_it_cannot_inspect(tmp_path, monkeypatch):
+    # Path.is_file raises PermissionError (it only swallows ENOENT-like errors)
+    # for a file inside a folder the user cannot search. The environment probe
+    # must treat that as "not an environment" instead of aborting the scan.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_project_skips_an_unreadable_directory(tmp_path):
+    # A mode-000 folder (another user's docker volume, lost+found) is walked
+    # past, as os.walk always did, instead of failing the whole mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "a.md", "# readable\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        files = scanned_files(project_root, respect_gitignore=False)
+    finally:
+        locked.chmod(0o700)
+    assert files == ["a.md"]
