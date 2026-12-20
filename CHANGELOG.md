@@ -28,6 +28,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by hand. The previous palace folder after a successful swap gets the same
   treatment.
 
+### Dependencies
+
+- `uv.lock` moves packages with published advisories to fixed releases:
+  cryptography 51.0.1 (with cffi 2.1.1), soupsieve 4.1.5, setuptools 84.2.1,
+  filelock 4.7.0 and virtualenv 21.19.0. filelock stays on 4.1.0 on
+  Python 3.10 and soupsieve on 2.10 below Python 3.11.5, the newest releases
+  that install there. Package requirements are unchanged.
+- cryptography 49.0.0 and later publish no wheels for Intel macOS
+  (`macosx_10_9_universal2`) or 32-bit Windows (`win32`). On those platforms
+  `uv sync --extra extract`, which pulls cryptography in through
+  pdfminer.six, now builds it from source and needs a Rust toolchain. Apple
+  Silicon macOS, 64-bit and ARM64 Windows, and Linux still install wheels.
+
 - **A mine or hub start on Windows no longer fails with `PermissionError` when
   another process is removing the same lock file.** Opening a lock file while
   another process deletes it fails for a few milliseconds, and the retry was
