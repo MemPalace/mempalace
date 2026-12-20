@@ -28,6 +28,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by hand. The previous palace folder after a successful swap gets the same
   treatment.
 
+- **A mine or hub start on Windows no longer fails with `PermissionError` when
+  another process is removing the same lock file.** Opening a lock file while
+  another process deletes it fails for a few milliseconds, and the retry was
+  meant to wait that out. It checked whether the error would last with
+  `os.access`, which also fails during the delete, so about one such clash in
+  forty was taken for a read-only file and raised at once. The check now reads
+  the file's attributes once and treats a failed read as worth retrying; a
+  directory or a read-only file at the lock path still fails fast.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
