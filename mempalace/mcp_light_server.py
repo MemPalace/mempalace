@@ -44,6 +44,7 @@ from .hub_client import (  # noqa: E402
     sent_nothing,
     tool_result,
 )
+from .mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS  # noqa: E402
 from .query_parser import (  # noqa: E402
     QueryParseError,
     parse_coordinate_input,
@@ -926,6 +927,7 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mempalace-light", "version": __version__},
+                "instructions": LIGHT_MCP_SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":

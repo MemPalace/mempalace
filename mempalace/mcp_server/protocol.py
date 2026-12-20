@@ -1058,6 +1058,7 @@ def handle_request(request):
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mempalace", "version": __version__},
+                "instructions": MCP_SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":
