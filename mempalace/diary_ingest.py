@@ -37,6 +37,7 @@ from .palace import (
     upsert_closet_lines,
     write_file_drawers,
 )
+from .privacy import redact_private_spans
 from .source_identity import identity_metadata
 from .timeutil import utc_now_iso
 
@@ -126,13 +127,16 @@ def ingest_diaries(
     drawers_col = get_collection(palace_path)
     closets_col = get_closets_collection(palace_path)
     aaak_col = open_aaak_collection(palace_path)
-    chunk_size = MempalaceConfig().chunk_size
+    palace_config = MempalaceConfig()
+    chunk_size = palace_config.chunk_size
+    redact_private = bool(getattr(palace_config, "redact_private_spans", True))
 
     days_updated = 0
     closets_created = 0
 
     for diary_path in diary_files:
         text, source_encoding = decode_source(diary_path.read_bytes(), universal_newlines=True)
+        text = redact_private_spans(text, enabled=redact_private)
         if len(text.strip()) < 50:
             continue
 
