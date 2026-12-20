@@ -328,6 +328,16 @@ DEFAULT_MAX_BACKUPS = 10
 # site-packages.
 DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
 DEFAULT_HYBRID_BM25_WEIGHT = 0.4
+DEFAULT_HYBRID_RANK_FUSION = "weighted_linear"
+_HYBRID_RANK_FUSIONS = frozenset({"weighted_linear", "rrf"})
+
+
+class InvalidHybridRankFusionError(ValueError):
+    """``hybrid_rank_fusion`` / ``MEMPALACE_HYBRID_FUSION`` names no strategy.
+
+    Raised rather than falling back: someone who set ``rrf`` and misspelled it
+    would otherwise get the default ranking with nothing telling them so.
+    """
 
 
 def normalize_milvus_consistency_level(value) -> str:
@@ -1409,6 +1419,32 @@ class MempalaceConfig:
             "MEMPALACE_HYBRID_BM25_WEIGHT",
             "hybrid_rank_bm25_weight",
             DEFAULT_HYBRID_BM25_WEIGHT,
+        )
+
+    @property
+    def hybrid_rank_fusion(self) -> str:
+        """Fusion strategy for the hybrid re-rank.
+
+        Read from env ``MEMPALACE_HYBRID_FUSION`` first (a blank value counts
+        as unset), then ``hybrid_rank_fusion`` in ``config.json``, then
+        ``"weighted_linear"``, which is the ranking search used before the
+        setting existed. Values are stripped and lower-cased.
+
+        Raises :class:`InvalidHybridRankFusionError` for any other value,
+        naming where it came from and the accepted values. Search reports
+        that error instead of silently ranking with the default.
+        """
+        source = "MEMPALACE_HYBRID_FUSION"
+        raw = env_str(source)
+        if raw is None:
+            source = "hybrid_rank_fusion"
+            raw = self._file_config.get(source, DEFAULT_HYBRID_RANK_FUSION)
+        value = raw.strip().lower() if isinstance(raw, str) else None
+        if value in _HYBRID_RANK_FUSIONS:
+            return value
+        allowed = ", ".join(sorted(_HYBRID_RANK_FUSIONS))
+        raise InvalidHybridRankFusionError(
+            f"{source}={raw!r} is not a hybrid-rank fusion strategy; use one of: {allowed}"
         )
 
     def set_embedding_model(self, model: str) -> None:

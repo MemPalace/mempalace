@@ -68,6 +68,53 @@ class TestSharedBrainRulesTemplate:
         assert "<PROJECT>" in content
         assert "<AGENT_ID>" not in content
 
+    def test_identity_parameter_is_named_per_tool_class(self):
+        """The writer argument is not the same on every tool: drawers and
+        checkpoint take 'added_by', diary 'agent_name', events/tasks/acks and
+        patches 'from_agent', artifacts 'created_by'. The old universal
+        'from_agent/created_by in every call' claim was literally unusable and
+        cost agents their writer attribution, so it must not come back."""
+        content = SHARED_BRAIN_RULES_FILE.read_text(encoding="utf-8")
+        collapsed = " ".join(content.split())
+        assert "in every MemPalace call" not in collapsed
+        assert "from_agent/created_by" not in collapsed
+        assert "`added_by` for drawers and checkpoint" in collapsed
+        assert "`agent_name` for diary entries" in collapsed
+        assert "`from_agent` for events, tasks, acks" in collapsed
+        assert "`created_by` for artifacts" in collapsed
+
+    @pytest.mark.parametrize(
+        ("param", "tools"),
+        [
+            ("added_by", ("mempalace_add_drawer", "mempalace_checkpoint")),
+            ("agent_name", ("mempalace_diary_write",)),
+            (
+                "from_agent",
+                (
+                    "mempalace_event_append",
+                    "mempalace_task_create",
+                    "mempalace_event_ack",
+                    "mempalace_patch_submit",
+                ),
+            ),
+            ("created_by", ("mempalace_artifact_put",)),
+        ],
+    )
+    def test_named_identity_parameter_is_declared_by_those_tools(self, param, tools):
+        """Each identity name the rules give must be a property the tool
+        schemas declare today; tools/call refuses an undeclared argument with
+        -32602, so a rename on either side would make the rules unusable again.
+        The light server's palace_exec/palace_coordinate must accept it too."""
+        from mempalace.mcp_light_server import LIGHT_TOOLS
+        from mempalace.mcp_server import TOOLS
+
+        collapsed = " ".join(SHARED_BRAIN_RULES_FILE.read_text(encoding="utf-8").split())
+        assert f"`{param}` for " in collapsed
+        for tool in tools:
+            assert param in TOOLS[tool]["input_schema"]["properties"], f"{tool} lacks {param}"
+        light_tool = "palace_exec" if param in ("added_by", "agent_name") else "palace_coordinate"
+        assert param in LIGHT_TOOLS[light_tool]["input_schema"]["properties"]
+
     def test_watcher_triggers_are_imperative_and_enumerated(self):
         """A capability-conditional watcher rule ('if your harness can...')
         reads as optional and agents skip it. Declared-idle chat plus an
@@ -105,6 +152,7 @@ class TestRenderSharedBrainRules:
         assert "mempalace_event_list" not in light
         assert "mempalace logstream watch" in light
         assert "mempalace logstream watch" in full
+        assert "`added_by` for drawers and checkpoint" in light
         # The start marker records --mcp light so a re-render keeps the same
         # tool names; the body prose otherwise stays identical.
         assert "--mcp light" in light.splitlines()[0]
