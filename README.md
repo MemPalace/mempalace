@@ -245,7 +245,22 @@ sha256sum --check SHA256SUMS  # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 Older releases may not have this file. The manifest checks file integrity; it
-does not independently authenticate the release.
+does not independently authenticate the release. Releases built after this
+change also carry a build provenance attestation for every file in the
+manifest, signed through Sigstore by the release workflow. To check that a
+downloaded file was built by this repository:
+
+```bash
+gh attestation verify mempalace-release/<file> --repo MemPalace/mempalace
+```
+
+The wheel and sdist on PyPI are published through Trusted Publishing, which
+attaches an attestation to each file. To check a downloaded one:
+
+```bash
+python -m pip install pypi-attestations
+pypi-attestations verify pypi --repository https://github.com/MemPalace/mempalace mempalace-X.Y.Z-py3-none-any.whl
+```
 
 ### Native vector search
 

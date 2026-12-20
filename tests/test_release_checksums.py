@@ -57,7 +57,11 @@ def test_unexpected_directory_is_not_silently_uploaded_without_a_checksum(tmp_pa
 def _publish_steps() -> list:
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["publish-assets"]
-    assert job["permissions"] == {"contents": "write"}
+    assert job["permissions"] == {
+        "contents": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
     return job["steps"]
 
 
@@ -78,3 +82,22 @@ def test_publish_runs_the_checksum_script_with_an_explicit_python3() -> None:
     commands = [line.split()[0] for line in runs[0].splitlines() if "write_release" in line]
     assert commands == ["python3"]
     assert "sha256sum --check SHA256SUMS" in runs[0]
+
+
+def test_publish_attests_every_checksummed_asset_before_uploading() -> None:
+    # The attestation covers exactly the files SHA256SUMS lists, is made after
+    # the manifest is written and checked, and before anything is uploaded.
+    steps = _publish_steps()
+    attest = [i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/attest@")]
+    assert len(attest) == 1
+    step = steps[attest[0]]
+    assert step["with"] == {"subject-checksums": "native-assets/SHA256SUMS"}
+    ref = step["uses"].split("@", 1)[1]
+    assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), (
+        "pin the action by commit SHA"
+    )
+    checksum = next(
+        i for i, s in enumerate(steps) if "write_release_checksums.py" in s.get("run", "")
+    )
+    upload = next(i for i, s in enumerate(steps) if "gh release upload" in s.get("run", ""))
+    assert checksum < attest[0] < upload

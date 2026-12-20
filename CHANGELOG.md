@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Native release assets carry build provenance.** `release-native.yml` attests every file listed in `SHA256SUMS` with `actions/attest`, so `gh attestation verify` ties a downloaded wheel or executable to this repository's release workflow. The README shows how to verify them, and how to verify the PyPI files, which Trusted Publishing already attests ([#3092](https://github.com/MemPalace/mempalace/issues/3092)).
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
