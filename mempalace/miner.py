@@ -488,13 +488,136 @@ def should_skip_dir(dir_path: Path) -> bool:
       Claude Code worktree layout containing duplicate checkouts. A
       genuine ``src/worktrees`` Python package is NOT under ``.claude`` and
       still mines.
+    - Python environments are recognised by their contents, not their name:
+      a directory holding ``pyvenv.cfg`` (PEP 405 virtualenv), ``conda-meta/``
+      (conda env) or the legacy virtualenv (< 20) layout is skipped whatever
+      it is called, while ``env/`` or ``venv/`` without them (e.g.
+      ``env/prod/`` Terraform) still mines.
+    - A virtualenv created inside a source folder (``python -m venv .`` or
+      ``virtualenv .`` next to the user's own files) is not skipped whole:
+      only its internals (``bin/``, ``lib/``, ``include/``, ``Scripts/``,
+      ...) are pruned, and the folder's own files still mine.
+    - A directory that cannot be inspected is never treated as an
+      environment; ``os.walk`` then skips it if it cannot be listed.
     """
     dirname = dir_path.name
+    if dirname in _ENV_INTERNAL_DIRS and _is_python_environment(dir_path.parent):
+        return True
+    if dirname in _CONTENT_CHECKED_ENV_DIRS:
+        return _is_dedicated_python_environment(dir_path)
     if dirname in SKIP_DIRS or dirname.endswith(".egg-info"):
         return True
     if dirname == "worktrees" and dir_path.parent.name == ".claude":
         return True
-    return False
+    return _is_dedicated_python_environment(dir_path)
+
+
+# Names in ``SKIP_DIRS`` that are common for real content too, so the miner
+# skips them only when they hold a Python environment.
+_CONTENT_CHECKED_ENV_DIRS = frozenset({"env", "venv"})
+
+# Top-level entries that venv, virtualenv (old and new) and uv write into an
+# environment. A virtualenv holding nothing else is a dedicated environment
+# and is skipped whole; any other entry is the user's own content.
+_VENV_OWN_ENTRIES = frozenset(
+    {
+        "pyvenv.cfg",
+        ".gitignore",
+        "CACHEDIR.TAG",
+        ".lock",
+        "pip-selfcheck.json",
+        "bin",
+        "Scripts",
+        "lib",
+        "Lib",
+        "lib64",
+        "include",
+        "Include",
+        "local",
+        "share",
+        "etc",
+        "man",
+        "tcl",
+        "lib-python",
+        "lib_pypy",
+        "site-packages",
+    }
+)
+
+# The environment's own machinery: pruned inside a folder that holds a
+# virtualenv next to the user's files.
+_ENV_INTERNAL_DIRS = frozenset(
+    {
+        "bin",
+        "Scripts",
+        "lib",
+        "Lib",
+        "lib64",
+        "include",
+        "Include",
+        "tcl",
+        "lib-python",
+        "lib_pypy",
+        "site-packages",
+        "conda-meta",
+    }
+)
+
+
+def _is_dedicated_python_environment(dir_path: Path) -> bool:
+    """True for a Python environment that holds nothing but itself.
+
+    A conda env is always treated as dedicated: its top level (interpreter,
+    DLLs, licence files, ``ssl/``, ``man/`` ...) varies too much by platform
+    and package to tell apart from user files. A virtualenv with any
+    top-level entry outside
+    ``_VENV_OWN_ENTRIES`` sits inside the user's source folder, so it is not
+    skipped whole; ``should_skip_dir`` prunes its internals instead.
+    """
+    try:
+        if (dir_path / "conda-meta").is_dir():
+            return True
+        if not _is_python_environment(dir_path):
+            return False
+        with os.scandir(dir_path) as entries:
+            return all(entry.name in _VENV_OWN_ENTRIES for entry in entries)
+    except OSError:
+        return False
+
+
+def _is_python_environment(dir_path: Path) -> bool:
+    """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``).
+
+    virtualenv before 20 wrote no ``pyvenv.cfg``; its environments are
+    recognised by an activate script next to a ``site-packages`` directory
+    (``bin/activate`` + ``lib/python*/site-packages`` on POSIX,
+    ``Scripts/activate`` + ``Lib/site-packages`` on Windows). Both parts
+    are required, so a ``bin/`` of project scripts alone is still mined.
+
+    Fails closed: a directory that cannot be inspected (``PermissionError``
+    on a mode-000 folder or another user's volume, for instance) is not an
+    environment. ``Path.is_file`` / ``is_dir`` raise for those instead of
+    returning False, and an uncaught error would abort the whole scan.
+    """
+    try:
+        if (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir():
+            return True
+        return _is_legacy_virtualenv(dir_path)
+    except OSError:
+        return False
+
+
+def _is_legacy_virtualenv(dir_path: Path) -> bool:
+    """True for a virtualenv < 20 layout, which has no ``pyvenv.cfg``."""
+    if (dir_path / "Scripts" / "activate").is_file() and (
+        dir_path / "Lib" / "site-packages"
+    ).is_dir():
+        return True
+    if not (dir_path / "bin" / "activate").is_file():
+        return False
+    return any(
+        site_packages.is_dir() for site_packages in (dir_path / "lib").glob("python*/site-packages")
+    )
 
 
 def normalize_include_paths(include_ignored: list) -> set:
