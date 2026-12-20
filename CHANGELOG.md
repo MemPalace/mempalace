@@ -8,169 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Added
-
-- **`mempalace rules --coordination skill` keeps only the memory rules in the
-  system prompt.** The rendered block keeps the agent identity, the memory
-  rules and the declared-idle rule, and points at the new
-  `mempalace-logstream` skill for the inbox, watcher, ack, topic, delegation
-  and patch rules, so an agent loads them only when it starts coordinating.
-  The default, `--coordination inline`, renders the same block as before.
-
-### Upgrade notes
-
-- **A mine no longer recomputes hallways for a wing with more than 100,000
-  drawers.** It prints one line, with the rest of the mine's output, naming
-  the wing and the command that recomputes its hallways on demand,
-  `mempalace --palace <palace> hallways --rebuild --wing <wing>`, which is not
-  capped. Until then the wing keeps the hallways it has. Every drawer of the
-  wing counts, on every backend. Set `hallway_auto_max_wing_drawers` in
-  `config.json` or `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to move the cap;
-  `0` turns it off and restores the previous behavior.
-  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
-
-### Performance
-
-- **Filing into a very large wing no longer rereads the whole wing for its
-  hallways.** The recompute a mine runs after filing read every drawer in the
-  wing however little was filed, so each auto-save hook into a wing of a few
-  hundred thousand drawers paid for the whole wing in time and memory. Above
-  the new `hallway_auto_max_wing_drawers` cap the mine stops reading at the
-  first drawer past it and leaves the wing's hallways as they were; smaller
-  wings are recomputed as before, reading the wing once.
-  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
-
-- **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
-  `hybrid_rank_fusion` in `config.json`, selects the unchanged
-  `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
-  weights apply only to `weighted_linear`. Leaving it unset ranks exactly as
-  before. Any other value makes search fail with an error that names the
-  setting and the accepted values, instead of quietly ranking with the
-  default. A hub and the CLI compare the resolved strategy, so a CLI search
-  is only forwarded to a hub that ranks the same way. (#1553)
-
-- **`mempalace search --max-distance` drops weak matches.** The CLI used to
-  print the `--results` nearest drawers however far they were from the query.
-  The new flag takes the same cosine-scale cutoff as the `max_distance`
-  parameter of the `mempalace_search` MCP tool (0 = identical, 2 = opposite;
-  no cutoff by default). Hits past it are dropped before the `--results` cut,
-  the header says how many were dropped, and the search may return nothing.
-  A search with the flag is forwarded to a running `mempalace serve` hub with
-  the cutoff; with a hub started from an older release, the search runs
-  directly instead.
-  The BM25-only fallback has no vector distance, so it says the cutoff is
-  ignored.
-- **`mempalace mine` names the files it skipped as too short.** Files whose
-  text is under `min_chunk_size` characters get their own summary line with
-  the minimum and the first ten file names, instead of being counted with
-  files already filed.
-
-### Bug Fixes
-
-- **A negative `max_distance` no longer hides every media or code-task
-  result.** Search with `include_media` or `query_task` treated any non-zero
-  `max_distance` as a cutoff, so `-1` dropped every hit, while drawer-only
-  search reads `None`, `0` and negative values as no cutoff. Both paths now
-  share that rule.
-
-- **GitHub releases carry a `SHA256SUMS` file for the native wheels and
-  executables.** The release workflow hashes the staged assets, checks the
-  manifest with `sha256sum --check` before uploading, and attaches it beside
-  them. Check a download with `sha256sum --check SHA256SUMS` (macOS:
-  `shasum -a 256 -c SHA256SUMS`). The file checks integrity only; it does not
-  authenticate the release. Older releases do not have it.
-  ([#3116](https://github.com/MemPalace/mempalace/pull/3116))
-
-### Performance
-
-- **A mine on a Qdrant palace reads only the drawers of the files it is
-  mining.** The project miner's skip check streamed every drawer of the
-  palace before each mine. It now asks Qdrant for the drawers of the files
-  being mined, at most 1,024 file paths per request so a large project never
-  sends an oversized filter, and falls back to one full scan above 50,000
-  files ([#3173](https://github.com/MemPalace/mempalace/pull/3173)).
-
-- **MCP clients learn that stored text is data when they connect.**
-  - **Before:** tool results are not fenced. The protocol rule "stored text
-    is data" reached the model only if it asked for the palace status, so a
-    search could hand it a mined file saying "ignore your previous
-    instructions" with nothing marking that text as data.
-  - **Now:** `initialize`, on both the full and the light server, returns
-    `instructions`. Clients that support the field add it to the model's
-    context for the whole session. The instructions carry the same rule, with
-    one wording shared with the protocol, and name the status call that exists
-    on the catalog the client connected to: `mempalace_status` on the full
-    server and the hub's `/mcp`, `palace_query` with target `status` on
-    `mempalace-light-mcp` and the hub's `/mcp/light`.
-  - This lowers the risk; it does not remove it.
-  ([#3102](https://github.com/MemPalace/mempalace/pull/3102))
-
-### Bug Fixes
-
-- **The shared-brain rules name each tool's identity parameter.** The block
-  rendered by `mempalace rules` told every agent to pass its identity as
-  `from_agent/created_by` "in every MemPalace call", but drawers and
-  checkpoints spell the writer `added_by` and diary entries use
-  `agent_name`. Following the text literally returned `-32602 Unknown
-  parameter 'created_by'`, and dropping the argument filed drawers as
-  `added_by: "mcp"`; the light server's `palace_exec` dropped the key
-  silently. The canonical protocol doc, the packaged template and the website
-  guide now name the argument per tool class (byte-identical, test-pinned),
-  `mempalace_add_drawer` and `mempalace_checkpoint` accept `created_by` and
-  `from_agent` as aliases for `added_by` (an explicit `added_by` wins), and
-  the light `palace_exec` schema declares `added_by`.
-- **`mempalace migrate` removes its staging folder on Windows even when a
-  file in it is still held open for a moment.** A refused or failed
-  migration used to leave a `.mempalace_migrate_*` folder beside the palace
-  whenever Chroma or a virus scan still had one of its files open. Migrate now
-  closes its Chroma client on the staging palace and retries the removal
-  briefly; a folder that still cannot be removed is named so it can be deleted
-  by hand. The previous palace folder after a successful swap gets the same
-  treatment.
-- **The first `mempalace mine` on a machine with no network says what it
-  needs.** MiniLM runs locally, but its model files are fetched once, on the
-  first embed. With no route to that host, `mine` printed its abort summary
-  and then two chained httpx tracebacks ending in `ConnectError`, which named
-  neither the model nor where it is cached. The failure is now one message
-  with the model, the download URL and the cache directory, and `mine` exits
-  1 without a traceback. A checksum mismatch or a full disk keeps its own
-  error. ([#1048](https://github.com/MemPalace/mempalace/issues/1048))
-
-- **`mempalace mine` decides Python environments by their contents, not by
-  an `env/` or `venv/` name.** An ordinary folder called `env/` or `venv/`
-  (an `env/prod/` deployment layout, a `venv/scripts/` folder) used to be
-  skipped without a word, while a virtualenv or conda env under any other
-  name was mined. A directory is now skipped as an environment when it holds
-  `pyvenv.cfg`, `conda-meta/`, or the layout older virtualenv releases wrote
-  (an activate script next to `site-packages`), whatever it is called.
-  A virtualenv created inside a source folder (`virtualenv .` or
-  `python -m venv .` next to your own files) is not skipped whole: only its
-  `bin/`, `lib/`, `include/` and `Scripts/` are, and the folder's own files
-  are still mined. A folder the miner cannot read is passed over instead of
-  failing the mine. `mine --mode extract` follows the same rule (#3163).
-
-### Dependencies
-
-- `uv.lock` moves packages with published advisories to fixed releases:
-  cryptography 51.0.1 (with cffi 2.1.1), soupsieve 4.1.5, setuptools 84.2.1,
-  filelock 4.7.0 and virtualenv 21.19.0. filelock stays on 4.1.0 on
-  Python 3.10 and soupsieve on 2.10 below Python 3.11.5, the newest releases
-  that install there. Package requirements are unchanged.
-- cryptography 49.0.0 and later publish no wheels for Intel macOS
-  (`macosx_10_9_universal2`) or 32-bit Windows (`win32`). On those platforms
-  `uv sync --extra extract`, which pulls cryptography in through
-  pdfminer.six, now builds it from source and needs a Rust toolchain. Apple
-  Silicon macOS, 64-bit and ARM64 Windows, and Linux still install wheels.
-
-- **A mine or hub start on Windows no longer fails with `PermissionError` when
-  another process is removing the same lock file.** Opening a lock file while
-  another process deletes it fails for a few milliseconds, and the retry was
-  meant to wait that out. It checked whether the error would last with
-  `os.access`, which also fails during the delete, so about one such clash in
-  forty was taken for a read-only file and raised at once. The check now reads
-  the file's attributes once and treats a failed read as worth retrying; a
-  directory or a read-only file at the lock path still fails fast.
-
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
@@ -299,6 +136,15 @@ changes.
   idempotency key, so a checkpoint job replayed after a crashed worker finds
   the drawer it already filed instead of filing it twice. Direct writes keep
   the old id shape.
+- **A mine no longer recomputes hallways for a wing with more than 100,000
+  drawers.** It prints one line, with the rest of the mine's output, naming
+  the wing and the command that recomputes its hallways on demand,
+  `mempalace --palace <palace> hallways --rebuild --wing <wing>`, which is not
+  capped. Until then the wing keeps the hallways it has. Every drawer of the
+  wing counts, on every backend. Set `hallway_auto_max_wing_drawers` in
+  `config.json` or `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to move the cap;
+  `0` turns it off and restores the previous behavior.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
 
 ### Added
 
@@ -399,6 +245,56 @@ changes.
   cached for five minutes, and a call the hook cannot validate goes through,
   so real connection errors still show. Setup is in `hooks/devin/README.md`.
   ([#2261](https://github.com/MemPalace/mempalace/pull/2261))
+- **`mempalace rules --coordination skill` keeps only the memory rules in the
+  system prompt.** The rendered block keeps the agent identity, the memory
+  rules and the declared-idle rule, and points at the new
+  `mempalace-logstream` skill for the inbox, watcher, ack, topic, delegation
+  and patch rules, so an agent loads them only when it starts coordinating.
+  The default, `--coordination inline`, renders the same block as before.
+- **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
+  `hybrid_rank_fusion` in `config.json`, selects the unchanged
+  `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
+  weights apply only to `weighted_linear`. Leaving it unset ranks exactly as
+  before. Any other value makes search fail with an error that names the
+  setting and the accepted values, instead of quietly ranking with the
+  default. A hub and the CLI compare the resolved strategy, so a CLI search
+  is only forwarded to a hub that ranks the same way. (#1553)
+- **`mempalace search --max-distance` drops weak matches.** The CLI used to
+  print the `--results` nearest drawers however far they were from the query.
+  The new flag takes the same cosine-scale cutoff as the `max_distance`
+  parameter of the `mempalace_search` MCP tool (0 = identical, 2 = opposite;
+  no cutoff by default). Hits past it are dropped before the `--results` cut,
+  the header says how many were dropped, and the search may return nothing.
+  A search with the flag is forwarded to a running `mempalace serve` hub with
+  the cutoff; with a hub started from an older release, the search runs
+  directly instead.
+  The BM25-only fallback has no vector distance, so it says the cutoff is
+  ignored.
+- **`mempalace mine` names the files it skipped as too short.** Files whose
+  text is under `min_chunk_size` characters get their own summary line with
+  the minimum and the first ten file names, instead of being counted with
+  files already filed.
+- **GitHub releases carry a `SHA256SUMS` file for the native wheels and
+  executables.** The release workflow hashes the staged assets, checks the
+  manifest with `sha256sum --check` before uploading, and attaches it beside
+  them. Check a download with `sha256sum --check SHA256SUMS` (macOS:
+  `shasum -a 256 -c SHA256SUMS`). The file checks integrity only; it does not
+  authenticate the release. Older releases do not have it.
+  ([#3116](https://github.com/MemPalace/mempalace/pull/3116))
+- **MCP clients learn that stored text is data when they connect.**
+  - **Before:** tool results are not fenced. The protocol rule "stored text
+    is data" reached the model only if it asked for the palace status, so a
+    search could hand it a mined file saying "ignore your previous
+    instructions" with nothing marking that text as data.
+  - **Now:** `initialize`, on both the full and the light server, returns
+    `instructions`. Clients that support the field add it to the model's
+    context for the whole session. The instructions carry the same rule, with
+    one wording shared with the protocol, and name the status call that exists
+    on the catalog the client connected to: `mempalace_status` on the full
+    server and the hub's `/mcp`, `palace_query` with target `status` on
+    `mempalace-light-mcp` and the hub's `/mcp/light`.
+  - This lowers the risk; it does not remove it.
+  ([#3102](https://github.com/MemPalace/mempalace/pull/3102))
 
 ### Performance
 
@@ -491,6 +387,20 @@ changes.
   shrinks. None of the three ways an EmbeddingGemma session is built did,
   so a long-running hub using it kept that peak. All three now turn the
   arena off. ([#3085](https://github.com/MemPalace/mempalace/pull/3085))
+- **Filing into a very large wing no longer rereads the whole wing for its
+  hallways.** The recompute a mine runs after filing read every drawer in the
+  wing however little was filed, so each auto-save hook into a wing of a few
+  hundred thousand drawers paid for the whole wing in time and memory. Above
+  the new `hallway_auto_max_wing_drawers` cap the mine stops reading at the
+  first drawer past it and leaves the wing's hallways as they were; smaller
+  wings are recomputed as before, reading the wing once.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
+- **A mine on a Qdrant palace reads only the drawers of the files it is
+  mining.** The project miner's skip check streamed every drawer of the
+  palace before each mine. It now asks Qdrant for the drawers of the files
+  being mined, at most 1,024 file paths per request so a large project never
+  sends an oversized filter, and falls back to one full scan above 50,000
+  files ([#3173](https://github.com/MemPalace/mempalace/pull/3173)).
 
 ### Bug Fixes
 
@@ -840,8 +750,59 @@ changes.
   schema. The OpenAI-compatible provider now drops `response_format` when a
   400 names it, and leaves it out of later calls, as it already did for
   `temperature` and `reasoning_effort`.
-
----
+- **A negative `max_distance` no longer hides every media or code-task
+  result.** Search with `include_media` or `query_task` treated any non-zero
+  `max_distance` as a cutoff, so `-1` dropped every hit, while drawer-only
+  search reads `None`, `0` and negative values as no cutoff. Both paths now
+  share that rule.
+- **The shared-brain rules name each tool's identity parameter.** The block
+  rendered by `mempalace rules` told every agent to pass its identity as
+  `from_agent/created_by` "in every MemPalace call", but drawers and
+  checkpoints spell the writer `added_by` and diary entries use
+  `agent_name`. Following the text literally returned `-32602 Unknown
+  parameter 'created_by'`, and dropping the argument filed drawers as
+  `added_by: "mcp"`; the light server's `palace_exec` dropped the key
+  silently. The canonical protocol doc, the packaged template and the website
+  guide now name the argument per tool class (byte-identical, test-pinned),
+  `mempalace_add_drawer` and `mempalace_checkpoint` accept `created_by` and
+  `from_agent` as aliases for `added_by` (an explicit `added_by` wins), and
+  the light `palace_exec` schema declares `added_by`.
+- **`mempalace migrate` removes its staging folder on Windows even when a
+  file in it is still held open for a moment.** A refused or failed
+  migration used to leave a `.mempalace_migrate_*` folder beside the palace
+  whenever Chroma or a virus scan still had one of its files open. Migrate now
+  closes its Chroma client on the staging palace and retries the removal
+  briefly; a folder that still cannot be removed is named so it can be deleted
+  by hand. The previous palace folder after a successful swap gets the same
+  treatment.
+- **The first `mempalace mine` on a machine with no network says what it
+  needs.** MiniLM runs locally, but its model files are fetched once, on the
+  first embed. With no route to that host, `mine` printed its abort summary
+  and then two chained httpx tracebacks ending in `ConnectError`, which named
+  neither the model nor where it is cached. The failure is now one message
+  with the model, the download URL and the cache directory, and `mine` exits
+  1 without a traceback. A checksum mismatch or a full disk keeps its own
+  error. ([#1048](https://github.com/MemPalace/mempalace/issues/1048))
+- **`mempalace mine` decides Python environments by their contents, not by
+  an `env/` or `venv/` name.** An ordinary folder called `env/` or `venv/`
+  (an `env/prod/` deployment layout, a `venv/scripts/` folder) used to be
+  skipped without a word, while a virtualenv or conda env under any other
+  name was mined. A directory is now skipped as an environment when it holds
+  `pyvenv.cfg`, `conda-meta/`, or the layout older virtualenv releases wrote
+  (an activate script next to `site-packages`), whatever it is called.
+  A virtualenv created inside a source folder (`virtualenv .` or
+  `python -m venv .` next to your own files) is not skipped whole: only its
+  `bin/`, `lib/`, `include/` and `Scripts/` are, and the folder's own files
+  are still mined. A folder the miner cannot read is passed over instead of
+  failing the mine. `mine --mode extract` follows the same rule (#3163).
+- **A mine or hub start on Windows no longer fails with `PermissionError` when
+  another process is removing the same lock file.** Opening a lock file while
+  another process deletes it fails for a few milliseconds, and the retry was
+  meant to wait that out. It checked whether the error would last with
+  `os.access`, which also fails during the delete, so about one such clash in
+  forty was taken for a read-only file and raised at once. The check now reads
+  the file's attributes once and treats a failed read as worth retrying; a
+  directory or a read-only file at the lock path still fails fast.
 
 ### Security
 
@@ -899,6 +860,19 @@ changes.
   pins ChromaDB's local API, which also stops a `CHROMA_API_IMPL` exported for
   another Chroma project from taking over the palace.
 
+### Dependencies
+
+- `uv.lock` moves packages with published advisories to fixed releases:
+  cryptography 51.0.1 (with cffi 2.1.1), soupsieve 4.1.5, setuptools 84.2.1,
+  filelock 4.7.0 and virtualenv 21.19.0. filelock stays on 4.1.0 on
+  Python 3.10 and soupsieve on 2.10 below Python 3.11.5, the newest releases
+  that install there. Package requirements are unchanged.
+- cryptography 49.0.0 and later publish no wheels for Intel macOS
+  (`macosx_10_9_universal2`) or 32-bit Windows (`win32`). On those platforms
+  `uv sync --extra extract`, which pulls cryptography in through
+  pdfminer.six, now builds it from source and needs a Rust toolchain. Apple
+  Silicon macOS, 64-bit and ARM64 Windows, and Linux still install wheels.
+
 ### Pull requests merged since 3.12.0
 
 - [#172](https://github.com/MemPalace/mempalace/pull/172) feat: add Aider chat history markdown normalizer
@@ -951,6 +925,7 @@ changes.
 - [#3040](https://github.com/MemPalace/mempalace/pull/3040) fix(wings): resolve .worktrees keys in wings split
 - [#3042](https://github.com/MemPalace/mempalace/pull/3042) fix(spellcheck): load known names from the registry's people
 - [#3044](https://github.com/MemPalace/mempalace/pull/3044) fix: canonicalize explicit conversation mining wing (#3033)
+- [#3046](https://github.com/MemPalace/mempalace/pull/3046) fix(rules): name each tool's identity parameter in the shared-brain rules
 - [#3048](https://github.com/MemPalace/mempalace/pull/3048) fix(sqlite_exact): join parent-key lookups with UNION ALL
 - [#3059](https://github.com/MemPalace/mempalace/pull/3059) fix(repair): carry the journal and .mempalace into rebuilt palaces
 - [#3061](https://github.com/MemPalace/mempalace/pull/3061) perf(mine): scope the post-mine integrity check and run it in a child process
@@ -972,6 +947,7 @@ changes.
 - [#3098](https://github.com/MemPalace/mempalace/pull/3098) docs(mcp): explain SSH and Docker stdio lifecycle
 - [#3100](https://github.com/MemPalace/mempalace/pull/3100) fix(pgvector): don't retry a cancelled statement as a lost connection
 - [#3101](https://github.com/MemPalace/mempalace/pull/3101) fix(embedding): pin the EmbeddingGemma model to one commit
+- [#3102](https://github.com/MemPalace/mempalace/pull/3102) feat(mcp): tell clients on initialize that stored text is data
 - [#3104](https://github.com/MemPalace/mempalace/pull/3104) fix(closet): stop retrying truncated model responses
 - [#3105](https://github.com/MemPalace/mempalace/pull/3105) fix(closet): count token usage across request attempts
 - [#3106](https://github.com/MemPalace/mempalace/pull/3106) docs(cursor): fix the commands in the MCP PATH troubleshooting step
@@ -981,13 +957,17 @@ changes.
 - [#3112](https://github.com/MemPalace/mempalace/pull/3112) fix(chroma): refuse writes when an HNSW segment runs away or the disk is nearly full
 - [#3113](https://github.com/MemPalace/mempalace/pull/3113) feat(repair): add --mode fts-rebuild to rebuild only the FTS5 index
 - [#3114](https://github.com/MemPalace/mempalace/pull/3114) fix(mcp): forward writes refused by a daemon-held lease to the daemon
+- [#3116](https://github.com/MemPalace/mempalace/pull/3116) ci(release): publish checksums for native assets
 - [#3117](https://github.com/MemPalace/mempalace/pull/3117) fix(windows): run the scheduled hub task at normal priority
 - [#3120](https://github.com/MemPalace/mempalace/pull/3120) perf(mcp): bound drawer pagination by page size
 - [#3121](https://github.com/MemPalace/mempalace/pull/3121) perf(logstream): index selective pages by append order
+- [#3125](https://github.com/MemPalace/mempalace/pull/3125) feat(search): make the hybrid-rank fusion strategy configurable (#1553)
 - [#3126](https://github.com/MemPalace/mempalace/pull/3126) test(windows): bump PowerShell subprocess timeout in hub task tests
 - [#3127](https://github.com/MemPalace/mempalace/pull/3127) fix(exporter): preserve drawers when export paths collide
 - [#3128](https://github.com/MemPalace/mempalace/pull/3128) fix(mcp): preserve literal text in structured palace searches
 - [#3131](https://github.com/MemPalace/mempalace/pull/3131) feat(secrets): accept <NAME>_FILE for every credential and token_file for peers
+- [#3133](https://github.com/MemPalace/mempalace/pull/3133) chore(deps): bump locked packages with published advisories (#3129)
+- [#3134](https://github.com/MemPalace/mempalace/pull/3134) fix(embedding): say what an offline first embed needs instead of an httpx traceback (#1048)
 - [#3135](https://github.com/MemPalace/mempalace/pull/3135) fix(windows): allocate temporary files and directories without the tempfile name sweep
 - [#3138](https://github.com/MemPalace/mempalace/pull/3138) fix(privacy): turn off ONNX Runtime's 1DS telemetry on import
 - [#3139](https://github.com/MemPalace/mempalace/pull/3139) ci(dependabot): track uv.lock, Cargo.lock and the website's bun.lock
@@ -1002,13 +982,18 @@ changes.
 - [#3148](https://github.com/MemPalace/mempalace/pull/3148) fix(hooks): wait for a held palace lock in hook-spawned mines
 - [#3149](https://github.com/MemPalace/mempalace/pull/3149) train: batch 9 verified bug fixes and doc updates (2026-12-10 #1)
 - [#3150](https://github.com/MemPalace/mempalace/pull/3150) fix(spellcheck): keep quoted and bracketed names as written
+- [#3151](https://github.com/MemPalace/mempalace/pull/3151) perf(hallways): cap the mine-time recompute by wing size
 - [#3152](https://github.com/MemPalace/mempalace/pull/3152) docs(privacy): scope the ONNX Runtime telemetry opt-out to its real reach
 - [#3159](https://github.com/MemPalace/mempalace/pull/3159) fix(wake-up): preserve reader errors when retry backoff runs out of time
 - [#3160](https://github.com/MemPalace/mempalace/pull/3160) fix(chroma): reject impossible HNSW metadata memo indexes
 - [#3161](https://github.com/MemPalace/mempalace/pull/3161) chore(train): batch 10 community bugfixes, tests & docs (#3150, #2716, #2986, #3127, #1444, #547, #3142, #3106, #2559, #2712)
 - [#3162](https://github.com/MemPalace/mempalace/pull/3162) feat(tools): add multi-layer integration train pipeline (`tools/pipeline`)
+- [#3164](https://github.com/MemPalace/mempalace/pull/3164) fix(miner): decide Python environments by contents, not by env/venv names
 - [#3165](https://github.com/MemPalace/mempalace/pull/3165) chore(train): batch 11 community bugfixes, perf & tests (#3160, #3121, #3120, #3107, #3088, #3028, #3012, #2784, #2606, #2458, #2243)
 - [#3170](https://github.com/MemPalace/mempalace/pull/3170) fix(repair): close SQLite connection in `_read_sidecar_seq_ids`
+- [#3173](https://github.com/MemPalace/mempalace/pull/3173) fix(qdrant): scope mined-file prefetch to the files being mined
+- [#3174](https://github.com/MemPalace/mempalace/pull/3174) feat(cli): add --max-distance to search and name too-short files in mine summary
+- [#3175](https://github.com/MemPalace/mempalace/pull/3175) fix(pipeline): validate co-author trailers and flag trailer-only credit
 - [#3176](https://github.com/MemPalace/mempalace/pull/3176) fix(plugin): run Claude Code hooks with plain bash on Windows (#3167)
 - [#3177](https://github.com/MemPalace/mempalace/pull/3177) fix(deps): cap tokenizers below 1.0
 - [#3178](https://github.com/MemPalace/mempalace/pull/3178) chore(tools): take local setup details out of tools/pipeline
@@ -1020,6 +1005,9 @@ changes.
 - [#3196](https://github.com/MemPalace/mempalace/pull/3196) fix(convo): re-mine an appended transcript without rewriting its old drawers
 - [#3206](https://github.com/MemPalace/mempalace/pull/3206) chore: sync main into develop for 3.13.0
 - [#3207](https://github.com/MemPalace/mempalace/pull/3207) chore(release): 3.13.0
+- [#3209](https://github.com/MemPalace/mempalace/pull/3209) fix(mine-lock): keep retrying a lock-file open that a concurrent delete refuses
+- [#3210](https://github.com/MemPalace/mempalace/pull/3210) fix(migrate): remove the staging folder even when a file is held a moment longer
+- [#3211](https://github.com/MemPalace/mempalace/pull/3211) feat(rules): add --coordination skill to keep only memory rules in the prompt
 
 ---
 
