@@ -17,6 +17,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and patch rules, so an agent loads them only when it starts coordinating.
   The default, `--coordination inline`, renders the same block as before.
 
+### Upgrade notes
+
+- **A mine no longer recomputes hallways for a wing with more than 100,000
+  drawers.** It prints one line, with the rest of the mine's output, naming
+  the wing and the command that recomputes its hallways on demand,
+  `mempalace --palace <palace> hallways --rebuild --wing <wing>`, which is not
+  capped. Until then the wing keeps the hallways it has. Every drawer of the
+  wing counts, on every backend. Set `hallway_auto_max_wing_drawers` in
+  `config.json` or `MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS` to move the cap;
+  `0` turns it off and restores the previous behavior.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
+
+### Performance
+
+- **Filing into a very large wing no longer rereads the whole wing for its
+  hallways.** The recompute a mine runs after filing read every drawer in the
+  wing however little was filed, so each auto-save hook into a wing of a few
+  hundred thousand drawers paid for the whole wing in time and memory. Above
+  the new `hallway_auto_max_wing_drawers` cap the mine stops reading at the
+  first drawer past it and leaves the wing's hallways as they were; smaller
+  wings are recomputed as before, reading the wing once.
+  ([#3151](https://github.com/MemPalace/mempalace/pull/3151))
+
 - **Hybrid-rank fusion is configurable.** `MEMPALACE_HYBRID_FUSION`, or
   `hybrid_rank_fusion` in `config.json`, selects the unchanged
   `weighted_linear` default or reciprocal-rank fusion (`rrf`, k=60). Hybrid
