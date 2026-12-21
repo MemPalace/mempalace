@@ -1055,15 +1055,20 @@ _KILL_AT = textwrap.dedent(
 
 
 def _snapshot(palace: str) -> dict:
-    from mempalace.palace import get_closets_collection, get_collection
+    from mempalace.palace import get_closets_collection, get_collection, prefetch_mined_set
 
-    drawers = get_collection(palace).get(include=["documents", "metadatas"])
+    collection = get_collection(palace)
+    drawers = collection.get(include=["documents", "metadatas"])
     rows = {
         i: (doc, meta.get("chunk_total"), meta.get("chunk_index"))
         for i, doc, meta in zip(drawers.ids, drawers.documents, drawers.metadatas)
+        if meta.get("ingest_mode") != "registry"
     }
+    # A complete set of transcript drawers proves freshness even if the
+    # child died before the bookkeeping row. Compare the state a re-mine sees.
+    fingerprints = prefetch_mined_set(collection, extract_mode="exchange", source_fingerprints=True)
     closets = get_closets_collection(palace).get(include=["documents"])
-    return {"drawers": rows, "closets": sorted(closets.documents)}
+    return {"drawers": rows, "closets": sorted(closets.documents), "fingerprints": fingerprints}
 
 
 def _mine(payload, palace, extra=""):
@@ -1102,6 +1107,8 @@ def _kill_and_remine(tmp_path, monkeypatch, mode, choose_stages, files=3):
     assert baseline_run["success"], baseline_run
     baseline = _snapshot(clean)
     assert baseline["drawers"]
+    if mode == "convos":
+        assert baseline["fingerprints"] and all(baseline["fingerprints"].values())
     assert len(ops) == baseline_run["child"]["calls"] > 3
 
     failures = []
