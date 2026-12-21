@@ -165,6 +165,23 @@ def test_initialize_reports_server_info(http_server):
     assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace"
 
 
+def test_initialize_instructions_follow_the_endpoint_catalog(http_server):
+    """/mcp/light serves the three-tool catalog, so its initialize must not
+    point the model at ``mempalace_status``, which only /mcp exposes."""
+    from mempalace.mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS, MCP_SERVER_INSTRUCTIONS
+
+    port, _ = http_server
+    request = {"jsonrpc": "2.0", "id": 7, "method": "initialize"}
+    status, body = _post(port, "/mcp", request)
+    assert status == 200
+    assert json.loads(body)["result"]["instructions"] == MCP_SERVER_INSTRUCTIONS
+    status, body = _post(port, "/mcp/light", request)
+    assert status == 200
+    light = json.loads(body)["result"]["instructions"]
+    assert light == LIGHT_MCP_SERVER_INSTRUCTIONS
+    assert "mempalace_status" not in light
+
+
 def test_light_endpoint_reuses_http_auth_and_exposes_three_tools(http_server):
     port, hub = http_server
     hub.auth_token = "test-light-token"
