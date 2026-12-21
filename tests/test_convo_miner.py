@@ -1669,45 +1669,183 @@ def test_hook_mine_exit_watchdog_noop_without_pid_file_env(monkeypatch):
     assert _arm_hook_mine_exit_watchdog() is None
 
 
-def test_hook_mine_exit_watchdog_terminates_hung_non_daemon_thread(tmp_path):
-    """A hook-spawned mine that hangs in threading._shutdown() exits after grace period."""
+def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
+    """Give CLI startup its own budget; time termination from actual shutdown."""
     import subprocess
     import sys
+
+    import mempalace.convo_miner as cm
 
     convo_dir = tmp_path / "convos"
     convo_dir.mkdir()
     (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
     palace_dir = tmp_path / "palace"
     pid_file = tmp_path / "mine_slot.pid"
-
+    armed_file = tmp_path / "armed.json"
+    shutdown_file = tmp_path / "shutdown.json"
+    # An isolated interpreter must exercise the same source as this test.
+    source_root = Path(cm.__file__).resolve().parents[1]
     script = (
-        "import os, pathlib, sys, threading, time\n"
+        "import json, os, pathlib, sys, threading, time\n"
+        f"sys.path.insert(0, {str(source_root)!r})\n"
         "from unittest.mock import patch\n"
         "import mempalace.convo_miner as cm\n"
+        "import mempalace.miner as miner\n"
+        "import mempalace._mine_exit_watchdog as watchdog\n"
         "from mempalace.cli import main\n"
+        f"source_root = pathlib.Path({str(source_root)!r})\n"
+        "for module in (cm, miner, watchdog):\n"
+        "    assert pathlib.Path(module.__file__).resolve().parent == source_root / 'mempalace'\n"
         "pathlib.Path(os.environ['MEMPALACE_MINE_PID_FILE']).write_text(f'{os.getpid()} 1')\n"
         "orig = cm.mine_convos\n"
         "def hung_mine_convos(*a, **kw):\n"
         "    res = orig(*a, **kw)\n"
-        "    threading.Thread(target=time.sleep, args=(30,), daemon=False).start()\n"
+        "    global hanging_thread\n"
+        "    hanging_thread = threading.Thread(target=time.sleep, args=(30,), daemon=False)\n"
+        "    hanging_thread.start()\n"
         "    return res\n"
+        "real_arm = miner._arm_hook_mine_exit_watchdog\n"
+        "def observed_arm(*a, **kw):\n"
+        f"    handle = None if {watchdog_fault!r} == 'missing' else real_arm(*a, **kw)\n"
+        f"    if {watchdog_fault!r} == 'cancelled' and handle is not None:\n"
+        "        handle.cancel()\n"
+        f"    pathlib.Path({str(armed_file)!r}).write_text(json.dumps({{'armed': handle is not None, 'source': str(source_root)}}))\n"
+        "    return handle\n"
+        "real_shutdown = threading._shutdown\n"
+        "def observed_shutdown():\n"
+        "    assert hanging_thread.is_alive() and not hanging_thread.daemon\n"
+        f"    pathlib.Path({str(shutdown_file)!r}).write_text(json.dumps(time.monotonic()))\n"
+        "    return real_shutdown()\n"
+        "threading._shutdown = observed_shutdown\n"
         f"sys.argv = ['mempalace', '--palace', {str(palace_dir)!r}, 'mine', {str(convo_dir)!r}, '--mode', 'convos', '--dry-run', '--direct']\n"
-        "with patch.object(cm, 'mine_convos', side_effect=hung_mine_convos):\n"
+        "with patch.object(cm, 'mine_convos', side_effect=hung_mine_convos), patch.object(miner, '_arm_hook_mine_exit_watchdog', side_effect=observed_arm):\n"
         "    main()\n"
     )
     env = os.environ.copy()
     env["MEMPALACE_MINE_PID_FILE"] = str(pid_file)
     env["MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"] = "0.1"
+    # This subprocess does not inherit pytest's in-process path isolation.
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    env["HOME"] = str(isolated_home)
+    env["USERPROFILE"] = str(isolated_home)
+    env["MEMPALACE_CONFIG_DIR"] = str(isolated_home / "config")
 
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, "-c", script],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=5,
     )
-    assert proc.returncode == (0 if os.name == "nt" else -9), f"stderr={proc.stderr!r}"
-    assert not pid_file.exists(), "PID slot must be removed before/on forced exit"
+    try:
+        startup_deadline = time.monotonic() + 30
+        while True:
+            try:
+                shutdown_at = json.loads(shutdown_file.read_text())
+                break
+            except (FileNotFoundError, json.JSONDecodeError):
+                if proc.poll() is not None:
+                    stdout, stderr = proc.communicate(timeout=5)
+                    pytest.fail(
+                        f"CLI exited before shutdown boundary: {proc.returncode}; "
+                        f"stdout={stdout!r}; stderr={stderr!r}"
+                    )
+                assert time.monotonic() < startup_deadline, (
+                    "CLI did not reach shutdown boundary within startup budget"
+                )
+                time.sleep(0.01)
+        armed = json.loads(armed_file.read_text())
+        assert armed["source"] == str(source_root)
+        assert armed["armed"], "CLI did not arm the watchdog"
+        # Keep the original five-second shutdown limit, excluding imports/mine.
+        shutdown_deadline = shutdown_at + 5
+        remaining = shutdown_deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        try:
+            stdout, stderr = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pytest.fail("watchdog did not terminate the hung process within shutdown budget")
+        if time.monotonic() > shutdown_deadline:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        assert proc.returncode == (0 if os.name == "nt" else -9), f"stderr={stderr!r}"
+        assert not pid_file.exists(), "PID slot must be removed before/on forced exit"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+
+
+def test_hook_mine_exit_watchdog_terminates_hung_non_daemon_thread(tmp_path):
+    """The real CLI watchdog bounds a non-daemon hang after shutdown begins."""
+    _run_hook_mine_shutdown_probe(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("watchdog_fault", "message"),
+    [
+        ("missing", "CLI did not arm the watchdog"),
+        ("cancelled", "watchdog did not terminate the hung process within shutdown budget"),
+    ],
+)
+def test_hook_mine_shutdown_probe_rejects_broken_watchdog(tmp_path, watchdog_fault, message):
+    """A missing or cancelled helper must not pass the termination discriminator."""
+    expected = pytest.fail.Exception if watchdog_fault == "cancelled" else AssertionError
+    with pytest.raises(expected, match=message):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=watchdog_fault)
+
+
+@pytest.mark.parametrize("observation_delay", ["before_wait", "after_wait"])
+def test_hook_mine_shutdown_probe_rejects_late_observation(
+    tmp_path, monkeypatch, observation_delay
+):
+    """Neither an expired wait nor late completion observation can pass."""
+    import subprocess
+    from types import SimpleNamespace
+
+    real_popen = subprocess.Popen
+
+    def launch(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if observation_delay == "before_wait":
+            # Let the actual cancelled-helper child finish its real30s hang.
+            # Model only the Windows expected-zero branch, never Windows APIs.
+            try:
+                proc.wait(timeout=60)
+            except BaseException:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+        else:
+            real_communicate = proc.communicate
+            delayed = False
+
+            def observe_late(*a, **kw):
+                nonlocal delayed
+                result = real_communicate(*a, **kw)
+                if not delayed:
+                    delayed = True
+                    time.sleep(5.1)
+                return result
+
+            proc.communicate = observe_late
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    fault = None
+    if observation_delay == "before_wait":
+        fault = "cancelled"
+        monkeypatch.setitem(
+            _run_hook_mine_shutdown_probe.__globals__,
+            "os",
+            SimpleNamespace(name="nt", environ=os.environ),
+        )
+    with pytest.raises(
+        pytest.fail.Exception,
+        match="watchdog completion was not observed within shutdown budget",
+    ):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=fault)
 
 
 def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_path):
