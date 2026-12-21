@@ -726,20 +726,26 @@ def _normalize_envelope(request: dict) -> "tuple[str, dict]":
 
 
 def _tool_catalog_entry(name: str, tool: dict) -> dict:
-    """Build one tools/list row, including MCP ToolAnnotations when set.
+    """Build one tools/list row with its MCP ToolAnnotations.
 
     Plan modes, read-only subagents, and schema-pruning harnesses use
     ``annotations.readOnlyHint`` to admit inspection tools without a
-    host-side allowlist.
+    host-side allowlist. The MCP defaults for the other hints are
+    ``destructiveHint: true`` and ``openWorldHint: true``, so every tool says
+    ``openWorldHint: false`` (a memory store is the spec's own example of a
+    closed world) and the additive writers say ``destructiveHint: false``.
     """
-    entry = {
+    annotations = {"openWorldHint": False}
+    if _tool_capabilities.classify_tool(name) == "read":
+        annotations["readOnlyHint"] = True
+    elif name in _tool_capabilities.ADDITIVE_TOOLS:
+        annotations["destructiveHint"] = False
+    return {
         "name": name,
         "description": tool["description"],
         "inputSchema": tool["input_schema"],
+        "annotations": annotations,
     }
-    if _tool_capabilities.classify_tool(name) == "read":
-        entry["annotations"] = {"readOnlyHint": True}
-    return entry
 
 
 class ToolArgumentError(ValueError):
@@ -841,6 +847,14 @@ _STRICT_TYPES = {
     "array": list,
     "object": dict,
 }
+
+
+# Tools that file drawers call the writer 'added_by', but the shared-brain
+# rules used to name it 'from_agent/created_by' (the event and artifact
+# spellings). Both are accepted as aliases on these tools so already-rendered
+# instruction files work; 'added_by' wins when it is supplied too.
+IDENTITY_ALIAS_TOOLS = ("mempalace_add_drawer", "mempalace_checkpoint")
+IDENTITY_ALIAS_KEYS = ("created_by", "from_agent")
 
 
 def _check_strict(value, schema, where):
@@ -991,6 +1005,20 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
         # all (or passed it as null). An explicit entry — even "" — wins.
         if "entry" not in tool_args or tool_args["entry"] is None:
             tool_args["entry"] = content_val
+
+    # The shared-brain rules block used to tell every agent to pass its identity
+    # as 'from_agent/created_by' on every call, but the memory tools spell the
+    # writer 'added_by'. Instruction files rendered from that wording are still
+    # in the wild, so accept both names on the tools that file drawers. An
+    # explicit added_by — even "" — wins, and the alias never reaches a handler.
+    if tool_name in IDENTITY_ALIAS_TOOLS:
+        if "added_by" not in tool_args or tool_args["added_by"] is None:
+            for alias in IDENTITY_ALIAS_KEYS:
+                if alias in tool_args:
+                    tool_args["added_by"] = tool_args[alias]
+                    break
+        for alias in IDENTITY_ALIAS_KEYS:
+            tool_args.pop(alias, None)
     try:
         with _write_stall_watch(tool_name):
             return None, _decorate_mcp_tool_result(
@@ -1052,6 +1080,7 @@ def handle_request(request):
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mempalace", "version": __version__},
+                "instructions": MCP_SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":
