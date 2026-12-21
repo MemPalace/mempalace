@@ -1036,10 +1036,19 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     """
     if drawers_filed <= 0:
         return
-    try:
-        from .hallways import compute_hallways_for_wing
+    from .config import MempalaceConfig
+    from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+    try:
+        compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=config,
+            max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+        )
+    except WingTooLargeForHallways as exc:
+        # One line per mine: the wing, the cap setting and the rebuild command.
+        print(f"  {exc}")
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
