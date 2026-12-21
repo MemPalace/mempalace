@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "mempalace": {
+      "url": "http://localhost:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer <token from ~/.mempalace/server/<key>/token>"
+      }
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.devin/hooks/mcp_validate.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}

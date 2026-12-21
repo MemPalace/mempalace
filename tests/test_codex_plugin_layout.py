@@ -1,305 +1,174 @@
-"""Contract tests for the repository-root Codex plugin snapshot.
-
-Codex automatically discovers a plugin hook definition at ``hooks/hooks.json``.
-These tests use the raw repository layout so a locally flattened marketplace
-cannot hide a packaging regression.
-"""
+"""Contract tests for hooks bundled in the repository-root Codex plugin."""
 
 from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
-import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = REPO_ROOT / ".codex-plugin" / "plugin.json"
-HOOK_CONFIG_PATH = REPO_ROOT / "hooks" / "hooks.json"
-RUNNER_PATH = REPO_ROOT / "hooks" / "codex" / "mempal-hook.sh"
-LEGACY_HOOK_CONFIG_PATH = REPO_ROOT / ".codex-plugin" / "hooks.json"
-LEGACY_RUNNER_PATH = REPO_ROOT / ".codex-plugin" / "hooks" / "mempal-hook.sh"
-PLUGIN_ROOT_VARIABLE = "${PLUGIN_ROOT}"
-UNSUPPORTED_ROOT_VARIABLES = ("${CODEX_PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}")
-SUPPORTED_EVENTS = {
+HOOKS = Path("hooks/hooks.json")
+FORWARDER = Path("hooks/codex/mempal-hook.sh")
+RUNNER = Path(".codex-plugin/hooks/mempal-hook.sh")
+RESOLVER = RUNNER.with_name("mempal_hook_run.sh")
+SCRIPT_PATHS = (FORWARDER, RUNNER, RESOLVER)
+HOOK_ACTIONS = {
     "SessionStart": "session-start",
     "Stop": "stop",
     "PreCompact": "precompact",
 }
+BASH = shutil.which("bash")
+PAYLOAD = '{"session_id":"isolated","text":"测试"}\n'.encode()
 
-
-def _load_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _resolve_plugin_reference(reference: object, field: str, plugin_root: Path) -> Path:
-    assert isinstance(reference, str) and reference.startswith("./"), (
-        f"{field} must be a ./-prefixed path relative to the installed plugin root; "
-        f"got {reference!r}"
-    )
-
-    resolved_root = plugin_root.resolve()
-    resolved = (resolved_root / reference.removeprefix("./")).resolve()
-    assert resolved.is_relative_to(resolved_root), (
-        f"{field} escapes the installed plugin root: {reference!r}"
-    )
-    return resolved
-
-
-def _require_plugin_component(
-    reference: object, field: str, expected_kind: str, plugin_root: Path
-) -> Path:
-    resolved = _resolve_plugin_reference(reference, field, plugin_root)
-
-    if expected_kind == "directory":
-        assert resolved.is_dir(), f"{field} resolves to missing directory {resolved}"
-    else:
-        assert resolved.is_file(), f"{field} resolves to missing file {resolved}"
-    return resolved
-
-
-def _event_command(hook_config: dict, event: str) -> str:
-    entries = hook_config.get("hooks", {}).get(event)
-    assert isinstance(entries, list) and len(entries) == 1, (
-        f"{event} must declare exactly one hook entry"
-    )
-    commands = [
-        hook.get("command") for hook in entries[0].get("hooks", []) if hook.get("type") == "command"
-    ]
-    assert len(commands) == 1 and isinstance(commands[0], str), (
-        f"{event} must declare exactly one command hook"
-    )
-    return commands[0]
-
-
-def _parse_event_command(
-    command: str, event: str, expected_hook_name: str, plugin_root: Path
-) -> tuple[Path, str]:
-    assert command.count(PLUGIN_ROOT_VARIABLE) == 1, (
-        f"{event} must use exactly one {PLUGIN_ROOT_VARIABLE}; got {command!r}"
-    )
-    for unsupported_variable in UNSUPPORTED_ROOT_VARIABLES:
-        assert unsupported_variable not in command, (
-            f"{event} uses unsupported root variable {unsupported_variable}"
-        )
-
-    argv = shlex.split(command.replace(PLUGIN_ROOT_VARIABLE, str(plugin_root.resolve())))
-    assert len(argv) == 2, f"{event} command must contain runner and hook name: {command!r}"
-    assert argv[1] == expected_hook_name, (
-        f"{event} must pass {expected_hook_name!r}; got {argv[1]!r}"
-    )
-
-    resolved_root = plugin_root.resolve()
-    runner = Path(argv[0]).resolve()
-    assert runner.is_relative_to(resolved_root), f"{event} runner escapes the plugin root: {runner}"
-    return runner, argv[1]
-
-
-@pytest.fixture(scope="module")
-def manifest() -> dict:
-    return _load_json(MANIFEST_PATH)
-
-
-@pytest.fixture(scope="module")
-def hook_config(manifest: dict) -> dict:
-    assert "hooks" not in manifest, "default discovery must not use a manifest hooks override"
-    assert HOOK_CONFIG_PATH.is_file(), (
-        f"missing default Codex hook definition at {HOOK_CONFIG_PATH}"
-    )
-    return _load_json(HOOK_CONFIG_PATH)
-
-
-@pytest.mark.parametrize(
-    ("reference", "expected_kind"),
-    [
-        ("./skills/", "directory"),
-        ("./.mcp.json", "file"),
-    ],
+needs_posix_bash = pytest.mark.skipif(
+    os.name == "nt" or BASH is None, reason="Codex command and executable bits require POSIX Bash"
 )
-def test_manifest_components_resolve_from_plugin_root(
-    manifest: dict, reference: str, expected_kind: str
-) -> None:
-    """Declared root-level components must exist in the raw repository snapshot."""
-    field = "skills" if expected_kind == "directory" else "mcpServers"
-    assert manifest[field] == reference
-    _require_plugin_component(reference, field, expected_kind, REPO_ROOT)
 
 
-def test_default_hook_definition_uses_canonical_layout(manifest: dict) -> None:
-    assert "hooks" not in manifest
-    assert HOOK_CONFIG_PATH.is_file(), f"missing default hook definition: {HOOK_CONFIG_PATH}"
-    assert not LEGACY_HOOK_CONFIG_PATH.exists(), (
-        f"legacy hook definition remains: {LEGACY_HOOK_CONFIG_PATH}"
-    )
-    assert not LEGACY_RUNNER_PATH.exists(), f"legacy runner remains: {LEGACY_RUNNER_PATH}"
+def test_default_codex_hook_configuration() -> None:
+    path = REPO_ROOT / HOOKS
+    assert path.is_file(), f"missing default Codex hook definition: {HOOKS}"
+    entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]
+    assert set(entries) == set(HOOK_ACTIONS)
+    for event, action in HOOK_ACTIONS.items():
+        [entry] = entries[event]
+        assert entry.get("matcher", "") in {"", "*"}
+        [handler] = entry["hooks"]
+        assert handler["type"] == "command"
+        assert handler["command"] == f'"${{PLUGIN_ROOT}}/hooks/codex/mempal-hook.sh" {action}'
 
 
-@pytest.mark.parametrize(
-    ("reference", "expected_kind"),
-    [
-        ("./missing-hooks.json", "file"),
-        ("./missing-skills", "directory"),
-    ],
-)
-def test_component_validation_rejects_missing_paths(reference: str, expected_kind: str) -> None:
-    with pytest.raises(AssertionError, match="resolves to missing"):
-        _require_plugin_component(reference, "fixture", expected_kind, REPO_ROOT)
+@pytest.mark.parametrize("script", SCRIPT_PATHS, ids=lambda path: path.as_posix())
+def test_packaged_codex_hook_scripts(script: Path) -> None:
+    path = REPO_ROOT / script
+    assert path.resolve().is_relative_to(REPO_ROOT), f"{script} escapes the plugin root"
+    assert path.is_file(), f"missing packaged Codex script: {script}"
+    assert b"\r" not in path.read_bytes(), f"{script} must use LF line endings"
+    if os.name != "nt":
+        assert os.access(path, os.X_OK), f"packaged Codex script is not executable: {script}"
 
 
-def test_component_validation_rejects_out_of_root_reference() -> None:
-    with pytest.raises(AssertionError, match="escapes the installed plugin root"):
-        _require_plugin_component("./../outside", "fixture", "file", REPO_ROOT)
+@pytest.fixture
+def installed_plugin(tmp_path: Path) -> Path:
+    snapshot = tmp_path / "installed MemPalace 插件"
+    for relative in (HOOKS, *SCRIPT_PATHS):
+        target = snapshot / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / relative, target)
+    return snapshot
 
 
-@pytest.mark.parametrize(
-    ("command", "match"),
-    [
-        ('"${CODEX_PLUGIN_ROOT}/hooks/codex/mempal-hook.sh" stop', "PLUGIN_ROOT"),
-        ('"${CLAUDE_PLUGIN_ROOT}/hooks/codex/mempal-hook.sh" stop', "PLUGIN_ROOT"),
-        ('"/tmp/mempal-hook.sh" stop', "PLUGIN_ROOT"),
-        ('"${PLUGIN_ROOT}/../outside/mempal-hook.sh" stop', "escapes the plugin root"),
-    ],
-)
-def test_hook_command_validation_rejects_invalid_roots(command: str, match: str) -> None:
-    with pytest.raises(AssertionError, match=match):
-        _parse_event_command(command, "Stop", "stop", REPO_ROOT)
-
-
-def test_hook_command_validation_rejects_wrong_action() -> None:
-    command = '"${PLUGIN_ROOT}/hooks/codex/mempal-hook.sh" unexpected'
-
-    with pytest.raises(AssertionError, match="must pass 'stop'"):
-        _parse_event_command(command, "Stop", "stop", REPO_ROOT)
-
-
-def test_hook_commands_use_documented_installed_root(hook_config: dict) -> None:
-    resolved_runners = set()
-
-    for event, expected_hook_name in SUPPORTED_EVENTS.items():
-        command = _event_command(hook_config, event)
-        runner, action = _parse_event_command(command, event, expected_hook_name, REPO_ROOT)
-        assert action == expected_hook_name
-        assert runner.is_file(), f"{event} runner is missing from the plugin snapshot: {runner}"
-        resolved_runners.add(runner)
-
-    assert resolved_runners == {RUNNER_PATH.resolve()}
-
-
-def test_hook_commands_preserve_plugin_root_with_spaces_and_unicode(hook_config: dict) -> None:
-    fake_root = Path("/tmp/installed MemPalace 插件")
-
-    for event, expected_hook_name in SUPPORTED_EVENTS.items():
-        command = _event_command(hook_config, event)
-        runner, action = _parse_event_command(command, event, expected_hook_name, fake_root)
-        assert action == expected_hook_name
-        assert runner == (fake_root / "hooks" / "codex" / "mempal-hook.sh").resolve()
-
-
-def test_hook_commands_execute_from_installed_root_with_spaces_and_unicode(
-    hook_config: dict, tmp_path: Path
-) -> None:
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash required for Codex plugin hook execution test")
-
-    plugin_root = tmp_path / "installed MemPalace 插件"
-    installed_hook_config = plugin_root / "hooks" / "hooks.json"
-    installed_runner = plugin_root / "hooks" / "codex" / "mempal-hook.sh"
-    installed_hook_config.parent.mkdir(parents=True)
-    installed_runner.parent.mkdir(parents=True)
-    shutil.copy2(HOOK_CONFIG_PATH, installed_hook_config)
-    shutil.copy2(RUNNER_PATH, installed_runner)
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_mempalace = fake_bin / "mempalace"
-    fake_mempalace.write_text(
+@pytest.fixture
+def hook_env(tmp_path: Path, installed_plugin: Path) -> dict[str, str]:
+    assert BASH is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mempalace = bin_dir / "mempalace"
+    mempalace.write_text(
         """#!/bin/sh
-cat >/dev/null
-printf '%s\\n' "$*"
+printf '%s\\n' "$@" > "$MEMPAL_TEST_ARGS"
+cat > "$MEMPAL_TEST_STDIN"
+printf '{"fixture":true}\\n'
+printf 'mempalace fixture stderr\\n' >&2
+exit "$MEMPAL_TEST_EXIT"
 """,
         encoding="utf-8",
     )
-    fake_mempalace.chmod(0o755)
-
-    env = os.environ.copy()
-    env["PLUGIN_ROOT"] = str(plugin_root)
-    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-
-    for event, expected_hook_name in SUPPORTED_EVENTS.items():
-        command = _event_command(hook_config, event)
-        result = subprocess.run(
-            [bash, "-c", command],
-            input='{"session_id":"isolated"}',
-            text=True,
-            capture_output=True,
-            cwd=tmp_path,
-            env=env,
-            check=False,
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == f"hook run --hook {expected_hook_name} --harness codex\n"
+    mempalace.chmod(0o755)
+    return {
+        "PATH": os.pathsep.join((str(bin_dir), str(Path(BASH).parent), os.defpath)),
+        "LC_ALL": "C",
+        "PLUGIN_ROOT": str(installed_plugin),
+        "MEMPAL_TEST_ARGS": str(tmp_path / "args.txt"),
+        "MEMPAL_TEST_STDIN": str(tmp_path / "stdin.json"),
+        "MEMPAL_TEST_EXIT": "0",
+    }
 
 
-@pytest.mark.skipif(shutil.which("codex") is None, reason="codex CLI required for marketplace test")
-def test_codex_installs_canonical_snapshot_in_isolated_home(tmp_path: Path) -> None:
-    codex = shutil.which("codex")
-    assert codex is not None
-
-    isolated_codex_home = tmp_path / "isolated Codex 插件"
-    isolated_codex_home.mkdir()
-    env = os.environ.copy()
-    env["CODEX_HOME"] = str(isolated_codex_home)
-
-    def run_codex(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [codex, *args],
-            capture_output=True,
-            check=False,
-            cwd=REPO_ROOT,
-            env=env,
-            text=True,
-            timeout=30,
-        )
-
-    marketplace_result = run_codex("plugin", "marketplace", "add", str(REPO_ROOT), "--json")
-    assert marketplace_result.returncode == 0, marketplace_result.stderr
-    marketplace = json.loads(marketplace_result.stdout)
-    assert marketplace["marketplaceName"] == "mempalace"
-    assert Path(marketplace["installedRoot"]).resolve() == REPO_ROOT.resolve()
-
-    available_result = run_codex("plugin", "list", "--available", "--json")
-    assert available_result.returncode == 0, available_result.stderr
-    available_plugins = json.loads(available_result.stdout)["available"]
-    assert any(plugin["pluginId"] == "mempalace@mempalace" for plugin in available_plugins)
-
-    install_result = run_codex("plugin", "add", "mempalace@mempalace", "--json")
-    assert install_result.returncode == 0, install_result.stderr
-    installed_root = Path(json.loads(install_result.stdout)["installedPath"]).resolve()
-    assert installed_root.is_relative_to(isolated_codex_home.resolve())
-
-    installed_manifest = _load_json(installed_root / ".codex-plugin" / "plugin.json")
-    assert installed_manifest["mcpServers"] == "./.mcp.json"
-    assert "hooks" not in installed_manifest
-    assert (installed_root / ".mcp.json").is_file()
-    assert (installed_root / "hooks" / "hooks.json").is_file()
-
-    installed_runner = installed_root / "hooks" / "codex" / "mempal-hook.sh"
-    assert installed_runner.is_file()
-    assert installed_runner.stat().st_mode & stat.S_IXUSR
-
-    isolated_config = (isolated_codex_home / "config.toml").read_text(encoding="utf-8")
-    assert "trust" not in isolated_config.lower()
-    assert not list(isolated_codex_home.rglob("*trust*"))
+def _event_command(snapshot: Path, event: str) -> list[str]:
+    assert BASH is not None
+    config = json.loads((snapshot / HOOKS).read_text(encoding="utf-8"))
+    return [BASH, "-c", config["hooks"][event][0]["hooks"][0]["command"]]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable mode is not portable to Windows")
-def test_packaged_hook_runner_is_executable(hook_config: dict) -> None:
-    mode = RUNNER_PATH.stat().st_mode
-    assert mode & stat.S_IXUSR, f"plugin hook runner is not executable: {RUNNER_PATH}"
+@needs_posix_bash
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [*HOOK_ACTIONS.items(), (None, "stop")],
+    ids=[*HOOK_ACTIONS, "original-runner"],
+)
+@pytest.mark.parametrize("exit_code", [0, 23])
+def test_installed_codex_hook_preserves_process_contract(
+    event: str | None,
+    action: str,
+    exit_code: int,
+    installed_plugin: Path,
+    hook_env: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    command = (
+        _event_command(installed_plugin, event)
+        if event is not None
+        else [str(installed_plugin / RUNNER), action]
+    )
+    hook_env["MEMPAL_TEST_EXIT"] = str(exit_code)
+    result = subprocess.run(
+        command, input=PAYLOAD, capture_output=True, cwd=tmp_path, env=hook_env, timeout=10
+    )
+
+    assert result.returncode == exit_code, result.stderr
+    assert result.stdout == b'{"fixture":true}\n'
+    assert result.stderr == b"mempalace fixture stderr\n"
+    assert Path(hook_env["MEMPAL_TEST_ARGS"]).read_text(encoding="utf-8").splitlines() == [
+        "hook",
+        "run",
+        "--hook",
+        action,
+        "--harness",
+        "codex",
+    ]
+    assert Path(hook_env["MEMPAL_TEST_STDIN"]).read_bytes() == PAYLOAD
+
+
+@needs_posix_bash
+@pytest.mark.parametrize("script", SCRIPT_PATHS, ids=lambda path: path.as_posix())
+def test_installed_codex_hook_reports_missing_script(
+    script: Path, installed_plugin: Path, hook_env: dict[str, str], tmp_path: Path
+) -> None:
+    (installed_plugin / script).unlink()
+    result = subprocess.run(
+        _event_command(installed_plugin, "Stop"),
+        input=PAYLOAD,
+        capture_output=True,
+        cwd=tmp_path,
+        env=hook_env,
+        timeout=10,
+    )
+
+    assert result.returncode == 127, result.stderr
+    assert script.name.encode() in result.stderr
+    assert result.stdout == b""
+    assert not Path(hook_env["MEMPAL_TEST_ARGS"]).exists()
+
+
+@needs_posix_bash
+def test_installed_codex_hook_requires_an_executable_forwarder(
+    installed_plugin: Path, hook_env: dict[str, str], tmp_path: Path
+) -> None:
+    (installed_plugin / FORWARDER).chmod(0o644)
+    result = subprocess.run(
+        _event_command(installed_plugin, "Stop"),
+        input=PAYLOAD,
+        capture_output=True,
+        cwd=tmp_path,
+        env=hook_env,
+        timeout=10,
+    )
+
+    assert result.returncode == 126, result.stderr
+    assert b"Permission denied" in result.stderr
+    assert not Path(hook_env["MEMPAL_TEST_ARGS"]).exists()

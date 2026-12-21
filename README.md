@@ -45,6 +45,35 @@ Architecture, concepts, and mining flows:
 
 ## Install
 
+### Agent-guided setup
+
+Install the MemPalace skills first, then ask your coding agent to set up
+MemPalace. The setup skill detects your system, installs the Python package,
+configures MCP, and asks whether you want a private local palace, a shared-brain
+hub, or a client connected to an existing hub:
+
+```bash
+npx skills add MemPalace/mempalace
+```
+
+The repository exposes four skills: `mempalace` for guided installation and
+operations, `mempalace-recall` for search-before-answer recall,
+`mempalace-task` for logstream delegation, and `mempalace-logstream` for the
+coordination rules of agents that keep only the memory rules in their system
+prompt (`mempalace rules --coordination skill`). Installing a skill does not by
+itself install the MemPalace CLI or MCP server; the setup skill guides the
+agent through those system changes and verifies the live connection.
+
+During guided setup the agent can offer weekly stable-release checks. They are
+disabled by default, contact only PyPI when enabled, and never install updates
+automatically. Cached availability appears in scoped `mempalace_status` fields
+for the serving runtime and, when a local proxy is present, its client runtime,
+allowing the agent to explain the release and request authorization before showing an exact
+upgrade plan. Setup records whether the runtime came from `uv tool`, `pipx`, or
+`pip` so the plan never proposes an upgrade command for the wrong installation.
+
+### Direct CLI setup
+
 MemPalace ships a CLI, so install it in an isolated environment to avoid
 PEP 668 errors on Debian/Ubuntu/Homebrew Pythons and to keep mempalace's
 deps (`chromadb`, `numpy`, `grpcio`, …) from conflicting with anything
@@ -159,6 +188,33 @@ Note that a build from a clone uses whatever branch you checked out; `develop`
 is the default branch, so pull the published image if you want the released
 version.
 
+#### Remote stdio over SSH
+
+If the MemPalace container is already running on another host, use a command
+like this as your MCP client's stdio launcher.
+
+```bash
+ssh -T user@host docker exec -i mempalace python -m mempalace.mcp_server
+```
+
+SSH's `-T` disables terminal allocation. Docker's `-i` keeps stdin attached
+for JSON-RPC. Replace `user@host` and `mempalace` with your SSH destination and
+container name.
+
+Each stdio connection starts its own MemPalace server process inside the
+container. The processes can share the same palace files, and each can load
+its own database and embedding model state. Total memory usage can grow with
+more open sessions. Memory per process depends on the workload.
+
+To disconnect, let outstanding requests finish, then have the client or
+bridge close stdin and wait for the command to exit. MemPalace shuts down
+when it reads end-of-file on stdin. If the bridge keeps the connection open
+after a chat ends, the server can stay alive. Run `docker top mempalace` on
+the Docker host to check whether the process exited.
+
+For many long-lived clients, use a single shared MCP server over HTTP. See
+the [remote server guide](website/guide/remote-server.md).
+
 ## Storage backends
 
 ChromaDB is the default and needs no configuration. MemPalace also ships a
@@ -169,15 +225,31 @@ non-default backend is opt-in.
 | Backend | Mode | Install | Namespaces | Lexical | Configure with |
 | ------- | ---- | ------- | :--------: | :-----: | -------------- |
 | `chroma` _(default)_ | Local (embedded) | bundled | – | ✓ | – |
-| `sqlite_exact` | Local (exact) | bundled | – | ✓ | – |
+| `sqlite_exact` | Local (exact NumPy) | bundled | – | ✓ | – |
+| `rust_exact` | Local (native vectors) | wheel / compiled | – | ✓ | – |
 | `milvus` | Local (Lite) · Server opt-in | `mempalace[milvus]` | ✓ | ✓ | `MEMPALACE_MILVUS_URI` |
 | `qdrant` | Server (REST) | bundled | ✓ | ✓ | `MEMPALACE_QDRANT_URL` |
 | `pgvector` | Server (Postgres) | `mempalace[pgvector]` | ✓ | ✓ | `MEMPALACE_PGVECTOR_DSN` |
 
 Select with `--backend <name>`, `MEMPALACE_BACKEND=<name>`, or
-`"backend": "<name>"` in `config.json`. See
-[Storage backends](/guide/configuration#storage-backends) for connection
-variables, namespace behavior, and deployment notes.
+`"backend": "<name>"` in `config.json`. `rust_exact` uses the exact same `sqlite_exact.sqlite3` file on disk as `sqlite_exact` with zero data migration. See [native installation and vector CLI usage](crates/README.md) for the separately distributed wheel and executables.
+
+New GitHub releases include a `SHA256SUMS` file for the native wheels and executables
+published by the release workflow. To download and check those files, replace
+`vX.Y.Z` with the release tag:
+
+```bash
+gh release download vX.Y.Z --repo MemPalace/mempalace --dir mempalace-release
+cd mempalace-release
+sha256sum --check SHA256SUMS  # macOS: shasum -a 256 -c SHA256SUMS
+```
+
+Older releases may not have this file. The manifest checks file integrity; it
+does not independently authenticate the release.
+
+### Native vector search
+
+`rust_exact` and the standalone `mempalace-native` CLI scan the same `sqlite_exact` database with a native Rust engine. The `rust_exact` adapter falls back to the Python backend for complex filters, requests for returned embeddings, and installs without the native extension; the `mempalace-native` executable is Rust-only and has no Python fallback. No benchmark figures are published for this release; `mempalace-native bench --db <sqlite_exact.sqlite3>` measures it on your own data. See [`crates/`](crates/) for the core workspace, PyO3 bindings, and native CLI.
 
 ## Quickstart
 
@@ -191,6 +263,9 @@ mempalace search "why did we switch to GraphQL"
 
 # Load context for a new session
 mempalace wake-up
+
+# Score how well organized the palace is (read-only, safe while the MCP server runs)
+mempalace audit
 ```
 
 For Claude Code, Gemini CLI, [Antigravity](https://mempalaceofficial.com/guide/antigravity.html),
@@ -247,7 +322,7 @@ own research page for their published numbers.
 git clone https://github.com/MemPalace/mempalace.git
 cd mempalace
 uv sync --extra dev   # or: pip install -e ".[dev]"
-# see benchmarks/README.md for dataset download commands
+# see benchmarks/BENCHMARKS.md for dataset download commands
 uv run python benchmarks/longmemeval_bench.py /path/to/longmemeval_s_cleaned.json
 ```
 
@@ -262,7 +337,7 @@ Usage and tool reference:
 
 ## MCP server
 
-44 MCP tools cover palace reads/writes, knowledge-graph operations,
+47 MCP tools cover palace reads/writes, knowledge-graph operations,
 cross-wing navigation, drawer management, agent diaries, and agent
 coordination (logstream events + artifact handoffs). Installation
 and the full tool list:
@@ -299,10 +374,17 @@ verbatim drawer per user/assistant message, idempotent and resume-safe.
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - A vector-store backend (ChromaDB by default)
-- ~300 MB disk for the embedding model. Onboarding (`python -m mempalace.onboarding`) offers `embeddinggemma-300m` (multilingual, 100+ languages, recommended) or `all-MiniLM-L6-v2` (English-only, ~30 MB). See the docstring at [`mempalace/embedding.py`](mempalace/embedding.py) for details and migration notes.
+- ~300 MB disk for the embedding model. Pick it with `mempalace init --embedding-model`: `embeddinggemma` (embeddinggemma-300m, multilingual, 100+ languages, recommended) or `minilm` (all-MiniLM-L6-v2, English-only, ~30 MB). See the docstring at [`mempalace/embedding.py`](mempalace/embedding.py) for details and migration notes.
 - Optional — compute embeddings on a server instead of locally. Set `embedding_model: "openai-compat"` in `~/.mempalace/config.json` together with `embedding_api_url` / `embedding_api_model` (and `embedding_api_key` if the server needs auth) to use any OpenAI-compatible `/v1/embeddings` endpoint — LM Studio, llama.cpp, vLLM, Ollama's OpenAI shim, or a self-hosted server (e.g. a larger multilingual or GPU-served embedder). Each key is overridable via the matching `MEMPALACE_EMBEDDING_API_*` env var. When the endpoint is on your machine or LAN, no content leaves your network. Switching to it requires `mempalace repair rebuild-index` (different vector space).
+
+For GPU setup, see the [model/device support table](website/guide/configuration.md#embedding-models-and-devices).
+On Apple Silicon, CPU is expected for MiniLM and EmbeddingGemma ONNX: MiniLM
+disables CoreML, while EmbeddingGemma excludes it from automatic selection to
+avoid invalid vectors. Experimental [EmbeddingGemma 2](docs/embeddinggemma2.md)
+supports PyTorch MPS with health checks and CPU fallback. Changing models on an
+existing palace requires re-embedding; changing only the device does not.
 
 No API key is required for the core benchmark path.
 
@@ -324,9 +406,9 @@ PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 MIT — see [LICENSE](LICENSE).
 
 <!-- Link Definitions -->
-[version-shield]: https://img.shields.io/badge/version-3.7.1-4dc9f6?style=flat-square&labelColor=0a0e14
+[version-shield]: https://img.shields.io/badge/version-3.13.0-4dc9f6?style=flat-square&labelColor=0a0e14
 [release-link]: https://github.com/MemPalace/mempalace/releases
-[python-shield]: https://img.shields.io/badge/python-3.9+-7dd8f8?style=flat-square&labelColor=0a0e14&logo=python&logoColor=7dd8f8
+[python-shield]: https://img.shields.io/badge/python-3.10+-7dd8f8?style=flat-square&labelColor=0a0e14&logo=python&logoColor=7dd8f8
 [python-link]: https://www.python.org/
 [license-shield]: https://img.shields.io/badge/license-MIT-b0e8ff?style=flat-square&labelColor=0a0e14
 [license-link]: https://github.com/MemPalace/mempalace/blob/main/LICENSE

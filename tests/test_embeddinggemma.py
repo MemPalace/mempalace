@@ -24,7 +24,6 @@ import mempalace.embedding as embedding  # noqa: E402  (after importorskip)
 @pytest.fixture(autouse=True)
 def isolate_embedding_state(monkeypatch):
     monkeypatch.setattr(embedding, "_EF_CACHE", {})
-    monkeypatch.setattr(embedding, "_WARNED", set())
 
 
 def _make_fake_session(out_dim=768):
@@ -95,9 +94,11 @@ def patched_lazy_load(monkeypatch):
     each was called (e.g. confirm lazy-load caches after first call).
     """
     calls = {"hf_hub_download": 0, "InferenceSession": 0, "Tokenizer.from_file": 0}
+    calls["download_revisions"] = []
 
     def fake_download(repo, filename=None, subfolder=None, **kwargs):
         calls["hf_hub_download"] += 1
+        calls["download_revisions"].append(kwargs.get("revision"))
         return f"/tmp/fake/{subfolder or ''}/{filename}"
 
     fake_session_cls = _make_fake_session()
@@ -137,6 +138,19 @@ def test_lazy_load_runs_once(patched_lazy_load):
     assert patched_lazy_load["hf_hub_download"] == 3  # model + weights + tokenizer, once
     assert patched_lazy_load["InferenceSession"] == 1
     assert patched_lazy_load["Tokenizer.from_file"] == 1
+
+
+def test_every_download_is_pinned_to_one_commit(patched_lazy_load):
+    """Model, weights and tokenizer come from the same pinned commit.
+
+    A full 40-hex commit hash is what lets huggingface_hub serve a cached file
+    without resolving ``main`` on the Hub first; a branch or tag name would
+    still make that request on every cold load.
+    """
+    embedding.EmbeddinggemmaONNX()(["one"])
+    revision = embedding._EMBEDDINGGEMMA_REVISION
+    assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+    assert patched_lazy_load["download_revisions"] == [revision] * 3
 
 
 def test_output_shape_is_truncated_to_384(patched_lazy_load):
@@ -506,6 +520,78 @@ def test_concurrent_first_calls_load_model_once(patched_lazy_load, monkeypatch):
     assert all(r is not None and len(r) == 1 for r in results)
 
 
+class _InFlightSession(_MarkerSession):
+    """Record the most ``run()`` calls that were ever in flight at once."""
+
+    def __init__(self, rendezvous=None):
+        self._rendezvous = rendezvous
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self.max_in_flight = 0
+
+    def run(self, output_names, feed):
+        with self._lock:
+            self._in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self._in_flight)
+        try:
+            if self._rendezvous is not None:
+                self._rendezvous.wait(timeout=5)
+            else:
+                time.sleep(0.05)  # widen the window an unguarded run would overlap in
+            return super().run(output_names, feed)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+
+def _embed_from_threads(ef, n_threads):
+    errors = []
+
+    def worker(slot):
+        try:
+            ef([f"doc {slot}"])
+        except Exception as exc:  # surfaced below; a thread cannot fail the test itself
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(slot,)) for slot in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors
+
+
+def test_dml_session_runs_one_call_at_a_time(patched_lazy_load):
+    """DirectML must never see two concurrent run() calls on one session.
+
+    ONNX Runtime does not support that on DirectML; it faults with an access
+    violation inside onnxruntime and takes the MCP HTTP server down, whose
+    request threads all embed through one cached EF instance.
+    """
+    session = _InFlightSession()
+    ef = _marker_ef(patched_lazy_load, session=session)
+    ef._providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    _embed_from_threads(ef, 4)
+
+    assert session.max_in_flight == 1
+
+
+def test_cpu_session_runs_stay_concurrent(patched_lazy_load):
+    """The DirectML guard must not serialize providers that run concurrently.
+
+    The fake session blocks each run() until a second one arrives, so a
+    serialized CPU path would break the barrier instead of passing.
+    """
+    session = _InFlightSession(rendezvous=threading.Barrier(2))
+    ef = _marker_ef(patched_lazy_load, session=session)
+    ef._providers = ["CPUExecutionProvider"]
+
+    _embed_from_threads(ef, 2)
+
+    assert session.max_in_flight == 2
+
+
 def test_concurrent_get_embedding_function_single_instance(monkeypatch):
     """Concurrent cache misses must converge on one shared EF instance.
 
@@ -514,7 +600,9 @@ def test_concurrent_get_embedding_function_single_instance(monkeypatch):
     instance and each one later loads its own copy of the model.
     """
     monkeypatch.setattr(
-        embedding, "_resolve_providers", lambda device: (["CPUExecutionProvider"], "cpu")
+        embedding,
+        "_resolve_providers",
+        lambda device, model=None: (["CPUExecutionProvider"], "cpu"),
     )
     barrier = threading.Barrier(2)
     instances = [None, None]
@@ -536,7 +624,9 @@ def test_concurrent_get_embedding_function_single_instance(monkeypatch):
 def test_get_embedding_function_dispatches_to_embeddinggemma(monkeypatch):
     """model='embeddinggemma' must build EmbeddinggemmaONNX, not the MiniLM EF."""
     monkeypatch.setattr(
-        embedding, "_resolve_providers", lambda device: (["CPUExecutionProvider"], "cpu")
+        embedding,
+        "_resolve_providers",
+        lambda device, model=None: (["CPUExecutionProvider"], "cpu"),
     )
     ef = embedding.get_embedding_function(device="cpu", model="embeddinggemma")
     assert isinstance(ef, embedding.EmbeddinggemmaONNX)
@@ -556,7 +646,9 @@ def test_cache_key_separates_models(monkeypatch):
 
     monkeypatch.setattr(embedding, "_build_ef_class", lambda: DummyMiniLM)
     monkeypatch.setattr(
-        embedding, "_resolve_providers", lambda device: (["CPUExecutionProvider"], "cpu")
+        embedding,
+        "_resolve_providers",
+        lambda device, model=None: (["CPUExecutionProvider"], "cpu"),
     )
 
     ml = embedding.get_embedding_function(device="cpu", model="minilm")
@@ -582,6 +674,177 @@ def test_missing_deps_raise_helpful_error(monkeypatch):
     ef = embedding.EmbeddinggemmaONNX()
     with pytest.raises(ImportError, match=r"pip install.*mempalace"):
         ef(["anything"])
+
+
+# ---------------------------------------------------------------------------
+# Provider health probe
+#
+# CoreML supports only a fraction of embeddinggemma's quantized graph (~280 of
+# 1647 nodes over 100+ partitions) and returns an all-NaN last_hidden_state
+# without raising — the pooled vector then comes back NaN or all-zero
+# depending on the partitioning. A degenerate vector written to the palace is
+# unrecoverable without a re-embed, so the loader must never hand one out.
+# ---------------------------------------------------------------------------
+
+
+class _ProviderOut:
+    def __init__(self, name):
+        self.name = name
+
+
+def _patch_provider_sensitive_session(monkeypatch, verdict):
+    """Patch InferenceSession with a session whose output depends on providers.
+
+    ``verdict(providers)`` returns ``"ok"``, ``"nan"`` or ``"zeros"``. Returns
+    ``(builds, runs)`` — the provider list of every session constructed, and
+    the provider list of every ``run`` call — so tests can assert both the
+    fallback rebuild and the cost of the probe on the healthy path.
+    """
+    import onnxruntime
+
+    builds: list[list[str]] = []
+    runs: list[list[str]] = []
+
+    class _Session:
+        def __init__(self, providers):
+            self.providers = list(providers)
+
+        def get_providers(self):
+            return self.providers
+
+        def get_outputs(self):
+            return [_ProviderOut("last_hidden_state"), _ProviderOut("sentence_embedding")]
+
+        def run(self, _output_names, feed):
+            runs.append(self.providers)
+            batch, length = feed["input_ids"].shape
+            sent = np.arange(batch * 768, dtype=np.float32).reshape(batch, 768) + 1.0
+            outcome = verdict(self.providers)
+            if outcome == "nan":
+                sent[:] = np.nan
+            elif outcome == "zeros":
+                sent[:] = 0.0
+            last_hidden = np.zeros((batch, length, 768), dtype=np.float32)
+            return [last_hidden, sent]
+
+    def fake_ctor(_model_path, sess_options=None, providers=None):
+        builds.append(list(providers or []))
+        return _Session(providers or [])
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", fake_ctor)
+    return builds, runs
+
+
+def _accelerator_returns(bad):
+    return lambda providers: bad if providers != ["CPUExecutionProvider"] else "ok"
+
+
+@pytest.mark.parametrize("bad", ["nan", "zeros"])
+def test_degenerate_accelerator_output_falls_back_to_cpu(
+    patched_lazy_load, monkeypatch, caplog, bad
+):
+    """A provider returning NaN or all-zero vectors must be abandoned for CPU.
+
+    Both shapes are real CoreML behaviour on Apple Silicon — which one you get
+    depends on how the graph happens to be partitioned that run.
+    """
+    builds, _ = _patch_provider_sensitive_session(monkeypatch, _accelerator_returns(bad))
+
+    ef = embedding.EmbeddinggemmaONNX(
+        preferred_providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    )
+    out = np.asarray(ef(["texto de prueba"]))
+
+    assert np.isfinite(out).all(), "no NaN/Inf may reach the caller"
+    assert np.linalg.norm(out) > 0.0, "an all-zero vector is as unusable as NaN"
+    assert builds == [
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        ["CPUExecutionProvider"],
+    ], "the failed session must be rebuilt CPU-only"
+    assert ef._providers == ["CPUExecutionProvider"], "the fallback must be visible on the EF"
+    assert "CoreMLExecutionProvider" in caplog.text and "falling back" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["nan", "zeros"])
+def test_device_label_updates_after_the_accelerator_health_check(
+    patched_lazy_load, monkeypatch, bad
+):
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+    _patch_provider_sensitive_session(monkeypatch, _accelerator_returns(bad))
+    ef = embedding.get_embedding_function("coreml", "embeddinggemma")
+    assert embedding.describe_device("coreml", "embeddinggemma") == "coreml"
+
+    ef(["texto de prueba"])
+
+    assert embedding.describe_device("coreml", "embeddinggemma") == "cpu"
+
+
+def test_healthy_accelerator_is_kept(patched_lazy_load, monkeypatch):
+    """The probe must not punish a provider that works — only reject bad ones."""
+    builds, _ = _patch_provider_sensitive_session(monkeypatch, lambda providers: "ok")
+
+    ef = embedding.EmbeddinggemmaONNX(
+        preferred_providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+    )
+    out = np.asarray(ef(["texto de prueba"]))
+
+    assert np.isfinite(out).all()
+    assert builds == [["CUDAExecutionProvider", "CPUExecutionProvider"]], "no rebuild expected"
+    assert ef._providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_cpu_only_load_skips_the_probe(patched_lazy_load, monkeypatch):
+    """The default path pays nothing: CPU is the fallback, so probing it buys
+    nothing and would add a forward pass to every cold start."""
+    builds, runs = _patch_provider_sensitive_session(monkeypatch, lambda providers: "ok")
+
+    ef = embedding.EmbeddinggemmaONNX(preferred_providers=["CPUExecutionProvider"])
+    ef(["texto de prueba"])
+
+    assert builds == [["CPUExecutionProvider"]]
+    assert len(runs) == 1, "only the caller's own forward pass"
+
+
+def test_degenerate_cpu_fallback_raises_instead_of_returning_nan(patched_lazy_load, monkeypatch):
+    """With no healthy provider left, fail loudly.
+
+    Verbatim storage is the promise; a palace quietly filled with NaN vectors
+    cannot be searched and cannot be told apart from a healthy one after the
+    fact.
+    """
+    _patch_provider_sensitive_session(monkeypatch, lambda providers: "nan")
+
+    ef = embedding.EmbeddinggemmaONNX(
+        preferred_providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    )
+    with pytest.raises(RuntimeError, match="degenerate"):
+        ef(["texto de prueba"])
+
+
+@pytest.mark.parametrize("device", ["auto", "coreml", "cpu"])
+def test_no_device_setting_can_produce_nan_vectors(patched_lazy_load, monkeypatch, device):
+    """End-to-end regression: no embedding_device may yield NaN for this model.
+
+    Covers both layers at once — auto never selects CoreML, and an explicit
+    coreml is caught by the probe — against a runtime that advertises CoreML
+    and poisons any accelerator session.
+    """
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+    monkeypatch.setattr(embedding, "_resolve_intra_op_threads", lambda: 0)
+    _patch_provider_sensitive_session(monkeypatch, _accelerator_returns("nan"))
+
+    ef = embedding.get_embedding_function(device=device, model="embeddinggemma")
+    out = np.asarray(ef(["texto de prueba", "otro documento"]))
+
+    assert out.shape == (2, 384)
+    assert np.isfinite(out).all()
+    assert np.allclose(np.linalg.norm(out, axis=1), 1.0)
 
 
 def test_config_embedding_model_env_override(monkeypatch):
