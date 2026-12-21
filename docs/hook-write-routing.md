@@ -87,14 +87,15 @@ A daemon a hook started exits after 30 minutes with nothing running or queued
 again. `mempalace daemon start` keeps running unless configured:
 
     MEMPALACE_DAEMON_IDLE_EXIT_MINUTES=30  # or daemon.idle_exit_minutes; 0 = never
- 
+
 Step 2 needs a daemon that runs the hook's queue schema: the `/health` reply
 names it as `queue_schema`. A daemon still running from before an upgrade
 names none. It would ignore the checkpoint ack, so the marker would never move
 and every Stop would file the checkpoint again, and its queue file must not be
 migrated under it. For such a daemon, and for any other `queue_schema`, the
 hook submits over HTTP instead, waits for a checkpoint as before, and writes
-the ack itself. Restarting the daemon ends this.
+the ack itself. A reachable daemon on another schema also prevents
+auto-start, including at SessionStart. Restarting the daemon ends this.
 
 ### Where a daemon mine runs
 
