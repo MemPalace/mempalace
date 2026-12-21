@@ -125,18 +125,120 @@ class WindowProfile:
 def _untruncated(tokenizer):
     from tokenizers import Tokenizer
 
+    # 1.0 compiled tokenizers are immutable. Override both defaults per call.
+    if hasattr(tokenizer, "compile"):
+        tokenizer = tokenizer.compile()
+    if hasattr(tokenizer, "tokenize"):
+        return tokenizer, {"padding": None, "truncation": None}
+
     copy = Tokenizer.from_str(tokenizer.to_str())
     copy.no_truncation()
     copy.no_padding()
-    return copy
+    return copy, {}
 
 
-def _offsets_fn(tokenizer) -> Callable[[str], list]:
+def _gemma_offsets(text, pieces):
+    # Gemma replaces each space with ▁. Byte fallback emits one piece per
+    # UTF-8 byte, all pointing at the same original character.
+    source = text.replace(" ", "▁")
+    pos = 0
+    remaining = b""
+    for piece in pieces:
+        if piece.startswith("<0x") and len(piece) == 6 and not source.startswith(piece, pos):
+            if not remaining:
+                remaining = text[pos].encode()
+            if piece != f"<0x{remaining[0]:02X}>":
+                raise ValueError("Unaligned Gemma byte token")
+            remaining = remaining[1:]
+            yield pos, pos + 1
+            if not remaining:
+                pos += 1
+        else:
+            if remaining or not source.startswith(piece, pos):
+                raise ValueError("Unaligned Gemma token")
+            yield pos, pos + len(piece)
+            pos += len(piece)
+    if remaining or pos != len(text):
+        raise ValueError("Incomplete Gemma token alignment")
+
+
+def _minilm_offsets(text, pieces):
+    # Retain source indices through BertNormalizer's cleaning, accent
+    # stripping and lowercasing. WordPiece continuations omit the ## marker.
+    import re
+    import string
+    import unicodedata as ud
+
+    indices = []
+    chars = []
+    for i, char in enumerate(text):
+        if char in "\t\r\n" or ud.category(char).startswith("Z"):
+            char = " "
+        elif char == "\ufffd" or ud.category(char).startswith("C"):
+            continue
+        for part in ud.normalize("NFD", char):
+            if ud.category(part) != "Mn":
+                for lower in part.lower():
+                    chars.append(lower)
+                    indices.append(i)
+    source = "".join(chars)
+
+    # BertNormalizer isolates these ideographs even next to unknown words.
+    chinese = re.compile(
+        "[\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff"
+        "\\U00020000-\\U0002a6df\\U0002a700-\\U0002b73f\\U0002b740-\\U0002b81f"
+        "\\U0002b820-\\U0002ceaf\\U0002f800-\\U0002fa1f]"
+    )
+
+    def isolated(char):
+        return (
+            char in string.punctuation or ud.category(char).startswith("P") or chinese.match(char)
+        )
+
+    pos = 0
+    for piece in pieces:
+        while pos < len(source) and source[pos] == " ":
+            pos += 1
+        start = pos
+        token = piece.removeprefix("##").lower()
+        if source.startswith(token, pos):
+            pos += len(token)
+        elif piece == "[UNK]":
+            # An unknown WordPiece consumes one whole BERT pre-token.
+            pos += 1
+            if not isolated(source[start]):
+                while pos < len(source) and source[pos] != " " and not isolated(source[pos]):
+                    pos += 1
+        else:
+            raise ValueError("Unaligned MiniLM token")
+        yield indices[start], indices[pos - 1] + 1
+    if source[pos:].strip(" "):
+        raise ValueError("Incomplete MiniLM token alignment")
+
+
+def _offsets_fn(tokenizer, model_name=None) -> Callable[[str], list]:
     from .config import strip_lone_surrogates
+
+    whole_input = False
+    if hasattr(tokenizer, "compile"):
+        whole_input = tokenizer.pre_tokenizer is None and tokenizer.normalizer is None
+        tokenizer = tokenizer.compile()
 
     def offsets(text: str) -> list:
         # One replacement character per undecodable byte preserves parent offsets.
-        return list(tokenizer.encode(strip_lone_surrogates(text), add_special_tokens=False).offsets)
+        text = strip_lone_surrogates(text)
+        if hasattr(tokenizer, "tokenize"):
+            # 1.0 Encoding has ids but no offsets. Align the actual untruncated
+            # pieces to the source, never to a decoded approximation of it.
+            pieces = tokenizer.tokenize(
+                text, add_special_tokens=False, padding=None, truncation=None
+            )
+            if model_name == "embeddinggemma":
+                return list(_gemma_offsets(text, pieces))
+            if whole_input and len(pieces) == 1:
+                return [(0, len(text))]
+            return list(_minilm_offsets(text, pieces))
+        return list(tokenizer.encode(text, add_special_tokens=False).offsets)
 
     return offsets
 
@@ -155,9 +257,9 @@ def window_tokenizer(ef, model_name: str) -> Optional[WindowTokenizer]:
         max_tokens = getattr(ef, "max_tokens", None)
         if base is None or not callable(max_tokens):
             return None
-        tok = _untruncated(base)
-        specials = len(tok.encode("").ids)
-        return WindowTokenizer(_offsets_fn(tok), int(max_tokens()) - specials)
+        tok, options = _untruncated(base)
+        specials = len(tok.encode("", **options).ids)
+        return WindowTokenizer(_offsets_fn(tok, model_name), int(max_tokens()) - specials)
     if model_name == "embeddinggemma":
         from .embedding import _EMBEDDINGGEMMA_MAX_LEN, _EMBEDDINGGEMMA_PREFIX
 
@@ -167,10 +269,10 @@ def window_tokenizer(ef, model_name: str) -> Optional[WindowTokenizer]:
         base = getattr(ef, "_tokenizer", None)
         if base is None:
             return None
-        tok = _untruncated(base)
-        reserved = len(tok.encode(_EMBEDDINGGEMMA_PREFIX).ids)
+        tok, options = _untruncated(base)
+        reserved = len(tok.encode(_EMBEDDINGGEMMA_PREFIX, **options).ids)
         # Prefix and text tokenized together can merge one token at the seam.
-        return WindowTokenizer(_offsets_fn(tok), _EMBEDDINGGEMMA_MAX_LEN - reserved - 1)
+        return WindowTokenizer(_offsets_fn(tok, model_name), _EMBEDDINGGEMMA_MAX_LEN - reserved - 1)
     return None
 
 

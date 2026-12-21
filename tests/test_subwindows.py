@@ -409,6 +409,19 @@ def test_real_minilm_tokenizer_windows_past_256_tokens():
         pytest.skip(f"MiniLM tokenizer unavailable: {exc}")
     tokenizer = subwindows.window_tokenizer(ef, "minilm")
 
+    assert tokenizer.offsets(" Hey café e\u0301! word123 中文 🙀🙀 ok") == [
+        (1, 4),
+        (5, 9),
+        (10, 11),
+        (12, 13),
+        (14, 18),
+        (18, 20),
+        (20, 21),
+        (22, 23),
+        (23, 24),
+        (25, 27),
+        (28, 30),
+    ]
     assert tokenizer.budget == 254  # 256 minus [CLS] and [SEP]
     assert plan_windows("short text", tokenizer, 64) == []
     text = " ".join(f"word{i}" for i in range(400))
@@ -550,6 +563,34 @@ def test_sweep_indexes_the_message_it_wrote(window_palace, tmp_path):
     )
     assert sweep(str(transcript), palace)["drawers_added"] == 1
     assert _window_rows(palace)
+
+
+def test_minilm_alignment_preserves_source_indices_after_normalization():
+    pieces = ["cafe", "ᄀ", "##ᅡ", "[UNK]", "中", "[UNK]", "!"]
+    assert list(subwindows._minilm_offsets(" Café\u2028가 🙀🙀中a𰀀!", pieces)) == [
+        (1, 5),
+        (6, 7),
+        (6, 7),
+        (8, 10),
+        (10, 11),
+        (11, 13),
+        (13, 14),
+    ]
+
+
+def test_gemma_alignment_keeps_spaces_and_repeated_byte_offsets():
+    pieces = ["▁café", "▁", "<0xF0>", "<0x90>", "<0x80>", "<0x80>", "▁ok"]
+    assert list(subwindows._gemma_offsets(" café 𐀀 ok", pieces)) == [
+        (0, 5),
+        (5, 6),
+        (6, 7),
+        (6, 7),
+        (6, 7),
+        (6, 7),
+        (7, 10),
+    ]
+    with pytest.raises(ValueError, match="Unaligned"):
+        list(subwindows._gemma_offsets(" café", ["▁coffee"]))
 
 
 def test_real_tokenizer_accepts_losslessly_decoded_source_bytes():
