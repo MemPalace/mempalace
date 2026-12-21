@@ -1058,9 +1058,13 @@ def test_killing_the_child_around_each_write_of_a_file_loses_nothing(tmp_path, m
 
     def stages(ops):
         writes = [i + 1 for i, (op, method) in enumerate(ops) if method in _WRITES]
-        first_complete = next(
-            n for n in writes if ops[n - 1][1] == "update"
-        )  # the first file's completion mark
+        if mode == "convos":
+            # A transcript writes its registry row last, after its drawers.
+            upserts = [n for n in writes if ops[n - 1][1] == "upsert"]
+            assert len(upserts) >= 2
+            first_complete = upserts[-1]
+        else:
+            first_complete = next(n for n in writes if ops[n - 1][1] == "update")
         # After each write lands, and before the completion mark is sent.
         return [(n, True) for n in writes if n <= first_complete] + [(first_complete, False)]
 
