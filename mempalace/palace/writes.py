@@ -193,7 +193,7 @@ def _with_text_hashes(drawers: list) -> list:
     return out
 
 
-def _drawer_digest(drawers: list, owner: str) -> Optional[str]:
+def _drawer_digest(drawers: list, owner: str, prefix_digest=None) -> Optional[str]:
     """The ``drawer_digest`` a complete record of ``drawers`` stores.
 
     Folded from the metadata as the backend stores it (declared types
@@ -201,7 +201,7 @@ def _drawer_digest(drawers: list, owner: str) -> Optional[str]:
     """
     from .source_state import DrawerDigest
 
-    digest = DrawerDigest()
+    digest = prefix_digest if prefix_digest is not None else DrawerDigest()
     in_digest = _digest_filter(owner)
     for _, _, meta in drawers:
         if in_digest(meta):
@@ -599,6 +599,7 @@ def write_file_drawers(
     cursor: Optional[str] = None,
     chunk_total: Optional[int] = None,
     stale_ids: Optional[list] = None,
+    prefix_digest=None,
     before_complete=None,
     completion: Optional[tuple] = None,
 ) -> int:
@@ -667,7 +668,8 @@ def write_file_drawers(
     With a store, a pruning re-file also takes ``cursor``, stored by the
     complete mark, and for a re-file of only a source's last drawers (the
     convo cursor's resumed pass) ``chunk_total``, the source's whole drawer
-    count, and ``stale_ids``, the ids to prune instead of scanning the
+    count, ``prefix_digest``, the verified digest of the skipped drawers,
+    and ``stale_ids``, the ids to prune instead of scanning the
     source's drawers.
 
     ``before_complete(count)``, given with ``prune``, builds what is derived
@@ -707,6 +709,7 @@ def write_file_drawers(
             cursor=cursor,
             total=len(drawers) if chunk_total is None else chunk_total,
             stale_ids=stale_ids,
+            prefix_digest=prefix_digest,
             before_complete=before_complete,
         )
     if prune and completion is not None and before_complete is None:
@@ -943,6 +946,7 @@ def _refile_changed(
     cursor=None,
     total: int,
     stale_ids=None,
+    prefix_digest=None,
     before_complete=None,
 ) -> "FiledDrawers":
     """Re-file one source writing only what changed, then complete its record.
@@ -986,7 +990,7 @@ def _refile_changed(
     says the source is mined.
     """
     drawers = _with_text_hashes(drawers)
-    digest = _drawer_digest(drawers, stream.owner)
+    digest = _drawer_digest(drawers, stream.owner, prefix_digest)
     try:
         prior_head = source_state.get(stream)
     except (OSError, sqlite3.Error) as exc:

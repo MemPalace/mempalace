@@ -624,3 +624,22 @@ def test_a_record_database_from_before_the_cursor_column_reads_and_gains_it(tmp_
     assert not store.get(stream).complete
     store.mark_complete(stream, chunk_total=5)
     assert store.get(stream).cursor is None
+
+
+def test_resumed_record_proves_the_prefix_and_tail(tmp_path, scans):
+    from mempalace.palace.source_state import DrawerDigest, text_sha256
+
+    source = tmp_path / "session.jsonl"
+    palace_path = str(tmp_path / "palace")
+    for turns in (30, 35):
+        source.write_bytes(b"".join(_lines(_records(turns))))
+        mine_convos(str(source), palace_path, wing=WING)
+    assert scans[-1].resumed
+    digest = DrawerDigest()
+    for doc, meta in _drawers(palace_path, source).values():
+        assert meta["text_sha256"] == text_sha256(doc)
+        digest.add(meta)
+    assert _record(palace_path, source).drawer_digest == digest.value
+    scans.clear()
+    mine_convos(str(source), palace_path, wing=WING)
+    assert not scans

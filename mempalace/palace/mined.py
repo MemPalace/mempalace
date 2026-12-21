@@ -311,6 +311,20 @@ def _new_digest():
     return DrawerDigest()
 
 
+def _read_source_head(source_state, stream):
+    source_file = stream.source_file
+    head = None
+    if source_state is not None:
+        try:
+            head = source_state.get(stream)
+        except (OSError, sqlite3.Error) as exc:
+            raise MinedSetUnavailable(
+                f"could not read the mining state of {source_file}; stopping rather "
+                f"than filing it again ({exc!r}); {_SOURCE_STATE_HINT}"
+            ) from exc
+    return head
+
+
 def file_already_mined(
     collection,
     source_file: str,
@@ -321,6 +335,7 @@ def file_already_mined(
     *,
     wing: Optional[str] = None,
     source_state=None,
+    prefix_digest=None,
 ) -> bool:
     """Check if a file has already been filed in the palace.
 
@@ -409,15 +424,7 @@ def file_already_mined(
     digest = _new_digest()
     in_digest = _digest_filter(stream.owner)
     source_state = _palace_source_state(collection, source_state, stream.owner)
-    head = None
-    if source_state is not None:
-        try:
-            head = source_state.get(stream)
-        except (OSError, sqlite3.Error) as exc:
-            raise MinedSetUnavailable(
-                f"could not read the mining state of {source_file}; stopping rather "
-                f"than filing it again ({exc!r}); {_SOURCE_STATE_HINT}"
-            ) from exc
+    head = _read_source_head(source_state, stream)
     if owner is not None:
         from ..retention import owns
     while True:
@@ -453,6 +460,8 @@ def file_already_mined(
                 in_scope += 1
             if in_digest(meta):
                 digest.add(meta)
+                if prefix_digest is not None:
+                    prefix_digest.add(meta)
             stored_mtime = meta.get("source_mtime")
             if check_source_fingerprint:
                 if meta.get("source_fingerprint") != current_fingerprint:
@@ -475,6 +484,8 @@ def file_already_mined(
         offset += len(ids)
     if unprovable:
         return False
+    if prefix_digest is not None:
+        prefix_digest.verify(head, digest.value)
     if _head_decides(head):
         return _head_proves_mined(
             head,

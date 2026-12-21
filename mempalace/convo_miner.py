@@ -1185,6 +1185,35 @@ def _mine_through_cursor(filepath, source_file, collection, *, resumable, **opti
     return _mine_with_cursor(filepath, source_file, collection, **options)
 
 
+class _CursorPrefix:
+    """Fold the unchanged prefix during the locked mined check.
+
+    Only use it if the complete stored stream still matches the record
+    from which we took the cursor.
+    """
+
+    def __init__(self, head, cursor):
+        from .palace.source_state import DrawerDigest
+
+        self.head = head
+        self.stop = cursor.state["next_chunk_index"]
+        self.digest = DrawerDigest()
+        self.valid = False
+
+    def add(self, meta):
+        index = meta.get("chunk_index")
+        if isinstance(index, int) and 0 <= index < self.stop:
+            self.digest.add(meta)
+
+    def verify(self, head, digest):
+        self.valid = (
+            head == self.head
+            and digest is not None
+            and digest == head.drawer_digest
+            and self.digest.count == self.stop
+        )
+
+
 def _mine_with_cursor(
     filepath,
     source_file,
@@ -1213,6 +1242,13 @@ def _mine_with_cursor(
 
     extract_mode = "exchange"
     with mine_lock(source_file):
+        cursor = head = None
+        if source_file in mined:
+            stream = source_stream(source_file, extract_mode=extract_mode, wing=wing)
+            head = source_state.get(stream)
+            recipe = _cursor_recipe(extract_mode, chunk_size, min_chunk_size)
+            cursor = _stored_cursor(head, recipe)
+        prefix = _CursorPrefix(head, cursor) if cursor is not None else None
         if file_already_mined(
             collection,
             source_file,
@@ -1221,14 +1257,11 @@ def _mine_with_cursor(
             check_source_fingerprint=True,
             wing=wing,
             source_state=source_state,
+            prefix_digest=prefix,
         ):
             return 0, None, True
-        cursor = head = None
-        if source_file in mined:
-            stream = source_stream(source_file, extract_mode=extract_mode, wing=wing)
-            head = source_state.get(stream)
-            recipe = _cursor_recipe(extract_mode, chunk_size, min_chunk_size)
-            cursor = _stored_cursor(head, recipe)
+        if prefix is not None and not prefix.valid:
+            cursor = None
         options = dict(wing=wing, agent=agent, chunk_size=chunk_size, min_chunk_size=min_chunk_size)
         try:
             try:
@@ -1247,6 +1280,7 @@ def _mine_with_cursor(
             # Only the drawers from next_chunk_index on were built.
             tail = dict(
                 chunk_total=total,
+                prefix_digest=prefix.digest,
                 stale_ids=[
                     make_convo_drawer_id(wing, room, source_file, extract_mode, index)
                     for index in range(total, max(total, head.chunk_total))
