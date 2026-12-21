@@ -1033,6 +1033,7 @@ TOOLS = {
                                 "type": "string",
                                 "description": "Prefix cut event ID (optional)",
                             },
+                            "empty": {"type": "boolean"},
                         },
                         "required": ["stream", "room"],
                     },

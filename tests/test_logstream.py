@@ -1378,17 +1378,12 @@ class TestCheckpoints:
         assert checkpoint["reason"] == "dirty"
 
     def test_artifact_lookup_respects_variable_limit(self, logstream):
-        conn = logstream._conn()
-        previous = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 40)
-        try:
+        with mock.patch("mempalace.logstream._sqlite_variable_limit", return_value=40):
             for _ in range(62):
                 _append(logstream)
             checkpoint = self._rebuild(logstream, self._scope(logstream.list_events()[-1]))[0]
-            assert checkpoint["ready"] is True
-            assert checkpoint["rows_verified"] == 62
-        finally:
-            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+        assert checkpoint["ready"] is True
+        assert checkpoint["rows_verified"] == 62
 
     def test_first_append_after_empty_rebuild_is_ready(self, logstream):
         scope = {"stream": "project/mempalace", "room": "empty"}

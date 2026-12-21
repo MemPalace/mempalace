@@ -464,6 +464,11 @@ def write_watch_cursor(path: str, cursor: str, agent: str = None, required: bool
             raise
 
 
+def _sqlite_variable_limit(conn) -> int:
+    getlimit = getattr(conn, "getlimit", None)
+    return getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if getlimit is not None else 999
+
+
 class Logstream:
     """Durable append-only coordination log (events + artifacts).
 
@@ -788,7 +793,7 @@ class Logstream:
             return events
         by_id = {e["id"]: e for e in events}
         ids = list(by_id)
-        chunk_size = max(1, min(500, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        chunk_size = max(1, min(500, _sqlite_variable_limit(conn)))
         for start in range(0, len(ids), chunk_size):
             chunk = ids[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
