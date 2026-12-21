@@ -280,15 +280,17 @@ def test_partial_graph_failure_can_retry_after_metadata_moved(
     assert migrate_wing_names(graph_config.palace_path, confirm=True) is False
 
 
-@pytest.mark.parametrize("filename", ["hallways.json", "tunnels.json"])
-def test_corrupt_graph_is_kept_and_failure_reported(graph_config, filename, capsys):
+@pytest.mark.parametrize("attr", ["hallway_file", "tunnel_file"])
+def test_corrupt_graph_is_kept_and_failure_reported(graph_config, attr, capsys):
+    # PR #2903 keys each state file per palace (#2710), so corrupt the one
+    # migrate actually reads instead of a legacy literal-named sibling.
     _seed_drawers(graph_config, ["_alpha"])
-    path = Path(graph_config.hallway_file).parent / filename
+    path = Path(getattr(graph_config, attr))
     path.write_bytes(b"synthetic broken JSON")
     assert migrate_wing_names(graph_config.palace_path, confirm=True)
     assert "WARNING:" in capsys.readouterr().out
     assert (Path(graph_config.palace_path) / "wing-name-migration.pending.json").exists()
-    kept = list(path.parent.glob(filename + ".corrupt-*"))
+    kept = list(path.parent.glob(path.name + ".corrupt-*"))
     assert len(kept) == 1 and kept[0].read_bytes() == b"synthetic broken JSON"
 
 
