@@ -673,7 +673,7 @@ Rebuild dirty event-prefix commitments. This maintenance operation publishes new
 |-----------|------|----------|-------------|
 | `requests` | array | **Yes** | One to 100 scope objects with the same `stream`, `room`, optional `through_event_id` and optional `empty` fields as `mempalace_event_checkpoint` |
 
-**Returns:** `{ checkpoints: [...] }`, with ready proofs or an unready `mutation`, `dirty`, `storage` or `cut` result.
+**Returns:** `{ checkpoints: [...] }`, with ready proofs or an unready `mutation`, `dirty`, `storage`, `cut`, `progress` or `pending` result. `progress` includes `rows_verified`; retrying the same request resumes at the committed prefix. Any mutation between chunks restarts validation from the beginning, and no proof becomes ready until the final chunk publishes atomically.
 
 ---
 

@@ -1455,3 +1455,142 @@ class TestCheckpoints:
             assert checkpoint["seq"] == fourth["seq"]
         finally:
             other.close()
+
+    def test_rebuild_progress_resumes_at_the_committed_row(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(5)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            first = self._rebuild(logstream, self._scope(events[-1]))[0]
+            assert first["ready"] is False
+            assert first["reason"] == "progress"
+            assert first["rows_verified"] == 2
+            second = self._rebuild(logstream, self._scope(events[-1]))[0]
+            assert second["ready"] is False
+            assert second["rows_verified"] == 4
+            ready = self._rebuild(logstream, self._scope(events[-1]))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 5
+        digest = ""
+        for event in logstream.list_events():
+            digest = Logstream._chain_digest(digest, event)
+        assert ready["digest"] == digest
+        assert self._rebuild(logstream, self._scope(events[-1]))[0]["digest"] == digest
+
+    def test_edit_between_progress_restarts_revalidation(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            logstream._conn().execute(
+                "UPDATE events SET body = 'edited' WHERE id = ?", (events[0]["id"],)
+            )
+            logstream._conn().commit()
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            ready = self._rebuild(logstream, self._scope(events[-1]))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 4
+        digest = ""
+        for event in logstream.list_events():
+            digest = Logstream._chain_digest(digest, event)
+        assert ready["digest"] == digest
+
+    def test_append_between_progress_restarts_and_includes_it(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            latest = _append(logstream, body="latest")
+            assert self._rebuild(logstream, self._scope(latest))[0]["rows_verified"] == 2
+            assert self._rebuild(logstream, self._scope(latest))[0]["rows_verified"] == 4
+            ready = self._rebuild(logstream, self._scope(latest))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 5
+        assert ready["through_event_id"] == latest["id"]
+
+    def test_multi_scope_progress_keeps_every_scope_unready(self, logstream):
+        chat = _append(logstream, room="chat")
+        _append(logstream, room="chat")
+        presence = _append(logstream, room="presence")
+        _append(logstream, room="presence")
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 1):
+            checkpoints = self._rebuild(
+                logstream, self._scope(chat, "chat"), self._scope(presence, "presence")
+            )
+        assert [item["ready"] for item in checkpoints] == [False, False]
+        assert {item["reason"] for item in checkpoints} == {"progress", "pending"}
+
+    def test_reopen_after_progress_forces_full_revalidation(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            logstream.reopen_checkpoint_storage()
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["rows_verified"] == 2
+            ready = self._rebuild(logstream, self._scope(events[-1]))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 4
+
+    def test_artifact_change_between_progress_restarts_revalidation(self, logstream):
+        artifact = logstream.put_artifact(kind="note", content="exact", created_by="agent")
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            logstream._conn().execute(
+                "INSERT INTO event_artifacts (event_id, artifact_id) VALUES (?, ?)",
+                (events[0]["id"], artifact["id"]),
+            )
+            logstream._conn().commit()
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            ready = self._rebuild(logstream, self._scope(events[-1]))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 4
+
+    def test_delete_between_progress_restarts_revalidation(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            logstream._conn().execute("DELETE FROM events WHERE id = ?", (events[1]["id"],))
+            logstream._conn().commit()
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            ready = self._rebuild(logstream, self._scope(events[-1]))[0]
+        assert ready["ready"] is True
+        assert ready["rows_verified"] == 3
+        digest = ""
+        for event in logstream.list_events():
+            digest = Logstream._chain_digest(digest, event)
+        assert ready["digest"] == digest
+
+    def test_append_after_partial_progress_stays_unready_until_rebuilt(self, logstream):
+        events = [_append(logstream, body=f"row {index}") for index in range(4)]
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
+            latest = _append(logstream, body="latest")
+            assert self._checkpoint(logstream, self._scope(latest))[0]["ready"] is False
+            assert self._rebuild(logstream, self._scope(latest))[0]["reason"] == "progress"
+            assert self._rebuild(logstream, self._scope(latest))[0]["reason"] == "progress"
+            ready = self._rebuild(logstream, self._scope(latest))[0]
+        assert ready["ready"] is True
+        assert ready["through_event_id"] == latest["id"]
+
+    def test_multi_scope_mutation_preserves_result_shape(self, logstream):
+        chat = _append(logstream, room="chat")
+        _append(logstream, room="chat")
+        presence = _append(logstream, room="presence")
+        _append(logstream, room="presence")
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 1):
+            assert (
+                self._rebuild(
+                    logstream, self._scope(chat, "chat"), self._scope(presence, "presence")
+                )[0]["reason"]
+                == "progress"
+            )
+            original = logstream._attach_artifact_ids
+
+            def edit_during_rebuild(conn, events):
+                conn.execute("UPDATE events SET body = 'edited' WHERE id = ?", (chat["id"],))
+                return original(conn, events)
+
+            with mock.patch.object(
+                logstream, "_attach_artifact_ids", side_effect=edit_during_rebuild
+            ):
+                checkpoints = self._rebuild(
+                    logstream, self._scope(chat, "chat"), self._scope(presence, "presence")
+                )
+        assert [item["reason"] for item in checkpoints] == ["mutation", "mutation"]
+        assert [item["through_event_id"] for item in checkpoints] == [chat["id"], presence["id"]]

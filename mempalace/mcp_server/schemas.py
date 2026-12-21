@@ -1046,7 +1046,8 @@ TOOLS = {
     "mempalace_event_checkpoint_rebuild": {
         "description": (
             "Rebuild dirty event-prefix commitments. This is a maintenance operation that publishes "
-            "only when no intervening mutation is detected. Read checkpoints with mempalace_event_checkpoint."
+            "only when no intervening mutation is detected. Large rebuilds return progress with rows_verified "
+            "and can be resumed safely with the same request. Read checkpoints with mempalace_event_checkpoint."
         ),
         "input_schema": {
             "type": "object",
