@@ -495,6 +495,7 @@ class Logstream:
         self.replica_id = replica_id or get_replica_id(str(db_parent))
         self._connection = None
         self._lock = threading.Lock()
+        self._chain_tip = {}
         self._init_db()
 
     def _init_db(self):
@@ -532,6 +533,8 @@ class Logstream:
                 ON events(to_agent);
             CREATE INDEX IF NOT EXISTS events_type_rowid_idx
                 ON events(type);
+            CREATE INDEX IF NOT EXISTS events_stream_room_rowid_idx
+                ON events(stream, room);
 
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
@@ -563,6 +566,7 @@ class Logstream:
                 rows_verified INTEGER NOT NULL DEFAULT 0,
                 storage_inode INTEGER,
                 mutation_seq INTEGER NOT NULL DEFAULT 0,
+                predecessor_dirty INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (stream, room)
             );
 
@@ -570,6 +574,7 @@ class Logstream:
                 INSERT INTO logstream_chain_state (stream, room, dirty, tip_rowid, pending_rowid, mutation_seq)
                 VALUES (NEW.stream, NEW.room, 1, NEW.rowid, NEW.rowid, 1)
                 ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NEW.rowid,
+                    predecessor_dirty = logstream_chain_state.dirty,
                     mutation_seq = logstream_chain_state.mutation_seq + 1;
             END;
 
@@ -577,11 +582,11 @@ class Logstream:
             WHEN NOT (NEW.origin_seq = OLD.rowid AND OLD.origin_seq IS NULL) BEGIN
                 INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
                 VALUES (OLD.stream, OLD.room, 1, NULL, 1)
-                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL, predecessor_dirty = 1,
                     mutation_seq = logstream_chain_state.mutation_seq + 1;
                 INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
                 VALUES (NEW.stream, NEW.room, 1, NULL, 1)
-                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL, predecessor_dirty = 1,
                     mutation_seq = logstream_chain_state.mutation_seq + 1
                 WHERE NEW.stream <> OLD.stream OR NEW.room <> OLD.room;
             END;
@@ -589,20 +594,29 @@ class Logstream:
             CREATE TRIGGER IF NOT EXISTS events_chain_delete AFTER DELETE ON events BEGIN
                 INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
                 VALUES (OLD.stream, OLD.room, 1, NULL, 1)
-                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL, predecessor_dirty = 1,
                     mutation_seq = logstream_chain_state.mutation_seq + 1;
             END;
 
             CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_insert AFTER INSERT ON event_artifacts BEGIN
-                UPDATE logstream_chain_state SET dirty = 1, mutation_seq = mutation_seq + 1
+                UPDATE logstream_chain_state SET dirty = 1, predecessor_dirty = 1, mutation_seq = mutation_seq + 1
                 WHERE stream = (SELECT stream FROM events WHERE id = NEW.event_id)
                   AND room = (SELECT room FROM events WHERE id = NEW.event_id);
             END;
 
             CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_delete AFTER DELETE ON event_artifacts BEGIN
-                UPDATE logstream_chain_state SET dirty = 1, mutation_seq = mutation_seq + 1
+                UPDATE logstream_chain_state SET dirty = 1, predecessor_dirty = 1, mutation_seq = mutation_seq + 1
                 WHERE stream = (SELECT stream FROM events WHERE id = OLD.event_id)
                   AND room = (SELECT room FROM events WHERE id = OLD.event_id);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_update AFTER UPDATE ON event_artifacts BEGIN
+                UPDATE logstream_chain_state SET dirty = 1, predecessor_dirty = 1, mutation_seq = mutation_seq + 1
+                WHERE stream = (SELECT stream FROM events WHERE id = OLD.event_id)
+                  AND room = (SELECT room FROM events WHERE id = OLD.event_id);
+                UPDATE logstream_chain_state SET dirty = 1, predecessor_dirty = 1, mutation_seq = mutation_seq + 1
+                WHERE stream = (SELECT stream FROM events WHERE id = NEW.event_id)
+                  AND room = (SELECT room FROM events WHERE id = NEW.event_id);
             END;
         """)
         self._migrate_schema(conn)
@@ -669,6 +683,9 @@ class Logstream:
             CREATE INDEX IF NOT EXISTS events_type_rowid_idx
                 ON events(type);
         """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS events_stream_room_rowid_idx ON events(stream, room)"
+        )
         if "origin_replica" not in existing:
             conn.execute("ALTER TABLE events ADD COLUMN origin_replica TEXT")
         if "origin_seq" not in existing:
@@ -771,14 +788,18 @@ class Logstream:
         if not events:
             return events
         by_id = {e["id"]: e for e in events}
-        placeholders = ",".join("?" for _ in by_id)
-        rows = conn.execute(
-            f"SELECT event_id, artifact_id FROM event_artifacts "
-            f"WHERE event_id IN ({placeholders}) ORDER BY artifact_id",
-            list(by_id),
-        ).fetchall()
-        for row in rows:
-            by_id[row["event_id"]]["artifact_ids"].append(row["artifact_id"])
+        ids = list(by_id)
+        chunk_size = max(1, min(500, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT event_id, artifact_id FROM event_artifacts "
+                f"WHERE event_id IN ({placeholders}) ORDER BY artifact_id",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                by_id[row["event_id"]]["artifact_ids"].append(row["artifact_id"])
         return events
 
     # ── Write operations (append-only) ────────────────────────────────────
@@ -789,35 +810,50 @@ class Logstream:
         prefix = bytes.fromhex(previous) if previous else b""
         return sha256(prefix + canonical.encode()).hexdigest()
 
-    def _advance_chain(self, conn, rowid: int) -> None:
+    def _storage_inode(self) -> int | None:
+        try:
+            return os.stat(self.db_path).st_ino
+        except FileNotFoundError:
+            return None
+
+    def _advance_chain(self, conn, rowid: int, artifact_ids: list | None = None) -> None:
         row = conn.execute("SELECT rowid, * FROM events WHERE rowid = ?", (rowid,)).fetchone()
         state = conn.execute(
-            "SELECT dirty, tip_rowid, pending_rowid FROM logstream_chain_state WHERE stream = ? AND room = ?",
+            "SELECT dirty, tip_rowid, pending_rowid, predecessor_dirty FROM logstream_chain_state WHERE stream = ? AND room = ?",
             (row["stream"], row["room"]),
         ).fetchone()
-        previous = conn.execute(
-            "SELECT rowid, chain_digest FROM events WHERE stream = ? AND room = ? AND rowid < ? "
-            "ORDER BY rowid DESC LIMIT 1",
-            (row["stream"], row["room"], rowid),
-        ).fetchone()
+        key = (row["stream"], row["room"])
+        previous = self._chain_tip.get(key)
+        if previous is None:
+            previous = conn.execute(
+                "SELECT rowid, chain_digest FROM events WHERE stream = ? AND room = ? AND rowid < ? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (row["stream"], row["room"], rowid),
+            ).fetchone()
         if (
             state is None
             or state["pending_rowid"] != rowid
-            or previous is None
-            or not previous["chain_digest"]
-            or state["tip_rowid"] != previous["rowid"]
+            or state["predecessor_dirty"]
+            or (previous is None and state["tip_rowid"] != 0)
+            or (previous is not None and not previous["chain_digest"])
+            or (previous is not None and state["tip_rowid"] != previous["rowid"])
         ):
             return
-        event = self._attach_artifact_ids(conn, [self._event_dict(row)])[0]
+        event = self._event_dict(row, artifact_ids=list(artifact_ids or []))
+        if artifact_ids is None:
+            event = self._attach_artifact_ids(conn, [event])[0]
+        previous_digest = previous["chain_digest"] if previous is not None else ""
+        digest = self._chain_digest(previous_digest, event)
         conn.execute(
             "UPDATE events SET chain_digest = ? WHERE rowid = ?",
-            (self._chain_digest(previous["chain_digest"], event), rowid),
+            (digest, rowid),
         )
         conn.execute(
-            "UPDATE logstream_chain_state SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, "
+            "UPDATE logstream_chain_state SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, predecessor_dirty = 0, "
             "rows_verified = rows_verified + 1 WHERE stream = ? AND room = ?",
             (rowid, row["stream"], row["room"]),
         )
+        self._chain_tip[key] = {"rowid": rowid, "chain_digest": digest}
 
     def _refresh_chain(self, conn, stream: str, room: str) -> bool:
         initial = conn.execute(
@@ -827,7 +863,7 @@ class Logstream:
         if (
             initial is not None
             and not initial["dirty"]
-            and initial["storage_inode"] == os.stat(self.db_path).st_ino
+            and initial["storage_inode"] == self._storage_inode()
         ):
             return True
         initial_seq = initial["mutation_seq"] if initial is not None else 0
@@ -858,11 +894,11 @@ class Logstream:
         ):
             return False
         source_epoch = secrets.token_hex(16)
-        storage_inode = os.stat(self.db_path).st_ino
+        storage_inode = self._storage_inode()
         conn.execute(
             "INSERT INTO logstream_chain_state (stream, room, dirty, tip_rowid, pending_rowid, source_epoch, rows_verified, storage_inode) "
             "VALUES (?, ?, 0, ?, NULL, ?, ?, ?) "
-            "ON CONFLICT(stream, room) DO UPDATE SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, "
+            "ON CONFLICT(stream, room) DO UPDATE SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, predecessor_dirty = 0, "
             "source_epoch = ?, rows_verified = ?, storage_inode = ?",
             (
                 stream,
@@ -877,7 +913,23 @@ class Logstream:
                 storage_inode,
             ),
         )
+        if tip_rowid:
+            self._chain_tip[(stream, room)] = {"rowid": tip_rowid, "chain_digest": digest}
         return True
+
+    def reopen_checkpoint_storage(self) -> None:
+        """Fence a restored database before any checkpoint rebuild."""
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+            self._chain_tip.clear()
+            self._init_db()
+            conn = self._conn()
+            conn.execute(
+                "UPDATE logstream_chain_state SET dirty = 1, storage_inode = NULL, pending_rowid = NULL, predecessor_dirty = 1"
+            )
+            conn.commit()
 
     def _checkpoint_scopes(self, requests: list[dict]) -> list[tuple]:
         if not isinstance(requests, list) or not requests or len(requests) > 100:
@@ -949,7 +1001,7 @@ class Logstream:
                     if state["dirty"]:
                         checkpoints.append(self._unready(stream, room, "dirty", through))
                         continue
-                    if state["storage_inode"] != os.stat(self.db_path).st_ino:
+                    if state["storage_inode"] != self._storage_inode():
                         checkpoints.append(self._unready(stream, room, "storage", through))
                         continue
                     if through is None:
@@ -1008,12 +1060,32 @@ class Logstream:
             conn = self._conn()
             try:
                 for stream, room, _through, empty in scopes:
+                    state = conn.execute(
+                        "SELECT storage_inode FROM logstream_chain_state WHERE stream = ? AND room = ?",
+                        (stream, room),
+                    ).fetchone()
+                    if (
+                        state is not None
+                        and state["storage_inode"] is not None
+                        and state["storage_inode"] != self._storage_inode()
+                    ):
+                        conn.rollback()
+                        self._chain_tip.clear()
+                        raise ValueError("checkpoint storage requires reopen")
                     if not empty and not self._refresh_chain(conn, stream, room):
                         conn.rollback()
+                        self._chain_tip.clear()
                         return {"checkpoints": [self._unready(stream, room, "mutation", _through)]}
                 conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                self._chain_tip.clear()
+                if "readonly" in str(exc).lower():
+                    raise ValueError("checkpoint storage requires reopen") from exc
+                raise
             except Exception:
                 conn.rollback()
+                self._chain_tip.clear()
                 raise
         return self.checkpoint_events(requests)
 
@@ -1109,7 +1181,7 @@ class Logstream:
                         "INSERT INTO event_artifacts (event_id, artifact_id) VALUES (?, ?)",
                         (event_id, artifact_id),
                     )
-                self._advance_chain(conn, cursor.lastrowid)
+                self._advance_chain(conn, cursor.lastrowid, artifact_ids)
             row = conn.execute("SELECT rowid, * FROM events WHERE id = ?", (event_id,)).fetchone()
         return self._event_dict(row, artifact_ids=list(artifact_ids))
 
@@ -1702,7 +1774,7 @@ class Logstream:
                         " VALUES (?, ?)",
                         (event_id, artifact_id),
                     )
-                self._advance_chain(conn, cursor.lastrowid)
+                self._advance_chain(conn, cursor.lastrowid, artifact_ids)
         # Absorb the remote instant so our next local op sorts after it.
         self._clock.observe(hlc)
         return True

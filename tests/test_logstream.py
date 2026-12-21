@@ -10,6 +10,7 @@ immutability, and size-limit errors.
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import threading
 from unittest import mock
@@ -1352,3 +1353,74 @@ class TestCheckpoints:
         assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "dirty"
         recovered = self._rebuild(logstream, self._scope(event))[0]
         assert recovered["ready"] is True
+
+    def test_dirty_scope_does_not_advance_after_another_append(self, logstream):
+        first = _append(logstream, body="first")
+        second = _append(logstream, body="second")
+        self._rebuild(logstream, self._scope(second))
+        logstream._conn().execute("UPDATE events SET body = 'edited' WHERE id = ?", (first["id"],))
+        _append(logstream, body="third")
+        checkpoint = self._checkpoint(logstream, self._scope(second))[0]
+        assert checkpoint["ready"] is False
+        assert checkpoint["reason"] == "dirty"
+
+    def test_artifact_update_invalidates_old_and_new_links(self, logstream):
+        first = logstream.put_artifact(kind="note", content="first", created_by="agent")
+        second = logstream.put_artifact(kind="note", content="second", created_by="agent")
+        event = _append(logstream, artifact_ids=[first["id"]])
+        self._rebuild(logstream, self._scope(event))
+        logstream._conn().execute(
+            "UPDATE event_artifacts SET artifact_id = ? WHERE event_id = ?",
+            (second["id"], event["id"]),
+        )
+        checkpoint = self._checkpoint(logstream, self._scope(event))[0]
+        assert checkpoint["ready"] is False
+        assert checkpoint["reason"] == "dirty"
+
+    def test_artifact_lookup_respects_variable_limit(self, logstream):
+        conn = logstream._conn()
+        previous = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 40)
+        try:
+            for _ in range(62):
+                _append(logstream)
+            checkpoint = self._rebuild(logstream, self._scope(logstream.list_events()[-1]))[0]
+            assert checkpoint["ready"] is True
+            assert checkpoint["rows_verified"] == 62
+        finally:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+
+    def test_first_append_after_empty_rebuild_is_ready(self, logstream):
+        scope = {"stream": "project/mempalace", "room": "empty"}
+        logstream.rebuild_checkpoint_events([scope])
+        event = _append(logstream, room="empty")
+        checkpoint = self._checkpoint(logstream, self._scope(event, "empty"))[0]
+        assert checkpoint["ready"] is True
+        assert checkpoint["rows_verified"] == 1
+
+    def test_replaced_storage_requires_reopen_before_rebuild(self, logstream):
+        event = _append(logstream)
+        self._rebuild(logstream, self._scope(event))
+        logstream._conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        logstream.close()
+        replacement = logstream.db_path + ".new"
+        shutil.copyfile(logstream.db_path, replacement)
+        os.replace(replacement, logstream.db_path)
+        assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "storage"
+        with pytest.raises(ValueError, match="requires reopen"):
+            logstream.rebuild_checkpoint_events([self._scope(event)])
+        logstream.reopen_checkpoint_storage()
+        recovered = self._rebuild(logstream, self._scope(event))[0]
+        assert recovered["ready"] is True
+
+    def test_scope_index_covers_latest_and_predecessor(self, logstream):
+        _append(logstream)
+        plan = (
+            logstream._conn()
+            .execute(
+                "EXPLAIN QUERY PLAN SELECT rowid, id, chain_digest FROM events "
+                "WHERE stream = 'project/mempalace' AND room = 'delegation' ORDER BY rowid DESC LIMIT 1"
+            )
+            .fetchall()
+        )
+        assert any("events_stream_room_rowid_idx" in row[3] for row in plan)
