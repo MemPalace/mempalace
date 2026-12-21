@@ -552,6 +552,58 @@ class Logstream:
                 artifact_id TEXT NOT NULL,
                 PRIMARY KEY (event_id, artifact_id)
             );
+
+            CREATE TABLE IF NOT EXISTS logstream_chain_state (
+                stream TEXT NOT NULL,
+                room TEXT NOT NULL,
+                dirty INTEGER NOT NULL DEFAULT 1,
+                tip_rowid INTEGER NOT NULL DEFAULT 0,
+                pending_rowid INTEGER,
+                source_epoch TEXT,
+                rows_verified INTEGER NOT NULL DEFAULT 0,
+                storage_inode INTEGER,
+                mutation_seq INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (stream, room)
+            );
+
+            CREATE TRIGGER IF NOT EXISTS events_chain_insert AFTER INSERT ON events BEGIN
+                INSERT INTO logstream_chain_state (stream, room, dirty, tip_rowid, pending_rowid, mutation_seq)
+                VALUES (NEW.stream, NEW.room, 1, NEW.rowid, NEW.rowid, 1)
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NEW.rowid,
+                    mutation_seq = logstream_chain_state.mutation_seq + 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_chain_update AFTER UPDATE ON events
+            WHEN NOT (NEW.origin_seq = OLD.rowid AND OLD.origin_seq IS NULL) BEGIN
+                INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
+                VALUES (OLD.stream, OLD.room, 1, NULL, 1)
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                    mutation_seq = logstream_chain_state.mutation_seq + 1;
+                INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
+                VALUES (NEW.stream, NEW.room, 1, NULL, 1)
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                    mutation_seq = logstream_chain_state.mutation_seq + 1
+                WHERE NEW.stream <> OLD.stream OR NEW.room <> OLD.room;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_chain_delete AFTER DELETE ON events BEGIN
+                INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
+                VALUES (OLD.stream, OLD.room, 1, NULL, 1)
+                ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL,
+                    mutation_seq = logstream_chain_state.mutation_seq + 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_insert AFTER INSERT ON event_artifacts BEGIN
+                UPDATE logstream_chain_state SET dirty = 1, mutation_seq = mutation_seq + 1
+                WHERE stream = (SELECT stream FROM events WHERE id = NEW.event_id)
+                  AND room = (SELECT room FROM events WHERE id = NEW.event_id);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_delete AFTER DELETE ON event_artifacts BEGIN
+                UPDATE logstream_chain_state SET dirty = 1, mutation_seq = mutation_seq + 1
+                WHERE stream = (SELECT stream FROM events WHERE id = OLD.event_id)
+                  AND room = (SELECT room FROM events WHERE id = OLD.event_id);
+            END;
         """)
         self._migrate_schema(conn)
         conn.commit()
@@ -623,6 +675,8 @@ class Logstream:
             conn.execute("ALTER TABLE events ADD COLUMN origin_seq INTEGER")
         if "hlc" not in existing:
             conn.execute("ALTER TABLE events ADD COLUMN hlc TEXT")
+        if "chain_digest" not in existing:
+            conn.execute("ALTER TABLE events ADD COLUMN chain_digest TEXT")
         art_existing = {row["name"] for row in conn.execute("PRAGMA table_info(artifacts)")}
         if "origin_replica" not in art_existing:
             conn.execute("ALTER TABLE artifacts ADD COLUMN origin_replica TEXT")
@@ -729,6 +783,240 @@ class Logstream:
 
     # ── Write operations (append-only) ────────────────────────────────────
 
+    @staticmethod
+    def _chain_digest(previous: str, event: dict) -> str:
+        canonical = json.dumps(event, sort_keys=True, separators=(",", ":"))
+        prefix = bytes.fromhex(previous) if previous else b""
+        return sha256(prefix + canonical.encode()).hexdigest()
+
+    def _advance_chain(self, conn, rowid: int) -> None:
+        row = conn.execute("SELECT rowid, * FROM events WHERE rowid = ?", (rowid,)).fetchone()
+        state = conn.execute(
+            "SELECT dirty, tip_rowid, pending_rowid FROM logstream_chain_state WHERE stream = ? AND room = ?",
+            (row["stream"], row["room"]),
+        ).fetchone()
+        previous = conn.execute(
+            "SELECT rowid, chain_digest FROM events WHERE stream = ? AND room = ? AND rowid < ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (row["stream"], row["room"], rowid),
+        ).fetchone()
+        if (
+            state is None
+            or state["pending_rowid"] != rowid
+            or previous is None
+            or not previous["chain_digest"]
+            or state["tip_rowid"] != previous["rowid"]
+        ):
+            return
+        event = self._attach_artifact_ids(conn, [self._event_dict(row)])[0]
+        conn.execute(
+            "UPDATE events SET chain_digest = ? WHERE rowid = ?",
+            (self._chain_digest(previous["chain_digest"], event), rowid),
+        )
+        conn.execute(
+            "UPDATE logstream_chain_state SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, "
+            "rows_verified = rows_verified + 1 WHERE stream = ? AND room = ?",
+            (rowid, row["stream"], row["room"]),
+        )
+
+    def _refresh_chain(self, conn, stream: str, room: str) -> bool:
+        initial = conn.execute(
+            "SELECT dirty, mutation_seq, storage_inode FROM logstream_chain_state WHERE stream = ? AND room = ?",
+            (stream, room),
+        ).fetchone()
+        if (
+            initial is not None
+            and not initial["dirty"]
+            and initial["storage_inode"] == os.stat(self.db_path).st_ino
+        ):
+            return True
+        initial_seq = initial["mutation_seq"] if initial is not None else 0
+        rows = conn.execute(
+            "SELECT rowid, * FROM events WHERE stream = ? AND room = ? ORDER BY rowid ASC",
+            (stream, room),
+        ).fetchall()
+        events = self._attach_artifact_ids(conn, [self._event_dict(row) for row in rows])
+        digest = ""
+        for row, event in zip(rows, events):
+            digest = self._chain_digest(digest, event)
+            conn.execute(
+                "UPDATE events SET chain_digest = ? WHERE rowid = ?", (digest, row["rowid"])
+            )
+        tip_rowid = rows[-1]["rowid"] if rows else 0
+        latest = conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) AS tip FROM events WHERE stream = ? AND room = ?",
+            (stream, room),
+        ).fetchone()["tip"]
+        state = conn.execute(
+            "SELECT dirty, mutation_seq FROM logstream_chain_state WHERE stream = ? AND room = ?",
+            (stream, room),
+        ).fetchone()
+        if (
+            latest != tip_rowid
+            or (state is not None and state["dirty"] != 1)
+            or (state is not None and state["mutation_seq"] != initial_seq + len(rows))
+        ):
+            return False
+        source_epoch = secrets.token_hex(16)
+        storage_inode = os.stat(self.db_path).st_ino
+        conn.execute(
+            "INSERT INTO logstream_chain_state (stream, room, dirty, tip_rowid, pending_rowid, source_epoch, rows_verified, storage_inode) "
+            "VALUES (?, ?, 0, ?, NULL, ?, ?, ?) "
+            "ON CONFLICT(stream, room) DO UPDATE SET dirty = 0, tip_rowid = ?, pending_rowid = NULL, "
+            "source_epoch = ?, rows_verified = ?, storage_inode = ?",
+            (
+                stream,
+                room,
+                tip_rowid,
+                source_epoch,
+                len(rows),
+                storage_inode,
+                tip_rowid,
+                source_epoch,
+                len(rows),
+                storage_inode,
+            ),
+        )
+        return True
+
+    def _checkpoint_scopes(self, requests: list[dict]) -> list[tuple]:
+        if not isinstance(requests, list) or not requests or len(requests) > 100:
+            raise ValueError("checkpoint requests must contain 1 to 100 scopes")
+        scopes = []
+        for request in requests:
+            if not isinstance(request, dict):
+                raise ValueError("checkpoint scope must be an object")
+            stream = _sanitize_routing(request.get("stream"), "stream")
+            room = _sanitize_routing(request.get("room"), "room")
+            through = _sanitize_routing(
+                request.get("through_event_id"), "through_event_id", required=False
+            )
+            empty = request.get("empty", False)
+            if not isinstance(empty, bool):
+                raise ValueError("empty must be a boolean")
+            if empty and through is not None:
+                raise ValueError("empty cannot be combined with through_event_id")
+            scopes.append((stream, room, through, empty))
+        return scopes
+
+    @staticmethod
+    def _unready(stream: str, room: str, reason: str, through: str | None) -> dict:
+        return {
+            "checkpoint_version": 1,
+            "stream": stream,
+            "room": room,
+            "through_event_id": through,
+            "seq": 0,
+            "digest": "",
+            "ready": False,
+            "reason": reason,
+        }
+
+    def checkpoint_events(self, requests: list[dict]) -> dict:
+        """Read prefix commitments without writing or rebuilding any state."""
+        scopes = self._checkpoint_scopes(requests)
+        checkpoints = []
+        with self._lock:
+            conn = self._conn()
+            started_tx = not conn.in_transaction
+            if started_tx:
+                conn.execute("BEGIN")
+            try:
+                for stream, room, through, empty in scopes:
+                    if empty:
+                        checkpoints.append(
+                            {
+                                "checkpoint_version": 1,
+                                "stream": stream,
+                                "room": room,
+                                "source_replica": self.replica_id,
+                                "source_epoch": "empty",
+                                "through_event_id": None,
+                                "seq": 0,
+                                "digest": "",
+                                "ready": True,
+                            }
+                        )
+                        continue
+                    state = conn.execute(
+                        "SELECT dirty, source_epoch, rows_verified, storage_inode FROM logstream_chain_state "
+                        "WHERE stream = ? AND room = ?",
+                        (stream, room),
+                    ).fetchone()
+                    if state is None:
+                        checkpoints.append(self._unready(stream, room, "uninitialized", through))
+                        continue
+                    if state["dirty"]:
+                        checkpoints.append(self._unready(stream, room, "dirty", through))
+                        continue
+                    if state["storage_inode"] != os.stat(self.db_path).st_ino:
+                        checkpoints.append(self._unready(stream, room, "storage", through))
+                        continue
+                    if through is None:
+                        row = conn.execute(
+                            "SELECT rowid, id, chain_digest FROM events WHERE stream = ? AND room = ? "
+                            "ORDER BY rowid DESC LIMIT 1",
+                            (stream, room),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT rowid, id, chain_digest FROM events WHERE stream = ? AND room = ? AND id = ?",
+                            (stream, room, through),
+                        ).fetchone()
+                    if row is None:
+                        if through is None:
+                            checkpoints.append(
+                                {
+                                    "checkpoint_version": 1,
+                                    "stream": stream,
+                                    "room": room,
+                                    "source_replica": self.replica_id,
+                                    "source_epoch": state["source_epoch"],
+                                    "through_event_id": None,
+                                    "seq": 0,
+                                    "digest": "",
+                                    "rows_verified": state["rows_verified"],
+                                    "ready": True,
+                                }
+                            )
+                        else:
+                            checkpoints.append(self._unready(stream, room, "cut", through))
+                        continue
+                    checkpoints.append(
+                        {
+                            "checkpoint_version": 1,
+                            "stream": stream,
+                            "room": room,
+                            "source_replica": self.replica_id,
+                            "source_epoch": state["source_epoch"],
+                            "through_event_id": row["id"],
+                            "seq": row["rowid"],
+                            "digest": row["chain_digest"],
+                            "rows_verified": state["rows_verified"],
+                            "ready": True,
+                        }
+                    )
+            finally:
+                if started_tx and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        return {"checkpoints": checkpoints}
+
+    def rebuild_checkpoint_events(self, requests: list[dict]) -> dict:
+        """Rebuild dirty prefix chains and publish only if no mutation intervened."""
+        scopes = self._checkpoint_scopes(requests)
+        with self._lock:
+            conn = self._conn()
+            try:
+                for stream, room, _through, empty in scopes:
+                    if not empty and not self._refresh_chain(conn, stream, room):
+                        conn.rollback()
+                        return {"checkpoints": [self._unready(stream, room, "mutation", _through)]}
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return self.checkpoint_events(requests)
+
     def append_event(
         self,
         type: str,
@@ -821,6 +1109,7 @@ class Logstream:
                         "INSERT INTO event_artifacts (event_id, artifact_id) VALUES (?, ?)",
                         (event_id, artifact_id),
                     )
+                self._advance_chain(conn, cursor.lastrowid)
             row = conn.execute("SELECT rowid, * FROM events WHERE id = ?", (event_id,)).fetchone()
         return self._event_dict(row, artifact_ids=list(artifact_ids))
 
@@ -1382,7 +1671,7 @@ class Logstream:
                             f"remote event {event_id!r} references artifact "
                             f"{artifact_id!r} not yet applied locally"
                         )
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO events (id, type, stream, room, topic, from_agent, to_agent,"
                     " correlation_id, branch, base_commit, status, body, created_at,"
                     " metadata_json, origin_replica, origin_seq, hlc)"
@@ -1413,6 +1702,7 @@ class Logstream:
                         " VALUES (?, ?)",
                         (event_id, artifact_id),
                     )
+                self._advance_chain(conn, cursor.lastrowid)
         # Absorb the remote instant so our next local op sorts after it.
         self._clock.observe(hlc)
         return True

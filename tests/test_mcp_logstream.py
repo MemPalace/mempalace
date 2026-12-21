@@ -605,3 +605,49 @@ class TestTopicAndOrderMcp:
             )
         )
         assert patch_res["event"]["topic"] == "feature-patch"
+
+
+class TestCheckpointDispatch:
+    def test_checkpoint_round_trip_is_read_only(self, patched_server):
+        appended = _result(_call(patched_server, "mempalace_event_append", APPEND_ARGS))
+        event = appended["event"]
+        result = _result(
+            _call(
+                patched_server,
+                "mempalace_event_checkpoint",
+                {
+                    "requests": [
+                        {
+                            "stream": "project/mempalace",
+                            "room": "delegation",
+                            "through_event_id": event["id"],
+                        }
+                    ]
+                },
+            )
+        )
+        assert result["checkpoints"][0]["ready"] is False
+        rebuilt = _result(
+            _call(
+                patched_server,
+                "mempalace_event_checkpoint_rebuild",
+                {
+                    "requests": [
+                        {
+                            "stream": "project/mempalace",
+                            "room": "delegation",
+                            "through_event_id": event["id"],
+                        }
+                    ]
+                },
+            )
+        )
+        checkpoint = rebuilt["checkpoints"][0]
+        assert checkpoint["through_event_id"] == event["id"]
+        assert checkpoint["source_replica"]
+        assert checkpoint["source_epoch"]
+        assert len(checkpoint["digest"]) == 64
+        assert checkpoint["rows_verified"] == 1
+        assert checkpoint["ready"] is True
+        assert "mempalace_event_checkpoint" not in mcp_server._MUTATING_TOOLS
+        assert "mempalace_event_checkpoint_rebuild" in mcp_server._MUTATING_TOOLS

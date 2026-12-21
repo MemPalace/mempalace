@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import threading
+from unittest import mock
 
 import pytest
 
@@ -1115,3 +1116,239 @@ class TestTopicAndOrder:
         assert event_matches_watch(event_ui, topics={"auth", "ui"}) is True
         assert event_matches_watch(event_other, topics={"auth", "ui"}) is False
         assert event_matches_watch(event_none, topics={"auth", "ui"}) is False
+
+
+# ── Prefix checkpoints ─────────────────────────────────────────────────────
+
+
+class TestCheckpoints:
+    @staticmethod
+    def _checkpoint(ls, *scopes):
+        return ls.checkpoint_events(list(scopes))["checkpoints"]
+
+    @staticmethod
+    def _rebuild(ls, *scopes):
+        return ls.rebuild_checkpoint_events(list(scopes))["checkpoints"]
+
+    @staticmethod
+    def _scope(event, room="delegation"):
+        return {
+            "stream": "project/mempalace",
+            "room": room,
+            "through_event_id": event["id"],
+        }
+
+    def test_prefixes_match_manual_chain_and_old_cuts_stay_stable(self, logstream):
+        first = _append(logstream, body="first")
+        initial = self._rebuild(logstream, self._scope(first))[0]
+        assert initial["rows_verified"] == 1
+        second = _append(logstream, body="second")
+        checkpoint = self._checkpoint(logstream, self._scope(second))[0]
+        assert checkpoint["rows_verified"] == 2
+        events = logstream.list_events()
+        digest = ""
+        for event in events:
+            canonical = json.dumps(event, sort_keys=True, separators=(",", ":"))
+            prefix = bytes.fromhex(digest) if digest else b""
+            digest = hashlib.sha256(prefix + canonical.encode()).hexdigest()
+        assert checkpoint["digest"] == digest
+        old = self._checkpoint(logstream, self._scope(first))[0]
+        assert old["digest"] == initial["digest"]
+        assert old["source_epoch"] == initial["source_epoch"]
+        assert old["ready"] is True
+        assert checkpoint["digest"] != initial["digest"]
+
+    def test_update_and_reorder_require_one_revalidation(self, logstream):
+        first = _append(logstream, body="first")
+        second = _append(logstream, body="second")
+        before = self._rebuild(logstream, self._scope(second))[0]
+        conn = logstream._conn()
+        conn.execute("UPDATE events SET body = 'edited' WHERE id = ?", (first["id"],))
+        edited = self._rebuild(logstream, self._scope(second))[0]
+        assert edited["rows_verified"] == 2
+        assert edited["digest"] != before["digest"]
+        assert edited["source_epoch"] != before["source_epoch"]
+        conn.execute("UPDATE events SET rowid = 100 WHERE id = ?", (second["id"],))
+        reordered = self._rebuild(logstream, self._scope(second))[0]
+        assert reordered["rows_verified"] == 2
+        assert reordered["seq"] == 100
+        assert reordered["digest"] != edited["digest"]
+        assert reordered["source_epoch"] != edited["source_epoch"]
+
+    def test_delete_and_same_id_restore_change_epoch_and_digest(self, logstream):
+        first = _append(logstream, body="first")
+        removed = _append(logstream, body="removed")
+        before = self._rebuild(logstream, self._scope(removed))[0]
+        conn = logstream._conn()
+        conn.execute("DELETE FROM events WHERE id = ?", (removed["id"],))
+        deleted = self._rebuild(logstream, self._scope(first))[0]
+        assert deleted["rows_verified"] == 1
+        assert deleted["source_epoch"] != before["source_epoch"]
+        conn.execute(
+            "INSERT INTO events (id, type, stream, room, topic, from_agent, to_agent,"
+            " correlation_id, branch, base_commit, status, body, created_at,"
+            " metadata_json, origin_replica, origin_seq, hlc) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                removed["id"],
+                removed["type"],
+                removed["stream"],
+                removed["room"],
+                removed["topic"],
+                removed["from_agent"],
+                removed["to_agent"],
+                removed["correlation_id"],
+                removed["branch"],
+                removed["base_commit"],
+                removed["status"],
+                removed["body"],
+                removed["created_at"],
+                json.dumps(removed["metadata"]),
+                removed["origin_replica"],
+                removed["origin_seq"],
+                removed["hlc"],
+            ),
+        )
+        restored = self._rebuild(logstream, self._scope(removed))[0]
+        assert restored["rows_verified"] == 2
+        assert restored["source_epoch"] != deleted["source_epoch"]
+        assert restored["digest"] == before["digest"]
+
+    def test_empty_reset_and_multiple_scopes_are_coherent(self, logstream):
+        chat = _append(logstream, room="chat")
+        presence = _append(logstream, room="presence")
+        checkpoints = self._rebuild(
+            logstream,
+            self._scope(chat, "chat"),
+            self._scope(presence, "presence"),
+        )
+        assert [item["room"] for item in checkpoints] == ["chat", "presence"]
+        epochs = {item["source_epoch"] for item in checkpoints}
+        logstream._conn().execute("DELETE FROM events WHERE room = 'chat'")
+        unready = logstream.checkpoint_events([{"stream": "project/mempalace", "room": "chat"}])[
+            "checkpoints"
+        ][0]
+        assert unready["ready"] is False
+        assert unready["reason"] == "dirty"
+        empty = logstream.rebuild_checkpoint_events(
+            [{"stream": "project/mempalace", "room": "chat"}]
+        )["checkpoints"][0]
+        assert empty["through_event_id"] is None
+        assert empty["seq"] == 0
+        assert empty["digest"] == ""
+        assert empty["rows_verified"] == 0
+        assert empty["ready"] is True
+        assert empty["source_epoch"] not in epochs
+
+    def test_unknown_cut_and_bad_requests_are_rejected(self, logstream):
+        result = logstream.checkpoint_events(
+            [{"stream": "project/mempalace", "room": "delegation", "through_event_id": "missing"}]
+        )["checkpoints"][0]
+        assert result["ready"] is False
+        with pytest.raises(ValueError, match="1 to 100"):
+            logstream.checkpoint_events([])
+        with pytest.raises(ValueError, match="room"):
+            logstream.checkpoint_events([{"stream": "project/mempalace"}])
+
+    def test_remote_insert_advances_the_same_prefix(self, logstream):
+        _append(logstream)
+        peer = Logstream(
+            db_path=os.path.join(os.path.dirname(logstream.db_path), "peer.sqlite3"),
+            replica_id="rep_peer",
+        )
+        try:
+            remote = peer.append_event(
+                type="task.request",
+                stream="project/mempalace",
+                room="delegation",
+                from_agent="remote-author",
+                body="remote",
+            )
+            assert logstream.apply_remote_event(remote) is True
+            checkpoint = self._rebuild(logstream, self._scope(remote))[0]
+            assert checkpoint["rows_verified"] == 2
+            assert checkpoint["source_replica"] == logstream.replica_id
+            assert checkpoint["through_event_id"] == remote["id"]
+        finally:
+            peer.close()
+
+    def test_uninitialized_scope_is_unready_until_rebuilt(self, logstream):
+        event = _append(logstream)
+        unready = self._checkpoint(logstream, self._scope(event))[0]
+        assert unready["ready"] is False
+        assert unready["reason"] == "dirty"
+        assert (
+            logstream._conn().execute("SELECT dirty FROM logstream_chain_state").fetchone()["dirty"]
+            == 1
+        )
+        ready = self._rebuild(logstream, self._scope(event))[0]
+        assert ready["ready"] is True
+        assert ready["checkpoint_version"] == 1
+
+    def test_link_only_change_invalidates_prefix(self, logstream):
+        artifact = logstream.put_artifact(kind="note", content="exact", created_by="agent")
+        event = _append(logstream)
+        before = self._rebuild(logstream, self._scope(event))[0]
+        logstream._conn().execute(
+            "INSERT INTO event_artifacts (event_id, artifact_id) VALUES (?, ?)",
+            (event["id"], artifact["id"]),
+        )
+        assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "dirty"
+        changed = self._rebuild(logstream, self._scope(event))[0]
+        assert changed["digest"] != before["digest"]
+        assert changed["source_epoch"] != before["source_epoch"]
+
+    def test_move_marks_old_and_new_scopes(self, logstream):
+        event = _append(logstream)
+        before = self._rebuild(logstream, self._scope(event))[0]
+        logstream._conn().execute(
+            "UPDATE events SET room = 'new-room' WHERE id = ?", (event["id"],)
+        )
+        assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "dirty"
+        new_scope = self._scope(event, "new-room")
+        assert self._checkpoint(logstream, new_scope)[0]["reason"] == "dirty"
+        moved = self._rebuild(logstream, new_scope)[0]
+        assert moved["room"] == "new-room"
+        assert moved["digest"] != before["digest"]
+
+    def test_explicit_empty_cut_needs_no_initialization(self, logstream):
+        checkpoint = logstream.checkpoint_events(
+            [{"stream": "project/mempalace", "room": "missing", "empty": True}]
+        )["checkpoints"][0]
+        assert checkpoint["ready"] is True
+        assert checkpoint["through_event_id"] is None
+        assert checkpoint["digest"] == ""
+        assert checkpoint["source_epoch"] == "empty"
+
+    def test_storage_replacement_is_unready(self, logstream):
+        event = _append(logstream)
+        self._rebuild(logstream, self._scope(event))
+        replica = logstream.replica_id
+        old_path = logstream.db_path
+        logstream.close()
+        replacement_path = old_path + ".replacement"
+        with open(old_path, "rb") as source, open(replacement_path, "wb") as target:
+            target.write(source.read())
+        replacement = Logstream(db_path=replacement_path, replica_id=replica)
+        try:
+            checkpoint = self._checkpoint(replacement, self._scope(event))[0]
+            assert checkpoint["ready"] is False
+            assert checkpoint["reason"] == "storage"
+        finally:
+            replacement.close()
+
+    def test_mutation_during_rebuild_is_not_published(self, logstream):
+        event = _append(logstream)
+        original = logstream._attach_artifact_ids
+
+        def edit_during_rebuild(conn, events):
+            conn.execute("UPDATE events SET body = 'raced' WHERE id = ?", (event["id"],))
+            return original(conn, events)
+
+        with mock.patch.object(logstream, "_attach_artifact_ids", side_effect=edit_during_rebuild):
+            result = logstream.rebuild_checkpoint_events([self._scope(event)])["checkpoints"][0]
+        assert result["ready"] is False
+        assert result["reason"] == "mutation"
+        assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "dirty"
+        recovered = self._rebuild(logstream, self._scope(event))[0]
+        assert recovered["ready"] is True
