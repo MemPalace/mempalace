@@ -102,8 +102,16 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
 
     hallway_calls = []
 
-    def fake_compute(wing, col=None, min_count=2, config=None):
-        hallway_calls.append({"wing": wing, "col": col, "min_count": min_count, "config": config})
+    def fake_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
+        hallway_calls.append(
+            {
+                "wing": wing,
+                "col": col,
+                "min_count": min_count,
+                "config": config,
+                "max_wing_drawers": max_wing_drawers,
+            }
+        )
         return []  # no hallways materialized — that's not what we're testing
 
     # Patch at the call site (mempalace.miner.compute_hallways_for_wing) so
@@ -142,11 +150,13 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
             "must pass the live collection so hallways can query drawers"
         )
         assert call["config"].palace_path == str(palace_path)
+        # A mine's recompute is capped by wing size (see test_hallways_auto_cap).
+        assert call["max_wing_drawers"] == call["config"].hallway_auto_max_wing_drawers
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
+def test_mine_hallway_failure_does_not_crash_mine(monkeypatch, capsys):
     """If compute_hallways_for_wing raises, the mine must still complete.
 
     Mirrors the try/except wrap around the existing tunnel-computation block
@@ -155,7 +165,9 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
     """
     from mempalace import miner as miner_mod
 
-    def angry_compute(wing, col=None, min_count=2, config=None):
+    # Takes every argument the miner passes, so the mine meets the simulated
+    # failure rather than a TypeError from a stale stub signature.
+    def angry_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
         raise RuntimeError("simulated hallway-compute explosion")
 
     monkeypatch.setattr(miner_mod, "compute_hallways_for_wing", angry_compute)
@@ -180,6 +192,10 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
         palace_path = project_root / "palace"
         # Must NOT raise — the failure has to be caught + logged but not propagated.
         mine(str(project_root), str(palace_path))
+
+        # The mine reported the simulated failure itself.
+        err = capsys.readouterr().err
+        assert "hallway computation skipped — simulated hallway-compute explosion" in err
 
         # Drawer-write side of the mine still committed.
         client = chromadb.PersistentClient(path=str(palace_path))
@@ -2791,6 +2807,64 @@ def test_mine_summary_separates_chunk_cap_skips(tmp_path, monkeypatch, capsys):
     assert "--max-chunks-per-file" in out
 
 
+def test_process_file_tags_too_short_content(tmp_path):
+    """A file below ``min_chunk_size`` returns the ``"too_short"`` tag so the
+    mine summary can name it."""
+    from unittest.mock import MagicMock
+
+    from mempalace import miner
+
+    source = tmp_path / "tiny.txt"
+    source.write_text("one short line", encoding="utf-8")
+    col = MagicMock()
+    col.get.return_value = {"ids": []}
+
+    drawers, _room, skip_reason = miner.process_file(
+        source,
+        tmp_path,
+        col,
+        "wing",
+        [{"name": "general", "description": "General"}],
+        "agent",
+        True,
+        min_chunk_size=50,
+    )
+
+    assert drawers == 0
+    assert skip_reason == "too_short"
+
+
+def test_mine_summary_names_too_short_files_and_the_minimum(tmp_path, monkeypatch, capsys):
+    """Files too short to file are listed by name with the minimum size,
+    not folded into the residual skip count."""
+    from unittest.mock import patch
+
+    from mempalace import miner
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    _make_minable_project(project_root, n_files=3)
+    palace_path = project_root / "palace"
+    monkeypatch.setattr(miner, "_TOO_SHORT_NAMES_SHOWN", 1)
+
+    seq = iter([(5, "general", None), (0, "general", "too_short"), (0, "general", "too_short")])
+
+    def fake_process_file(*args, **kwargs):
+        return next(seq)
+
+    with patch("mempalace.miner.process_file", side_effect=fake_process_file):
+        mine(str(project_root), str(palace_path))
+
+    out = capsys.readouterr().out
+    assert "Files skipped (already filed or other): 0" in out
+    assert "Files skipped (under 50 chars, the minimum to file): 2" in out
+    assert "min_chunk_size" in out
+    listed = [line for line in out.splitlines() if line.startswith("    - ")]
+    assert len(listed) == 1
+    assert listed[0].strip().removeprefix("- ").endswith(".py")
+    assert "... and 1 more" in out
+
+
 def test_mine_summary_omits_chunk_cap_line_when_zero(tmp_path, monkeypatch, capsys):
     """When no file hits the chunk cap, the chunk-cap summary line is not
     printed at all, which keeps the happy-path output unchanged."""
@@ -4028,6 +4102,71 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
     assert file_already_mined(col, paths["complete"], check_mtime=True) is False
 
 
+def test_prefetch_complete_mtimes_scopes_qdrant_metadata_scan(monkeypatch):
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+
+    assert prefetch_complete_mtimes(col, ["/p/a", "/p/b"]) == {}
+    assert captured["equals"] == {"source_file": {"/p/a", "/p/b"}}
+
+
+def test_prefetch_complete_mtimes_caps_the_qdrant_scope(monkeypatch):
+    # Past the cap the mine covers so much of the palace that one unscoped
+    # scan beats a scroll per match.any batch.
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = []
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured.append(equals)
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+    cap = palace_pkg._QDRANT_SCOPE_MAX_FILES
+    assert cap <= 50000
+
+    at_cap = [f"/p/f{i}" for i in range(cap)]
+    assert prefetch_complete_mtimes(col, at_cap) == {}
+    assert captured[-1] == {"source_file": set(at_cap)}
+
+    assert prefetch_complete_mtimes(col, at_cap + ["/p/one-more"]) == {}
+    assert captured[-1] is None
+
+
+def test_prefetch_complete_mtimes_does_not_load_the_qdrant_backend(monkeypatch):
+    # A palace on another backend never imports backends.qdrant for the
+    # prefetch: a None entry makes any such import raise ImportError.
+    import sys
+
+    import mempalace.palace as palace_pkg
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    monkeypatch.setitem(sys.modules, "mempalace.backends.qdrant", None)
+
+    assert prefetch_complete_mtimes(object(), ["/p/a"]) == {}
+    assert captured["equals"] is None
+
+
 def test_prefetch_complete_mtimes_gives_up_without_a_complete_sqlite_scan(tmp_path, monkeypatch):
     import sqlite3
 
@@ -4244,3 +4383,161 @@ def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, 
     after = get_collection(palace).get(include=["documents"])
     assert sorted(after.ids) == sorted(original.ids)
     assert get_closets_collection(palace).count() > 0
+
+
+def test_scan_project_mines_content_dirs_named_env_or_venv(tmp_path):
+    # #3163: env/<stage>/ is a common Terraform/Ansible layout and venv/ can be
+    # an ordinary folder. Without a pyvenv.cfg or conda-meta/ they are content.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    write_file(project_root / "env" / "prod" / "README.md", "# prod stage\n" * 20)
+    write_file(project_root / "venv" / "scripts" / "deploy.sh", "echo deploy\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "env/prod/README.md",
+        "venv/scripts/deploy.sh",
+    ]
+
+
+def test_scan_project_skips_python_environments_by_content(tmp_path):
+    # #3163: a virtualenv (PEP 405 pyvenv.cfg) or conda env (conda-meta/) is
+    # skipped whatever its name, including the default env/venv names.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", ".venv", "env2", ".env-py312"):
+        write_file(project_root / name / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(project_root / name / "lib" / "site.py", "print('site')\n" * 20)
+    write_file(project_root / "condaenv" / "conda-meta" / "history", "==> init <==\n")
+    write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_skips_legacy_virtualenvs_without_pyvenv_cfg(tmp_path):
+    # virtualenv < 20 wrote no pyvenv.cfg. Its POSIX (bin/activate +
+    # lib/pythonX.Y/site-packages) and Windows (Scripts/activate +
+    # Lib/site-packages) layouts are still environments, whatever the name.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", "py27env"):
+        write_file(project_root / name / "bin" / "activate", "# activate\n")
+        write_file(
+            project_root / name / "lib" / "python2.7" / "site-packages" / "six.py",
+            "print('six')\n" * 20,
+        )
+    write_file(project_root / "winenv" / "Scripts" / "activate", "# activate\n")
+    write_file(
+        project_root / "winenv" / "Lib" / "site-packages" / "six.py",
+        "print('six')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_mines_half_of_a_legacy_virtualenv_layout(tmp_path):
+    # An activate script alone, or a vendored site-packages alone, is project
+    # content: only both together mark a legacy virtualenv.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "env" / "bin" / "activate", "# activate\n")
+    write_file(project_root / "env" / "bin" / "deploy.sh", "echo stage\n" * 20)
+    write_file(
+        project_root / "vendor" / "lib" / "python3.12" / "site-packages" / "patched.py",
+        "print('patched')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "env/bin/deploy.sh",
+        "vendor/lib/python3.12/site-packages/patched.py",
+    ]
+
+
+def test_scan_project_mines_a_folder_holding_an_in_place_virtualenv(tmp_path):
+    # ``virtualenv .`` (old tutorials) or ``python -m venv .`` run inside a
+    # source folder puts the environment next to the user's own files. Only
+    # the environment's internals are pruned; app.py and models.py still mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    legacy = project_root / "backend"
+    write_file(legacy / "bin" / "activate", "# activate\n")
+    write_file(legacy / "lib" / "python2.7" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(legacy / "include" / "python2.7" / "Python.h", "/* h */\n" * 20)
+    write_file(legacy / "app.py", "print('app')\n" * 20)
+    write_file(legacy / "models.py", "print('models')\n" * 20)
+    modern = project_root / "service"
+    write_file(modern / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(modern / "lib" / "python3.12" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(modern / "Scripts" / "activate.ps1", "# activate\n" * 20)
+    write_file(modern / "server.py", "print('server')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "backend/app.py",
+        "backend/models.py",
+        "service/server.py",
+    ]
+
+
+def test_scan_project_prunes_internals_when_the_project_root_is_a_virtualenv(tmp_path):
+    # The mine root itself can be the in-place environment; its own files mine
+    # and its site-packages does not.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(project_root / "lib" / "python3.12" / "site-packages" / "six.py", "x = 1\n" * 20)
+    write_file(project_root / "bin" / "activate.sh", "# activate\n" * 20)
+    write_file(project_root / "app.py", "print('app')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["app.py"]
+
+
+def test_scan_project_skips_dedicated_virtualenv_with_package_data(tmp_path):
+    # share/, etc/ and the uv/virtualenv marker files are written by the
+    # environment itself, so they do not make it look like a source folder.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    env = project_root / "tools-env"
+    write_file(env / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    write_file(env / ".gitignore", "*\n")
+    write_file(env / "share" / "jupyter" / "kernel.json", "{}\n" * 20)
+    write_file(env / "etc" / "jupyter" / "config.json", "{}\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_survives_a_directory_it_cannot_inspect(tmp_path, monkeypatch):
+    # Path.is_file raises PermissionError (it only swallows ENOENT-like errors)
+    # for a file inside a folder the user cannot search. The environment probe
+    # must treat that as "not an environment" instead of aborting the scan.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_project_skips_an_unreadable_directory(tmp_path):
+    # A mode-000 folder (another user's docker volume, lost+found) is walked
+    # past, as os.walk always did, instead of failing the whole mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "a.md", "# readable\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        files = scanned_files(project_root, respect_gitignore=False)
+    finally:
+        locked.chmod(0o700)
+    assert files == ["a.md"]
