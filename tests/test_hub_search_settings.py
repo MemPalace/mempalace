@@ -78,6 +78,10 @@ _NOT_SEARCH_SETTINGS = {
     # Embedding batch size changes throughput, not the vectors.
     "MEMPALACE_EMBEDDINGGEMMA_BATCH_SIZE",
     "MEMPALACE_EMBEDDINGGEMMA2_BATCH_SIZE",
+    # Operator-supplied status protocol text — returned verbatim (appended to
+    # PALACE_PROTOCOL) in the "protocol" field of mempalace_status; it does
+    # not touch what a search returns.
+    "MEMPALACE_STATUS_PROTOCOL",
 }
 
 _SETTING_SOURCES = (
