@@ -10,6 +10,7 @@ re-exports every public name for existing callers.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import sqlite3
@@ -25,7 +26,7 @@ from typing import Any
 from . import paths
 from ._env import env_int
 from .config import MempalaceConfig
-from .fsio import atomic_write_text, read_published_bytes
+from .fsio import atomic_write_text, fsync_directory, read_published_bytes
 from .timeutil import utc_now, utc_now_iso
 
 STATE_ROOT_ENV = "MEMPALACE_DAEMON_STATE_ROOT"
@@ -163,6 +164,17 @@ INIT_BUSY_TIMEOUT_SECONDS = 2.0
 # ``wall_clock_busy`` mode.
 BUSY_RETRY_MAX_SLEEP_SECONDS = 0.02
 
+# A file system without fsync answers with one of these.
+_NO_FSYNC_ERRNOS = tuple(
+    code for code in (errno.EINVAL, getattr(errno, "ENOTSUP", None), errno.EOPNOTSUPP) if code
+)
+
+
+class _NeedsSyncedCommit(Exception):
+    """A hook commit planned at ``synchronous=OFF`` found, with the write lock
+    held, that the WAL is not an empty file: rolled back, and run again at
+    ``synchronous=NORMAL`` (see ``QueueStore._connect``)."""
+
 
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
@@ -197,11 +209,54 @@ class QueueStore:
         # seconds of wall time have passed. Only ``enqueue`` (and opening the
         # store) retry; the hook calls nothing else.
         self.wall_clock_busy = wall_clock_busy
+        # Hook enqueues sync the WAL after the commit, outside the write lock
+        # (see ``_sync_wal``). Not on Windows: a handle opened on the WAL
+        # there, without delete sharing, makes another process's close-time
+        # WAL deletion fail and retry.
+        self._sync_after_commit = wall_clock_busy and os.name != "nt"
         self._init_db()
 
     @contextlib.contextmanager
-    def _connect(self):
+    def _connect(self, *, unsynced_commit: bool = False):
         """Open a short-lived sqlite3 connection and close it on exit.
+
+        ``unsynced_commit`` (hook enqueues, see ``_sync_wal``): the commit
+        makes no fsync at all while it holds the write lock -- not even the
+        one SQLite makes for the WAL header (and its directory) when the
+        commit writes frame 1 of a WAL, which ``synchronous=NORMAL`` still
+        does. The caller asks for it only when the WAL is an empty file or
+        missing, and the commit happens only if that is still true with the
+        write lock held; otherwise the transaction rolls back and
+        ``_NeedsSyncedCommit`` tells the caller to run it again at NORMAL.
+
+        Both halves matter. The header sync guards a WAL *restart*: a commit
+        that finds every frame checkpointed writes a new header and new
+        frames over the old ones. Unsynced, the frames can reach the disk
+        before the header, and a power loss then leaves the old header with
+        some old frames still valid: recovery replays them over a database
+        file that already holds newer pages, and acknowledged jobs vanish or
+        the file is malformed. A WAL that is empty under the write lock has
+        no old frame to bring back: no other connection can append to it,
+        delete it (this one has it open) or restart it until the commit
+        ends, and ``cache_spill=OFF`` keeps this transaction's own frames out
+        of it until then. An empty file can still hold old frames on disk
+        when a truncation was never synced, so nothing may truncate the
+        queue's WAL: no ``wal_checkpoint(TRUNCATE)``, ``journal_size_limit``
+        or persistent WAL. A missing WAL under the lock means the file is
+        not in WAL mode at all, and gets the synced commit too.
+
+        ``synchronous=OFF`` is also safe only because this connection never
+        checkpoints: a checkpoint at OFF copies frames into the database
+        file without syncing either file, and a later WAL restart then
+        overwrites frames the database file may not hold on disk yet -- the
+        same corruption on power loss. So automatic checkpoints are turned
+        off before anything can commit, and ``synchronous`` goes back to FULL
+        before the close, whose checkpoint (when this is the last
+        connection) then syncs the WAL before and the database file after it
+        copies.
+
+        Invariant: never set ``synchronous=OFF`` on a connection that may
+        checkpoint -- the daemon's, the CLI's, or a pin.
 
         The bare ``with sqlite3.connect(...)`` context manager only manages the
         transaction (commit/rollback) — it does NOT close the connection, so every
@@ -213,45 +268,135 @@ class QueueStore:
         conn = sqlite3.connect(str(self.path), timeout=timeout)
         try:
             conn.row_factory = sqlite3.Row
+            if unsynced_commit:
+                # In this order: no commit may happen at OFF with
+                # autocheckpoint still on, or spill frames before the check.
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("PRAGMA cache_spill=OFF")
+                conn.execute("PRAGMA synchronous=OFF")
             yield conn
+            # A transaction that wrote holds the write lock until it ends.
+            if unsynced_commit and conn.in_transaction and self._wal_size() != 0:
+                raise _NeedsSyncedCommit
             conn.commit()
-        except Exception:
+        except BaseException:
+            # BaseException too: a KeyboardInterrupt must not leave the
+            # transaction open, where the restore below cannot run.
             conn.rollback()
             raise
         finally:
-            conn.close()
+            try:
+                if unsynced_commit:
+                    # Outside any transaction this only sets the pager's
+                    # flags; the close-time checkpoint (if this is the last
+                    # connection) must sync.
+                    conn.execute("PRAGMA synchronous=FULL")
+            finally:
+                conn.close()
 
-    def _retry_busy(self, attempt):
+    def _wal_size(self) -> int | None:
+        """Size of the queue's WAL file in bytes, or None when it is missing."""
+        try:
+            return os.stat(self.path.with_name(self.path.name + "-wal")).st_size
+        except FileNotFoundError:
+            return None
+
+    def _retry_busy(self, attempt, *, then=None):
         """Run ``attempt`` (one whole transaction), retrying while SQLite is
-        busy, until ``timeout`` seconds of wall time have passed."""
+        busy, until ``timeout`` seconds of wall time have passed. ``then``
+        runs once after the attempt that succeeds, never retried.
+
+        Each attempt opens and closes its own connection, so between two
+        attempts this process may have none open. When the last connection
+        to a WAL database closes, SQLite checkpoints the WAL into the main
+        file and deletes it, under an exclusive lock and with fsyncs. Every
+        other process gets SQLITE_BUSY until that finishes, and on a loaded
+        disk it outlasts the whole hook budget. A writer this hook is waiting
+        behind is exactly the connection that closes last. So the wait holds
+        one extra connection open with a read done on it (``_pin``): a WAL
+        connection that has read keeps its shared lock on the database file
+        while idle, and with it open no other connection is ever the last.
+        """
         if not self.wall_clock_busy:
-            return attempt()
+            result = attempt()
+            if then is not None:
+                then()
+            return result
         deadline = time.monotonic() + self.timeout
         pause = 0.001
-        while True:
-            try:
-                return attempt()
-            except sqlite3.OperationalError as exc:
-                if not _is_busy(exc):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise
-                time.sleep(min(pause, remaining))
-                pause = min(pause * 2, BUSY_RETRY_MAX_SLEEP_SECONDS)
+        pin = None
+        try:
+            while True:
+                if pin is None:
+                    pin = self._pin()
+                try:
+                    result = attempt()
+                except sqlite3.OperationalError as exc:
+                    if not _is_busy(exc):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(pause, remaining))
+                    pause = min(pause * 2, BUSY_RETRY_MAX_SLEEP_SECONDS)
+                    continue
+                if then is not None:
+                    then()
+                return result
+        finally:
+            if pin is not None:
+                pin.close()
 
-    def _schema_version(self) -> int:
+    def _pin(self) -> sqlite3.Connection | None:
+        """A connection holding the queue file's shared lock, or None.
+
+        None when the file does not exist yet (connecting would create it) or
+        the read fails, for instance while another process's close-time
+        checkpoint still holds the exclusive lock. The caller's attempt then
+        runs unpinned and meets the same error, which it reports or retries.
+        """
+        if not self.path.exists():
+            return None
+        conn = sqlite3.connect(str(self.path), timeout=0.0)
+        try:
+            conn.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error:
+            conn.close()
+            return None
+        return conn
+
+    @staticmethod
+    def _schema_current(conn: sqlite3.Connection) -> bool:
+        """True when the file is at ``QUEUE_SCHEMA_VERSION`` with no legacy
+        index left on it.
+
+        ``user_version`` alone is not enough: an older MemPalace opening the
+        file (a downgrade, or the ``daemon jobs`` CLI of a second install)
+        re-creates ``idx_jobs_dedupe_active`` and leaves the version at 2.
+        That index makes queueing a rerun for a running source fail, so its
+        presence sends the open through ``_migrate`` again, which drops it.
+        """
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != QUEUE_SCHEMA_VERSION:
+            return False
+        legacy = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_dedupe_active'"
+        ).fetchone()
+        return legacy is None
+
+    def _schema_is_current(self) -> bool:
         with self._connect() as conn:
-            return int(conn.execute("PRAGMA user_version").fetchone()[0])
+            return self._schema_current(conn)
 
     def _init_db(self) -> None:
+        if not self.path.exists():
+            self._publish_new()
         # Fast path for the hook: a queue already at the current schema needs
         # no DDL (WAL mode is persistent in the file), and each DDL statement
         # is a write transaction with its own fsync.
         if self.path.exists():
             try:
-                version = self._retry_busy(self._schema_version)
-                if version == QUEUE_SCHEMA_VERSION:
+                if self._retry_busy(self._schema_is_current):
                     self._harden_files()
                     return
             except sqlite3.Error as exc:
@@ -279,38 +424,101 @@ class QueueStore:
                         raise
                     time.sleep(0.005 * (attempt + 1))
             conn.execute("BEGIN IMMEDIATE")
-            if int(conn.execute("PRAGMA user_version").fetchone()[0]) == QUEUE_SCHEMA_VERSION:
+            if self._schema_current(conn):
                 # Another process finished the setup while this one waited.
                 conn.commit()
                 self._harden_files()
                 return
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    priority INTEGER NOT NULL DEFAULT 0,
-                    dedupe_key TEXT,
-                    created_at TEXT NOT NULL,
-                    started_at TEXT,
-                    finished_at TEXT,
-                    result_json TEXT,
-                    error_json TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, priority)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(dedupe_key, state)")
-            self._migrate(conn)
+            self._create_schema(conn)
         # The queue DB holds verbatim payloads (diary text, source paths) — lock it
         # down to owner-only regardless of the invoking user's umask. The WAL/SHM
         # sidecars carry the same un-checkpointed payloads, so harden them too when
         # present (the daemon also runs under a 0o077 umask; this covers any
         # QueueStore opened outside that scope, e.g. the CLI `daemon jobs` path).
         self._harden_files()
+
+    @classmethod
+    def _create_schema(cls, conn: sqlite3.Connection) -> None:
+        """Create the queue tables at ``QUEUE_SCHEMA_VERSION``, or bring an
+        older queue up to it. Runs inside the caller's write transaction."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0,
+                dedupe_key TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                result_json TEXT,
+                error_json TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, priority)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(dedupe_key, state)")
+        cls._migrate(conn)
+
+    def _publish_new(self) -> None:
+        """Create a missing queue file whole: built under a private name, then
+        linked into place only if no queue file exists by then.
+
+        Created in place, the file exists before it is in WAL mode or has a
+        table. Switching a file to WAL is a rollback-journal write that needs
+        an exclusive lock, and every hook that fired at the same moment holds
+        the shared lock off and on while it probes the file, so the switch
+        alone can take longer than a hook's busy budget, and the probing hooks
+        fail. A file published whole is already in WAL mode with the current
+        schema, so concurrent hooks either find no file and build their own,
+        or open a finished queue. The link never replaces a file: a hook that
+        loses the race discards its copy and uses the queue that won, with any
+        job already in it. Where the file system has no hard links, the file
+        is set up in place as before.
+
+        Nothing reads the copy before it is published, so SQLite does not sync
+        it; one fsync before the link makes it durable. Every hook of a burst
+        builds a copy at once, and the syncs SQLite would do per copy would
+        slow the commits of the hooks that already queue into the winner.
+        """
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.new")
+        try:
+            conn = sqlite3.connect(str(tmp))
+            try:
+                # Before the switch to WAL, which is itself a synced
+                # rollback-journal write.
+                conn.execute("PRAGMA synchronous=OFF")
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("BEGIN IMMEDIATE")
+                self._create_schema(conn)
+                conn.commit()
+            finally:
+                # The last close checkpoints the WAL into ``tmp`` and deletes
+                # the sidecars, so the one file holds the whole queue.
+                conn.close()
+            if self.path.exists():
+                # Another hook of the burst published first: skip the fsync
+                # this copy would only be thrown away after.
+                return
+            _chmod_private(tmp)
+            fd = os.open(str(tmp), os.O_RDWR)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.link(tmp, self.path)
+            fsync_directory(self.path.parent)
+        except (OSError, sqlite3.Error):
+            # FileExistsError: another process published first. Anything
+            # else: fall back to the in-place setup, which reports real errors.
+            pass
+        finally:
+            for leftover in (tmp, *(tmp.with_name(tmp.name + s) for s in ("-wal", "-shm"))):
+                with contextlib.suppress(OSError):
+                    leftover.unlink()
 
     def _harden_files(self) -> None:
         _chmod_private(self.path)
@@ -507,11 +715,77 @@ class QueueStore:
         settle = max(0.0, float(settle_seconds or 0.0))
         max_wait = settle if max_wait_seconds is None else max(0.0, float(max_wait_seconds))
         with self._lock:
+            # The WAL is synced while the pin still holds the file open, so no
+            # close-time checkpoint can take the WAL away first.
             return self._retry_busy(
                 lambda: self._enqueue_once(
                     kind, payload_json, dedupe_key, priority, settle, max_wait
-                )
+                ),
+                then=self._sync_wal if self._sync_after_commit else None,
             )
+
+    def _sync_wal(self) -> None:
+        """Make this process's committed enqueue durable, after the commit.
+
+        With SQLite's default ``synchronous=FULL`` every commit fsyncs the
+        WAL while it still holds the write lock, so a burst of hooks queues
+        up behind one fsync after another, and on a busy disk the last hook
+        runs out of its busy budget waiting for the others' fsyncs. A hook's
+        enqueue commits with ``synchronous=NORMAL`` instead -- the frames are
+        written to the WAL and the lock is released at once -- and the hook
+        fsyncs the WAL itself before it returns. The fsyncs of a burst then
+        run side by side, and the hook still returns only once its job is on
+        disk, as with ``FULL``.
+
+        Even NORMAL fsyncs the WAL header in the lock when the commit writes
+        frame 1 of the WAL -- the usual case for the first hook of a burst,
+        since the last close between bursts deletes the WAL -- and SQLite
+        syncs the WAL's directory along with a connection's first sync of
+        its WAL. When the WAL is an empty file or missing, the hook commits
+        at ``synchronous=OFF`` instead (see ``_connect`` for why that is safe
+        only then), so the commit may have created the WAL, or written into
+        one, whose directory entry nothing has synced yet.
+
+        Every hook therefore syncs the WAL *and its directory* here, side by
+        side, whichever level it committed at. A hook that appends to a WAL
+        holding frames makes no sync in the lock, so SQLite syncs no
+        directory for it; the hook that wrote frame 1 at OFF may still be in
+        its own directory sync, or may have died before it, and under POSIX
+        an fsync of the WAL alone does not make its directory entry durable.
+        Without the directory sync, a power loss could then drop the WAL
+        file and with it the appending hook's acknowledged job. Outside the
+        lock the extra sync delays no other hook, and on a journaling
+        filesystem it joins the same journal commit as the WAL's.
+
+        A missing WAL file was checkpointed into the main file and deleted
+        (when no pin could be taken); no connection checkpoints at OFF (see
+        ``_connect``), and a checkpoint at FULL or NORMAL syncs the WAL
+        before and the main file after it copies the frames, so the job is
+        on disk already. Any other failed fsync is raised: the hook must not
+        report a job durable that may not be, and a retry is harmless
+        because enqueues coalesce.
+
+        Opening the WAL here is safe for SQLite's own locks: on POSIX they sit
+        on the database and ``-shm`` files, never on the WAL, so closing this
+        descriptor releases none of them.
+        """
+        wal = self.path.with_name(self.path.name + "-wal")
+        try:
+            fd = os.open(str(wal), os.O_RDONLY)
+        except FileNotFoundError:
+            return
+        # Side by side: on a busy disk each sync waits out a device cache
+        # flush, and one after the other the hook would wait out two.
+        dir_sync = threading.Thread(target=fsync_directory, args=(self.path.parent,))
+        dir_sync.start()
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _NO_FSYNC_ERRNOS:
+                raise
+        finally:
+            os.close(fd)
+            dir_sync.join()
 
     def _enqueue_once(
         self,
@@ -522,50 +796,79 @@ class QueueStore:
         settle: float,
         max_wait: float,
     ) -> Job:
-        with self._connect() as conn:
-            now = float(self.clock())
-            if dedupe_key:
-                row = self._coalesce(
-                    conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
-                )
-                if row is not None:
-                    return self._row_to_job(row)
-            job_id = uuid.uuid4().hex
-            deadline = now + max_wait
-            run_after = min(deadline, now + settle)
+        args = (kind, payload_json, dedupe_key, priority, settle, max_wait)
+        if not self._sync_after_commit:
+            with self._connect() as conn:
+                return self._enqueue_in(conn, *args)
+        # A hook: the commit skips every fsync in the write lock that it can
+        # skip safely, and ``_sync_wal`` makes it durable after.
+        if not self._wal_size():
             try:
-                conn.execute(
-                    """
-                    INSERT INTO jobs (
-                        id, kind, payload_json, state, priority, dedupe_key, created_at,
-                        attempts, run_after, deadline
-                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        kind,
-                        payload_json,
-                        int(priority),
-                        dedupe_key,
-                        _now(),
-                        run_after,
-                        deadline,
-                    ),
-                )
-            except sqlite3.IntegrityError:
-                # A queued row for this key appeared between our UPDATE and
-                # INSERT (an older client that SELECTs first, or no write lock
-                # held yet). The index is the source of truth: coalesce into it.
-                if not dedupe_key:
-                    raise
-                row = self._coalesce(
-                    conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
-                )
-                if row is None:
-                    raise
+                with self._connect(unsynced_commit=True) as conn:
+                    return self._enqueue_in(conn, *args)
+            except _NeedsSyncedCommit:
+                pass  # another commit got into the WAL first
+        with self._connect() as conn:
+            # No checkpoint in the hook's budget; the daemon and the last
+            # close checkpoint.
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            return self._enqueue_in(conn, *args)
+
+    def _enqueue_in(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        payload_json: str,
+        dedupe_key: str | None,
+        priority: int,
+        settle: float,
+        max_wait: float,
+    ) -> Job:
+        """One enqueue inside ``conn``'s transaction, committed by the caller."""
+        now = float(self.clock())
+        if dedupe_key:
+            row = self._coalesce(
+                conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
+            )
+            if row is not None:
                 return self._row_to_job(row)
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        job_id = uuid.uuid4().hex
+        deadline = now + max_wait
+        run_after = min(deadline, now + settle)
+        try:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, kind, payload_json, state, priority, dedupe_key, created_at,
+                    attempts, run_after, deadline
+                ) VALUES (?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    job_id,
+                    kind,
+                    payload_json,
+                    int(priority),
+                    dedupe_key,
+                    _now(),
+                    run_after,
+                    deadline,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # A queued row for this key appeared between our UPDATE and
+            # INSERT (an older client that SELECTs first, or no write lock
+            # held yet). The index is the source of truth: coalesce into it.
+            if not dedupe_key:
+                raise
+            row = self._coalesce(
+                conn, dedupe_key, kind, payload_json, priority, now, settle, max_wait
+            )
+            if row is None:
+                raise
             return self._row_to_job(row)
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row)
 
     @staticmethod
     def _coalesce(
@@ -945,15 +1248,38 @@ def _registered_pid(palace_path: str) -> int | None:
         return None
 
 
-def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
-    """True when the registered daemon answers ``GET /health`` within ``timeout``.
+def hook_queue_compatible(health: dict[str, Any] | None) -> bool:
+    """Whether hooks may queue straight into the daemon that sent ``health``.
+
+    A hook writes its jobs into the queue file itself and leaves the diary ack
+    to the daemon (``hook_ack``). Only a daemon running this queue schema
+    reads both: an older daemon ignores ``hook_ack``, so the session's save
+    marker never moves and every Stop files the checkpoint again, and the
+    hook's in-place migration would rebuild the unique index under it. A
+    daemon that does not advertise ``queue_schema`` predates it. A newer
+    schema is not assumed to keep this contract either. Every mismatch falls
+    back to the HTTP submit, which works against any daemon.
+    """
+    if not isinstance(health, dict):
+        return False
+    version = health.get("queue_schema")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return False
+    return version == QUEUE_SCHEMA_VERSION
+
+
+def probe_daemon(palace_path: str, *, timeout: float = 0.15) -> dict[str, Any] | None:
+    """The registered daemon's ``GET /health`` reply, or None.
 
     The hook-side counterpart of ``daemon.get_client_if_running``, on
     ``http.client`` instead of ``urllib.request`` (which costs ~100 ms to
     import). A plain connection never consults proxies and never follows a
-    redirect, so the bearer token only ever reaches the loopback endpoint.
-    The token is not read for a registration whose pid is dead, whose port may
-    since belong to an unrelated process.
+    redirect. Before the token is sent, the listener must prove it holds the
+    key this daemon run recorded in its endpoint file, on the same connection
+    (``server_registry.prove_listener``): a live pid is not enough, since any
+    process can take the port of a daemon that died. A registration with no
+    listener key (an older daemon), a dead pid, a failed proof, a timeout or a
+    non-200 reply all yield None. ``timeout`` bounds each socket operation.
     """
     from ._proc import pid_alive
 
@@ -962,21 +1288,38 @@ def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
         port = int(endpoint["port"])
         pid = endpoint.get("pid")
         if pid is not None and not pid_alive(int(pid)):
-            return False
+            return None
+        listener_key = endpoint.get("listener_key")
+        if not isinstance(listener_key, str) or not listener_key:
+            return None
         token = read_published_bytes(state_dir(palace_path) / "token").decode("utf-8").strip()
     except (DaemonError, OSError, KeyError, TypeError, ValueError):
-        return False
+        return None
     # Imported only once there is a live registration to probe: http.client
     # costs ~50 ms, which the common no-daemon hook should not pay.
     import http.client
 
+    from . import server_registry
+
     conn = http.client.HTTPConnection(endpoint.get("host") or "127.0.0.1", port, timeout=timeout)
     try:
+        server_registry.prove_listener(
+            conn, listener_key, "/proof", context=server_registry.DAEMON_PROOF_CONTEXT
+        )
         conn.request("GET", "/health", headers={"Authorization": f"Bearer {token}"})
         resp = conn.getresponse()
-        resp.read()
-        return resp.status == 200
-    except (OSError, http.client.HTTPException):
-        return False
+        raw = resp.read()
+        if resp.status != 200:
+            return None
+        health = json.loads(raw.decode("utf-8")) if raw else {}
+        return health if isinstance(health, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        # ListenerIdentityError is a ConnectionError, so an OSError.
+        return None
     finally:
         conn.close()
+
+
+def probe_daemon_health(palace_path: str, *, timeout: float = 0.15) -> bool:
+    """True when the registered daemon proves itself and answers ``/health``."""
+    return probe_daemon(palace_path, timeout=timeout) is not None

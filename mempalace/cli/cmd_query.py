@@ -25,6 +25,8 @@ def cmd_search(args):
         experimental["include_media"] = True
     if getattr(args, "query_task", "search") != "search":
         experimental["query_task"] = args.query_task
+    if getattr(args, "max_distance", None) is not None:
+        experimental["max_distance"] = args.max_distance
     try:
         search(
             query=args.query,

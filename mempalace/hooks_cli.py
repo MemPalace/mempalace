@@ -652,6 +652,67 @@ def _spawn_mine(cmd: list) -> bool:
     return True
 
 
+# How long a hook-spawned mine waits for a palace lock another writer holds
+# before it gives up. The wait happens only in the detached child, never in
+# the hook process. ``MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS=0`` restores the
+# fail-fast behaviour.
+_MINE_LOCK_WAIT_ENV = "MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS"
+_MINE_LOCK_WAIT_DEFAULT = 300.0
+_MINE_LOCK_POLL_MAX_SECONDS = 15.0
+
+
+def _mine_lock_wait_secs() -> float:
+    """Return the configured lock wait for a hook-spawned mine, in seconds."""
+    return max(0.0, env_float(_MINE_LOCK_WAIT_ENV, _MINE_LOCK_WAIT_DEFAULT))
+
+
+def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: str) -> None:
+    """Take the palace lock for a hook-spawned mine, waiting a bounded time.
+
+    A manual mine (no ``MEMPALACE_MINE_PID_FILE``) is left alone: it takes the
+    lock itself and fails fast. A hook-spawned mine has nobody to retry it, so
+    it polls here until the holder exits. The lock is entered on ``stack`` and
+    is re-entrant, so the miner's own acquisition passes through. The per-target
+    PID slot stays claimed during the wait, so later hook fires for the same
+    source skip instead of queueing more waiters; the source is read only
+    after the lock is held, so the waiter mines whatever those fires added.
+
+    When the wait runs out, the refusal is written to ``hook.log`` with a
+    timestamp and the source file name, and ``MineAlreadyRunning`` propagates.
+    """
+    if not os.environ.get(_MINE_PID_FILE_ENV):
+        return
+    from .palace import MineAlreadyRunning, mine_palace_lock
+
+    label = "Transcript ingest" if mode == "convos" else "Mine"
+    name = Path(source).name
+    started = time.monotonic()
+    deadline = started + _mine_lock_wait_secs()
+    delay = 1.0
+    waited = False
+    while True:
+        try:
+            stack.enter_context(mine_palace_lock(palace_path))
+        except MineAlreadyRunning as exc:
+            pid = getattr(exc, "holder_pid", None)
+            holder = f"lock held by PID {pid}" if pid is not None else "lock held"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                elapsed = int(time.monotonic() - started)
+                _log(f"{label} refused ({holder}, waited {elapsed}s): {name}")
+                raise
+            if not waited:
+                _log(f"{label} waiting for the palace lock ({holder}): {name}")
+                waited = True
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _MINE_LOCK_POLL_MAX_SECONDS)
+            continue
+        if waited:
+            elapsed = int(time.monotonic() - started)
+            _log(f"{label} got the palace lock after {elapsed}s: {name}")
+        return
+
+
 def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
     try:
         source_key = str(Path(source).expanduser().resolve())
@@ -660,22 +721,28 @@ def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
     return f"hook:mine:{mode}:{source_key}"
 
 
-def _daemon_available() -> bool:
-    """True iff a daemon is already serving the configured palace.
+def _probe_daemon() -> Optional[dict]:
+    """The ``/health`` reply of the daemon serving the configured palace, or None.
 
     A short localhost health probe (``HOOK_PROBE_TIMEOUT``) from the
     stdlib-only ``daemon_queue`` module: importing ``mempalace.daemon`` pulls
-    in the storage stack and alone costs more than the hook budget. A daemon
-    that is registered but does not answer counts as unavailable. Hooks never
-    start the daemon: ``prefer`` may fall back to the direct path when this
-    returns false; ``require`` must block the write.
+    in the storage stack and alone costs more than the hook budget. The
+    listener proves it holds the daemon's key before the token is sent. A
+    daemon that is registered but does not answer counts as unavailable.
+    Hooks never start the daemon: ``prefer`` may fall back to the direct path
+    when this returns None; ``require`` must block the write.
     """
-    from .daemon_queue import HOOK_PROBE_TIMEOUT, probe_daemon_health
+    from .daemon_queue import HOOK_PROBE_TIMEOUT, probe_daemon
 
     try:
-        return probe_daemon_health(MempalaceConfig().palace_path, timeout=HOOK_PROBE_TIMEOUT)
+        return probe_daemon(MempalaceConfig().palace_path, timeout=HOOK_PROBE_TIMEOUT)
     except Exception:
-        return False
+        return None
+
+
+def _daemon_available() -> bool:
+    """True iff a daemon is already serving the configured palace."""
+    return _probe_daemon() is not None
 
 
 @dataclass(frozen=True)
@@ -685,6 +752,11 @@ class HookWriteRouting:
     decision: Optional[WriteRoutingDecision]
     source: str
     error: Optional[str] = None
+    # The running daemon advertised this build's queue schema, so jobs go
+    # straight into its queue file and it writes the diary ack itself. False
+    # for an older daemon still running from before an upgrade: that one gets
+    # its jobs over HTTP and the hook waits for the checkpoint, as before.
+    daemon_queue: bool = False
 
     @property
     def use_daemon(self) -> bool:
@@ -764,18 +836,29 @@ def _compute_hook_write_routing() -> HookWriteRouting:
             source="config-unavailable fallback",
         )
 
-    daemon_available = False
+    health = None
     if resolved.policy is not WriteRoutingPolicy.DIRECT:
-        daemon_available = _daemon_available()
+        health = _probe_daemon()
 
     decision = choose_write_route(
         resolved.policy,
-        daemon_available=daemon_available,
+        daemon_available=health is not None,
         daemon_can_start=False,
     )
+    daemon_queue = False
+    if decision.use_daemon:
+        from .daemon_queue import hook_queue_compatible
+
+        daemon_queue = hook_queue_compatible(health)
+        if not daemon_queue:
+            _log(
+                "Hook write routing: the running daemon predates this MemPalace's "
+                "queue; submitting over HTTP. Restart the daemon to finish the upgrade."
+            )
     routing = HookWriteRouting(
         decision=decision,
         source=resolved.source,
+        daemon_queue=daemon_queue,
     )
 
     if decision.policy is not WriteRoutingPolicy.DIRECT:
@@ -875,6 +958,70 @@ def _submit_daemon_job(
     return {"id": job.id, "state": job.state, "run_after": job.run_after}
 
 
+def _submit_legacy_daemon_job(
+    kind: str,
+    payload: dict,
+    *,
+    dedupe_key: str = None,
+    priority: int = 0,
+    wait: bool = False,
+    timeout: float = 60.0,
+):
+    """Submit over HTTP to a daemon that predates the hook queue schema.
+
+    Used only while a daemon started before an upgrade is still running (see
+    ``HookWriteRouting.daemon_queue``). Such a daemon must not have its queue
+    file rewritten under it, and it ignores ``hook_ack``, so the hook submits
+    the way it did before and, for a checkpoint, waits and writes the ack
+    itself. Never auto-starts.
+
+    Raises DaemonError on a real failure (job rejected, timeout, daemon died
+    mid-submit). Callers must NOT fall back to the direct path on such errors:
+    the daemon may already have accepted the job, and re-running it would
+    duplicate verbatim content.
+    """
+    from .daemon import submit_job
+
+    return submit_job(
+        kind,
+        payload,
+        palace_path=MempalaceConfig().palace_path,
+        dedupe_key=dedupe_key,
+        priority=priority,
+        wait=wait,
+        auto_start=False,
+        timeout=timeout,
+        # A job refused the palace lock is deferred, not failed, so it is
+        # never terminal while the holder lives. A waiting caller would burn
+        # the whole timeout and then report a failure that did not happen.
+        # Take the parked job back instead; the daemon still runs it once the
+        # lock frees.
+        stop_on_lock_deferral=True,
+    )
+
+
+def _submit_hook_daemon_job(
+    routing: HookWriteRouting,
+    kind: str,
+    payload: dict,
+    *,
+    dedupe_key: str = None,
+    priority: int = 0,
+) -> dict:
+    """Hand a job to the daemon without waiting, on the route ``routing`` chose."""
+    if routing.daemon_queue:
+        return _submit_daemon_job(kind, payload, dedupe_key=dedupe_key, priority=priority)
+    return _submit_legacy_daemon_job(
+        kind, payload, dedupe_key=dedupe_key, priority=priority, wait=False
+    )
+
+
+def _lock_deferral_reason(job: dict) -> str:
+    """Operator-facing reason a job is parked, for the hook log."""
+    reason = (job.get("error") or {}).get("message") or "the palace write lock is held"
+    return f"{reason} (job {job.get('id')} stays queued and runs when the holder exits)"
+
+
 def _maybe_auto_ingest():
     """Background-mine MEMPAL_DIR (project files) if set.
 
@@ -901,7 +1048,8 @@ def _maybe_auto_ingest():
         try:
             if routing.use_daemon:
                 try:
-                    _submit_daemon_job(
+                    _submit_hook_daemon_job(
+                        routing,
                         "mine",
                         {"source": mine_dir, "mode": mode, "agent": "mempalace"},
                         dedupe_key=_daemon_mine_dedupe_key(mine_dir, mode),
@@ -918,6 +1066,33 @@ def _maybe_auto_ingest():
             # shell — log and continue. Do not label this a daemon failure: the
             # daemon block above handles its own errors with its own message.
             _log(f"mine hook failed: {exc}")
+
+
+def _mine_sync_legacy_daemon(mine_dir: str, mode: str) -> None:
+    """PreCompact mine on a daemon that predates the hook queue: wait, as before."""
+    from .daemon_queue import DaemonWaitTimeout, job_deferred_by_lock
+
+    try:
+        job = _submit_legacy_daemon_job(
+            "mine",
+            {"source": mine_dir, "mode": mode, "agent": "mempalace"},
+            dedupe_key=_daemon_mine_dedupe_key(mine_dir, mode),
+            wait=True,
+            timeout=60,
+        )
+        result = job.get("result") or {}
+        if job_deferred_by_lock(job):
+            # Parked behind the palace lock, not failed: the daemon runs it
+            # once the holder exits. Saying "failed" here would be a false report.
+            _log(f"Daemon sync mine deferred: {_lock_deferral_reason(job)}")
+        elif job.get("state") != "succeeded" or not result.get("success", True):
+            _log(f"Daemon sync mine failed: {result.get('error', job.get('error'))}")
+    except DaemonWaitTimeout as exc:
+        # Accepted, and the daemon still runs it: not a failure.
+        _log(f"Daemon sync mine still {exc.state}: job {exc.job_id}")
+    except Exception as exc:
+        # Daemon accepted context — don't fall back (would double-mine).
+        _log(f"Daemon sync mine submission failed: {exc}")
 
 
 def _mine_sync():
@@ -940,6 +1115,9 @@ def _mine_sync():
     log_path = STATE_DIR / "hook.log"
     for mine_dir, mode in targets:
         try:
+            if routing.use_daemon and not routing.daemon_queue:
+                _mine_sync_legacy_daemon(mine_dir, mode)
+                continue
             if routing.use_daemon:
                 # Queued to run at once (PreCompact has no settle window) and
                 # not waited on: the hook budget cannot cover a mine, and the
@@ -1007,6 +1185,8 @@ _HARNESS_BOILERPLATE_MARKERS = (
     "[Request interrupted by user",  # interruption record, carries no topic
     "[Image:",  # pasted-image placeholder, no words to summarize
     "Base directory for this skill:",  # skill preamble
+    "Another Claude session sent a message:",  # subagent hand-back
+    "The app was quit while you were working.",  # resume notice
 )
 
 
@@ -1303,6 +1483,66 @@ def write_checkpoint_ack(ack: dict) -> None:
         _desktop_toast(f"Checkpoint saved \u2014 {messages_folded} messages archived")
 
 
+def _save_diary_legacy_daemon(
+    *, agent_name: str, entry: str, wing, messages: list, themes: list, toast: bool
+) -> dict:
+    """File a checkpoint through a daemon that predates the hook queue.
+
+    Such a daemon ignores ``hook_ack``, so a queued checkpoint would never
+    move the session's save marker and every later Stop would file it again.
+    Instead the hook waits for the job, as it did before, and reports the
+    drawer as filed; the caller then advances the marker.
+    """
+    from .daemon_queue import DaemonWaitTimeout, job_deferred_by_lock
+
+    try:
+        job = _submit_legacy_daemon_job(
+            "diary_write",
+            {
+                "agent_name": agent_name,
+                "entry": entry,
+                "topic": "checkpoint",
+                "wing": wing,
+            },
+            priority=10,
+            wait=True,
+            timeout=30,
+        )
+    except DaemonWaitTimeout as exc:
+        # The daemon runs one job at a time, so a checkpoint submitted while a
+        # mine from an earlier Stop hook still runs waits behind it. It is
+        # filed once that mine ends: not a failure, and not a reason to write
+        # it here as well.
+        _log(f"Daemon diary checkpoint still {exc.state}: job {exc.job_id}")
+        return {"drawers_filed": 0, "messages_folded": 0}
+    except Exception as exc:
+        # Daemon accepted context — don't fall back (would double-write).
+        _log(f"Daemon diary checkpoint failed: {exc}")
+        return {"drawers_filed": 0, "messages_folded": 0}
+    result = job.get("result") or {}
+    if job.get("state") == "succeeded" and result.get("success"):
+        _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
+        try:
+            ack_file = STATE_DIR / "last_checkpoint"
+            ack_file.write_text(
+                json.dumps({"msgs": len(messages), "ts": utc_now_iso()}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        if toast:
+            _desktop_toast(f"Checkpoint saved - {len(messages)} messages archived")
+        return {"drawers_filed": 1, "messages_folded": len(messages), "themes": themes}
+    if job_deferred_by_lock(job):
+        # Queued behind the palace lock: the entry is held and the daemon
+        # files it once the holder exits. Not a failure, and not a reason to
+        # re-file it here -- that would duplicate verbatim content.
+        _log(f"Daemon diary checkpoint deferred: {_lock_deferral_reason(job)}")
+        return {"drawers_filed": 0, "messages_folded": 0}
+    _log(f"Daemon diary checkpoint failed: {result.get('error', job.get('error'))}")
+    return {"drawers_filed": 0, "messages_folded": 0}
+
+
 def _save_diary_direct(
     transcript_path: str,
     session_id: str,
@@ -1321,7 +1561,9 @@ def _save_diary_direct(
     mines. The direct path spawns a detached child
     (``run_detached_diary_checkpoint``) that files the drawer, writes the ack
     and the save marker, and then runs those mines itself, so the caller must
-    not start them.
+    not start them. A daemon still running from before an upgrade, which does
+    not read ``hook_ack``, is the exception: the hook waits for its job and
+    reports the drawer as filed (``_save_diary_legacy_daemon``).
 
     The entry is filed under `agent_name` so the agent that later calls
     `mempalace_diary_read(agent_name=...)` discovers it. If `wing` is
@@ -1367,6 +1609,15 @@ def _save_diary_direct(
     )
 
     try:
+        if routing.use_daemon and not routing.daemon_queue:
+            return _save_diary_legacy_daemon(
+                agent_name=agent_name,
+                entry=entry,
+                wing=wing,
+                messages=messages,
+                themes=themes,
+                toast=toast,
+            )
         if routing.use_daemon:
             # Queued, not waited on -- the same contract as the direct path's
             # detached child: the daemon files the drawer and then writes the
@@ -1436,6 +1687,10 @@ def _save_diary_direct(
                 "themes": themes,
                 "checkpoint_queued": True,
             }
+        # Not queued and no error: an earlier checkpoint child for this
+        # session is still running. It mines the transcript after its diary
+        # write, so the caller need not start a second ingest.
+        return {"drawers_filed": 0, "messages_folded": 0, "checkpoint_in_flight": True}
     except Exception as e:
         _log(f"Diary checkpoint error: {type(e).__name__}")
     return {"drawers_filed": 0, "messages_folded": 0}
@@ -1466,7 +1721,8 @@ def _ingest_transcript(transcript_path: str):
     try:
         if routing.use_daemon:
             try:
-                _submit_daemon_job(
+                _submit_hook_daemon_job(
+                    routing,
                     "mine",
                     {
                         "source": str(path),
@@ -1485,8 +1741,10 @@ def _ingest_transcript(transcript_path: str):
         # Route through ``_spawn_mine`` so the per-target PID guard kicks
         # in here too — repeated Stop/PreCompact fires for the same
         # transcript should not stack up parallel ingest mines.
-        _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing))
-        _log(f"Transcript ingest started: {path.name} -> {wing}")
+        # ``_spawn_mine`` logs its own line when it skips a target that is
+        # already being mined, so "started" is only claimed for a real spawn.
+        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+            _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
     except Exception as exc:
@@ -1518,10 +1776,14 @@ def _parse_harness_input(data: dict, harness: str) -> dict:
     if harness not in SUPPORTED_HARNESSES:
         print(f"Unknown harness: {harness}", file=sys.stderr)
         sys.exit(1)
+    raw_transcript_path = data.get("transcript_path", "")
+    transcript_path = "" if raw_transcript_path is None else str(raw_transcript_path)
+    raw_session_id = data.get("session_id", "unknown")
+    session_id = "unknown" if raw_session_id is None else str(raw_session_id)
     return {
-        "session_id": _sanitize_session_id(str(data.get("session_id", "unknown"))),
+        "session_id": _sanitize_session_id(session_id),
         "stop_hook_active": data.get("stop_hook_active", False),
-        "transcript_path": str(data.get("transcript_path", "")),
+        "transcript_path": transcript_path,
     }
 
 
@@ -1869,7 +2131,15 @@ def hook_stop(data: dict, harness: str):
                         exchange_count=exchange_count,
                     )
                 queued = result.get("checkpoint_queued", False)
-                if not queued or result.get("mines_pending"):
+                if result.get("checkpoint_in_flight"):
+                    # That child runs the transcript and project mines itself
+                    # once its diary write is done. A second ingest spawned
+                    # here would only contend with it for the palace lock.
+                    _log(
+                        "Transcript ingest left to the in-flight checkpoint: "
+                        f"{Path(transcript_path).name}"
+                    )
+                elif not queued or result.get("mines_pending"):
                     if transcript_path:
                         _ingest_transcript(transcript_path)
                     _maybe_auto_ingest()
