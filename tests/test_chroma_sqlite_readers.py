@@ -900,6 +900,26 @@ def _lexical_ids(palace_path, query, **kwargs):
     ]
 
 
+def test_short_query_limits_recent_candidates_within_the_requested_scope(palace):
+    """A two-character query uses the recency window instead of trigram MATCH."""
+    _, col = palace
+    col.add(
+        ids=["east", "west"],
+        documents=["模型 east", "模型 west"],
+        metadatas=[{"wing": wing, "room": "notes"} for wing in ("east", "west")],
+        embeddings=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    )
+    # A single global slot cannot cover both wings, regardless of insertion order.
+    for wing in ("east", "west"):
+        hits = col._lexical_search_via_sqlite(
+            query="模型",
+            where={"$and": [{"wing": wing}, {"room": "notes"}]},
+            n_results=1,
+            max_candidates=1,
+        )
+        assert [hit.id for hit in hits] == [wing]
+
+
 def test_small_collection_lookup_never_ranks_the_shared_fulltext_table(
     palace_with_closets, monkeypatch
 ):

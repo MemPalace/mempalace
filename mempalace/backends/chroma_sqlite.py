@@ -543,10 +543,11 @@ def sqlite_lexical_rows(
 
     The best ``limit`` full-text matches by FTS rank, or every match under a
     ``where``, which is applied to the stored metadata afterwards: a cap
-    before filtering could fill with wrong-scope rows. The newest ``limit``
-    rows stand in when no query term is three characters long or the
-    full-text query fails; a clean miss stays empty. A small collection is
-    matched from its own text (:func:`_small_collection_matches`), so the
+    before filtering could fill with wrong-scope rows. When all terms are
+    shorter than three characters or the full-text query fails, apply string
+    equalities before taking the newest ``limit`` rows. A clean miss stays
+    empty. A small collection is matched from its own text
+    (:func:`_small_collection_matches`), so the
     lookup costs what that collection holds, not what the palace holds.
     ``[]`` when the database is missing or unreadable.
     """
@@ -584,7 +585,10 @@ def sqlite_lexical_rows(
             except sqlite3.Error:
                 recency = True
         if not row_ids and recency:
-            row_ids = _newest_row_ids(conn, collection_name, limit)
+            # Apply the scope before LIMIT so a busy wing cannot crowd out
+            # the requested one. Other filters still run in _decoded_rows.
+            equalities = _string_equalities(encode_where(where)) or []
+            row_ids = _newest_row_ids(conn, collection_name, limit, *_match_sql(equalities, "e.id"))
         return _decoded_rows(conn, row_ids, where)
 
     return _read_db(palace_path, read) or []
