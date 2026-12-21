@@ -35,6 +35,7 @@ from .hub_client import (
     HubClient,
     proxy_error_response,
     search_settings_overridden,
+    sent_nothing,
 )
 from .stored_text import dumps_client
 from .update_awareness import cached_update_status, schedule_update_check
@@ -337,7 +338,11 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
                     load_exc,
                 )
                 return _proxy_error(request, base_url, exc, local_error=load_exc)
-            if isinstance(exc, urllib.error.HTTPError) or module._request_is_mutating(request):
+            # A listener that failed to prove it is the hub received nothing,
+            # so even a mutating call is still ours to run.
+            if isinstance(exc, urllib.error.HTTPError) or (
+                module._request_is_mutating(request) and not sent_nothing(exc)
+            ):
                 return _proxy_error(request, base_url, exc)
             logger.warning("Hub at %s unreachable (%s); handling request locally", base_url, exc)
             return _annotate_degraded(module.handle_request(request))

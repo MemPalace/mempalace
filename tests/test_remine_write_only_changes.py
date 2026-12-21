@@ -151,6 +151,33 @@ def test_an_append_writes_only_the_new_drawers(palace, monkeypatch):
     assert head.complete and head.chunk_total == 4 and head.source_fingerprint == "2:2:2"
 
 
+def test_a_file_wide_stamp_a_later_filing_changes_does_not_rewrite_earlier_drawers(
+    palace, monkeypatch
+):
+    """``transforms``, ``source_encoding`` and ``added_by`` describe the filing.
+
+    A transformation a new turn first needs, a stray byte that changes the
+    file's encoding, or another agent re-mining leaves the text of the
+    earlier turns as it was, so their drawers are not written for it, as on
+    the one-pass re-file without a record.
+    """
+    _file(palace, _drawers(["one", "two"], transforms="tool_result_truncate", added_by="a"))
+    spy = _WriteSpy(monkeypatch, get_collection(palace))
+
+    later = {
+        "transforms": "strip_tool_chrome,tool_result_truncate",
+        "source_encoding": "cp1252",
+        "added_by": "b",
+    }
+    _file(palace, _drawers(["one", "two", "three"], "2:2:2", **later))
+
+    assert spy.ids("upsert") == ["drawer_2"]
+    assert spy.ids("update") == ["drawer_2"]
+    rows = _rows(palace)
+    assert rows["drawer_0"][1]["transforms"] == "tool_result_truncate"
+    assert rows["drawer_2"][1]["transforms"] == later["transforms"]
+
+
 def test_changed_text_is_journaled_before_it_is_replaced(palace, monkeypatch):
     _file(palace, _drawers(["one", "two"]))
     spy = _WriteSpy(monkeypatch, get_collection(palace))
@@ -242,9 +269,14 @@ def test_legacy_rows_refile_with_no_write_when_unchanged(palace, monkeypatch):
 
     _file(palace, _drawers(["one", "two"], "2:2:2"))
 
-    assert spy.names() == []
+    # The one write is the text hash the record's digest needs, as a
+    # metadata-only update of that key alone: no upsert, no restamp.
+    assert spy.names() == ["update"]
+    assert [set(meta) for meta in spy.calls[0][1]["metadatas"]] == [{"text_sha256"}] * 2
     assert SourceStateStore(palace).get(_stream()).complete
-    assert all("content_sha256" not in m for _, m in _rows(palace).values())
+    rows = _rows(palace)
+    assert all("content_sha256" not in m for _, m in rows.values())
+    assert {m["chunk_total"] for _, m in rows.values()} == {2}
 
 
 # -- the miners, end to end ----------------------------------------------------
@@ -436,6 +468,78 @@ def test_drawers_deleted_behind_the_record_read_as_not_mined(palace, monkeypatch
     assert SOURCE not in mined
 
 
+def _registry_meta(fingerprint="1:1:1"):
+    """A convo registry row's metadata: bookkeeping with no text."""
+    return {
+        "wing": WING,
+        "room": "_registry",
+        "source_file": SOURCE,
+        "ingest_mode": "registry",
+        "extract_mode": "exchange",
+        "normalize_version": NORMALIZE_VERSION,
+        "convo_chunker_version": 2,
+        "source_fingerprint": fingerprint,
+        "source_mtime": 100.0,
+    }
+
+
+def test_a_registry_row_never_stands_in_for_a_deleted_drawer(palace):
+    """A registry row in scope is not a drawer the record's count can rely on.
+
+    A filing completed without a record (a backend that names no palace
+    directory, or a binary that predates the record) leaves its registry row
+    next to the drawers. Counted as a drawer, it would hide one deleted
+    behind the record's back.
+    """
+    from mempalace.palace import prefetch_mined_set
+
+    _file(palace, _drawers(["one", "two"]))
+    collection = get_collection(palace)
+    collection.upsert(
+        ids=["_reg_session"], documents=[f"[registry] {SOURCE}"], metadatas=[_registry_meta()]
+    )
+    store = SourceStateStore(palace)
+    assert file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+
+    collection.delete(ids=["drawer_1"])
+
+    assert not file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+    mined = prefetch_mined_set(
+        collection, extract_mode="exchange", source_fingerprints=True, wing=WING, source_state=store
+    )
+    assert SOURCE not in mined
+
+
+def test_a_record_with_no_drawers_is_proven_by_its_registry_row(palace):
+    """A transcript filed with no chunks has only its registry row."""
+    from mempalace.palace import prefetch_mined_set
+
+    collection = get_collection(palace)
+    write_file_drawers(
+        collection,
+        SOURCE,
+        [("_reg_session", f"[registry] {SOURCE}", _registry_meta())],
+        extract_mode="exchange",
+        prune=False,
+        owner="convo",
+        prune_wing=WING,
+        source_state=SourceStateStore(palace),
+    )
+    store = SourceStateStore(palace)
+    assert store.get(_stream()).chunk_total is None
+    assert file_already_mined(
+        collection, SOURCE, extract_mode="exchange", wing=WING, source_state=store
+    )
+    mined = prefetch_mined_set(
+        collection, extract_mode="exchange", source_fingerprints=True, wing=WING, source_state=store
+    )
+    assert mined == {SOURCE: "1:1:1"}
+
+
 @pytest.mark.parametrize("field", ["normalize_version", "chunker_version"])
 def test_a_record_from_an_older_normalizer_or_chunker_reads_as_not_mined(palace, field):
     from mempalace.palace import CHUNKER_VERSIONS, prefetch_mined_set
@@ -464,11 +568,63 @@ def test_a_record_from_an_older_normalizer_or_chunker_reads_as_not_mined(palace,
         )
         return one, SOURCE in bulk
 
+    # The digest that binds the record to these drawers, as the filing wrote it.
+    current["drawer_digest"] = store.get(_stream()).drawer_digest
+    assert current["drawer_digest"]
     store.mark_complete(_stream(), **current)
     assert mined() == (True, True)
 
     store.mark_complete(_stream(), **{**current, field: current[field] - 1})
     assert mined() == (False, False)
+
+
+@pytest.mark.parametrize("bump", ["normalize_version", "chunker_version"])
+def test_a_version_bump_turns_a_complete_record_into_not_mined_and_re_files(
+    convo, monkeypatch, bump
+):
+    """Bumping the normalizer or the exchange chunker re-files a mined transcript.
+
+    The complete record of the earlier filing names the older version, so
+    both the per-file check and the prefetch read the source as not mined,
+    and the next mine records the version it filed with.
+    """
+    from mempalace import convo_miner
+    from mempalace.palace import CHUNKER_VERSIONS, prefetch_mined_set
+
+    doc, palace, mine = convo
+    doc.write_text(_convo_text(range(3)), encoding="utf-8")
+    mine()
+    stream = source_stream(str(doc), extract_mode="exchange", wing="chats")
+
+    def mined():
+        collection = get_collection(palace)
+        one = file_already_mined(
+            collection, str(doc), extract_mode="exchange", wing="chats", check_mtime=True
+        )
+        bulk = prefetch_mined_set(
+            collection, extract_mode="exchange", source_files=[str(doc)], wing="chats"
+        )
+        return one, str(doc) in bulk
+
+    assert mined() == (True, True)
+    if bump == "normalize_version":
+        import mempalace.palace as palace_pkg
+
+        monkeypatch.setattr(palace_pkg, "NORMALIZE_VERSION", NORMALIZE_VERSION + 1)
+        monkeypatch.setattr(convo_miner, "NORMALIZE_VERSION", NORMALIZE_VERSION + 1)
+    else:
+        key, version = CHUNKER_VERSIONS["exchange"]
+        monkeypatch.setitem(CHUNKER_VERSIONS, "exchange", (key, version + 1))
+
+    assert mined() == (False, False)
+    mine()
+    head = SourceStateStore(palace).get(stream)
+    assert head.complete
+    if bump == "normalize_version":
+        assert head.normalize_version == NORMALIZE_VERSION + 1
+    else:
+        assert head.chunker_version == CHUNKER_VERSIONS["exchange"][1]
+    assert mined() == (True, True)
 
 
 def test_a_reader_given_no_store_reads_the_palaces_own_record(tmp_path):
@@ -785,10 +941,15 @@ def test_an_older_binary_re_mines_after_a_new_one_appended_and_nothing_is_lost(t
     assert _mined(palace, path, store=True)
     assert not _mined(palace, path, store=False)
 
-    # The older binary's re-mine rewrites every row; nothing is lost.
+    # The older binary's re-mine rewrites every row; nothing is lost. Its
+    # rows no longer carry the text hashes, so the record no longer vouches
+    # for them: the new binary re-files once, stamping only the hashes.
     _file_at(palace, path, ["one", "two", "three"], second, store=False)
     assert _mined(palace, path, store=False)
+    assert not _mined(palace, path, store=True)
+    assert _file_at(palace, path, ["one", "two", "three"], second, store=True) == 3
     assert _mined(palace, path, store=True)
+    assert _mined(palace, path, store=False)
     rows = get_collection(palace).get(where={"source_file": path}, include=["documents"])
     assert sorted(rows["documents"]) == ["one", "three", "two"]
 
@@ -814,8 +975,10 @@ def test_a_new_binary_re_mines_a_source_an_older_one_filed_after_it(tmp_path, mo
     spy = _WriteSpy(monkeypatch, get_collection(palace))
     filed = _file_at(palace, path, ["one", "two", "three"], second, store=True)
 
-    # The older binary already wrote everything: the new one only restamps.
-    assert filed == 0 and "upsert" not in spy.names()
+    # The older binary already wrote everything, dropping the text hashes
+    # it does not know: the new one only stamps those back, one key each.
+    assert filed == 3 and spy.names() == ["update"]
+    assert [set(meta) for meta in spy.calls[0][1]["metadatas"]] == [{"text_sha256"}] * 3
     assert _mined(palace, path, store=True)
     rows = get_collection(palace).get(where={"source_file": path}, include=["documents"])
     assert sorted(rows["documents"]) == ["one", "three", "two"]
@@ -1018,6 +1181,68 @@ def test_an_unchanged_refile_keeps_the_closets_it_has(tmp_path, monkeypatch):
 
     assert purged == []
     assert _project_head(doc, palace).complete
+
+
+def _closet_text(doc, palace):
+    from mempalace.palace import get_closets_collection
+
+    got = get_closets_collection(palace).get(where={"source_file": str(doc)})
+    return "\n".join(got["documents"])
+
+
+def test_a_metadata_only_refile_rebuilds_closets_that_quote_the_old_metadata(tmp_path):
+    """A closet pointer carries the first drawer's date and line range.
+
+    A file with no date of its own is dated by its mtime, so touching it to
+    another day changes every drawer's ``content_date`` and nothing else: a
+    metadata-only re-file. Its closets must be rebuilt before the record
+    says it is mined, or they keep pointing at the old date.
+    """
+    import datetime
+    import os
+
+    src = (tmp_path / "proj").resolve()
+    src.mkdir()
+    doc = src / "notes.md"
+    _write_paragraphs(doc, range(3))
+    palace = str(tmp_path / "palace")
+
+    def dated(day):
+        stamp = datetime.datetime(2026, 1, day, 12, tzinfo=datetime.timezone.utc).timestamp()
+        os.utime(doc, (stamp, stamp))
+        return f"2026-01-{day:02d}:L"
+
+    old = dated(10)
+    _mine_project(doc, palace)
+    assert old in _closet_text(doc, palace)
+    ids = _drawer_ids(doc, palace)
+
+    new = dated(20)
+    _mine_project(doc, palace)
+
+    assert _drawer_ids(doc, palace) == ids
+    closets = _closet_text(doc, palace)
+    assert new in closets and old not in closets
+    assert _project_head(doc, palace).complete
+
+
+def test_a_metadata_only_refile_without_a_record_rebuilds_closets(palace):
+    """The same holds for the per-row re-file a caller without a store takes."""
+    calls = []
+    first = _drawers(["one", "two"], line_start=1)
+    second = _drawers(["one", "two"], "2:2:2", line_start=3)
+    for drawers in (first, second):
+        write_file_drawers(
+            get_collection(palace),
+            SOURCE,
+            drawers,
+            extract_mode="exchange",
+            owner="convo",
+            palace_path=palace,
+            prune_wing=WING,
+            before_complete=calls.append,
+        )
+    assert calls == [2, 2]
 
 
 def test_a_convo_mine_finishing_a_killed_pass_recomputes_hallways(convo, monkeypatch):
