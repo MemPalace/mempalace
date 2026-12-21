@@ -111,10 +111,26 @@ def test_a_forked_transcript_embeds_nothing_for_the_chunks_it_shares(
         assert meta["source_file"] == str(fork)
         assert meta[EMBED_KEY_FIELD]
         assert list(vector) == pytest.approx(vector_of[doc])
+    _assert_record_matches(palace, fork, fork_rows)
     # The parent's drawers are still there, verbatim.
     assert {(i, d) for i, d, _, _ in _rows(palace, str(parent))} == {
         (i, d) for i, d, _, _ in parent_rows
     }
+
+
+def _assert_record_matches(palace, source, rows):
+    import hashlib
+
+    from mempalace.palace import source_state
+
+    for _, doc, meta, _ in rows:
+        assert meta["text_sha256"] == hashlib.sha256(doc.encode("utf-8")).hexdigest()
+    digest = source_state.DrawerDigest()
+    for _, _, meta, _ in rows:
+        digest.add(meta)
+    stream = source_state.source_stream(str(source), extract_mode="exchange", wing="chats")
+    head = source_state.SourceStateStore(palace, read_only=True).get(stream)
+    assert head.complete and head.drawer_digest == digest.value
 
 
 def test_reuse_is_off_on_a_backend_without_the_capability(
@@ -222,6 +238,8 @@ def test_a_drawer_rewritten_with_its_own_vector_keeps_its_key(
     for drawer_id, meta in after.items():
         assert "dropped_key" not in meta
         assert meta[EMBED_KEY_FIELD] == before[drawer_id][EMBED_KEY_FIELD]
+
+    _assert_record_matches(palace, chat, _rows(palace, str(chat)))
 
 
 def test_a_refile_without_a_source_record_keeps_the_key_of_an_unchanged_drawer(
