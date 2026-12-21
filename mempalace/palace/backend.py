@@ -12,8 +12,8 @@ def _config_backend_value(palace_path: str) -> Optional[str]:
         if not value:
             # No backend configured. Return before resolving cfg.palace_path,
             # whose canonical leaf resolution probes the configured store — a
-            # second SQLite copy opened in the parent process (see #2684),
-            # which the post-mine validator's backend check must not do.
+            # second SQLite copy opened in the parent process, which the
+            # post-mine validator's backend check must not do.
             return None
         cfg_palace = os.path.abspath(os.path.expanduser(cfg.palace_path))
         target_palace = os.path.abspath(os.path.expanduser(palace_path))
