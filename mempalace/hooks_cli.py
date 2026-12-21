@@ -794,7 +794,7 @@ class HookWriteRouting:
     decision: Optional[WriteRoutingDecision]
     source: str
     error: Optional[str] = None
-    # The running daemon advertised this build's queue schema, so jobs go
+    # A new daemon or a compatible running daemon accepts jobs
     # straight into its queue file and it writes the diary ack itself. False
     # for an older daemon still running from before an upgrade: that one gets
     # its jobs over HTTP and the hook waits for the checkpoint, as before.
@@ -893,7 +893,7 @@ def _compute_hook_write_routing() -> HookWriteRouting:
     if decision.use_daemon:
         from .daemon_queue import hook_queue_compatible
 
-        daemon_queue = hook_queue_compatible(health)
+        daemon_queue = decision.auto_start_daemon or hook_queue_compatible(health)
         if not daemon_queue:
             _log(
                 "Hook write routing: the running daemon predates this MemPalace's "
@@ -1008,7 +1008,7 @@ def _submit_daemon_job(
 def _ensure_daemon_started(palace_path: str) -> None:
     """Start the daemon detached when this hook fire's route allows it."""
     routing = _current_hook_write_routing()
-    if not routing.use_daemon or not _daemon_autostart_enabled():
+    if not routing.daemon_queue or not _daemon_autostart_enabled():
         return
     from .daemon_queue import spawn_daemon_detached
 

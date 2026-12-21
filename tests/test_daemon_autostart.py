@@ -115,9 +115,11 @@ class _Cfg:
 )
 def test_routing_auto_start_keeps_policy_semantics(monkeypatch, policy, autostart, alive, expect):
     monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: _Cfg(policy, autostart))
-    monkeypatch.setattr(hooks_cli, "_daemon_available", lambda: False)
+    monkeypatch.setattr(hooks_cli, "_probe_daemon", lambda: None)
     monkeypatch.setattr(daemon_queue, "daemon_registered_alive", lambda _p: alive)
-    decision = hooks_cli._compute_hook_write_routing().decision
+    route = hooks_cli._compute_hook_write_routing()
+    decision = route.decision
+    assert route.daemon_queue is expect[1]
     assert (decision.target.value, decision.auto_start_daemon) == expect
 
 
@@ -134,7 +136,7 @@ def test_default_policy_never_starts_a_daemon(tmp_path, monkeypatch):
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     assert cfg.hook_daemon_autostart is False
     monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: cfg)
-    with patch.object(hooks_cli, "_daemon_available") as probe:
+    with patch.object(hooks_cli, "_probe_daemon") as probe:
         decision = hooks_cli._compute_hook_write_routing().decision
     assert decision.target.value == "direct"
     probe.assert_not_called()
@@ -352,7 +354,7 @@ def test_legacy_hooks_daemon_starts_a_daemon_at_session_start_only_when_asked(
     )
     monkeypatch.setattr(hooks_cli, "_palace_root_exists", lambda: True)
     monkeypatch.setattr(hooks_cli, "STATE_DIR", tmp_path / "hook_state")
-    monkeypatch.setattr(hooks_cli, "_daemon_available", lambda: False)
+    monkeypatch.setattr(hooks_cli, "_probe_daemon", lambda: None)
     monkeypatch.setattr(hooks_cli, "_output", lambda _out: None)
     spawned = []
     monkeypatch.setattr(daemon_queue, "spawn_daemon_detached", lambda p, **_: spawned.append(p))
@@ -396,7 +398,7 @@ def test_held_palace_lock_routes_the_hook_away_from_the_queue(state, monkeypatch
     cfg = _Cfg(policy, autostart=True)
     cfg.palace_path = state
     monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: cfg)
-    monkeypatch.setattr(hooks_cli, "_daemon_available", lambda: False)
+    monkeypatch.setattr(hooks_cli, "_probe_daemon", lambda: None)
     with mine_palace_lock(state):
         decision = hooks_cli._compute_hook_write_routing().decision
     assert (decision.target.value, decision.auto_start_daemon) == (target, False)
@@ -666,3 +668,23 @@ def test_wall_clock_busy_does_not_retry_other_errors(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
         store._retry_busy(broken)
     assert calls == [1]
+
+
+@pytest.mark.parametrize("health", [{"ok": True}, {"ok": True, "queue_schema": -1}])
+def test_autostart_uses_http_without_spawning_for_incompatible_daemon(state, monkeypatch, health):
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", state)
+    monkeypatch.setenv("MEMPALACE_HOOK_WRITE_ROUTING", "require")
+    monkeypatch.setenv("MEMPALACE_HOOK_DAEMON_AUTOSTART", "1")
+    with (
+        patch.object(hooks_cli, "_probe_daemon", return_value=health) as probe,
+        patch.object(daemon_queue, "spawn_daemon_detached") as spawn,
+        patch.object(daemon, "submit_job", return_value={"id": "legacy"}) as submit,
+        hooks_cli._hook_write_routing_context() as route,
+    ):
+        assert route.use_daemon and not route.decision.auto_start_daemon
+        hooks_cli._ensure_daemon_started(state)
+        assert hooks_cli._submit_hook_daemon_job(route, "mine", {}) == {"id": "legacy"}
+        assert submit.call_args.kwargs["auto_start"] is False
+        probe.assert_called_once()
+        spawn.assert_not_called()
+        assert not daemon_queue.queue_path(state).exists()
