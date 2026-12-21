@@ -56,13 +56,24 @@ def _daemon_serves(palace_path: str) -> bool:
     The daemon is opt-in: with none running, a deferred recompute would wait
     in a queue nobody reads, so the caller recomputes inline instead.
     """
-    from .daemon_queue import HOOK_PROBE_TIMEOUT, canonical_palace_path, probe_daemon_health
+    from .daemon_queue import (
+        HOOK_PROBE_TIMEOUT,
+        canonical_palace_path,
+        hook_queue_compatible,
+        probe_daemon,
+    )
 
     palace_path = canonical_palace_path(palace_path)
     if palace_path in _SERVING:
         return True
     try:
-        return probe_daemon_health(palace_path, timeout=HOOK_PROBE_TIMEOUT)
+        health = probe_daemon(palace_path, timeout=HOOK_PROBE_TIMEOUT)
+        # A daemon can share the queue format without knowing this job kind.
+        return (
+            health is not None
+            and hook_queue_compatible(health)
+            and health.get("hallways_job") is True
+        )
     except Exception:  # noqa: BLE001 - no answer means no daemon
         return False
 

@@ -577,6 +577,7 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                         # only when it runs their schema; any other daemon gets
                         # its jobs over HTTP (daemon_queue.hook_queue_compatible).
                         "queue_schema": QUEUE_SCHEMA_VERSION,
+                        "hallways_job": True,
                     },
                 )
                 return

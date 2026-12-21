@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from mempalace import hallways as hallways_mod
+from mempalace.daemon_queue import QUEUE_SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -667,12 +668,38 @@ def test_a_deferred_cli_mine_with_no_daemon_recomputes_inline(convo_palace, monk
     assert _queued_hallway_jobs(palace) == []
 
 
+@pytest.mark.parametrize(
+    "health",
+    [
+        {"ok": True},
+        {"ok": True, "queue_schema": -1, "hallways_job": True},
+        {"ok": True, "queue_schema": QUEUE_SCHEMA_VERSION},
+    ],
+)
+def test_incompatible_daemon_recomputes_inline(convo_palace, monkeypatch, health):
+    from mempalace import daemon_queue
+    from mempalace.convo_miner import mine_convos
+
+    convos, palace = convo_palace
+    monkeypatch.setattr(daemon_queue, "probe_daemon", lambda *a, **k: health)
+    mine_convos(str(convos), str(palace), wing="chat", hallways="defer")
+
+    config = _palace_config(palace)
+    assert _queued_hallway_jobs(palace) == []
+    assert hallways_mod.dirty_wings(config) == []
+    assert _pairs(hallways_mod.list_hallways("chat", config=config))
+
+
 def test_a_deferred_mine_defers_while_a_daemon_serves_the_palace(convo_palace, monkeypatch):
     from mempalace import daemon_queue
     from mempalace.convo_miner import mine_convos
 
     convos, palace = convo_palace
-    monkeypatch.setattr(daemon_queue, "probe_daemon_health", lambda *a, **k: True)
+    monkeypatch.setattr(
+        daemon_queue,
+        "probe_daemon",
+        lambda *a, **k: {"queue_schema": QUEUE_SCHEMA_VERSION, "hallways_job": True},
+    )
     mine_convos(str(convos), str(palace), wing="chat", hallways="defer")
 
     assert [d["wing"] for d in hallways_mod.dirty_wings(_palace_config(palace))] == ["chat"]
