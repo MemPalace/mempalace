@@ -1424,3 +1424,39 @@ class TestCheckpoints:
             .fetchall()
         )
         assert any("events_stream_room_rowid_idx" in row[3] for row in plan)
+
+    def test_other_writer_edit_cannot_leave_a_stale_clean_prefix(self, logstream):
+        first = _append(logstream, body="first")
+        second = _append(logstream, body="second")
+        self._rebuild(logstream, self._scope(second))
+        other = Logstream(db_path=logstream.db_path, replica_id="rep_other")
+        try:
+            other._conn().execute("UPDATE events SET body = 'edited' WHERE id = ?", (first["id"],))
+            other._conn().commit()
+            self._rebuild(other, self._scope(second))
+            third = _append(logstream, body="third")
+            checkpoint = self._checkpoint(logstream, self._scope(third))[0]
+            digest = ""
+            for event in logstream.list_events():
+                digest = Logstream._chain_digest(digest, event)
+            assert checkpoint["ready"] is True
+            assert checkpoint["digest"] == digest
+            assert checkpoint["rows_verified"] == 3
+        finally:
+            other.close()
+
+    def test_other_writer_append_is_the_next_predecessor(self, logstream):
+        _append(logstream, body="first")
+        second = _append(logstream, body="second")
+        self._rebuild(logstream, self._scope(second))
+        other = Logstream(db_path=logstream.db_path, replica_id="rep_other")
+        try:
+            third = _append(other, body="third")
+            assert self._checkpoint(other, self._scope(third))[0]["ready"] is True
+            fourth = _append(logstream, body="fourth")
+            checkpoint = self._checkpoint(logstream, self._scope(fourth))[0]
+            assert checkpoint["ready"] is True
+            assert checkpoint["rows_verified"] == 4
+            assert checkpoint["seq"] == fourth["seq"]
+        finally:
+            other.close()

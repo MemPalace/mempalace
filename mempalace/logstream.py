@@ -495,7 +495,6 @@ class Logstream:
         self.replica_id = replica_id or get_replica_id(str(db_parent))
         self._connection = None
         self._lock = threading.Lock()
-        self._chain_tip = {}
         self._init_db()
 
     def _init_db(self):
@@ -822,14 +821,11 @@ class Logstream:
             "SELECT dirty, tip_rowid, pending_rowid, predecessor_dirty FROM logstream_chain_state WHERE stream = ? AND room = ?",
             (row["stream"], row["room"]),
         ).fetchone()
-        key = (row["stream"], row["room"])
-        previous = self._chain_tip.get(key)
-        if previous is None:
-            previous = conn.execute(
-                "SELECT rowid, chain_digest FROM events WHERE stream = ? AND room = ? AND rowid < ? "
-                "ORDER BY rowid DESC LIMIT 1",
-                (row["stream"], row["room"], rowid),
-            ).fetchone()
+        previous = conn.execute(
+            "SELECT rowid, chain_digest FROM events WHERE stream = ? AND room = ? AND rowid < ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (row["stream"], row["room"], rowid),
+        ).fetchone()
         if (
             state is None
             or state["pending_rowid"] != rowid
@@ -853,7 +849,6 @@ class Logstream:
             "rows_verified = rows_verified + 1 WHERE stream = ? AND room = ?",
             (rowid, row["stream"], row["room"]),
         )
-        self._chain_tip[key] = {"rowid": rowid, "chain_digest": digest}
 
     def _refresh_chain(self, conn, stream: str, room: str) -> bool:
         initial = conn.execute(
@@ -913,8 +908,6 @@ class Logstream:
                 storage_inode,
             ),
         )
-        if tip_rowid:
-            self._chain_tip[(stream, room)] = {"rowid": tip_rowid, "chain_digest": digest}
         return True
 
     def reopen_checkpoint_storage(self) -> None:
@@ -923,7 +916,6 @@ class Logstream:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
-            self._chain_tip.clear()
             self._init_db()
             conn = self._conn()
             conn.execute(
@@ -1070,22 +1062,18 @@ class Logstream:
                         and state["storage_inode"] != self._storage_inode()
                     ):
                         conn.rollback()
-                        self._chain_tip.clear()
                         raise ValueError("checkpoint storage requires reopen")
                     if not empty and not self._refresh_chain(conn, stream, room):
                         conn.rollback()
-                        self._chain_tip.clear()
                         return {"checkpoints": [self._unready(stream, room, "mutation", _through)]}
                 conn.commit()
             except sqlite3.OperationalError as exc:
                 conn.rollback()
-                self._chain_tip.clear()
                 if "readonly" in str(exc).lower():
                     raise ValueError("checkpoint storage requires reopen") from exc
                 raise
             except Exception:
                 conn.rollback()
-                self._chain_tip.clear()
                 raise
         return self.checkpoint_events(requests)
 
