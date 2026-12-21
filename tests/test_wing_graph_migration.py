@@ -85,7 +85,11 @@ def test_hallway_pure_rename_preserves_all_other_fields(graph_config, storage):
     assert hallways.rekey_hallway_wings({"_alpha": "alpha"}, graph_config) == 0
     assert _sql_rows(graph_config) == before
     if storage != "sqlite":
-        kept = list(Path(graph_config.hallway_file).parent.glob(Path(graph_config.hallway_file).name + ".imported-*"))
+        kept = list(
+            Path(graph_config.hallway_file).parent.glob(
+                Path(graph_config.hallway_file).name + ".imported-*"
+            )
+        )
         assert len(kept) == 1
         assert not Path(graph_config.hallway_file).exists()
 
