@@ -392,7 +392,8 @@ def _settling_refile(
     # prove the new state complete before they are gone: they go in one short
     # of their count, as the two-pass rewrite files every drawer, and are
     # settled once the stale ones are removed.
-    marker = total + 1 if stale else total
+    # An interrupted window write must also leave the source incomplete.
+    marker = total + 1 if stale or windows is not None else total
     drawers = [(i, doc, {**meta, "chunk_total": marker}) for i, doc, meta in drawers]
     written = []
     rewritten = []
@@ -427,13 +428,6 @@ def _settling_refile(
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     _purge_stale(collection, source_file, stale, owned, preserving, palace_path)
-    if marker != total:
-        for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
-            batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
-            collection.update(
-                ids=[drawer_id for drawer_id, _, _ in batch],
-                metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
-            )
     if kept:
         logger.info(
             "kept %d drawers another producer filed under %r while re-filing it as %s",
@@ -450,6 +444,13 @@ def _settling_refile(
             reraise=MINE_ABORTS,
         )
     _index_windows(windows, drawers, source_file)
+    if marker != total:
+        for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
+            batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
+            collection.update(
+                ids=[drawer_id for drawer_id, _, _ in batch],
+                metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
+            )
     # Last: until this row names the new source state, that state has fewer
     # drawers than their chunk_total and the file reads as unfinished.
     assert_no_collisions([(completion[0], completion[2])], collection)

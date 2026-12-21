@@ -942,6 +942,9 @@ def test_a_convo_mine_killed_while_indexing_windows_indexes_them_on_the_next_run
         mine_convos(str(convos), palace, wing="c")
     assert _long_drawer_ids(palace), "the drawers were written before the kill"
     assert _windows(palace) == {}
+    # A killed writer must not publish a complete drawer count.
+    rows = [meta for _, meta in _drawers(palace).values() if meta.get("ingest_mode") == "convos"]
+    assert rows and all(meta["chunk_total"] > len(rows) for meta in rows)
     monkeypatch.setattr(subwindows.WindowIndex, "index", real)
 
     mine_convos(str(convos), palace, wing="c")
