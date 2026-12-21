@@ -53,9 +53,11 @@ lock, or a registered daemon that does not answer):
 
 ## How hooks reach the daemon
 
-A hook never waits on the daemon and never imports the storage stack:
+On the queue path a hook never waits on the daemon and never imports the storage stack:
 
 1. It probes `/health` with a 150 ms timeout, using only the standard library.
+   The listener first proves it holds the key the daemon recorded for this
+   run; only then is the token sent.
 2. It writes the job straight into the daemon's durable SQLite queue
    (`mempalace/daemon_queue.py`, which imports neither chromadb nor numpy).
    If another writer holds the queue, it retries for at most 150 ms of wall
@@ -85,6 +87,14 @@ A daemon a hook started exits after 30 minutes with nothing running or queued
 again. `mempalace daemon start` keeps running unless configured:
 
     MEMPALACE_DAEMON_IDLE_EXIT_MINUTES=30  # or daemon.idle_exit_minutes; 0 = never
+ 
+Step 2 needs a daemon that runs the hook's queue schema: the `/health` reply
+names it as `queue_schema`. A daemon still running from before an upgrade
+names none. It would ignore the checkpoint ack, so the marker would never move
+and every Stop would file the checkpoint again, and its queue file must not be
+migrated under it. For such a daemon, and for any other `queue_schema`, the
+hook submits over HTTP instead, waits for a checkpoint as before, and writes
+the ack itself. Restarting the daemon ends this.
 
 ### Where a daemon mine runs
 

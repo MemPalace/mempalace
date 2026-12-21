@@ -419,6 +419,74 @@ def test_forward_refuses_maintenance_tools(scripted):
         _forward(palace, tool="mempalace_mine", args={})
 
 
+def _real_submit_error(tmp_path, monkeypatch, port, key):
+    """The exception a real DaemonClient.submit raises against ``port``."""
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir(exist_ok=True)
+    daemon.ensure_token(str(palace))
+    record = {"host": "127.0.0.1", "port": port, "pid": os.getpid(), "listener_key": key}
+    daemon.endpoint_path(str(palace)).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(daemon.DaemonError) as raised:
+        daemon.DaemonClient(str(palace)).submit("mcp_tool", {"name": "mempalace_add_drawer"})
+    return raised.value
+
+
+def _closed_port():
+    import socket
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+@pytest.mark.parametrize(
+    "listener_kwargs, accepted",
+    [
+        (None, False),  # nothing listens: refused
+        ({"proof_key": "not-the-recorded-key"}, False),  # fails the proof
+        ({"proof_key": "k" * 43, "post_status": 400}, False),  # daemon rejected it
+        ({"proof_key": "k" * 43, "post_status": 401}, False),
+        ({"proof_key": "k" * 43, "drop_post": True}, True),  # sent, reply lost
+    ],
+    ids=["refused", "wrong-key", "rejected-400", "rejected-401", "reply-lost"],
+)
+def test_real_client_errors_say_whether_the_daemon_may_have_the_write(
+    tmp_path, monkeypatch, listener_kwargs, accepted
+):
+    from tests._daemon_fakes import DaemonListener
+
+    listener = DaemonListener(**listener_kwargs) if listener_kwargs is not None else None
+    try:
+        port = listener.port if listener else _closed_port()
+        error = _real_submit_error(tmp_path, monkeypatch, port, "k" * 43)
+    finally:
+        if listener:
+            listener.stop()
+    assert daemon_forward._submit_not_accepted(error) is (not accepted)
+    if listener and listener_kwargs.get("proof_key") != "k" * 43:
+        assert all(auth is None for auth in listener.tokens)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        daemon.DaemonNotAccepted("did not prove it is this palace's daemon"),
+        daemon.DaemonNotAccepted("request body too large", status=400),
+    ],
+    ids=["unverified", "rejected"],
+)
+def test_a_submit_the_client_marks_not_accepted_keeps_the_refusal(scripted, failure):
+    palace, install = scripted
+    made = install(submit=failure)
+
+    with pytest.raises(daemon_forward.NotForwarded, match="did not accept"):
+        _forward(palace)
+    assert len(made[0].submits) == 1
+
+
 @pytest.mark.parametrize(
     "cause",
     [

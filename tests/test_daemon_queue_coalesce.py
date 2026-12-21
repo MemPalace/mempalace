@@ -191,6 +191,36 @@ def test_existing_queue_db_migrates_in_place_without_losing_jobs(tmp_path):
     assert store.get(rerun.id).state == "queued"
 
 
+@pytest.mark.parametrize("wall_clock_busy", [False, True])
+def test_reopen_drops_legacy_index_an_older_build_recreated(tmp_path, wall_clock_busy):
+    # An older MemPalace opening a migrated queue (a downgrade, or the
+    # ``daemon jobs`` CLI of a second install) runs its own setup, which
+    # re-creates the wide dedupe index and leaves ``user_version`` at 2.
+    path = tmp_path / "queue.sqlite3"
+    daemon.QueueStore(path)
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedupe_active "
+        "ON jobs(dedupe_key) WHERE state IN ('queued','running')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = daemon.QueueStore(path, wall_clock_busy=wall_clock_busy)
+
+    conn = sqlite3.connect(str(path))
+    indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    conn.close()
+    assert "idx_jobs_dedupe_active" not in indexes
+    assert "idx_jobs_dedupe_queued" in indexes
+
+    first = store.enqueue("mine", {"rev": 1}, dedupe_key="src")
+    assert store.claim_next().id == first.id
+    rerun = store.enqueue("mine", {"rev": 2}, dedupe_key="src")
+    assert rerun.id != first.id
+    assert store.counts() == {"running": 1, "queued": 1}
+
+
 def test_debounce_defaults_follow_the_ticket(tmp_path, monkeypatch):
     from mempalace.config import MempalaceConfig
 
