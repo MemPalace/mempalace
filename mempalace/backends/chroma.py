@@ -2108,9 +2108,7 @@ def _label_maps_inconsistent(persisted: object, id_to_label: dict) -> bool:
     if len(label_to_id) != len(id_to_label):
         return True
     try:
-        return not all(
-            label_to_id.get(label) == item_id for item_id, label in id_to_label.items()
-        )
+        return not all(label_to_id.get(label) == item_id for item_id, label in id_to_label.items())
     except TypeError:
         return True
 
