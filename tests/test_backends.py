@@ -2496,7 +2496,9 @@ def test_get_collection_raises_collection_not_initialized_on_empty_palace(tmp_pa
     assert isinstance(excinfo.value, FileNotFoundError)
 
 
-def test_quarantine_invalid_hnsw_metadata_renames_missing_dimensionality(tmp_path):
+def test_quarantine_invalid_hnsw_metadata_keeps_missing_dimensionality(tmp_path, caplog):
+    """dimensionality=None with live labels is a chromadb 1.5.x state, not
+    corruption: the segment must survive the pre-open scan (#3215)."""
     palace = tmp_path / "palace"
     palace.mkdir()
     seg = palace / "abcd-1234-5678"
@@ -2504,11 +2506,42 @@ def test_quarantine_invalid_hnsw_metadata_renames_missing_dimensionality(tmp_pat
     with open(seg / "index_metadata.pickle", "wb") as f:
         pickle.dump({"dimensionality": None, "id_to_label": {"a": 1}}, f)
 
+    with caplog.at_level(logging.WARNING, logger="mempalace.backends.chroma"):
+        moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert moved == []
+    assert seg.exists()
+    assert "dimensionality=None" in caplog.text
+
+
+def test_quarantine_invalid_hnsw_metadata_renames_invalid_dimensionality(tmp_path):
+    """An explicitly invalid (non-None) dimensionality is still quarantined."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    with open(seg / "index_metadata.pickle", "wb") as f:
+        pickle.dump({"dimensionality": 0, "id_to_label": {"a": 1}}, f)
+
     moved = quarantine_invalid_hnsw_metadata(str(palace))
 
     assert len(moved) == 1
     assert ".corrupt-" in moved[0]
     assert not seg.exists()
+
+
+def test_quarantine_invalid_hnsw_metadata_keeps_valid_dimensionality(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    with open(seg / "index_metadata.pickle", "wb") as f:
+        pickle.dump({"dimensionality": 8, "id_to_label": {"a": 1}}, f)
+
+    moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert moved == []
+    assert seg.exists()
 
 
 def test_quarantine_invalid_hnsw_metadata_keeps_consistent_missing_dimensionality(tmp_path):
@@ -2566,7 +2599,7 @@ def test_quarantine_invalid_hnsw_metadata_keeps_post_deletion_missing_dimensiona
     assert seg.exists()
 
 
-def test_quarantine_invalid_hnsw_metadata_renames_mismatched_missing_dimensionality(tmp_path):
+def test_quarantine_invalid_hnsw_metadata_keeps_mismatched_missing_dimensionality(tmp_path):
     palace = tmp_path / "palace"
     palace.mkdir()
     seg = palace / "abcd-1234-5678"
@@ -2586,11 +2619,12 @@ def test_quarantine_invalid_hnsw_metadata_renames_mismatched_missing_dimensional
             f,
         )
 
+    # dimensionality=None alone never quarantines, even when the stricter
+    # recoverable-shape checks do not pass (#3215).
     moved = quarantine_invalid_hnsw_metadata(str(palace))
 
-    assert len(moved) == 1
-    assert ".corrupt-" in moved[0]
-    assert not seg.exists()
+    assert moved == []
+    assert seg.exists()
 
 
 def test_quarantine_invalid_hnsw_metadata_allows_uninitialized_segment(tmp_path):

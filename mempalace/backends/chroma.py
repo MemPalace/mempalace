@@ -2282,28 +2282,36 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
                     reason = f"invalid id_to_label type {type(id_to_label).__name__}"
                 else:
                     has_labels = bool(id_to_label)
-                    if (
-                        has_labels
-                        and dimensionality is None
-                        and not _missing_dimensionality_appears_recoverable(
-                            persisted, id_to_label, seg_dir
-                        )
-                    ):
-                        reason = (
-                            "labels present but dimensionality is missing or invalid "
-                            f"({dimensionality!r})"
-                        )
-                    elif (
-                        has_labels
-                        and dimensionality is not None
-                        and not _valid_dimensionality(dimensionality)
-                    ):
-                        reason = (
-                            "labels present but dimensionality is missing or invalid "
-                            f"({dimensionality!r})"
-                        )
-                    elif dimensionality is not None and not _valid_dimensionality(dimensionality):
+                    if dimensionality is not None and not _valid_dimensionality(dimensionality):
+                        # Only a positively invalid (non-None) dimensionality is
+                        # corruption. chromadb 1.5.x itself persists
+                        # dimensionality=None alongside live labels during/after
+                        # a partial HNSW flush, and raw Chroma loads and queries
+                        # such segments fine, so None means "unknown", not
+                        # "corrupt" (#3215). Quarantining it destroyed a working
+                        # index on every open; preserve the segment and let
+                        # Chroma derive the dimensionality itself.
                         reason = f"invalid dimensionality {dimensionality!r}"
+                    elif has_labels and dimensionality is None:
+                        if _missing_dimensionality_appears_recoverable(
+                            persisted, id_to_label, seg_dir
+                        ):
+                            logger.debug(
+                                "Preserving HNSW segment %s with dimensionality=None "
+                                "and %d labels: metadata appears recoverable",
+                                seg_dir,
+                                len(id_to_label),
+                            )
+                        else:
+                            logger.warning(
+                                "Preserving HNSW segment %s with dimensionality=None "
+                                "and %d labels: chromadb 1.5.x writes None for a "
+                                "working index, so treating it as unknown rather "
+                                "than corruption and leaving the segment for "
+                                "Chroma to load",
+                                seg_dir,
+                                len(id_to_label),
+                            )
 
         if reason is None:
             continue
