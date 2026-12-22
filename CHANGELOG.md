@@ -19,6 +19,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `$MEMPALACE_CONFIG_DIR`, a real legacy `~/.mempalace`, `$XDG_CONFIG_HOME`,
   `~/.config/mempalace` — and honours a configured `palace_path` (#2520).
   Explicit --db and the three palace environment aliases take priority; only absolute XDG_CONFIG_HOME values are used. Unsupported named-user tilde paths are refused instead of becoming relative paths.
+- **The idle watchdog no longer ends a server that is in use.** It used to exit
+  a server `MEMPALACE_MCP_IDLE_HOURS` (default 8 h) after the last request that
+  process handled itself, and two kinds of work did not count:
+  - **Requests the hub answers.** A `mempalace-mcp` or `mempalace-light-mcp`
+    session that started before its hub forwards every tool call to it, so it
+    exited with code 0 while in constant use. A light session that had served
+    one call itself during a hub outage did the same. Every message from the
+    client now counts.
+  - **A long mine.** It is a single request, so a hub left alone with one
+    exited partway through it. Each file the mine gets through now counts. A
+    mine stuck on one file still ends at the limit.
 
 ## [3.13.0] — 2026-12-19
 

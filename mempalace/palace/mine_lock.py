@@ -322,6 +322,9 @@ def _maybe_reap_stale_mine_locks() -> None:
 # between files instead of making them wait for the entire mine.
 _MINE_YIELD = threading.local()
 
+# Process-wide, unlike the hooks above: the thread that reads it is not mining.
+_last_mine_progress = float("-inf")
+
 
 @contextlib.contextmanager
 def mine_yield_hook(fn, *, readers_fn=None):
@@ -341,18 +344,30 @@ def mine_yield_point() -> bool:
     """Mark a file boundary in a mine.
 
     No file is half-written and no per-file lock is held here, so a host that
-    serializes the mine may briefly hand its lock to waiting requests. A no-op
-    unless :func:`mine_yield_hook` is active in this thread.
+    serializes the mine may briefly hand its lock to waiting requests. Without
+    :func:`mine_yield_hook` active in this thread it only records the progress
+    :func:`last_mine_progress` reports.
 
     Returns True when the hook let other requests run. A request in that
     window may have closed the palace backend (the hub's search retry after a
     transient index error resets the Chroma caches), so the miner must reopen
     the collections it holds before writing again.
     """
+    global _last_mine_progress
+    _last_mine_progress = time.monotonic()
     fn = getattr(_MINE_YIELD, "fn", None)
     if fn is None:
         return False
     return bool(fn())
+
+
+def last_mine_progress() -> float:
+    """When a mine in this process last passed a file boundary, in monotonic seconds.
+
+    Minus infinity when none has. The MCP server's idle watchdog reads it, because
+    a mine can run for hours without another request arriving.
+    """
+    return _last_mine_progress
 
 
 def mine_yield_readers_point() -> bool:

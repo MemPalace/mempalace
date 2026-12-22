@@ -107,6 +107,10 @@ def _stdio_reply(line: str, dispatch) -> Optional[str]:
 
     Shared by this server and the light server's stdio loop.
     """
+    global _last_request_time
+    # Not left to handle_request: a request the hub answers never gets there,
+    # and the idle watchdog would end a session in constant use.
+    _last_request_time = time.monotonic()
     try:
         request = json.loads(line)
     except Exception as exc:

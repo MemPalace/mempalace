@@ -1435,7 +1435,8 @@ def _start_idle_exit_watchdog() -> None:
     servers from ended Claude Code sessions do not accumulate ChromaDB /
     HNSW file handles on Windows.
 
-    Set ``MEMPALACE_MCP_IDLE_HOURS=0`` to disable the watchdog.
+    Set ``MEMPALACE_MCP_IDLE_HOURS=0`` to disable the watchdog. Requests passed on
+    to the hub count as activity, and so does each file a mine gets through.
     """
     timeout = _mcp_idle_timeout_secs()
     if timeout <= 0:
@@ -1443,9 +1444,13 @@ def _start_idle_exit_watchdog() -> None:
     check_interval = min(60.0, timeout / 4)
 
     def _watchdog() -> None:
+        from ..palace import last_mine_progress
+
         while True:
             time.sleep(check_interval)
-            idle = time.monotonic() - _last_request_time
+            # A mine is one request that can outlast the limit, so each file it
+            # gets through counts as activity. A mine stuck on one stops counting.
+            idle = time.monotonic() - max(_last_request_time, last_mine_progress())
             if idle >= timeout:
                 logger.info(
                     "MCP server idle for %.1f h (limit %.1f h); exiting to release file handles.",

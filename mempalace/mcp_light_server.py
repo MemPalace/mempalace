@@ -909,10 +909,15 @@ def _supported_protocol_versions():
     return _SUPPORTED_PROTOCOL_VERSIONS
 
 
-def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Process a single JSON-RPC request for the lightweight MCP server."""
+def _touch_idle_clock() -> None:
+    """Count a request as activity for the idle watchdog, which only ``mcp_server`` runs."""
     if _mcp_server_loaded():
         _get_mcp_server()._last_request_time = time.monotonic()
+
+
+def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Process a single JSON-RPC request for the lightweight MCP server."""
+    _touch_idle_clock()
     if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
         return {
             "jsonrpc": "2.0",
@@ -1176,6 +1181,8 @@ def _postprocess_light_response(
 
 def _stdio_reply_light(line: str, dispatch) -> Optional[str]:
     """Parse one JSON-RPC line and serialize the response without importing ``mcp_server``."""
+    # A tool call the hub answers never reaches handle_light_request.
+    _touch_idle_clock()
     try:
         request = json.loads(line)
     except Exception as exc:

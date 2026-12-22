@@ -18,8 +18,12 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
+
+import pytest
 
 import mempalace.mcp_server as mcp
+from mempalace import palace
 
 
 def test_the_watchdog_exit_runs_registered_cleanup_before_exiting(monkeypatch):
@@ -78,6 +82,46 @@ def test_sys_exit_would_not_end_the_process_from_a_daemon_thread():
     # The interpreter is still here to run this line, which is the whole point.
     still_running.set()
     assert still_running.is_set()
+
+
+@pytest.mark.parametrize(
+    ("last_file_at", "exits_at"), [(20, 28.0), (2, 10.0)], ids=["keeps-going", "hangs"]
+)
+def test_a_mine_counts_as_activity_while_it_moves(monkeypatch, last_file_at, exits_at):
+    """A hub left alone with a long mine exited 8 hours into it, mid-write. Each file
+    the mine gets through restarts the clock; one that hangs still ends at the limit."""
+    now = 0.0
+    this_thread = threading.get_ident()
+
+    def sleep(seconds):
+        nonlocal now
+        if threading.get_ident() != this_thread:
+            return time.sleep(seconds)  # a watchdog that another test left running
+        now += seconds
+        assert now < 48 * 3600, "the watchdog never exited"
+        if now <= last_file_at * 3600:
+            palace.mine_yield_point()
+
+    class Exited(Exception):
+        pass
+
+    def leave():
+        raise Exited
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    # The real loop on a fake clock, run inline instead of on its thread.
+    inline = SimpleNamespace(Thread=lambda target, **_kwargs: SimpleNamespace(start=target))
+    monkeypatch.delenv("MEMPALACE_MCP_IDLE_HOURS", raising=False)
+    monkeypatch.setattr(mcp, "threading", inline)
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setattr(palace, "time", clock)
+    monkeypatch.setattr(mcp, "_last_request_time", now)
+    monkeypatch.setattr(palace, "_last_mine_progress", float("-inf"))
+    monkeypatch.setattr(mcp, "_exit_running_registered_cleanup", leave)
+
+    with pytest.raises(Exited):
+        mcp._start_idle_exit_watchdog()
+    assert now / 3600 == exits_at
 
 
 def test_the_watchdog_calls_the_helper_rather_than_os_exit_directly(monkeypatch):

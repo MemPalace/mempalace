@@ -17,6 +17,7 @@ import http.client
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -1306,6 +1307,28 @@ class TestStdioProxy:
         assert fake_hub.requests == [request]
         assert response["id"] == 7
         assert "result" in response
+
+    def test_a_forwarded_request_restarts_the_idle_clock(
+        self, proxied_palace, fake_hub, monkeypatch
+    ):
+        """A session that started before its hub forwards every request. The idle
+        watchdog exited it MEMPALACE_MCP_IDLE_HOURS after the last request it had
+        served itself, however busy it was (#3094 is this for the thin proxy)."""
+        from mempalace import mcp_server
+
+        local_calls = self._local_sentinel(monkeypatch)
+        _register_hub(proxied_palace, fake_hub)
+        self._disown_record(proxied_palace)
+        an_hour_ago = time.monotonic() - 3600
+        monkeypatch.setattr(mcp_server, "_last_request_time", an_hour_ago)
+        params = {"name": "mempalace_search", "arguments": {"query": "x"}}
+        request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+
+        reply = mcp_server._stdio_reply(json.dumps(request), mcp_server._dispatch_stdio_request)
+
+        assert json.loads(reply)["id"] == 7
+        assert (fake_hub.requests, local_calls) == ([request], [])
+        assert mcp_server._last_request_time - an_hour_ago > 3000
 
     def test_retries_process_token_after_stale_palace_token_401(self, proxied_palace, monkeypatch):
         from mempalace import mcp_server
