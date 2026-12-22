@@ -29,6 +29,9 @@ from pathlib import Path
 
 import pytest
 
+from mempalace import paths
+from tests.test_paths import config_layouts
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOKS_DIR = REPO_ROOT / "hooks" / "antigravity"
 SAVE_HOOK = HOOKS_DIR / "mempal_save_hook_antigravity.sh"
@@ -1506,3 +1509,48 @@ def test_kill_switch_reads_auto_save_from_xdg_config(tmp_path: Path) -> None:
         json.dumps({"hooks": {"auto_save": False}}), encoding="utf-8"
     )
     assert _kill_switch_tripped(home) is True
+
+
+def test_kill_switch_reads_xdg_config_beside_a_legacy_palace(tmp_path: Path) -> None:
+    """``hooks.auto_save: false`` still counts once ``~/.mempalace/palace`` holds a store."""
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "mempalace"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.json").write_text(
+        json.dumps({"hooks": {"auto_save": False}}), encoding="utf-8"
+    )
+    (home / ".mempalace" / "palace").mkdir(parents=True)
+    (home / ".mempalace" / "palace" / "chroma.sqlite3").write_bytes(b"")
+    assert _kill_switch_tripped(home) is True
+
+
+@pytest.mark.parametrize("xdg", [None, "xdg"])
+def test_shell_config_dir_matches_python_in_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str | None
+) -> None:
+    """``mempal_config_dir`` picks the directory ``mempalace.paths.config_dir`` picks."""
+    monkeypatch.delenv("MEMPALACE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    if xdg:
+        monkeypatch.setenv("XDG_CONFIG_HOME", f"~/{xdg}")
+    homes = [home for home, _, _ in config_layouts(tmp_path / "homes", xdg or ".config")]
+    env = {**os.environ, "HOME": str(tmp_path), "MEMPAL_STATE_DIR": str(tmp_path / "state")}
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1" >/dev/null 2>&1; shift; for h in "$@"; do HOME="$h"; mempal_config_dir; done',
+            "bash",
+            COMMON_LIB.as_posix(),
+            *map(str, homes),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    expected = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home))
+        expected.append(str(paths.config_dir()))
+    assert result.stdout.splitlines() == expected

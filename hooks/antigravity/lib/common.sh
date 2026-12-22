@@ -191,9 +191,14 @@ mempal_expand_home() {
     esac
 }
 
+mempal_holds_settings() {
+    [ -f "$1/config.json" ] || [ -f "$1/people_map.json" ]
+}
+
 # Print the config directory, resolved the way mempalace.config does:
-# $MEMPALACE_CONFIG_DIR, then a ~/.mempalace that holds a real install, then
-# $XDG_CONFIG_HOME/mempalace (absolute values only), then ~/.config/mempalace.
+# $MEMPALACE_CONFIG_DIR, then a ~/.mempalace that holds settings, then
+# $XDG_CONFIG_HOME/mempalace (absolute values only) or ~/.config/mempalace,
+# unless that one holds no settings and ~/.mempalace holds a palace.
 # Both environment values have a leading "~" expanded first, as in Python.
 mempal_config_dir() {
     case "${MEMPALACE_CONFIG_DIR:-}" in
@@ -203,20 +208,21 @@ mempal_config_dir() {
             ;;
     esac
     local legacy="$HOME/.mempalace"
-    if [ -f "$legacy/config.json" ] || [ -f "$legacy/people_map.json" ] \
-        || [ -f "$legacy/palace/chroma.sqlite3" ]; then
+    if mempal_holds_settings "$legacy"; then
         printf '%s\n' "$legacy"
         return
     fi
     local xdg
     xdg="$(mempal_expand_home "${XDG_CONFIG_HOME:-}")"
     case "$xdg" in
-        /*|[A-Za-z]:[\\/]*)
-            printf '%s\n' "$xdg/mempalace"
-            return
-            ;;
+        /*|[A-Za-z]:[\\/]*) xdg="$xdg/mempalace" ;;
+        *) xdg="$HOME/.config/mempalace" ;;
     esac
-    printf '%s\n' "$HOME/.config/mempalace"
+    if [ -f "$legacy/palace/chroma.sqlite3" ] && ! mempal_holds_settings "$xdg"; then
+        printf '%s\n' "$legacy"
+        return
+    fi
+    printf '%s\n' "$xdg"
 }
 
 mempal_kill_switch_tripped() {

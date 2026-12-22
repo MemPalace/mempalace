@@ -55,6 +55,10 @@ export function ensureStateDir(stateDir) {
   }
 }
 
+function holdsSettings(dir) {
+  return ['config.json', 'people_map.json'].some((name) => fs.existsSync(path.join(dir, name)));
+}
+
 /**
  * Resolve MemPalace config directory matching `mempalace.paths.config_dir` & `common.sh`.
  */
@@ -65,22 +69,27 @@ export function resolveConfigDir(home = resolveHome()) {
   }
 
   const legacy = path.join(home, '.mempalace');
-  const legacyMarkers = [
-    path.join(legacy, 'config.json'),
-    path.join(legacy, 'people_map.json'),
-    path.join(legacy, 'palace', 'chroma.sqlite3'),
-    path.join(legacy, 'palace', 'palace.sqlite3'),
-  ];
-  if (legacyMarkers.some((p) => fs.existsSync(p))) {
+  if (holdsSettings(legacy)) {
     return legacy;
   }
 
   const xdgRaw = expandHome((process.env.XDG_CONFIG_HOME || '').trim(), home);
-  if (xdgRaw && (xdgRaw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(xdgRaw))) {
-    return path.join(xdgRaw, 'mempalace');
+  const xdgBase =
+    xdgRaw && (xdgRaw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(xdgRaw))
+      ? xdgRaw
+      : path.join(home, '.config');
+  const xdg = path.join(xdgBase, 'mempalace');
+
+  // A palace in ~/.mempalace decides only when the XDG directory holds no settings.
+  const legacyStores = [
+    path.join(legacy, 'palace', 'chroma.sqlite3'),
+    path.join(legacy, 'palace', 'palace.sqlite3'),
+  ];
+  if (legacyStores.some((p) => fs.existsSync(p)) && !holdsSettings(xdg)) {
+    return legacy;
   }
 
-  return path.join(home, '.config', 'mempalace');
+  return xdg;
 }
 
 function isDir(dirPath) {
