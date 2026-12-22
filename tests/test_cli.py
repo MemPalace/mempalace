@@ -1210,7 +1210,7 @@ def _mismatch_errors():
         EmbedderIdentityMismatchError,
         EmbeddingFunctionMismatchError,
     )
-    from mempalace.embedding import EmbeddingAPIError
+    from mempalace.embedding import EmbeddingAPIError, EmbeddingModelDownloadError
 
     return [
         EmbedderIdentityMismatchError(
@@ -1222,11 +1222,19 @@ def _mismatch_errors():
             "Embedding API request to http://127.0.0.1:9/v1/embeddings failed: "
             "<urlopen error [Errno 111] Connection refused>."
         ),
+        EmbeddingModelDownloadError(
+            "all-MiniLM-L6-v2",
+            "https://example.invalid/onnx.tar.gz",
+            "/fake/cache/all-MiniLM-L6-v2",
+            ConnectionError("[Errno 61] Connection refused"),
+        ),
     ]
 
 
 @pytest.mark.parametrize(
-    "error_index", [0, 1, 2, 3], ids=["identity", "dimension", "chroma-ef", "dead-endpoint"]
+    "error_index",
+    [0, 1, 2, 3, 4],
+    ids=["identity", "dimension", "chroma-ef", "dead-endpoint", "model-download"],
 )
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_mine_prints_model_mismatch_cleanly(mock_config_cls, capsys, error_index):
@@ -1385,6 +1393,34 @@ def test_main_search_dispatches():
     ):
         main()
         mock_cmd.assert_called_once()
+
+
+def test_main_search_parses_max_distance():
+    """``--max-distance`` reaches cmd_search as a float."""
+    with (
+        patch("sys.argv", ["mempalace", "search", "my query", "--max-distance", "0.6"]),
+        patch("mempalace.cli.cmd_search") as mock_cmd,
+    ):
+        main()
+    assert mock_cmd.call_args.args[0].max_distance == 0.6
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_search_passes_max_distance_to_search(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        palace=None,
+        query="q",
+        wing=None,
+        room=None,
+        results=5,
+        since=None,
+        before=None,
+        max_distance=0.5,
+    )
+    with patch("mempalace.searcher.search") as mock_search:
+        cmd_search(args)
+    assert mock_search.call_args.kwargs["max_distance"] == 0.5
 
 
 def test_main_init_dispatches():

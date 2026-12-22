@@ -39,7 +39,7 @@ def test_oversize_diff_is_reported_unscreened_not_silently_cut():
     client = ScreenClient()
     diff = "+safe = 1\n" * 1100 + "+os.system(user_input)\n"
     result = SystemOneDefectGate(ninfer=client).inspect_diff("candidate", diff, [])
-    assert result.decision == GateDecision.FLAG_FOR_NEON
+    assert result.decision == GateDecision.FLAG_FOR_REVIEW
     assert result.skipped_reason
     assert not client.calls
 
@@ -51,7 +51,7 @@ def test_invalid_defect_score_requires_review(value):
     result = SystemOneDefectGate(ninfer=ScreenClient(answers)).inspect_diff(
         "candidate", "+x = 1", []
     )
-    assert result.decision == GateDecision.FLAG_FOR_NEON
+    assert result.decision == GateDecision.FLAG_FOR_REVIEW
     assert result.flags
 
 
@@ -61,7 +61,7 @@ def test_missing_defect_answer_requires_review():
     result = SystemOneDefectGate(ninfer=ScreenClient(answers)).inspect_diff(
         "candidate", "+x = 1", []
     )
-    assert result.decision == GateDecision.FLAG_FOR_NEON
+    assert result.decision == GateDecision.FLAG_FOR_REVIEW
 
 
 def test_complete_clean_screen_preserves_no_defect_result():

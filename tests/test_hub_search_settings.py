@@ -66,6 +66,7 @@ _NOT_SEARCH_SETTINGS = {
     "MEMPALACE_ENTITY_LANGUAGES",
     "MEMPAL_ENTITY_LANGUAGES",
     "MEMPALACE_KG_HALLWAY_MIN_COUNT",
+    "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS",
     "MEMPALACE_TOPIC_TUNNEL_MIN_COUNT",
     "MEMPALACE_MAX_BACKUPS",
     # The post-mine integrity check reads; it never changes what is stored.
@@ -122,6 +123,7 @@ def test_every_search_override_env_var_keeps_the_search_local(monkeypatch, env_n
     [
         "MEMPALACE_HYBRID_VECTOR_WEIGHT",
         "MEMPALACE_HYBRID_BM25_WEIGHT",
+        "MEMPALACE_HYBRID_FUSION",
         "MEMPALACE_PGVECTOR_SHARED_NAMESPACE",
         "MEMPALACE_EMBEDDINGGEMMA2_DIMENSION",
         "MEMPALACE_EMBEDDINGGEMMA2_MODALITIES",
@@ -135,10 +137,33 @@ def test_overrides_the_hub_would_ignore_keep_the_search_local(monkeypatch, env_n
 
 @pytest.mark.parametrize(
     "key, value",
-    [("hybrid_rank_vector_weight", 0.9), ("hybrid_rank_bm25_weight", 0.1)],
+    [
+        ("hybrid_rank_vector_weight", 0.9),
+        ("hybrid_rank_bm25_weight", 0.1),
+        ("hybrid_rank_fusion", "rrf"),
+    ],
 )
-def test_hybrid_weight_edits_change_the_fingerprint(tmp_path, key, value):
+def test_hybrid_rank_edits_change_the_fingerprint(tmp_path, key, value):
     assert _fingerprint(tmp_path, {}) != _fingerprint(tmp_path, {key: value})
+
+
+def test_hub_and_cli_agree_on_equivalent_fusion_spellings(tmp_path):
+    """The fingerprint hashes the resolved strategy, so spellings that search
+    the same way match and a hub is not skipped for a cosmetic difference."""
+    unset = _fingerprint(tmp_path, {})
+    assert unset == _fingerprint(tmp_path, {"hybrid_rank_fusion": "weighted_linear"})
+    assert unset == _fingerprint(tmp_path, {"hybrid_rank_fusion": " Weighted_Linear "})
+    assert _fingerprint(tmp_path, {"hybrid_rank_fusion": "rrf"}) == _fingerprint(
+        tmp_path, {"hybrid_rank_fusion": " RRF "}
+    )
+
+
+def test_an_invalid_fusion_keeps_the_fingerprint_total(tmp_path):
+    payload = {"hybrid_rank_fusion": "rff"}
+    first = _fingerprint(tmp_path, payload)
+    assert first == _fingerprint(tmp_path, payload)
+    assert first != _fingerprint(tmp_path, {})
+    assert first != _fingerprint(tmp_path, {"hybrid_rank_fusion": "rrf"})
 
 
 def test_pgvector_shared_namespace_changes_the_fingerprint(monkeypatch, tmp_path):

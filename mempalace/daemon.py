@@ -974,10 +974,26 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
             # that land in launchd's StandardErrorPath.
             _LIFECYCLE_LOGGER.error(fmt, *args)
 
+        def _discard_body(self) -> None:
+            # A reply sent before the body is read leaves it unread, and closing
+            # a socket with unread data resets the connection on Windows; the
+            # reset can reach the client before the reply does.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                return
+            if 0 < length <= MAX_BODY_BYTES:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+
         def _authorized(self) -> bool:
             auth = self.headers.get("Authorization")
             if auth and secrets.compare_digest(auth, f"Bearer {token}"):
                 return True
+            if self.command == "POST":
+                self._discard_body()
             _json_response(self, 401, {"error": "unauthorized"})
             return False
 
@@ -1094,10 +1110,12 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 _json_response(self, 202, {"job": job_to_dict(job)})
                 return
             if parsed.path == "/shutdown":
+                self._discard_body()
                 _json_response(self, 200, {"ok": True})
                 runtime.shutdown_event.set()
                 threading.Thread(target=httpd.shutdown, daemon=True).start()
                 return
+            self._discard_body()
             _json_response(self, 404, {"error": "not found"})
 
     class _Server(ThreadingHTTPServer):
