@@ -129,6 +129,47 @@ def test_aider_md_multiline_prompt_is_one_user_turn(tmp_path):
     assert convo.count("> ") == 2
 
 
+def test_aider_md_own_output_is_not_a_user_turn(tmp_path):
+    """Aider logs its banner, token counts and edits as ``> `` lines.
+
+    They must neither send the file down the "already has > markers" path nor
+    become user turns.
+    """
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "\n# aider chat started at 2026-12-01 10:00:00\n\n"
+        "> Aider v0.86.1  \n"
+        "> Main model: sonnet with diff edit format  \n"
+        "> Git repo: .git with 12 files  \n"
+        "> Repo-map: using 4096 tokens, auto refresh  \n"
+        "\n#### Why does the router drop the slash?  \n"
+        "#### Keep the public API.  \n"
+        "\nThe docs say:\n\n> A trailing slash is removed.\n\nI changed that.\n\n"
+        "> Tokens: 2.1k sent, 155 received.  \n"
+        "> Applied edit to router.py  \n"
+        "\n#### Now add a test  \n"
+        "\nAdded `test_trailing_slash`.\n\n"
+        "> Applied edit to test_router.py  \n"
+    )
+    conversations = normalize_conversations(str(f))
+    assert conversations == [normalize(str(f))]
+    lines = [line.rstrip() for line in conversations[0].split("\n")]
+    assert [line for line in lines if line.startswith(">")] == [
+        "> Why does the router drop the slash?",
+        "> A trailing slash is removed.",
+        "> Now add a test",
+    ]
+    assert not any(line.startswith("####") for line in lines)
+    # Nothing Aider logged is dropped, the lines before the first prompt included.
+    assert lines[0] == "# aider chat started at 2026-12-01 10:00:00"
+    for logged in (
+        "Aider v0.86.1",
+        "Tokens: 2.1k sent, 155 received.",
+        "Applied edit to router.py",
+    ):
+        assert f"→ {logged}" in lines
+
+
 def test_aider_conversations_rejects_generic_md(tmp_path):
     """A regular .md file with #### headings passes through unparsed."""
     f = tmp_path / "CONTRIBUTING.md"

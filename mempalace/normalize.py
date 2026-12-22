@@ -192,18 +192,19 @@ def normalize(filepath: str) -> str:
     if not content.strip():
         return content
 
-    # Already has > markers — pass through unchanged.
-    lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
-        return content
-
     ext = Path(filepath).suffix.lower()
 
-    # Try Aider markdown normalization (filename fingerprint to avoid false positives)
+    # Try Aider markdown normalization (filename fingerprint to avoid false positives).
+    # Runs before the > check: Aider logs its own output as > lines.
     if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
         normalized = _try_aider_md(content)
         if normalized:
             return normalized
+
+    # Already has > markers — pass through unchanged.
+    lines = content.split("\n")
+    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+        return content
 
     # Try JSON normalization. strip_noise is applied inside the Claude Code
     # JSONL parser (the only format that injects system tags/hook chrome);
@@ -240,19 +241,19 @@ def _split_conversations(content: str, filepath: str) -> list:
     if not content.strip():
         return []
 
-    lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
-        return [content]
-
     ext = Path(filepath).suffix.lower()
 
     # An Aider history holds one conversation, so this is always a one-element
     # list. It still has to run here: convo_miner ingests through this function,
-    # never through normalize().
+    # never through normalize(). Before the > check, as in normalize().
     if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
         normalized = _try_aider_md(content)
         if normalized:
             return [normalized]
+
+    lines = content.split("\n")
+    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+        return [content]
 
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         split = _try_normalize_json_split(content)
@@ -263,9 +264,16 @@ def _split_conversations(content: str, filepath: str) -> list:
 
 
 def _try_aider_md(content: str) -> Optional[str]:
-    """Aider chat history markdown (.aider.chat.history.md)."""
+    """Aider chat history markdown (.aider.chat.history.md).
+
+    Aider logs its own output (startup banner, token counts, applied edits) as
+    ``> `` lines that end in two spaces. They get the ``→ `` prefix tool output
+    has in other formats, so they do not read as user turns. A ``> `` line
+    without the two spaces is a quote in the reply and stays as written.
+    """
     lines = content.split("\n")
     messages = []
+    preamble = []
     prompt_lines = None
     assistant_lines = []
 
@@ -291,13 +299,20 @@ def _try_aider_md(content: str) -> Optional[str]:
             assistant_lines = []
             continue
 
+        if line.startswith("> ") and line.endswith("  "):
+            line = f"→ {line[2:]}"
         if prompt_lines is not None:
             assistant_lines.append(line)
+        else:
+            preamble.append(line)
 
     if prompt_lines is not None:
         flush()
 
     if len(messages) >= 2:
+        opening = "\n".join(preamble).strip()
+        if opening:
+            messages.insert(0, ("assistant", opening))
         return _messages_to_transcript(messages)
     return None
 
