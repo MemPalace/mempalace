@@ -317,4 +317,27 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_HYBRID_BM25_WEIGHT` | Override `hybrid_rank_bm25_weight` (default `0.4`; used only by `weighted_linear`) |
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |
 | `MEMPALACE_MCP_WRITER_WAIT_SECONDS` | Seconds a writable HTTP server waits at startup for another process to release the palace writer lease before exiting with status `2` (default `120`; `0` refuses immediately). See [Remote server](/guide/remote-server#operating-notes) |
-| `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |
+| `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8` for HTTP servers, `0`/disabled for stdio servers; `0` disables). See [Remote server](/guide/remote-server#operating-notes) and [Claude Desktop and stdio clients](#claude-desktop-and-stdio-clients) |
+
+### Claude Desktop and stdio clients
+
+`mempalace-mcp` over stdio leaves the idle watchdog off by default: when the
+host exits it closes stdin, which already shuts the server down, while hosts
+like Claude Desktop do not respawn a stdio server that exited while idle.
+Leaving `MEMPALACE_MCP_IDLE_HOURS` unset avoids that permanent disconnect.
+
+To opt back into an idle exit, set a positive number of hours on the server
+entry (or set it to `0` to make the default explicit):
+
+```json
+"mempalace": {
+  "command": "/path/to/mempalace-mcp",
+  "args": [],
+  "env": {
+    "MEMPALACE_MCP_IDLE_HOURS": "0"
+  }
+}
+```
+
+If an idle exit does fire, its log line names `MEMPALACE_MCP_IDLE_HOURS` so
+you can disable it or raise the limit. HTTP servers keep the 8-hour default.

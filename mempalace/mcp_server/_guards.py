@@ -938,13 +938,16 @@ def _mcp_sqlite_integrity_refusal(req_id, tool_name: str):
     }
 
 
-def _mcp_idle_timeout_secs() -> float:
+def _mcp_idle_timeout_secs(default_hours: float = _MCP_IDLE_HOURS_DEFAULT) -> float:
     """Return the configured MCP idle timeout in seconds (0 = disabled).
 
+    ``default_hours`` applies when MEMPALACE_MCP_IDLE_HOURS is unset: HTTP
+    servers keep the 8-hour default, stdio servers pass 0 (their host closes
+    stdin when it exits, so an idle server does not need to exit itself).
     An unparseable value disables the timeout rather than meaning the default.
     """
     if env_str(_MCP_IDLE_HOURS_ENV) is None:
-        return _MCP_IDLE_HOURS_DEFAULT * 3600
+        return default_hours * 3600
     return max(0.0, env_float(_MCP_IDLE_HOURS_ENV, 0.0)) * 3600
 
 

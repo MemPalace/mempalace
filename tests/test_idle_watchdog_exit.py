@@ -118,3 +118,28 @@ def test_the_watchdog_calls_the_helper_rather_than_os_exit_directly(monkeypatch)
     assert called.wait(10) or raw_exit.wait(0), "the idle watchdog never reached any exit path"
     assert not raw_exit.is_set(), "the watchdog exited without running the registered cleanup"
     assert called.is_set()
+
+
+def test_stdio_servers_leave_the_idle_watchdog_off_unless_configured(monkeypatch):
+    """Claude Desktop and other stdio hosts do not respawn an idle-exited server."""
+    monkeypatch.delenv("MEMPALACE_MCP_IDLE_HOURS", raising=False)
+    assert mcp._mcp_idle_timeout_secs(default_hours=0.0) == 0.0
+    assert mcp._mcp_idle_timeout_secs() == 8.0 * 3600
+
+    started: list[bool] = []
+
+    class _NoThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            started.append(True)
+
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    mcp._start_idle_exit_watchdog(default_hours=0.0)
+    assert started == [], "stdio must not start an idle watchdog by default"
+
+    monkeypatch.setenv("MEMPALACE_MCP_IDLE_HOURS", "2")
+    assert mcp._mcp_idle_timeout_secs(default_hours=0.0) == 2.0 * 3600
+    mcp._start_idle_exit_watchdog(default_hours=0.0)
+    assert started == [True], "an explicit MEMPALACE_MCP_IDLE_HOURS must still opt in"

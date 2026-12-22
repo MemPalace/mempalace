@@ -1427,17 +1427,18 @@ def _exit_running_registered_cleanup() -> None:
         os._exit(0)
 
 
-def _start_idle_exit_watchdog() -> None:
+def _start_idle_exit_watchdog(default_hours: float = _MCP_IDLE_HOURS_DEFAULT) -> None:
     """Start a daemon thread that exits the process after an idle period.
 
     When no request has been handled for ``MEMPALACE_MCP_IDLE_HOURS``
-    (default 8 h), the thread terminates the process so that stale MCP
-    servers from ended Claude Code sessions do not accumulate ChromaDB /
-    HNSW file handles on Windows.
+    (default 8 h for HTTP servers; stdio passes 0 so the watchdog is off
+    unless the variable explicitly enables it), the thread terminates the
+    process so that stale MCP servers from ended sessions do not accumulate
+    ChromaDB / HNSW file handles.
 
     Set ``MEMPALACE_MCP_IDLE_HOURS=0`` to disable the watchdog.
     """
-    timeout = _mcp_idle_timeout_secs()
+    timeout = _mcp_idle_timeout_secs(default_hours)
     if timeout <= 0:
         return
     check_interval = min(60.0, timeout / 4)
@@ -1448,9 +1449,11 @@ def _start_idle_exit_watchdog() -> None:
             idle = time.monotonic() - _last_request_time
             if idle >= timeout:
                 logger.info(
-                    "MCP server idle for %.1f h (limit %.1f h); exiting to release file handles.",
+                    "MCP server idle for %.1f h (limit %.1f h); exiting to release file handles. "
+                    "Set %s=0 to disable the idle watchdog, or a larger number of hours to keep it alive longer.",
                     idle / 3600,
                     timeout / 3600,
+                    _MCP_IDLE_HOURS_ENV,
                 )
                 _exit_running_registered_cleanup()
 

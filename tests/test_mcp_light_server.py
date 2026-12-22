@@ -986,7 +986,7 @@ def test_light_server_applies_the_flags_it_shares_with_the_full_server(monkeypat
         "_start_idle_exit_watchdog",
         "_start_write_stall_watchdog",
     ):
-        monkeypatch.setattr(mcp_server, name, lambda: None)
+        monkeypatch.setattr(mcp_server, name, lambda *_args, **_kwargs: None)
     monkeypatch.setattr(mcp_light_server, "_restore_stdout", lambda: None)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     monkeypatch.setattr(sys, "stdout", io.StringIO())
@@ -1027,7 +1027,7 @@ def test_a_line_json_loads_rejects_does_not_end_the_light_server(monkeypatch, tm
         "_start_idle_exit_watchdog",
         "_start_write_stall_watchdog",
     ):
-        monkeypatch.setattr(mcp_server, name, lambda: None)
+        monkeypatch.setattr(mcp_server, name, lambda *_args, **_kwargs: None)
     monkeypatch.setattr(mcp_light_server, "_restore_stdout", lambda: None)
     lines = [_unloadable_json_line(kind), '{"jsonrpc": "2.0", "id": 2, "method": "ping"}']
     monkeypatch.setattr(sys, "stdin", io.StringIO("".join(line + "\n" for line in lines)))

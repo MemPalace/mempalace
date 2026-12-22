@@ -1569,7 +1569,8 @@ def main():
     # Run stdio protocol loop with lightweight dispatcher
     logger.info("MemPalace Lightweight MCP Server starting (3 consolidated tools)...")
     srv._maybe_eager_warmup_embedder()
-    srv._start_idle_exit_watchdog()
+    # Off by default on stdio; MEMPALACE_MCP_IDLE_HOURS opts in.
+    srv._start_idle_exit_watchdog(default_hours=0.0)
     srv._start_write_stall_watchdog()
 
     while True:

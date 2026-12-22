@@ -165,9 +165,10 @@ def _run_stdio_loop() -> None:
     # timeout. Default off — preserves current startup latency.
     _maybe_eager_warmup_embedder()
 
-    # Idle auto-exit: release ChromaDB file handles from stale servers
-    # that outlived their Claude Code session.
-    _start_idle_exit_watchdog()
+    # Idle auto-exit is off by default on stdio: stdin EOF already shuts a
+    # stdio server down, and hosts such as Claude Desktop do not respawn one
+    # that exited while idle. MEMPALACE_MCP_IDLE_HOURS can still opt in.
+    _start_idle_exit_watchdog(default_hours=0.0)
 
     # Say so when a chromadb write stops coming back, from a thread the stuck
     # call is not blocking.
