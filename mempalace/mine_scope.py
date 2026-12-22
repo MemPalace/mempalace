@@ -112,6 +112,19 @@ def _contains(parent: _Place, child: _Place) -> bool:
     return parent.identity is not None and parent.identity in set(child.ids_up())
 
 
+def _peer_token_files(palace_path: str) -> list[str]:
+    """The ``token_file`` of every sync peer in the palace's peers.json.
+
+    Read leniently: a peers.json that sync refuses for one bad entry still
+    names the other peers' credential files.
+    """
+    if not palace_path:
+        return []
+    from .transport import peer_token_files
+
+    return peer_token_files(palace_path)
+
+
 def protected_paths(config, extra: Iterable = ()) -> list[tuple[str, _Place]]:
     """``(label, place)`` for every location a mine must not read.
 
@@ -142,15 +155,17 @@ def protected_paths(config, extra: Iterable = ()) -> list[tuple[str, _Place]]:
     # Every secret MemPalace reads from a file, and the hub's TLS key and
     # certificate. Only these: other *_FILE settings (MEMPALACE_LOG_FILE,
     # MEMPALACE_MAX_CHUNKS_PER_FILE) are not credentials.
-    from .secret_env import SECRET_ENV_NAMES, secret_file_env
+    from .secret_env import SECRET_ENV_VARS, secret_file_env
 
-    for name in SECRET_ENV_NAMES:
+    for name in SECRET_ENV_VARS:
         add(
             "a credential file MemPalace is configured with",
             os.environ.get(secret_file_env(name), ""),
         )
     for name in ("MEMPALACE_MCP_TLS_KEY", "MEMPALACE_MCP_TLS_CERT"):
         add("a credential file MemPalace is configured with", os.environ.get(name, ""))
+    for path in _peer_token_files(getattr(config, "palace_path", "") or ""):
+        add("a credential file MemPalace is configured with", path)
     for path in extra:
         add("a credential file MemPalace is configured with", path)
     return found

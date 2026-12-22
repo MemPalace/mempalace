@@ -523,3 +523,42 @@ def test_a_link_planted_at_the_old_pid_temp_name_is_never_followed(tmp_path):
     assert not os.path.islink(dest)
     assert dest.read_text(encoding="utf-8") == "drawer_bad\n"
     assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_remove_tree_with_retry_waits_out_a_brief_sharing_violation(tmp_path, monkeypatch):
+    tree = tmp_path / "staging"
+    (tree / "palace").mkdir(parents=True)
+    (tree / "palace" / "chroma.sqlite3").write_bytes(b"x")
+    real_rmtree = fsio.shutil.rmtree
+    calls = []
+
+    def rmtree(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) < 3:
+            exc = PermissionError(13, "in use", str(path))
+            exc.winerror = 32
+            raise exc
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(fsio.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(fsio.time, "sleep", lambda _s: None)
+    assert fsio.remove_tree_with_retry(tree) is True
+    assert len(calls) == 3
+    assert not tree.exists()
+
+
+def test_remove_tree_with_retry_reports_a_tree_it_cannot_remove(tmp_path, monkeypatch):
+    tree = tmp_path / "staging"
+    tree.mkdir()
+
+    def rmtree(path, *args, **kwargs):
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(fsio.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(fsio.time, "sleep", lambda _s: None)
+    assert fsio.remove_tree_with_retry(tree) is False
+    assert tree.exists()
+
+
+def test_remove_tree_with_retry_accepts_a_missing_tree(tmp_path):
+    assert fsio.remove_tree_with_retry(tmp_path / "never-made") is True

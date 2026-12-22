@@ -255,7 +255,9 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
         from mempalace.revisions import load_drawer_revisions
 
         journaled = load_drawer_revisions(palace_path)
-        assert {r["drawer_id"] for r in journaled} == first_ids | {"orphan_drawer"}
+        # The transcript's registry row holds no conversation text to journal.
+        drawer_ids = {i for i in first_ids if not i.startswith("_reg_")}
+        assert {r["drawer_id"] for r in journaled} == drawer_ids | {"orphan_drawer"}
         assert {r["content"] for r in journaled} == {"STALE NOISE", "OLD ORPHAN"}
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

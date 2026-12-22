@@ -795,3 +795,15 @@ def test_lexical_strategy_rejects_media_or_code_task(tmp_path) -> None:
     )
     assert "error" in err
     assert "lexical" in err["error"]
+
+
+def test_sidecar_ui_has_no_hardcoded_host_identity() -> None:
+    for name in ("app.js", "index.html"):
+        text = (SIDECAR_DIR / name).read_text(encoding="utf-8")
+        assert "windows:antigravity" not in text, name
+
+
+def test_inbox_preset_derives_host_from_platform() -> None:
+    text = (SIDECAR_DIR / "app.js").read_text(encoding="utf-8")
+    assert "function defaultAgentHost()" in text
+    assert "`${defaultAgentHost()}:antigravity:${ws}`" in text

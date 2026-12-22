@@ -3,7 +3,7 @@
 Partitions the entire open PR + open issue backlog into disjoint, conflict-free
 Subsystem Waves targeting `develop` (10-20 atomic commits per wave):
 - Track 1 (`track1_clean_pr`): Zero-LLM clean community PR commit stacks
-- Track 2 (`track2_issue_repair`): AST context-packed Qwen4/Neon fix & repair batches
+- Track 2 (`track2_issue_repair`): AST context-packed LLM/reviewer fix & repair batches
 """
 
 from __future__ import annotations
@@ -110,13 +110,13 @@ class SubsystemWavePlanner:
                 wave_items: list[WaveItem] = []
                 touched: set[str] = set()
                 tests: set[str] = set()
-                neon_req = False
+                review_req = False
                 for pr in chosen:
                     an = analyses[pr.number]
                     tr = triage_links.get(("pr", pr.number))
-                    needs_neon = an.risk_tier == RiskTier.HIGH
-                    if needs_neon:
-                        neon_req = True
+                    needs_review = an.risk_tier == RiskTier.HIGH
+                    if needs_review:
+                        review_req = True
                     closes = sorted(
                         set(pr.closing_issues)
                         | ({tr.linked_issue} if tr and tr.linked_issue else set())
@@ -134,7 +134,7 @@ class SubsystemWavePlanner:
                             impacted_tests=list(an.impacted_tests),
                             co_author=_format_co_author(pr),
                             closes_issues=closes,
-                            needs_neon=needs_neon,
+                            needs_review=needs_review,
                             notes=tr.reason if tr else "Clean merge-tree + ruff + AST pass",
                         )
                     )
@@ -151,7 +151,7 @@ class SubsystemWavePlanner:
                         touched_files=sorted(touched),
                         impacted_tests=sorted(tests),
                         estimated_ci_minutes_saved=max(0, len(wave_items) - 1) * CI_MINUTES_PER_PR,
-                        neon_review_required=neon_req,
+                        review_required=review_req,
                         pairwise_conflicts_avoided=avoided,
                     )
                 )
@@ -159,7 +159,7 @@ class SubsystemWavePlanner:
                 wave_idx += 1
 
         # ------------------------------------------------------------------
-        # TRACK 2: Unlinked READY/ESCALATE_NEON issues + CONFLICT/STATIC_FAIL PRs
+        # TRACK 2: Unlinked READY/ESCALATE_REVIEW issues + CONFLICT/STATIC_FAIL PRs
         # ------------------------------------------------------------------
         t2_by_sub: dict[str, list[WaveItem]] = defaultdict(list)
 
@@ -170,9 +170,9 @@ class SubsystemWavePlanner:
                 continue
             if tr.linked_pr is not None:
                 continue
-            if tr.triage_verdict not in ("READY", "ESCALATE_NEON"):
+            if tr.triage_verdict not in ("READY", "ESCALATE_REVIEW"):
                 continue
-            needs_neon = tr.triage_verdict == "ESCALATE_NEON"
+            needs_review = tr.triage_verdict == "ESCALATE_REVIEW"
             t2_by_sub[tr.subsystem].append(
                 WaveItem(
                     item_type="issue",
@@ -181,10 +181,10 @@ class SubsystemWavePlanner:
                     author=issue.author,
                     subsystem=tr.subsystem,
                     track=WaveTrack.TRACK2_ISSUE_REPAIR,
-                    risk_tier=RiskTier.HIGH if needs_neon else RiskTier.MEDIUM,
+                    risk_tier=RiskTier.HIGH if needs_review else RiskTier.MEDIUM,
                     files=list(tr.target_files),
                     closes_issues=[issue.number],
-                    needs_neon=needs_neon,
+                    needs_review=needs_review,
                     notes=tr.reason,
                 )
             )
@@ -197,7 +197,7 @@ class SubsystemWavePlanner:
                 continue
             if tr and tr.triage_verdict == "DUPLICATE":
                 continue
-            needs_neon = an.risk_tier == RiskTier.HIGH
+            needs_review = an.risk_tier == RiskTier.HIGH
             t2_by_sub[an.subsystem].append(
                 WaveItem(
                     item_type="pr",
@@ -211,17 +211,17 @@ class SubsystemWavePlanner:
                     impacted_tests=list(an.impacted_tests),
                     co_author=_format_co_author(pr),
                     closes_issues=list(pr.closing_issues),
-                    needs_neon=needs_neon,
+                    needs_review=needs_review,
                     notes="; ".join(an.gate_reasons[:2]),
                 )
             )
 
         for subsystem, items in sorted(t2_by_sub.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            # Put Qwen4-solvable items before Neon escalations; PR repairs before raw issues
+            # Put LLM-solvable items before review escalations; PR repairs before raw issues
             ordered = sorted(
                 items,
                 key=lambda it: (
-                    int(it.needs_neon),
+                    int(it.needs_review),
                     0 if it.item_type == "pr" else 1,
                     -it.number,
                 ),
@@ -241,7 +241,7 @@ class SubsystemWavePlanner:
                         touched_files=touched,
                         impacted_tests=tests,
                         estimated_ci_minutes_saved=max(0, len(chunk) - 1) * CI_MINUTES_PER_PR,
-                        neon_review_required=any(it.needs_neon for it in chunk),
+                        review_required=any(it.needs_review for it in chunk),
                     )
                 )
 
@@ -315,9 +315,9 @@ def build_backlog_report(
     total_ci_saved = sum(w.estimated_ci_minutes_saved for w in waves)
     pr_by_pr_ci = (t1_items + t2_items) * CI_MINUTES_PER_PR
     batched_ci = len(waves) * CI_MINUTES_PER_PR
-    t1_zero_neon = sum(1 for w in t1_waves for it in w.items if not it.needs_neon)
-    t2_qwen_items = sum(1 for w in t2_waves for it in w.items if not it.needs_neon)
-    t2_neon_items = sum(1 for w in t2_waves for it in w.items if it.needs_neon)
+    t1_no_review = sum(1 for w in t1_waves for it in w.items if not it.needs_review)
+    t2_llm_items = sum(1 for w in t2_waves for it in w.items if not it.needs_review)
+    t2_review_items = sum(1 for w in t2_waves for it in w.items if it.needs_review)
 
     # JSON summary
     summary_json: dict[str, Any] = {
@@ -329,11 +329,11 @@ def build_backlog_report(
             "total_backlog": len(prs) + len(issues),
             "track1_waves": len(t1_waves),
             "track1_prs": t1_items,
-            "track1_zero_neon_prs": t1_zero_neon,
+            "track1_no_review_prs": t1_no_review,
             "track2_waves": len(t2_waves),
             "track2_items": t2_items,
-            "track2_qwen4_items": t2_qwen_items,
-            "track2_neon_escalations": t2_neon_items,
+            "track2_llm_items": t2_llm_items,
+            "track2_review_escalations": t2_review_items,
             "duplicate_prs_eliminated": len(dup_prs),
             "product_queue_prs": len(product_queue_prs),
             "governance_standalone_prs": len(governance_prs),
@@ -383,15 +383,15 @@ def build_backlog_report(
         "|---|---|",
         f"| Open PRs analyzed | **{len(prs)}** |",
         f"| Open Issues analyzed | **{len(issues)}** |",
-        f"| **Track 1 — Clean PR Waves** (conflict-free `merge-tree` + Ruff + AST pass) | **{len(t1_waves)} waves / {t1_items} PRs** ({t1_zero_neon} low/med risk = 0 Neon tokens) |",
-        f"| **Track 2 — Issue & Repair Waves** (AST context-packed Qwen4 + Neon escalation) | **{len(t2_waves)} waves / {t2_items} items** ({t2_qwen_items} Qwen4 local, {t2_neon_items} Neon escalations) |",
+        f"| **Track 1 — Clean PR Waves** (conflict-free `merge-tree` + Ruff + AST pass) | **{len(t1_waves)} waves / {t1_items} PRs** ({t1_no_review} low/med risk = no review needed) |",
+        f"| **Track 2 — Issue & Repair Waves** (AST context-packed LLM + review escalation) | **{len(t2_waves)} waves / {t2_items} items** ({t2_llm_items} LLM local, {t2_review_items} review escalations) |",
         f"| Backlog Eliminated at $0 (Duplicate PRs + Linked Issues + Already-Fixed Issues) | **{len(dup_prs)} dup PRs**, **{issue_bucket_counts['LINKED_TO_OPEN_PR']} PR-linked issues**, **{len(already_fixed_issues)} likely already-fixed** |",
         f"| Legacy decomposed-module collisions (`mcp_server.py` / `cli.py` / `searcher.py`) | **{len(legacy_collisions)} PRs** |",
         f"| Estimated CI Runner-Minutes (1-by-1 vs. Batched Waves) | **{pr_by_pr_ci:,.0f} min -> {batched_ci:,.0f} min** (**{total_ci_saved:,.0f} min saved**) |",
     ]
     if ninfer_stats:
         md.append(
-            f"| Local NInfer (`embeddinggemma-2` + `rerank` + `systemone` + `Qwen4-35B-A3B`) Cost | **$0.00** "
+            f"| Local NInfer (embeddings + `rerank` + `systemone` + chat) Cost | **$0.00** "
             f"({ninfer_stats.get('embed_texts', 0):,} embedded, {ninfer_stats.get('rerank_calls', 0)} reranks, "
             f"{ninfer_stats.get('systemone_calls', 0)} systemone, {ninfer_stats.get('chat_calls', 0)} chat, "
             f"{ninfer_stats.get('errors', 0)} errors) |"
@@ -415,29 +415,29 @@ def build_backlog_report(
             f"| `WRONG_BASE` | **{pr_gate_counts['WRONG_BASE']}** | Targets a branch other than the train target |",
             "",
             "### PR Risk Distribution",
-            f"- **LOW**: {pr_risk_counts['LOW']} | **MEDIUM**: {pr_risk_counts['MEDIUM']} | **HIGH** (Neon audit required): {pr_risk_counts['HIGH']}",
+            f"- **LOW**: {pr_risk_counts['LOW']} | **MEDIUM**: {pr_risk_counts['MEDIUM']} | **HIGH** (review audit required): {pr_risk_counts['HIGH']}",
             "",
             "## 3. Open Issue Triage Breakdown",
             "",
             "| Triage Bucket | Count | Next Action |",
             "|---|---|---|",
             f"| `LINKED_TO_OPEN_PR` | **{issue_bucket_counts['LINKED_TO_OPEN_PR']}** | Covered automatically when linked PR lands |",
-            f"| `READY` | **{issue_bucket_counts['READY']}** | Track 2: AST context-packed Qwen4 Patch Compiler |",
-            f"| `ESCALATE_NEON` | **{issue_bucket_counts['ESCALATE_NEON']}** | Track 2: Pre-packed AST bundle -> Antigravity Neon |",
+            f"| `READY` | **{issue_bucket_counts['READY']}** | Track 2: AST context-packed LLM Patch Compiler |",
+            f"| `ESCALATE_REVIEW` | **{issue_bucket_counts['ESCALATE_REVIEW']}** | Track 2: Pre-packed AST bundle -> reviewer agent |",
             f"| `ALREADY_FIXED` | **{issue_bucket_counts['ALREADY_FIXED']}** | Verify & close (likely fixed by recent `develop` commit) |",
             f"| `NEEDS_INFO` | **{issue_bucket_counts['NEEDS_INFO']}** | Auto-draft clarification request (missing repro/target) |",
             f"| `REJECT` | **{issue_bucket_counts['REJECT']}** | Violates `CLAUDE.md` invariants (review & close) |",
             "",
             "## 4. Planned Track 1 Subsystem Waves (Clean Community PR Trains)",
             "",
-            "| Wave ID | Subsystem | PRs | Files | Impacted Tests | Neon Audit? | Conflicts Avoided | CI Min Saved |",
+            "| Wave ID | Subsystem | PRs | Files | Impacted Tests | Review Audit? | Conflicts Avoided | CI Min Saved |",
             "|---|---|---:|---:|---:|:---:|---:|---:|",
         ]
     )
     for w in t1_waves:
         md.append(
             f"| `{w.wave_id}` | `{w.subsystem}` | **{len(w.items)}** | {len(w.touched_files)} | "
-            f"{len(w.impacted_tests)} | {'Yes (HIGH)' if w.neon_review_required else 'No (0 tokens)'} | "
+            f"{len(w.impacted_tests)} | {'Yes (HIGH)' if w.review_required else 'No (0 tokens)'} | "
             f"{w.pairwise_conflicts_avoided} | {w.estimated_ci_minutes_saved:.0f} |"
         )
 
@@ -450,7 +450,7 @@ def build_backlog_report(
     )
     pilot_candidates = sorted(
         t1_waves,
-        key=lambda w: (int(w.neon_review_required), -len(w.items)),
+        key=lambda w: (int(w.review_required), -len(w.items)),
     )[:5]
     for w in pilot_candidates:
         pr_list = ", ".join(f"#{it.number}" for it in w.items[:15])
@@ -465,15 +465,15 @@ def build_backlog_report(
             "",
             "## 5. Planned Track 2 Subsystem Waves (Issues + Conflict/Lint Repairs)",
             "",
-            "| Wave ID | Subsystem | Items | PR Repairs | Raw Issues | Qwen4 Local | Neon Escalations | CI Min Saved |",
+            "| Wave ID | Subsystem | Items | PR Repairs | Raw Issues | Local LLM | Review Escalations | CI Min Saved |",
             "|---|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for w in t2_waves[:30]:
         pr_cnt = sum(1 for it in w.items if it.item_type == "pr")
         iss_cnt = sum(1 for it in w.items if it.item_type == "issue")
-        q_cnt = sum(1 for it in w.items if not it.needs_neon)
-        n_cnt = sum(1 for it in w.items if it.needs_neon)
+        q_cnt = sum(1 for it in w.items if not it.needs_review)
+        n_cnt = sum(1 for it in w.items if it.needs_review)
         md.append(
             f"| `{w.wave_id}` | `{w.subsystem}` | **{len(w.items)}** | {pr_cnt} | {iss_cnt} | {q_cnt} | {n_cnt} | {w.estimated_ci_minutes_saved:.0f} |"
         )

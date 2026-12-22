@@ -714,3 +714,150 @@ class TestFetchAllMetadataDelegation:
         fetch_all(col, where={"wing": "a"})
 
         assert col.captured_where == {"wing": "a"}
+
+
+# ---------------------------------------------------------------------------
+# 5. iter_metadata: set-valued equals pushed down as Qdrant match.any
+# ---------------------------------------------------------------------------
+
+
+def _fake_point_with_meta(doc_id: str, metadata: dict) -> dict:
+    return {
+        "id": f"point-{doc_id}",
+        "payload": {
+            qdrant_mod._PAYLOAD_ID: doc_id,
+            qdrant_mod._PAYLOAD_DOCUMENT: f"content for {doc_id}",
+            qdrant_mod._PAYLOAD_METADATA: metadata,
+        },
+        "vector": None,
+    }
+
+
+class TestQdrantIterMetadataSetScope:
+    def test_set_equals_is_pushed_down_as_match_any(self, monkeypatch):
+        points = [
+            _fake_point_with_meta("d0", {"source_file": "/p/a"}),
+            _fake_point_with_meta("d1", {"source_file": "/p/b"}),
+            _fake_point_with_meta("d2", {"source_file": "/p/c"}),
+        ]
+        col, call_log = _make_qdrant_collection(monkeypatch, [(points, None)])
+
+        rows = list(
+            col.iter_metadata(
+                ("source_file",),
+                require_key="source_file",
+                equals={"source_file": {"/p/a", "/p/b"}},
+            )
+        )
+
+        assert len(call_log) == 1
+        assert call_log[0]["filter"] == {
+            "must": [
+                {
+                    "key": "metadata.source_file",
+                    "match": {"any": ["/p/a", "/p/b"]},
+                }
+            ]
+        }
+        assert rows == [{"source_file": "/p/a"}, {"source_file": "/p/b"}]
+
+    def test_scalar_equals_still_uses_match_value(self, monkeypatch):
+        points = [_fake_point_with_meta("d0", {"source_file": "/p/a"})]
+        col, call_log = _make_qdrant_collection(monkeypatch, [(points, None)])
+
+        rows = list(col.iter_metadata(("source_file",), equals={"source_file": "/p/a"}))
+
+        assert call_log[0]["filter"] == {
+            "must": [{"key": "metadata.source_file", "match": {"value": "/p/a"}}]
+        }
+        assert rows == [{"source_file": "/p/a"}]
+
+
+class TestQdrantIterMetadataSetBatching:
+    """The match.any list is resent with every scroll page, so a large set
+    must be split into bounded batches instead of one ever-growing filter."""
+
+    @staticmethod
+    def _filtering_collection(monkeypatch, points):
+        col, call_log = _make_qdrant_collection(monkeypatch, [])
+
+        def fake_scroll_points(
+            collection, *, qdrant_filter=None, limit=4096, offset=None, with_vector=False
+        ):
+            call_log.append({"limit": limit, "offset": offset, "filter": qdrant_filter})
+            (cond,) = qdrant_filter["must"]
+            allowed = set(cond["match"]["any"])
+            hits = [
+                p
+                for p in points
+                if p["payload"][qdrant_mod._PAYLOAD_METADATA]["source_file"] in allowed
+            ]
+            return hits, None
+
+        col._client.scroll_points.side_effect = fake_scroll_points
+        return col, call_log
+
+    def test_large_set_is_scanned_in_bounded_batches(self, monkeypatch):
+        monkeypatch.setattr(qdrant_mod, "_MATCH_ANY_BATCH", 2)
+        files = [f"/p/{c}" for c in "abcde"]
+        points = [_fake_point_with_meta(f"d{i}", {"source_file": f}) for i, f in enumerate(files)]
+        points.append(_fake_point_with_meta("other", {"source_file": "/p/zzz"}))
+        col, call_log = self._filtering_collection(monkeypatch, points)
+
+        rows = list(
+            col.iter_metadata(
+                ("source_file",), require_key="source_file", equals={"source_file": set(files)}
+            )
+        )
+
+        anys = [c["filter"]["must"][0]["match"]["any"] for c in call_log]
+        assert anys == [["/p/a", "/p/b"], ["/p/c", "/p/d"], ["/p/e"]]
+        assert sorted(r["source_file"] for r in rows) == files
+
+    def test_batch_boundary_uses_one_scroll_then_two(self, monkeypatch):
+        batch = qdrant_mod._MATCH_ANY_BATCH
+        for n, expected_calls in ((batch, 1), (batch + 1, 2)):
+            files = {f"/p/f{i:05d}" for i in range(n)}
+            col, call_log = self._filtering_collection(monkeypatch, [])
+
+            assert list(col.iter_metadata(("source_file",), equals={"source_file": files})) == []
+
+            assert len(call_log) == expected_calls
+            sizes = [len(c["filter"]["must"][0]["match"]["any"]) for c in call_log]
+            assert max(sizes) <= batch
+            assert sum(sizes) == n
+
+    def test_empty_set_scrolls_nothing(self, monkeypatch):
+        col, call_log = self._filtering_collection(monkeypatch, [])
+
+        assert list(col.iter_metadata(("source_file",), equals={"source_file": set()})) == []
+        assert call_log == []
+
+    def test_scalar_keys_stay_in_every_batch(self, monkeypatch):
+        monkeypatch.setattr(qdrant_mod, "_MATCH_ANY_BATCH", 1)
+        col, call_log = _make_qdrant_collection(monkeypatch, [([], None), ([], None)])
+
+        list(
+            col.iter_metadata(
+                ("source_file",), equals={"wing": "w", "source_file": {"/p/a", "/p/b"}}
+            )
+        )
+
+        assert [c["filter"] for c in call_log] == [
+            {
+                "must": [
+                    {"key": "metadata.wing", "match": {"value": "w"}},
+                    {"key": "metadata.source_file", "match": {"any": [path]}},
+                ]
+            }
+            for path in ("/p/a", "/p/b")
+        ]
+
+    def test_unknown_operator_is_rejected_not_sent(self, monkeypatch):
+        from mempalace.backends.base import UnsupportedFilterError
+
+        col, call_log = _make_qdrant_collection(monkeypatch, [([], None)])
+
+        with pytest.raises(UnsupportedFilterError):
+            col.iter_metadata(("source_file",), equals={"$where": "x"})
+        assert call_log == []

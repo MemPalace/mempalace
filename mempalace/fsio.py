@@ -19,9 +19,11 @@ blocking on a FIFO, and decoded so that no byte is lost (see
 
 import codecs
 import errno
+import gc
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -251,6 +253,30 @@ def replace_with_retry(tmp: PathLike, path: PathLike) -> None:
                 raise
         time.sleep(delay)
     os.replace(tmp, str(path))
+
+
+def remove_tree_with_retry(path: PathLike) -> bool:
+    """Remove a directory tree, riding out handles that close a moment later.
+
+    On Windows a file whose handle is still open cannot be deleted: a SQLite
+    connection waiting for garbage collection, or an antivirus scan of a file
+    just written. Each retry collects garbage first and waits a little longer.
+    Returns True when nothing is left at ``path``.
+    """
+    path = str(path)
+    for delay in (0.0,) + _REPLACE_BACKOFF:
+        if delay:
+            gc.collect()
+            time.sleep(delay)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        if not os.path.lexists(path):
+            return True
+    return not os.path.lexists(path)
 
 
 def read_published_bytes(path: PathLike) -> bytes:
