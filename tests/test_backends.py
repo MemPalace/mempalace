@@ -2599,7 +2599,7 @@ def test_quarantine_invalid_hnsw_metadata_keeps_post_deletion_missing_dimensiona
     assert seg.exists()
 
 
-def test_quarantine_invalid_hnsw_metadata_keeps_mismatched_missing_dimensionality(tmp_path):
+def test_quarantine_invalid_hnsw_metadata_renames_mismatched_missing_dimensionality(tmp_path):
     palace = tmp_path / "palace"
     palace.mkdir()
     seg = palace / "abcd-1234-5678"
@@ -2619,12 +2619,13 @@ def test_quarantine_invalid_hnsw_metadata_keeps_mismatched_missing_dimensionalit
             f,
         )
 
-    # dimensionality=None alone never quarantines, even when the stricter
-    # recoverable-shape checks do not pass (#3215).
+    # dimensionality=None alone does not quarantine, but label maps that
+    # contradict each other are corruption and still quarantine.
     moved = quarantine_invalid_hnsw_metadata(str(palace))
 
-    assert moved == []
-    assert seg.exists()
+    assert len(moved) == 1
+    assert ".corrupt-" in moved[0]
+    assert not seg.exists()
 
 
 def test_quarantine_invalid_hnsw_metadata_allows_uninitialized_segment(tmp_path):
