@@ -44,6 +44,25 @@ class TestKGTools:
         # not silently drop it and return the literal string "today".
         assert result["ended"] == "2026-03-01"
 
+    def test_kg_invalidate_defaults_to_current_utc_instant(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        import mempalace.mcp_server as mcp_server
+        from mempalace.mcp_server import tool_kg_invalidate, tool_kg_query
+
+        kg.add_triple("Ann", "works_at", "Acme Corp", valid_from="2020-01-01")
+        times = iter(["2026-06-02T12:00:00Z", "2026-06-02T12:00:01Z"])
+        monkeypatch.setattr(mcp_server, "utc_now_z", lambda: next(times))
+
+        result = tool_kg_invalidate(subject="Ann", predicate="works_at", object="Acme Corp")
+        query = tool_kg_query(entity="Ann")
+
+        assert result["success"] is True
+        assert result["ended"] == "2026-06-02T12:00:00Z"
+        assert query["active_facts"] == []
+        assert [fact["object"] for fact in query["historical_facts"]] == ["Acme Corp"]
+
     def test_kg_supersede(self, monkeypatch, config, palace_path, kg):
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_kg_supersede
@@ -122,10 +141,11 @@ class TestKGTools:
         self, monkeypatch, config, palace_path, seeded_kg
     ):
         """Regression #1314 case 2: response reports the resolved date, not 'today'."""
-        from datetime import date as _date
-
         _patch_mcp_server(monkeypatch, config, seeded_kg)
+        import mempalace.mcp_server as mcp_server
         from mempalace.mcp_server import tool_kg_invalidate
+
+        monkeypatch.setattr(mcp_server, "utc_now_z", lambda: "2026-06-02T12:00:00Z")
 
         # Caller-supplied date round-trips into the response.
         explicit = tool_kg_invalidate(
@@ -136,8 +156,8 @@ class TestKGTools:
         )
         assert explicit["ended"] == "2026-04-28"
 
-        # Caller-omitted date resolves to today's ISO date — never the
-        # literal string "today" the buggy implementation used to return.
+        # Caller-omitted date resolves to the current UTC instant — never the
+        # literal string "today" or a local date that remains active all day.
         #
         # This used to target ("Max", "loves", "Chess"), a fact the seeded_kg
         # fixture never creates ("loves" is not seeded and the object is the
@@ -151,7 +171,7 @@ class TestKGTools:
         assert implicit["success"] is True, implicit
         assert implicit["matched"] == 1
         assert implicit["ended"] != "today"
-        assert implicit["ended"] == _date.today().isoformat()
+        assert implicit["ended"] == "2026-06-02T12:00:00Z"
 
     def test_kg_invalidate_reports_matched_count(self, monkeypatch, config, palace_path, seeded_kg):
         _patch_mcp_server(monkeypatch, config, seeded_kg)

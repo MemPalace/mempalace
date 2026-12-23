@@ -159,8 +159,8 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     """Mark a fact as no longer true.
 
     Returns the actual ``ended`` date/time that was stored. When the caller
-    omits ``ended``, the underlying graph stamps ``date.today()`` and the
-    response reflects that resolved value.
+    omits ``ended``, the underlying graph stamps the current UTC instant and
+    the response reflects that resolved value.
 
     ``matched`` is the number of active facts that were ended. If no active
     fact matches, the call fails with ``success: False`` and ``matched: 0``
@@ -177,7 +177,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
-    resolved_ended = ended or date.today().isoformat()
+    resolved_ended = ended or utc_now_z()
 
     _wal_log(
         "kg_invalidate",
