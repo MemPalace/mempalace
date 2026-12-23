@@ -860,6 +860,7 @@ class KnowledgeGraph:
         source_file: str = None,
         source_drawer_id: str = None,
         adapter_name: str = None,
+        return_match: bool = False,
     ):
         """Atomically replace one fact with another at a single shared boundary.
 
@@ -882,6 +883,9 @@ class KnowledgeGraph:
 
         Returns the new triple's id. If no open ``old_obj`` triple exists the
         successor is still opened, so ``supersede`` degrades to ``add_triple``.
+        With ``return_match=True``, returns ``(triple_id, matched)`` so callers
+        can distinguish that degrade-to-add path without changing the default
+        return contract.
         """
         if at is None:
             boundary = utc_now_z()
@@ -925,11 +929,12 @@ class KnowledgeGraph:
                     )
 
             # Close the open old fact at the shared boundary.
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE triples SET valid_to=? "
                 "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
                 (boundary, sub_id, pred, old_id),
             )
+            matched = int(cur.rowcount or 0)
 
             # Open the successor at the same instant (idempotent if already open).
             existing = conn.execute(
@@ -938,7 +943,7 @@ class KnowledgeGraph:
                 (sub_id, pred, new_id),
             ).fetchone()
             if existing:
-                return existing["id"]
+                return (existing["id"], matched) if return_match else existing["id"]
 
             triple_id = make_triple_id(sub_id, pred, new_id, boundary, utc_now_iso())
             conn.execute(
@@ -961,7 +966,7 @@ class KnowledgeGraph:
                     adapter_name,
                 ),
             )
-            return triple_id
+            return (triple_id, matched) if return_match else triple_id
 
     @_sqlite_retry()
     def rewrite(

@@ -263,13 +263,27 @@ def tool_kg_supersede(
     # bubble to the dispatcher, matching tool_kg_add / tool_kg_invalidate: the
     # -32000 response carries error_class + message in error.data. Only input
     # sanitization above returns the {success: False} envelope.
-    triple_id = _call_kg(lambda kg: kg.supersede(subject, predicate, old_object, new_object, at=at))
+    triple_id, matched = _call_kg(
+        lambda kg: kg.supersede(
+            subject, predicate, old_object, new_object, at=at, return_match=True
+        )
+    )
+    active_values = _call_kg(
+        lambda kg: sorted(
+            row["object"]
+            for row in kg.query_entity(subject, direction="outgoing")
+            if row["predicate"] == predicate and row["current"]
+        ),
+        read=True,
+    )
     return _with_kg_notice(
         {
             "success": True,
             "triple_id": triple_id,
             "fact": f"{subject} → {predicate} → {new_object}",
-            "superseded": old_object,
+            "matched": matched,
+            "superseded": old_object if matched else None,
+            "active_values": active_values,
         }
     )
 

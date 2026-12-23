@@ -57,13 +57,36 @@ class TestKGTools:
             at="2026-06-02",
         )
         assert result["success"] is True
+        assert result["matched"] == 1
         assert result["superseded"] == "old"
+        assert result["active_values"] == ["new"]
         models = [
             f["object"]
             for f in kg.query_entity("Bot", as_of="2026-06-02", direction="outgoing")
             if f["predicate"] == "uses_model"
         ]
         assert models == ["new"]
+
+    def test_kg_supersede_reports_when_no_active_fact_matches(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """A degrade-to-add must not claim that a mistyped old value was closed."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_supersede
+
+        kg.add_triple("Max", "works_at", "Acme Corp", valid_from="2026-01-01")
+        result = tool_kg_supersede(
+            subject="Max",
+            predicate="works_at",
+            old_object="Acme",
+            new_object="Initech",
+            at="2026-06-02",
+        )
+
+        assert result["success"] is True
+        assert result["matched"] == 0
+        assert result["superseded"] is None
+        assert result["active_values"] == ["Acme Corp", "Initech"]
 
     def test_kg_add_forwards_valid_to(self, monkeypatch, config, palace_path, kg):
         """Regression #1314 case 1: valid_to must round-trip through kg_add."""
