@@ -354,6 +354,9 @@ def _finalize_candidate_hits(
     )[:n_results]
 
     for hit in hits:
+        # Rounding before fusion can turn distinct distances into a recency tie.
+        if hit.get("distance") is not None:
+            hit["distance"] = round(hit["distance"], 4)
         hit.pop("_sort_key", None)
         hit.pop("_source_file_full", None)
         hit.pop("_chunk_index", None)
