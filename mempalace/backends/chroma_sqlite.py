@@ -531,44 +531,77 @@ def _small_collection_matches(
     return picked if limit is None else picked[:limit]
 
 
-def sqlite_lexical_rows(
+def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], limit: int):
+    """Decode recency candidates in batches, applying scope before any cap.
+
+    Short terms and unavailable FTS still need the entire scoped corpus for
+    exact BM25 statistics. Unscoped fallback retains its historical limit.
+    Use the caller's transaction for both scoring passes and keep the existing
+    timestamp order (or id order on older schemas), including stable score ties.
+    """
+    limit_sql = "" if where else "LIMIT ?"
+    params = (collection_name,) + (() if where else (limit,))
+
+    def newest(order):
+        return conn.execute(
+            f"""
+            SELECT e.id
+            FROM embeddings e
+            JOIN segments s ON e.segment_id = s.id
+            JOIN collections c ON s.collection = c.id
+            WHERE c.name = ?
+            ORDER BY {order}
+            {limit_sql}
+            """,
+            params,
+        )
+
+    try:
+        cursor = newest("e.created_at DESC")
+    except sqlite3.Error:
+        cursor = newest("e.id DESC")
+    try:
+        while batch := cursor.fetchmany(256):
+            yield from _decoded_rows(conn, [row[0] for row in batch], where)
+    finally:
+        cursor.close()
+
+
+@contextlib.contextmanager
+def _sqlite_lexical_stream(
     palace_path: str,
     collection_name: str,
     query: str,
     *,
     where: Optional[dict],
     limit: int,
-) -> list[tuple]:
-    """Decoded ``(drawer_id, document, metadata)`` worth BM25-ranking for ``query``.
+):
+    """Yield a repeatable decoded-row iterator factory on one read snapshot.
 
-    The best ``limit`` full-text matches by FTS rank, or every match under a
-    ``where``, which is applied to the stored metadata afterwards: a cap
-    before filtering could fill with wrong-scope rows. The newest ``limit``
-    rows stand in when no query term is three characters long or the
-    full-text query fails; a clean miss stays empty. A small collection is
-    matched from its own text (:func:`_small_collection_matches`), so the
-    lookup costs what that collection holds, not what the palace holds.
-    ``[]`` when the database is missing or unreadable.
+    Preserve the historical candidate population and order. Scoped searches
+    must consider every match, but need not keep all documents/metadata in
+    memory. Each pass decodes at most256 rows at a time. The small-collection
+    selector remains bounded by ``_LEXICAL_DIRECT_MAX``.
     """
+    db_path = _db_file(palace_path)
+    if db_path is None:
+        yield None
+        return
+    conn = open_palace_reader(db_path)
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
-    def read(conn):
-        row_ids: list[int] = []
+    def rows():
+        row_ids = None
         recency = not tokens
-        direct = None
         if tokens:
-            direct = _small_collection_matches(
+            row_ids = _small_collection_matches(
                 conn, collection_name, tokens, None if where else limit
             )
-        if direct is not None:
-            row_ids = direct
-        elif tokens:
+        if row_ids is None and tokens:
             limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
             try:
-                row_ids = [
-                    row[0]
-                    for row in conn.execute(
-                        f"""
+                cursor = conn.execute(
+                    f"""
                         SELECT e.id
                         FROM embedding_fulltext_search
                         JOIN embeddings e ON e.id = embedding_fulltext_search.rowid
@@ -578,16 +611,53 @@ def sqlite_lexical_rows(
                           AND c.name = ?
                         {limit_sql}
                         """,
-                        (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
-                    )
-                ]
+                    (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
+                )
             except sqlite3.Error:
                 recency = True
-        if not row_ids and recency:
-            row_ids = _newest_row_ids(conn, collection_name, limit)
-        return _decoded_rows(conn, row_ids, where)
+            else:
+                try:
+                    while batch := cursor.fetchmany(256):
+                        yield from _decoded_rows(conn, [row[0] for row in batch], where)
+                finally:
+                    cursor.close()
+                return  # A clean FTS miss must not select unrelated recent rows.
+        if recency:
+            yield from _lexical_recency_rows(conn, collection_name, where, limit)
+            return
+        for start in range(0, len(row_ids or []), 256):
+            yield from _decoded_rows(conn, row_ids[start : start + 256], where)
 
-    return _read_db(palace_path, read) or []
+    try:
+        # Both BM25 passes must see the same corpus even if a peer commits
+        # between them. This is a fresh reader, never the writer's connection.
+        conn.execute("BEGIN")
+        yield rows
+    finally:
+        conn.close()
+
+
+def sqlite_lexical_rows(
+    palace_path: str,
+    collection_name: str,
+    query: str,
+    *,
+    where: Optional[dict],
+    limit: int,
+) -> list[tuple]:
+    """Materialized lexical candidates for callers requiring the legacy list.
+
+    Scoped candidates remain uncapped; Chroma's top-k scorer instead consumes
+    ``_sqlite_lexical_stream`` directly, without retaining the entire corpus.
+    Missing/unreadable databases still return an empty list.
+    """
+    try:
+        with _sqlite_lexical_stream(
+            palace_path, collection_name, query, where=where, limit=limit
+        ) as rows:
+            return list(rows()) if rows is not None else []
+    except sqlite3.Error:
+        return []
 
 
 def _sqlite_embedding_count(palace_path: str, collection_name: str) -> Optional[int]:
