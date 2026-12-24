@@ -20,7 +20,7 @@ import warnings
 import weakref
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from ..fsio import atomic_write_json
 from ..lexical import bm25_scores, tokenize
@@ -59,6 +59,7 @@ from .base import (
 from .chroma_sqlite import (
     _SEARCHABLE_COVERAGE_MAX_IDS,
     CandidateRows as CandidateRows,
+    CollectionIdentityChanged,
     MetadataRecoveryPending as MetadataRecoveryPending,
     RecentReadUnavailable as RecentReadUnavailable,
     _sqlite_embedding_count,
@@ -2707,13 +2708,84 @@ class ChromaCollection(BaseCollection):
 
     upsert_merges_metadata = True
 
-    def __init__(self, collection, palace_path: Optional[str] = None, backend=None):
-        self._collection = collection
+    def __init__(
+        self,
+        collection,
+        palace_path: Optional[str] = None,
+        backend=None,
+        *,
+        reopen: Optional[Callable[[], "ChromaCollection"]] = None,
+        generation: Optional[int] = None,
+    ):
         self._palace_path = palace_path
         # Owning ChromaBackend, when this collection came through one. Used
         # only to re-baseline that backend's freshness stat after our writes
         # (see _write_lock). None for directly-constructed test doubles.
         self._backend = backend
+        # Opens this collection again from its owner. A System reset closes the
+        # backend and session clients, including the one behind this handle,
+        # while callers may still hold it; the handle then reopens instead of
+        # failing. None for handles that do not reopen, such as test doubles.
+        self._reopen = reopen
+        # Names can be reused after deletion. A held handle belongs to the
+        # original collection UUID, never a later collection at that address.
+        # Keep this separate from the replaceable client/generation pair.
+        self._collection_id = getattr(collection, "id", None)
+        # The collection and the System generation its client was opened on,
+        # kept as one value so no reader pairs one with the other's replacement.
+        self._handle = (
+            collection,
+            chroma_system_generation() if generation is None else generation,
+        )
+
+    @property
+    def _collection(self):
+        return self._handle[0]
+
+    @_collection.setter
+    def _collection(self, collection):
+        self._handle = (collection, self._handle[1])
+
+    def _current(self):
+        """The underlying collection, reopened first if it has an owner to reopen
+        from and a reset closed its client."""
+        collection, generation = self._handle
+        if self._reopen is None or generation == chroma_system_generation():
+            return collection
+        fresh = self._reopen()
+        if fresh._palace_path != self._palace_path:
+            raise RuntimeError(
+                f"collection handle for {self._palace_path} cannot reopen on {fresh._palace_path}"
+            )
+        fresh_handle = fresh._handle
+        fresh_id = getattr(fresh_handle[0], "id", None)
+        if self._collection_id is None or fresh_id != self._collection_id:
+            raise RuntimeError(
+                "collection identity changed or is unavailable; cannot reopen "
+                f"held collection {self._collection_id} as {fresh_id}"
+            )
+        self._handle = fresh_handle
+        return fresh_handle[0]
+
+    def _call(self, operation, *, retry_on_reset=True):
+        """Run ``operation`` on the current collection.
+
+        Read operations interrupted by a completed System reset get one retry.
+        Writes pass retry_on_reset=False: an exception cannot tell us whether
+        Chroma already committed some or all of the write, so never replay it.
+        Both paths reopen a stale handle before dispatching the operation.
+        This does not serialize an in-progress native call with a System reset.
+        """
+        started = chroma_system_generation()
+        try:
+            return operation(self._current())
+        except Exception:
+            if not retry_on_reset or self._reopen is None or chroma_system_generation() == started:
+                raise
+            logger.debug(
+                "A System reset completed during the call; running it again", exc_info=True
+            )
+        return operation(self._current())
 
     @contextlib.contextmanager
     def _write_lock(self, ids, *, guard_disk: bool = True):
@@ -2806,7 +2878,7 @@ class ChromaCollection(BaseCollection):
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
         with self._write_lock(kwargs["ids"]):
-            self._collection.add(**kwargs)
+            self._call(lambda collection: collection.add(**kwargs), retry_on_reset=False)
 
     def _upsert_with_metadata_guard(self, *, expected, documents, ids, metadatas, embeddings):
         """Reject metadata drift between embedding and publication.
@@ -2823,7 +2895,7 @@ class ChromaCollection(BaseCollection):
             kwargs = self._upsert_kwargs(
                 documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
             )
-            return self._collection.upsert(**kwargs)
+            return self._call(lambda collection: collection.upsert(**kwargs), retry_on_reset=False)
 
     def _upsert_kwargs(self, *, documents, ids, metadatas=None, embeddings=None):
         if getattr(self, "_require_embeddings", False) and embeddings is None:
@@ -2847,7 +2919,7 @@ class ChromaCollection(BaseCollection):
             documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
         )
         with self._write_lock(kwargs["ids"]):
-            self._collection.upsert(**kwargs)
+            self._call(lambda collection: collection.upsert(**kwargs), retry_on_reset=False)
 
     def _update_with_metadata_guard(self, *, expected, ids, documents, metadatas, embeddings):
         """Publish only if the documents and metadata used by embedding still agree."""
@@ -2862,7 +2934,7 @@ class ChromaCollection(BaseCollection):
             kwargs = self._update_kwargs(
                 ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
             )
-            return self._collection.update(**kwargs)
+            return self._call(lambda collection: collection.update(**kwargs), retry_on_reset=False)
 
     def _update_kwargs(
         self,
@@ -2897,7 +2969,7 @@ class ChromaCollection(BaseCollection):
             ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
         )
         with self._write_lock(kwargs["ids"]):
-            self._collection.update(**kwargs)
+            self._call(lambda collection: collection.update(**kwargs), retry_on_reset=False)
 
     # ------------------------------------------------------------------
     # Reads
@@ -2923,7 +2995,7 @@ class ChromaCollection(BaseCollection):
         if candidate is not None:
             kwargs["where_document"] = candidate
         while True:
-            raw = self._collection.get(**kwargs)
+            raw = self._call(lambda collection: collection.get(**kwargs))
             documents, _ = restore_rows(raw["documents"] or [], raw["metadatas"] or [])
             matches = [
                 index
@@ -2948,7 +3020,7 @@ class ChromaCollection(BaseCollection):
         if candidate is not None:
             kwargs["where_document"] = candidate
         while True:
-            raw = self._collection.query(**kwargs)
+            raw = self._call(lambda collection: collection.query(**kwargs))
             selections = []
             refill = False
             for ids, documents, metadatas in zip(raw["ids"], raw["documents"], raw["metadatas"]):
@@ -3016,7 +3088,7 @@ class ChromaCollection(BaseCollection):
         if where_document is not None:
             raw = self._query_document_filtered(where_document, **kwargs)
         else:
-            raw = self._collection.query(**kwargs)
+            raw = self._call(lambda collection: collection.query(**kwargs))
 
         num_queries = (
             len(query_texts)
@@ -3089,7 +3161,7 @@ class ChromaCollection(BaseCollection):
         if where_document is not None:
             raw = self._get_document_filtered(where_document, **kwargs)
         else:
-            raw = self._collection.get(**kwargs)
+            raw = self._call(lambda collection: collection.get(**kwargs))
         out_ids = list(raw.get("ids") or [])
         out_docs, out_metas = restore_rows(
             list(raw.get("documents") or []), list(raw.get("metadatas") or [])
@@ -3121,10 +3193,16 @@ class ChromaCollection(BaseCollection):
         # Removed rows need no scan.
         # A delete frees space, so the disk guard never blocks it.
         with self._write_lock((), guard_disk=False):
-            self._collection.delete(**kwargs)
+            self._call(lambda collection: collection.delete(**kwargs), retry_on_reset=False)
 
     def count(self):
-        return self._collection.count()
+        return self._call(lambda collection: collection.count())
+
+    def _fast_read_identity(self) -> str:
+        """A direct SQLite read must carry the held UUID into its snapshot."""
+        if self._collection_id is None:
+            raise CollectionIdentityChanged("collection identity is unavailable")
+        return str(self._collection_id)
 
     def iter_metadata(
         self,
@@ -3143,7 +3221,12 @@ class ChromaCollection(BaseCollection):
         if self._palace_path is None:
             return None
         return sqlite_iter_metadata(
-            self._palace_path, self._collection.name, keys, require_key, equals
+            self._palace_path,
+            self._collection.name,
+            keys,
+            require_key,
+            equals,
+            expected_collection_id=self._fast_read_identity(),
         )
 
     def get_all_metadata(self, where: Optional[dict] = None) -> list[dict]:
@@ -3218,7 +3301,13 @@ class ChromaCollection(BaseCollection):
         )
         if sqlite_ordering:
             result = _sqlite_recent(
-                self._palace_path, self._collection.name, limit, where, order_field, spec
+                self._palace_path,
+                self._collection.name,
+                limit,
+                where,
+                order_field,
+                spec,
+                expected_collection_id=self._fast_read_identity(),
             )
             if result is not None:
                 return result
@@ -3304,6 +3393,7 @@ class ChromaCollection(BaseCollection):
         collection_name = self._collection_name()
         if not collection_name:
             return []
+        expected_collection_id = self._fast_read_identity()
         if where and n_results >= 0:
             if n_results == 0:
                 return []
@@ -3314,6 +3404,7 @@ class ChromaCollection(BaseCollection):
                     query,
                     where=where,
                     limit=max(max_candidates, n_results),
+                    expected_collection_id=expected_collection_id,
                 ) as rows:
                     return self._rank_lexical_stream(query, rows, n_results) if rows else []
             except sqlite3.Error:
@@ -3324,6 +3415,7 @@ class ChromaCollection(BaseCollection):
             query,
             where=where,
             limit=max(max_candidates, n_results),
+            expected_collection_id=expected_collection_id,
         )
         docs = [doc or "" for _, doc, _ in rows]
         scores = bm25_scores(query, docs)
@@ -3462,7 +3554,15 @@ class ChromaCollection(BaseCollection):
 
 
 def _sqlite_recent(
-    palace_path, collection_name, limit, where, order_field, spec, metadata_keys=None
+    palace_path,
+    collection_name,
+    limit,
+    where,
+    order_field,
+    spec,
+    metadata_keys=None,
+    *,
+    expected_collection_id=None,
 ):
     """``get_recent`` answered from ``chroma.sqlite3``, or ``None`` if it cannot be.
 
@@ -3480,6 +3580,7 @@ def _sqlite_recent(
         order_field=order_field,
         ids_only=not (spec.documents or spec.metadatas),
         metadata_keys=metadata_keys,
+        expected_collection_id=expected_collection_id,
     )
     if records is None:
         return None
@@ -3692,8 +3793,10 @@ class ChromaBackend(BaseBackend):
         reset, so their later ``close()`` calls could not stop their Systems.
 
         Draining invalidates every ``ChromaCollection`` previously returned by
-        those clients, including collections for unchanged palaces. Callers
-        must reacquire them through :meth:`get_collection`.
+        those clients, including collections for unchanged palaces. When the
+        drain is part of a System reset, a handle from :meth:`get_collection` or
+        :meth:`create_collection` reopens before its next read or write (see
+        ``ChromaCollection._current``).
         """
         clients = list(self._clients.values())
         self._clients.clear()
@@ -3994,6 +4097,10 @@ class ChromaBackend(BaseBackend):
         # Collection opens and creates write to chroma.sqlite3.
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
             client = self._client(palace_path)
+            # Read right after taking the client, so a reset that lands while the
+            # collection opens leaves the handle naming its client's generation,
+            # not the new one (-1, unknown, makes it reopen on first use).
+            generation = self._system_generation.get(palace_path, -1)
 
             if create:
                 try:
@@ -4038,6 +4145,10 @@ class ChromaBackend(BaseBackend):
             collection,
             palace_path=palace_path,
             backend=self,
+            reopen=lambda: self.get_collection(
+                palace=palace_ref, collection_name=collection_name, create=False, options=options
+            ),
+            generation=generation,
         )
         wrapped._require_embeddings = caller_vectors
         return wrapped
@@ -4125,13 +4236,23 @@ class ChromaBackend(BaseBackend):
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
         ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
-            collection = self._client(palace_path).create_collection(
+            client = self._client(palace_path)
+            generation = self._system_generation.get(palace_path, -1)
+            collection = client.create_collection(
                 collection_name,
                 metadata=_hnsw_creation_metadata({"hnsw_space": hnsw_space}),
                 **ef_kwargs,
             )
             self._restamp(palace_path)
-        return ChromaCollection(collection, palace_path=palace_path, backend=self)
+        # A repair holds this handle for a whole rebuild; after a reset it
+        # reopens the collection it created rather than creating it again.
+        return ChromaCollection(
+            collection,
+            palace_path=palace_path,
+            backend=self,
+            reopen=lambda: self.get_collection(palace_path, collection_name, create=False),
+            generation=generation,
+        )
 
 
 # Every live ChromaBackend, drained before any reset of the shared System cache

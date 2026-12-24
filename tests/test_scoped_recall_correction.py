@@ -56,7 +56,7 @@ def _fixture(tmp_path, monkeypatch, *, sparse=True, created_at=False):
     conn.close()
     monkeypatch.setattr(chroma_sqlite, "open_palace_reader", lambda path: sqlite3.connect(path))
     monkeypatch.setattr(chroma_sqlite, "_LEXICAL_DIRECT_MAX", 0)
-    return db, chroma.ChromaCollection(SimpleNamespace(name="drawers"), str(tmp_path)), rows
+    return db, chroma.ChromaCollection(SimpleNamespace(name="drawers", id="c"), str(tmp_path)), rows
 
 
 @pytest.mark.parametrize("mode", ["healthy_fts", "short_term", "unavailable_fts"])

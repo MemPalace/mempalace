@@ -47,7 +47,7 @@ def lexical_palace(tmp_path, monkeypatch):
     # Plain readers over our synthetic relational fixture; no native client or
     # lock-holder service. Production connection handling is otherwise unchanged.
     monkeypatch.setattr(chroma_sqlite, "open_palace_reader", lambda path: sqlite3.connect(path))
-    collection = chroma.ChromaCollection(SimpleNamespace(name="drawers"), str(tmp_path))
+    collection = chroma.ChromaCollection(SimpleNamespace(name="drawers", id="c"), str(tmp_path))
     return db, collection
 
 

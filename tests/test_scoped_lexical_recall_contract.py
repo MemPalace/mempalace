@@ -59,7 +59,7 @@ def test_scoped_lexical_winner_outside_ranked_fts_cap(tmp_path, monkeypatch):
         return bm25_scores(query, documents)
 
     monkeypatch.setattr(chroma, "bm25_scores", observed)
-    collection = chroma.ChromaCollection(SimpleNamespace(name="drawers"), str(tmp_path))
+    collection = chroma.ChromaCollection(SimpleNamespace(name="drawers", id="c"), str(tmp_path))
     hits = collection.lexical_search(query="vector rare", n_results=5, where={"wing": "keep"}).hits
     assert [hit.id for hit in hits] == ["whole-word-winner"]
     # Diagnostic only: record the current materialization, not a contract that

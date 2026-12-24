@@ -418,7 +418,7 @@ def test_mixed_case_metadata_survives_both_fast_readers(tmp_path):
         listed = cb.sqlite_list_id_metadata(str(tmp_path), "independent_repairs")[1]
         streamed = list(
             cb.ChromaCollection(
-                SimpleNamespace(name="independent_repairs"), palace_path=str(tmp_path)
+                SimpleNamespace(name="independent_repairs", id="col"), palace_path=str(tmp_path)
             ).iter_metadata()
         )
         assert listed == streamed, {"list": listed, "stream": streamed}
