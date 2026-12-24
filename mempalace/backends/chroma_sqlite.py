@@ -27,6 +27,19 @@ class MetadataRecoveryPending(sqlite3.OperationalError):
     """The persisted metadata projection needs the normal Chroma recovery path."""
 
 
+class CollectionIdentityChanged(RuntimeError):
+    """A held collection cannot read a replacement or unknown identity."""
+
+
+def _require_collection_identity(conn, collection_name, expected_collection_id):
+    """Check identity inside the transaction that supplies the returned rows."""
+    if expected_collection_id is None:
+        return  # Standalone readers have no held native identity.
+    rows = conn.execute("SELECT id FROM collections WHERE name = ?", (collection_name,)).fetchall()
+    if len(rows) != 1 or str(rows[0][0]) != str(expected_collection_id):
+        raise CollectionIdentityChanged("collection identity changed or is unavailable")
+
+
 class RecentReadUnavailable(sqlite3.OperationalError):
     """``chroma.sqlite3`` alone cannot answer this recent read; open the collection."""
 
@@ -575,6 +588,7 @@ def _sqlite_lexical_stream(
     *,
     where: Optional[dict],
     limit: int,
+    expected_collection_id: Optional[str] = None,
 ):
     """Yield a repeatable decoded-row iterator factory on one read snapshot.
 
@@ -585,9 +599,16 @@ def _sqlite_lexical_stream(
     """
     db_path = _db_file(palace_path)
     if db_path is None:
+        if expected_collection_id is not None:
+            raise CollectionIdentityChanged("collection identity is unavailable")
         yield None
         return
-    conn = open_palace_reader(db_path)
+    try:
+        conn = open_palace_reader(db_path)
+    except sqlite3.Error as exc:
+        if expected_collection_id is not None:
+            raise CollectionIdentityChanged("collection identity is unavailable") from exc
+        raise
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
     def rows():
@@ -631,7 +652,15 @@ def _sqlite_lexical_stream(
     try:
         # Both BM25 passes must see the same corpus even if a peer commits
         # between them. This is a fresh reader, never the writer's connection.
-        conn.execute("BEGIN")
+        # The identity SELECT establishes the same snapshot used by both
+        # scoring passes, before even an empty query can skip iteration.
+        try:
+            conn.execute("BEGIN")
+            _require_collection_identity(conn, collection_name, expected_collection_id)
+        except sqlite3.Error as exc:
+            if expected_collection_id is not None:
+                raise CollectionIdentityChanged("collection identity is unavailable") from exc
+            raise
         yield rows
     finally:
         conn.close()
@@ -644,6 +673,7 @@ def sqlite_lexical_rows(
     *,
     where: Optional[dict],
     limit: int,
+    expected_collection_id: Optional[str] = None,
 ) -> list[tuple]:
     """Materialized lexical candidates for callers requiring the legacy list.
 
@@ -653,7 +683,12 @@ def sqlite_lexical_rows(
     """
     try:
         with _sqlite_lexical_stream(
-            palace_path, collection_name, query, where=where, limit=limit
+            palace_path,
+            collection_name,
+            query,
+            where=where,
+            limit=limit,
+            expected_collection_id=expected_collection_id,
         ) as rows:
             return list(rows()) if rows is not None else []
     except sqlite3.Error:
@@ -878,6 +913,7 @@ def _sqlite_recent_records(
     order_field: str,
     ids_only: bool = False,
     metadata_keys: Optional[Iterable[str]] = None,
+    expected_collection_id: Optional[str] = None,
 ) -> Optional[list[tuple[str, str, Optional[dict]]]]:
     """Decoded ``(id, document, metadata)`` for the newest ``limit`` records.
 
@@ -892,6 +928,8 @@ def _sqlite_recent_records(
     filter_sql, filter_params = _match_sql(equalities, "e.id")
 
     def read(conn):
+        conn.execute("BEGIN")
+        _require_collection_identity(conn, collection_name, expected_collection_id)
         # Walking the order_field index and testing the filter on each row
         # finds `limit` matches fast when the filter is dense, but reads the
         # whole collection for a sparse one (a ten-drawer wing). Size the
@@ -1268,6 +1306,8 @@ def sqlite_iter_metadata(
     keys: Optional[Iterable[str]] = None,
     require_key: Optional[str] = None,
     equals: Optional[dict] = None,
+    *,
+    expected_collection_id: Optional[str] = None,
 ) -> Optional[Iterator[Optional[dict]]]:
     """Decoded :func:`_sqlite_iter_metadata` in its own read transaction.
 
@@ -1283,6 +1323,7 @@ def sqlite_iter_metadata(
         conn = open_palace_reader(db_path)
         try:
             conn.execute("BEGIN")
+            _require_collection_identity(conn, collection_name, expected_collection_id)
             if _sqlite_ready_metadata_segment(conn, collection_name) is None:
                 raise MetadataRecoveryPending("metadata recovery pending; use collection reader")
             for meta in _sqlite_iter_metadata(conn, collection_name, keys, require_key, equals):

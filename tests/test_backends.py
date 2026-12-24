@@ -390,6 +390,7 @@ def test_chroma_lexical_search_uses_sqlite_fts_not_full_collection_scan(tmp_path
     conn.close()
 
     class _NoScanCollection:
+        id = 1
         name = "mempalace_drawers"
 
         def count(self):
