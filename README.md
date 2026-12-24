@@ -234,6 +234,11 @@ non-default backend is opt-in.
 Select with `--backend <name>`, `MEMPALACE_BACKEND=<name>`, or
 `"backend": "<name>"` in `config.json`. `rust_exact` uses the exact same `sqlite_exact.sqlite3` file on disk as `sqlite_exact` with zero data migration. See [native installation and vector CLI usage](crates/README.md) for the separately distributed wheel and executables.
 
+Before a large backfill with `sqlite_exact`, read the [SQLite exact scale and
+backend-switching guidance](website/guide/configuration.md#sqlite-exact).
+Its vector search scans the collection; warm caches do not turn it into an ANN
+index. Selecting a different backend does not copy an existing palace into it.
+
 New GitHub releases include a `SHA256SUMS` file for the native wheels and executables
 published by the release workflow. To download and check those files, replace
 `vX.Y.Z` with the release tag:
