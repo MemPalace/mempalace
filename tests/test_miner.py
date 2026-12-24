@@ -4372,12 +4372,12 @@ def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, 
     def killed(*_args):
         raise _Killed()
 
-    monkeypatch.setattr(miner_mod, "purge_file_closets", killed)
-    with pytest.raises(_Killed):
-        mine(str(project), palace)
-    original = get_collection(palace).get(include=["documents"])
-    assert original.ids, "the drawers were written before the kill"
-    monkeypatch.undo()
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(miner_mod, "purge_file_closets", killed)
+        with pytest.raises(_Killed):
+            mine(str(project), palace)
+        original = get_collection(palace).get(include=["documents"])
+        assert original.ids, "the drawers were written before the kill"
 
     mine(str(project), palace)
     after = get_collection(palace).get(include=["documents"])
