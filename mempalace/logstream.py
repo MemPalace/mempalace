@@ -534,6 +534,8 @@ class Logstream:
                 ON events(to_agent);
             CREATE INDEX IF NOT EXISTS events_type_rowid_idx
                 ON events(type);
+            CREATE INDEX IF NOT EXISTS events_stream_room_rowid_idx
+                ON events(stream, room);
 
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
@@ -1089,9 +1091,11 @@ class Logstream:
         # index only for plain stream pages, where its implicit rowid suffix
         # avoids sorting the whole stream. A second ordinary stream index can
         # displace the correlation or recipient index on existing databases.
+        # Room queries need the (stream, room) index to skip unrelated events.
         stream_page = all(
             value is None
             for value in (
+                room,
                 topic,
                 type,
                 from_agent,

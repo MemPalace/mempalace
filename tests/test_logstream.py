@@ -251,7 +251,7 @@ class TestSelectivePageIndexes:
             ({"stream": "project/mempalace"}, "events_stream_rowid_idx", 1),
             (
                 {"stream": "project/mempalace", "room": "delegation"},
-                "events_stream_rowid_idx",
+                "events_stream_room_rowid_idx",
                 1,
             ),
             (
@@ -386,6 +386,7 @@ class TestSelectivePageIndexes:
         conn = logstream._conn()
         for index_name in (
             "events_stream_rowid_idx",
+            "events_stream_room_rowid_idx",
             "events_correlation_rowid_idx",
             "events_to_agent_rowid_idx",
             "events_topic_rowid_idx",
@@ -405,6 +406,7 @@ class TestSelectivePageIndexes:
         with sqlite3.connect(db_path) as conn:
             conn.executescript("""
                 DROP INDEX events_stream_rowid_idx;
+                DROP INDEX events_stream_room_rowid_idx;
                 DROP INDEX events_correlation_rowid_idx;
                 DROP INDEX events_to_agent_rowid_idx;
                 DROP INDEX events_topic_rowid_idx;
@@ -424,6 +426,7 @@ class TestSelectivePageIndexes:
                 )
             }
             assert "events_stream_rowid_idx" in indexes
+            assert "events_stream_room_rowid_idx" in indexes
             assert "events_stream_created_idx" in indexes
             assert "events_correlation_idx" not in indexes
             assert "events_to_agent_idx" not in indexes
