@@ -585,6 +585,53 @@ def _is_dedicated_python_environment(dir_path: Path) -> bool:
         return False
 
 
+def _has_pyvenv_home(dir_path: Path) -> bool:
+    """Recognize configuration, not an inert file with the same name.
+
+    A nonempty ``home`` setting is configuration evidence, not enough alone
+    to distinguish an installed environment from a template. Do not
+    require that path to exist on this machine: copied environments and
+    Windows paths inspected on POSIX still need the same classification.
+    Unreadable, undecodable and symlinked markers provide no evidence.
+    """
+    marker = dir_path / "pyvenv.cfg"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return False
+        with marker.open(encoding="utf-8-sig") as config:
+            for line in config:
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "home" and value.strip() and "\x00" not in value:
+                    return True
+    except (OSError, UnicodeError):
+        pass
+    return False
+
+
+def _has_pyvenv_layout(dir_path: Path) -> bool:
+    """Require interpreter and package-directory evidence beside the config.
+
+    Inspect names/types only; never run an interpreter. An incomplete or
+    template-only tree stays visible rather than hiding possible source.
+    """
+    interpreters = (
+        dir_path / "bin" / "python",
+        dir_path / "bin" / "python3",
+        dir_path / "bin" / "pypy",
+        dir_path / "bin" / "pypy3",
+        dir_path / "Scripts" / "python.exe",
+    )
+    if not any(interpreter.is_file() for interpreter in interpreters):
+        return False
+    if (dir_path / "Lib" / "site-packages").is_dir():
+        return True
+    return any(
+        site_packages.is_dir()
+        for lib in ("lib", "lib64")
+        for site_packages in (dir_path / lib).glob("python*/site-packages")
+    )
+
+
 def _is_python_environment(dir_path: Path) -> bool:
     """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``).
 
@@ -600,7 +647,9 @@ def _is_python_environment(dir_path: Path) -> bool:
     returning False, and an uncaught error would abort the whole scan.
     """
     try:
-        if (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir():
+        if (dir_path / "conda-meta").is_dir():
+            return True
+        if _has_pyvenv_home(dir_path) and _has_pyvenv_layout(dir_path):
             return True
         return _is_legacy_virtualenv(dir_path)
     except OSError:

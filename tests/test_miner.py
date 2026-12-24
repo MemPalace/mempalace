@@ -4407,6 +4407,10 @@ def test_scan_project_skips_python_environments_by_content(tmp_path):
     write_file(project_root / "README.md", "# project\n" * 20)
     for name in ("env", "venv", ".venv", "env2", ".env-py312"):
         write_file(project_root / name / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(project_root / name / "bin" / "python", "synthetic interpreter\n")
+        (project_root / name / "lib" / "python3.12" / "site-packages").mkdir(
+            parents=True, exist_ok=True
+        )
         write_file(project_root / name / "lib" / "site.py", "print('site')\n" * 20)
     write_file(project_root / "condaenv" / "conda-meta" / "history", "==> init <==\n")
     write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
@@ -4466,6 +4470,7 @@ def test_scan_project_mines_a_folder_holding_an_in_place_virtualenv(tmp_path):
     write_file(legacy / "models.py", "print('models')\n" * 20)
     modern = project_root / "service"
     write_file(modern / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(modern / "bin" / "python", "synthetic interpreter\n")
     write_file(modern / "lib" / "python3.12" / "site-packages" / "six.py", "print('six')\n" * 20)
     write_file(modern / "Scripts" / "activate.ps1", "# activate\n" * 20)
     write_file(modern / "server.py", "print('server')\n" * 20)
@@ -4483,6 +4488,7 @@ def test_scan_project_prunes_internals_when_the_project_root_is_a_virtualenv(tmp
     # and its site-packages does not.
     project_root = tmp_path.resolve()
     write_file(project_root / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(project_root / "bin" / "python", "synthetic interpreter\n")
     write_file(project_root / "lib" / "python3.12" / "site-packages" / "six.py", "x = 1\n" * 20)
     write_file(project_root / "bin" / "activate.sh", "# activate\n" * 20)
     write_file(project_root / "app.py", "print('app')\n" * 20)
@@ -4497,6 +4503,8 @@ def test_scan_project_skips_dedicated_virtualenv_with_package_data(tmp_path):
     write_file(project_root / "README.md", "# project\n" * 20)
     env = project_root / "tools-env"
     write_file(env / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(env / "bin" / "python", "synthetic interpreter\n")
+    (env / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
     write_file(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
     write_file(env / ".gitignore", "*\n")
     write_file(env / "share" / "jupyter" / "kernel.json", "{}\n" * 20)
