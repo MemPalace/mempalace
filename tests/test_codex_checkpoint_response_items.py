@@ -145,3 +145,39 @@ def test_response_item_stop_checkpoint_waits_for_hub_ack_then_stops_repeating(
     hooks_cli.hook_stop(data, "codex")
     queue.assert_called_once()
     assert output.call_args.args[0] == {}
+
+
+@pytest.mark.parametrize("bad_text", [17, None, False, [], {"nested": "text"}])
+@pytest.mark.parametrize("later_format", ["claude", "event", "response_item"])
+def test_malformed_text_record_does_not_abort_later_turn(tmp_path, bad_text, later_format):
+    expected = "Keep the later valid decision: café → 中文"
+    if later_format == "claude":
+        valid = {"message": {"role": "user", "content": [{"text": expected}]}}
+    elif later_format == "event":
+        valid = {"type": "event_msg", "payload": {"type": "user_message", "message": expected}}
+    else:
+        valid = {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": expected}],
+            },
+        }
+    malformed = {
+        "message": {"role": "user", "content": [{"text": "incomplete record"}, {"text": bad_text}]}
+    }
+    transcript = tmp_path / "synthetic.jsonl"
+    transcript.write_text(
+        "".join(json.dumps(row) + "\n" for row in [malformed, valid]), encoding="utf-8"
+    )
+    assert hooks_cli._extract_recent_messages(str(transcript)) == [expected]
+
+
+def test_valid_multiblock_text_order_and_duplicates_survive(tmp_path):
+    valid = {"message": {"role": "user", "content": [{"text": "first"}, {"text": "second"}]}}
+    transcript = tmp_path / "synthetic.jsonl"
+    transcript.write_text(
+        "".join(json.dumps(row) + "\n" for row in [valid, valid]), encoding="utf-8"
+    )
+    assert hooks_cli._extract_recent_messages(str(transcript)) == ["first second", "first second"]

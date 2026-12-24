@@ -958,9 +958,12 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
                     if isinstance(msg, dict) and msg.get("role") == "user":
                         content = msg.get("content", "")
                         if isinstance(content, list):
-                            content = " ".join(
-                                b.get("text", "") for b in content if isinstance(b, dict)
-                            )
+                            blocks = [b.get("text", "") for b in content if isinstance(b, dict)]
+                            # Match the counter's rejection of malformed text
+                            # records without aborting later transcript turns.
+                            if any(not isinstance(text, str) for text in blocks):
+                                continue
+                            content = " ".join(blocks)
                         if not isinstance(content, str) or not content.strip():
                             continue
                         if _is_harness_boilerplate(content):
