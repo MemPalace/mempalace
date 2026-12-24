@@ -4,8 +4,10 @@ import collections
 import contextlib
 import datetime as _dt
 import hashlib
+import heapq
 import json
 import logging
+import math
 import os
 import pickle
 import pickletools
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from ..fsio import atomic_write_json
-from ..lexical import bm25_scores
+from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     document_filter_candidate,
     encode_filter,
@@ -62,6 +64,7 @@ from .chroma_sqlite import (
     _sqlite_embedding_count,
     _sqlite_embedding_ids,
     _sqlite_has_collection,
+    _sqlite_lexical_stream,
     _sqlite_recent_records,
     _string_equalities,
     _wal_pending_ids,
@@ -3441,6 +3444,20 @@ class ChromaCollection(BaseCollection):
         collection_name = self._collection_name()
         if not collection_name:
             return []
+        if where and n_results >= 0:
+            if n_results == 0:
+                return []
+            try:
+                with _sqlite_lexical_stream(
+                    self._palace_path,
+                    collection_name,
+                    query,
+                    where=where,
+                    limit=max(max_candidates, n_results),
+                ) as rows:
+                    return self._rank_lexical_stream(query, rows, n_results) if rows else []
+            except sqlite3.Error:
+                return []
         rows = sqlite_lexical_rows(
             self._palace_path,
             collection_name,
@@ -3457,6 +3474,59 @@ class ChromaCollection(BaseCollection):
         ]
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[:n_results]
+
+    @staticmethod
+    def _rank_lexical_stream(query, rows, n_results):
+        """Exact existing BM25 scores/top-k with bounded document residency.
+
+        A rank cap before BM25 changes both the candidates and IDF/average
+        length. Instead collect corpus statistics, then score on the same
+        snapshot, retaining only the best requested hits. Equal scores retain
+        their original candidate order, just like the stable list sort.
+        """
+        query_terms = set(tokenize(query))
+        if not query_terms:
+            return []
+        n_docs = total_length = 0
+        df = {term: 0 for term in query_terms}
+        for _, doc, _ in rows():
+            tokens = tokenize(doc or "")
+            n_docs += 1
+            total_length += len(tokens)
+            for term in set(tokens) & query_terms:
+                df[term] += 1
+        if not n_docs or not total_length:
+            return []
+        avgdl = total_length / n_docs
+        idf = {
+            term: math.log((n_docs - df[term] + 0.5) / (df[term] + 0.5) + 1) for term in query_terms
+        }
+        best = []
+        for ordinal, (doc_id, doc, meta) in enumerate(rows()):
+            tokens = tokenize(doc or "")
+            tf = {}
+            for token in tokens:
+                if token in query_terms:
+                    tf[token] = tf.get(token, 0) + 1
+            score = 0.0
+            for term, freq in tf.items():
+                score += (
+                    idf[term]
+                    * (freq * 2.5)
+                    / (freq + 1.5 * (1 - 0.75 + 0.75 * len(tokens) / avgdl))
+                )
+            if score <= 0:
+                continue
+            entry = (
+                float(score),
+                -ordinal,
+                LexicalHit(id=doc_id, document=doc or "", metadata=meta or {}, score=float(score)),
+            )
+            if len(best) < n_results:
+                heapq.heappush(best, entry)
+            else:
+                heapq.heappushpop(best, entry)
+        return [entry[2] for entry in sorted(best, key=lambda e: (e[0], e[1]), reverse=True)]
 
     @property
     def metadata(self) -> dict:
