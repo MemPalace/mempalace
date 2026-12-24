@@ -911,9 +911,11 @@ def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional
 
     ``0`` means renaming the segment loses nothing: the palace has no database
     yet, the directory is not a VECTOR segment the database knows, or every
-    embedding of its collection is still in ``embeddings_queue``. ``None``
-    means the figure could not be measured, and the caller must treat that as
-    a possible loss, never as "nothing was lost".
+    embedding can be reconstructed from a complete, consistent queue history.
+    ``None`` means vector equivalence could not be established, and the caller
+    must treat that as a possible loss, never as "nothing was lost". A retained
+    creation alone is insufficient: later vector updates may be missing, and
+    an ADD may have been ignored because the ID already existed.
     """
     db_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.isfile(db_path):
@@ -921,6 +923,8 @@ def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional
     try:
         conn = open_palace_reader(db_path)
         try:
+            # Keep all evidence queries on one SQLite snapshot.
+            conn.execute("BEGIN")
             owner = conn.execute(
                 "SELECT collection FROM segments WHERE id = ? AND scope = 'VECTOR'",
                 (segment_id,),
@@ -942,24 +946,114 @@ def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional
             ).fetchone()
             if legacy_seq_ids:
                 return None
-            # Chroma keeps the row at the watermark itself, so the oldest
-            # queued seq_id is the first one a replay can still deliver.
-            oldest_queued = conn.execute(
-                "SELECT MIN(seq_id) FROM embeddings_queue WHERE topic LIKE '%' || ?",
-                (collection_id,),
-            ).fetchone()[0]
-            if oldest_queued is not None and not isinstance(oldest_queued, int):
+            # Metadata-only updates advance embeddings.seq_id without replacing
+            # the vector. Comparing that number with the queue floor can report
+            # zero loss after every original vector was purged. Check retained
+            # vector-bearing creation records for each current ID instead.
+            # Chroma's SQLite operation codes: ADD=0, UPDATE=1, UPSERT=2, DELETE=3.
+            topic = f"persistent://default/default/{collection_id}"
+            invalid_queue = conn.execute(
+                "SELECT 1 FROM embeddings_queue WHERE topic = ? AND "
+                "(typeof(seq_id) != 'integer' OR operation NOT IN (0, 1, 2, 3) "
+                "OR operation IS NULL) LIMIT 1",
+                (topic,),
+            ).fetchone()
+            if invalid_queue:
                 return None
-            lost = conn.execute(
+            lost, uncertain = conn.execute(
                 """
-                SELECT COUNT(*)
+                WITH replay AS (
+                    SELECT id,
+                        MAX(CASE WHEN operation IN (0, 2)
+                            AND typeof(vector) = 'blob' AND length(vector) > 0
+                            THEN seq_id END) AS creation,
+                        MAX(CASE WHEN operation = 1
+                            AND typeof(vector) = 'blob' AND length(vector) > 0
+                            THEN seq_id END) AS vector_update,
+                        MAX(CASE WHEN operation = 3 THEN seq_id END) AS deletion
+                    FROM embeddings_queue WHERE topic = ? GROUP BY id
+                )
+                SELECT
+                    COALESCE(SUM(CASE WHEN r.creation > COALESCE(r.deletion, -1)
+                        THEN 0 ELSE 1 END), 0),
+                    COALESCE(SUM(CASE WHEN r.creation > COALESCE(r.deletion, -1)
+                        THEN 0 WHEN r.vector_update > COALESCE(r.deletion, -1)
+                        THEN 1 ELSE 0 END), 0)
                 FROM embeddings e
                 JOIN segments s ON e.segment_id = s.id
-                WHERE s.collection = ? AND (? IS NULL OR e.seq_id < ?)
+                LEFT JOIN replay r ON r.id = e.embedding_id
+                WHERE s.collection = ? AND s.scope = 'METADATA'
                 """,
-                (collection_id, oldest_queued, oldest_queued),
-            ).fetchone()[0]
-            return int(lost)
+                (topic, collection_id),
+            ).fetchone()
+            # An UPDATE without a retained creation is not proof of a complete
+            # replay across supported Chroma versions. Keep that case unknown.
+            if uncertain:
+                return None
+            if lost:
+                return int(lost)
+
+            # Queue sequence numbers are database-wide, not collection-local.
+            # Without the complete prefix we cannot distinguish an effective ADD
+            # from an ignored duplicate, or exclude a purged vector UPDATE before
+            # a retained metadata-only update. Gaps (including foreign-collection
+            # purges) are conservatively unknown, not evidence of vector fidelity.
+            # This intentionally does not certify recovery from arbitrary suffixes.
+            count, first, last, integer_count = conn.execute(
+                "SELECT COUNT(*), MIN(seq_id), MAX(seq_id), "
+                "COALESCE(SUM(typeof(seq_id) = 'integer'), 0) FROM embeddings_queue"
+            ).fetchone()
+            if count and (first != 1 or last != count or integer_count != count):
+                return None
+            invalid_vector = conn.execute(
+                "SELECT 1 FROM embeddings_queue WHERE topic = ? AND "
+                "(id IS NULL OR (vector IS NOT NULL AND "
+                "(typeof(vector) != 'blob' OR length(vector) = 0))) LIMIT 1",
+                (topic,),
+            ).fetchone()
+            if invalid_vector:
+                return None
+
+            # Reconstruct effective live IDs and their last accepted operation.
+            # Only the first ADD after a DELETE creates the ID; subsequent ADDs
+            # are ignored. UPDATE/UPSERT advance an existing ID, including valid
+            # metadata-only operations, without requiring a new vector payload.
+            # Compare both ways: missing DELETE history must not resurrect an ID
+            # which is no longer present in the metadata segment.
+            inconsistent = conn.execute(
+                """
+                WITH history AS (
+                    SELECT * FROM embeddings_queue WHERE topic = ?
+                ), deletions AS (
+                    SELECT id, MAX(seq_id) AS seq FROM history
+                    WHERE operation = 3 GROUP BY id
+                ), creations AS (
+                    SELECT h.id, MIN(h.seq_id) AS seq
+                    FROM history h LEFT JOIN deletions d ON d.id = h.id
+                    WHERE h.seq_id > COALESCE(d.seq, -1)
+                        AND h.operation IN (0, 2)
+                        AND typeof(h.vector) = 'blob' AND length(h.vector) > 0
+                    GROUP BY h.id
+                ), replay AS (
+                    SELECT c.id, MAX(h.seq_id) AS seq
+                    FROM creations c JOIN history h ON h.id = c.id AND h.seq_id >= c.seq
+                    WHERE h.seq_id = c.seq OR h.operation IN (1, 2)
+                    GROUP BY c.id
+                ), current AS (
+                    SELECT e.embedding_id AS id, e.seq_id AS seq
+                    FROM embeddings e JOIN segments s ON e.segment_id = s.id
+                    WHERE s.collection = ? AND s.scope = 'METADATA'
+                )
+                SELECT 1 FROM current c LEFT JOIN replay r ON r.id = c.id
+                WHERE r.id IS NULL OR c.seq != r.seq
+                UNION ALL
+                SELECT 1 FROM replay r LEFT JOIN current c ON c.id = r.id
+                WHERE c.id IS NULL
+                LIMIT 1
+                """,
+                (topic, collection_id),
+            ).fetchone()
+            return None if inconsistent else 0
         finally:
             conn.close()
     except (sqlite3.Error, ValueError):
@@ -967,7 +1061,13 @@ def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional
         return None
 
 
-def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason: str) -> bool:
+class HNSWReplayIncompleteError(RuntimeError):
+    """Automatic native recovery cannot establish complete vector replay."""
+
+
+def _quarantine_segment_dir(
+    palace_path: str, seg_dir: str, target: str, reason: str, *, require_replay: bool = False
+) -> bool:
     """Rename ``seg_dir`` to ``target``, recording any loss the rename causes.
 
     The ledger entry is written before the rename: a crash between the two
@@ -976,6 +1076,19 @@ def _quarantine_segment_dir(palace_path: str, seg_dir: str, target: str, reason:
     """
     segment_id = os.path.basename(seg_dir)
     unreplayable = _unreplayable_embedding_count(palace_path, segment_id)
+    if require_replay and unreplayable != 0:
+        coverage = (
+            "complete replay could not be established"
+            if unreplayable is None
+            else f"{unreplayable:,} vector(s) have no retained replay source"
+        )
+        raise HNSWReplayIncompleteError(
+            f"Cannot automatically quarantine HNSW segment {seg_dir}: {coverage}. "
+            "Original segment files were preserved; the unsafe native index was not opened. "
+            "Close palace clients and recover into a separate destination with "
+            "`mempalace --palace <new-palace> repair --mode from-sqlite --source <original-palace>`; "
+            "this re-embeds documents and requires the original embedding configuration."
+        )
     recorded = unreplayable != 0
     previous: Optional[dict] = None
     if recorded:
@@ -1047,7 +1160,9 @@ def _incomplete_rebuild_message(entry: dict) -> str:
 _UNVOUCHED_FLUSH_SNIFFED: dict[tuple[str, str], float] = {}
 
 
-def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> list[str]:
+def quarantine_stale_hnsw(
+    palace_path: str, stale_seconds: float = 300.0, *, require_replay: bool = False
+) -> list[str]:
     """Rename HNSW segment dirs that look unsafe to open.
 
     This catches three classes of HNSW corruption before ChromaDB opens the
@@ -1064,6 +1179,10 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
 
     The original directory is renamed, not deleted, so recovery remains
     possible if the heuristic ever misfires.
+
+    Native pre-open callers require complete replay and refuse before renaming
+    when it cannot be established. Explicit maintenance callers retain the
+    ledger-recording quarantine behavior when ``require_replay`` is false.
     """
 
     db_path = os.path.join(palace_path, "chroma.sqlite3")
@@ -1186,7 +1305,9 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
             reason = f"last write {gap:.0f}s newer than HNSW and integrity check failed"
 
         try:
-            _quarantine_segment_dir(palace_path, seg_dir, target, reason)
+            _quarantine_segment_dir(
+                palace_path, seg_dir, target, reason, require_replay=require_replay
+            )
             moved.append(target)
             logger.warning(
                 "Quarantined corrupt HNSW segment %s (%s); renamed to %s",
@@ -1194,7 +1315,13 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
                 reason,
                 target,
             )
-        except OSError:
+        except OSError as exc:
+            if require_replay:
+                raise HNSWReplayIncompleteError(
+                    f"Automatic HNSW quarantine failed for {seg_dir}; "
+                    "the unsafe native index was not opened. Close palace clients "
+                    "and inspect the preserved recovery sources before retrying."
+                ) from exc
             logger.exception("Failed to quarantine corrupt HNSW segment %s", seg_dir)
 
     return moved
@@ -2235,7 +2362,9 @@ def _load_hnsw_metadata_stable(meta_path: str, *, sleep=time.sleep) -> tuple[str
     return "corrupt", f"invalid index_metadata.pickle: {failure}"
 
 
-def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
+def quarantine_invalid_hnsw_metadata(
+    palace_path: str, *, require_replay: bool = False
+) -> list[str]:
     """Quarantine segment dirs whose ``index_metadata.pickle`` is unreadable or invalid.
 
     Chroma's persisted HNSW metadata is untrusted disk state. If a segment has
@@ -2243,6 +2372,9 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
     the pickle and crash later in the Rust loader. We rename the entire segment
     out of the way before ``PersistentClient`` opens so Chroma can rebuild
     cleanly instead of touching known-bad metadata.
+
+    ``require_replay`` refuses a native pre-open pass before renaming if the
+    retained queue cannot establish complete vector coverage.
     """
     try:
         entries = os.listdir(palace_path)
@@ -2314,10 +2446,18 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
         stamp = filename_stamp()
         target = f"{seg_dir}{_CORRUPT_SUFFIX}{stamp}"
         try:
-            _quarantine_segment_dir(palace_path, seg_dir, target, reason)
+            _quarantine_segment_dir(
+                palace_path, seg_dir, target, reason, require_replay=require_replay
+            )
             moved.append(target)
             logger.warning("Quarantined invalid HNSW metadata in %s: %s", seg_dir, reason)
-        except OSError:
+        except OSError as exc:
+            if require_replay:
+                raise HNSWReplayIncompleteError(
+                    f"Automatic HNSW quarantine failed for {seg_dir}; "
+                    "the unsafe native index was not opened. Close palace clients "
+                    "and inspect the preserved recovery sources before retrying."
+                ) from exc
             logger.exception("Failed to quarantine invalid HNSW metadata in %s", seg_dir)
 
     return moved
@@ -2329,8 +2469,8 @@ def _quarantine_hnsw_under_palace_lock(palace_path: str) -> bool:
 
     try:
         with mine_palace_lock(palace_path):
-            quarantine_invalid_hnsw_metadata(palace_path)
-            quarantine_stale_hnsw(palace_path)
+            quarantine_invalid_hnsw_metadata(palace_path, require_replay=True)
+            quarantine_stale_hnsw(palace_path, require_replay=True)
     except MineAlreadyRunning:
         logger.info("Deferred HNSW quarantine for %s: its palace lock is held.", palace_path)
         # Leave it out of _quarantined_paths so a later open retries.
@@ -3815,32 +3955,36 @@ class ChromaBackend(BaseBackend):
 
         Four steps, all required before constructing a ``PersistentClient``:
 
-        1. ``_fix_missing_collection_type`` — adds the ``_type`` marker to
-           ``collections.config_json_str`` that chromadb 1.5.9+ requires
-           but <= 1.5.8 never wrote.
-        2. ``_fix_blob_seq_ids`` — repairs the BLOB seq_id quirk that bites
-           certain chromadb migrations.
-        3. ``quarantine_invalid_hnsw_metadata`` — renames aside any HNSW
+        1. ``quarantine_invalid_hnsw_metadata`` — renames aside any HNSW
            ``index_metadata.pickle`` that fails to load, so chromadb opens
            against an empty index instead of crashing on the unloadable
            pickle.
-        4. ``quarantine_stale_hnsw`` -- gated by :attr:`_quarantined_paths`
+        2. ``quarantine_stale_hnsw`` -- gated by :attr:`_quarantined_paths`
            so it fires once per palace until the gate is re-armed by a
            disk change. This is the SIGSEGV prevention path for stale
            HNSW segments; wiring it through
            this helper means CLI mining, search, repair, and status all
            benefit, not just the legacy ``make_client`` callers.
+        3. ``_fix_missing_collection_type`` — adds the ``_type`` marker to
+           ``collections.config_json_str`` after recovery is accepted.
+        4. ``_fix_blob_seq_ids`` — repairs the legacy BLOB seq_id quirk.
+           Neither upgrade writes before a required-replay refusal.
 
         Idempotent: safe to call from any code path that is about to open or
         re-open a palace. The ``_quarantined_paths`` gate prevents thrash on
         hot paths (e.g. ``_client()`` is called on every backend operation).
         """
+        needs_quarantine = palace_path not in ChromaBackend._quarantined_paths
+        if needs_quarantine:
+            if not _quarantine_hnsw_under_palace_lock(palace_path):
+                # A deferred safety pass does not authorize migration writes.
+                return
+            ChromaBackend._quarantined_paths.add(palace_path)
+
+        # Refuse unreplayable recovery before modifying SQLite or writing
+        # upgrade markers. Accepted opens still perform both legacy upgrades.
         _fix_missing_collection_type(palace_path)
         _fix_blob_seq_ids(palace_path)
-
-        needs_quarantine = palace_path not in ChromaBackend._quarantined_paths
-        if needs_quarantine and _quarantine_hnsw_under_palace_lock(palace_path):
-            ChromaBackend._quarantined_paths.add(palace_path)
 
     @staticmethod
     def make_client(palace_path: str):
