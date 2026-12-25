@@ -29,13 +29,16 @@ def _strip_leaked_pythonpath_from_sys_path() -> None:
     import sysconfig
 
     def _norm(path: str) -> str:
-        return os.path.normcase(os.path.normpath(path))
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
     # Preserve this interpreter's package directories, not every
     # descendant of sys.prefix: shared installations and nested venvs can
     # contain packages built for another Python ABI under the same prefix.
     paths = sysconfig.get_paths()
     own_site_packages = {_norm(os.path.realpath(paths[name])) for name in ("purelib", "platlib")}
+    # Also keep the directory this module itself loaded from: a detached
+    # venv's own paths otherwise look foreign to sysconfig.
+    own_site_packages.add(_norm(os.path.realpath(os.path.dirname(os.path.dirname(__file__)))))
 
     def _belongs_to_this_environment(path: str) -> bool:
         try:
