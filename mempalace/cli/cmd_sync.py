@@ -166,6 +166,8 @@ def _submit_daemon_cli_job(
     *,
     background: bool,
     auto_start: bool = True,
+    timeout: float | None = None,
+    dedupe_key: str | None = None,
 ) -> None:
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     backend = _backend_arg(args)
@@ -179,6 +181,8 @@ def _submit_daemon_cli_job(
             backend=backend,
             wait=not background,
             auto_start=auto_start,
+            **({"timeout": timeout} if timeout is not None else {}),
+            **({"dedupe_key": dedupe_key} if dedupe_key is not None else {}),
             # A job refused the palace lock is deferred, not failed, so
             # it never becomes terminal while the holder lives. Waiting it out
             # would strand this terminal behind a peer that can outlive the

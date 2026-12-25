@@ -239,6 +239,7 @@ def main():
         "--dry-run", action="store_true", help="Show what would be filed without filing"
     )
     add_cli_write_routing_flags(p_mine)
+    p_mine.add_argument("--hook-routing", action="store_true", help=argparse.SUPPRESS)
     p_mine.add_argument(
         "--extract",
         choices=["exchange", "general"],
