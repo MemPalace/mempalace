@@ -252,7 +252,8 @@ messages between machines.
   counters, SQLite integrity, writer mode, and recent observed MCP clients.
   `/statusz` follows the bearer-token policy because it exposes operational
   metadata; it is not a public liveness probe. Probe traffic does **not**
-  count as activity for the idle watchdog below; only MCP requests do.
+  count as activity for the idle watchdog below; MCP requests do, and so does
+  each file a running mine gets through.
 - **Waiting for the writer lease**: a writable server that finds another
   process holding the palace's writer lease (a session's MCP server, a hook
   mine, a CLI write) waits for it instead of refusing at once, retrying with

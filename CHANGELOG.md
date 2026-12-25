@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- **The idle watchdog no longer ends a server that is in use.** It used to exit
+  a server `MEMPALACE_MCP_IDLE_HOURS` (default 8 h) after the last request that
+  process handled itself, and two kinds of work did not count:
+  - **Requests the hub answers.** A `mempalace-mcp` or `mempalace-light-mcp`
+    session that started before its hub forwards every tool call to it, so it
+    exited with code 0 while in constant use. A light session that had served
+    one call itself during a hub outage did the same. Every message from the
+    client now counts.
+  - **A long mine.** It is a single request, so a hub left alone with one
+    exited partway through it. Each file the mine gets through now counts. A
+    mine stuck on one file still ends at the limit.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

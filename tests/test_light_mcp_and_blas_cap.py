@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 from pathlib import Path
 
@@ -502,6 +503,30 @@ def test_light_hub_proxy_retries_a_hub_restarted_on_the_same_port(monkeypatch) -
     assert proxy.hub is new
     writes = [r for r in sent if (r.get("params") or {}).get("name") == "mempalace_add_drawer"]
     assert len(writes) == 1
+
+
+def test_light_hub_proxy_forwarded_calls_restart_the_idle_clock(monkeypatch) -> None:
+    """One call served locally starts the idle watchdog in this process. Calls the
+    hub answers afterwards must count, or the session exits while in use."""
+    hub = HubClient("/palace", {"host": "127.0.0.1", "port": 8765, "pid": 9999})
+    proxy = mcp_light_server._LightHubProxy(hub, "/palace")
+    forwarded = []
+
+    def forward(request):
+        forwarded.append(request["method"])
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": [], "content": []}}
+
+    proxy._forward = forward
+    an_hour_ago = time.monotonic() - 3600
+    monkeypatch.setattr(mcp_light_server.mcp_server, "_last_request_time", an_hour_ago)
+    params = {"name": "palace_query", "arguments": {"input": "status"}}
+    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": params}
+
+    reply = json.loads(mcp_light_server._stdio_reply_light(json.dumps(call), proxy.handle))
+
+    assert "error" not in reply
+    assert "tools/call" in forwarded
+    assert mcp_light_server.mcp_server._last_request_time - an_hour_ago > 3000
 
 
 def test_light_server_subprocess_hub_proxy_stays_light(tmp_path) -> None:
