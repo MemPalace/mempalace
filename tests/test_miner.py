@@ -1310,8 +1310,8 @@ def test_a_renamed_wing_moves_changed_files_without_duplicating_them(tmp_path, o
 
 
 def test_a_wing_with_no_slug_keeps_its_drawers_under_the_old_name(tmp_path):
-    """Nothing links ``+++`` to the directory wing, but no drawer is lost."""
-    assert _remine_after_rename(tmp_path, "+++") == [("a.md", "proj"), ("b.md", "+++")]
+    """Nothing links ``+++`` to the directory wing, so its files stay together."""
+    assert _remine_after_rename(tmp_path, "+++") == [("a.md", "+++"), ("b.md", "+++")]
 
 
 def test_scan_project_skips_oversized_files(tmp_path, capsys, monkeypatch):

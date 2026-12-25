@@ -77,6 +77,7 @@ from .fsio import decode_source
 from .ids import ID_RECIPE, make_drawer_id_from_chunk
 from .miner import (
     _compute_topic_tunnels_for_wing,
+    _print_other_wings,
     chunk_text,
     detect_room,
     load_config,
@@ -93,6 +94,7 @@ from .palace import (
     mine_yield_point,
     open_aaak_collection,
     palace_write_serial,
+    project_copy,
     raise_if_files_failed,
     write_file_drawers,
 )
@@ -522,6 +524,10 @@ def _print_mine_summary(
     files_errored: int,
     total_drawers: int,
     status_counts: dict,
+    other_wings: dict,
+    files: list,
+    wing: str,
+    keep_filed: bool,
 ) -> None:
     """Print the post-mine summary block.
 
@@ -537,6 +543,7 @@ def _print_mine_summary(
     print(f"  Files skipped:     {files_skipped}")
     print(f"  Files errored:     {files_errored}")
     print(f"  Total drawers:     {total_drawers}")
+    _print_other_wings(other_wings, files, wing, keep_filed)
     if status_counts:
         print("  Extraction status:")
         for name, count in sorted(status_counts.items(), key=lambda kv: -kv[1]):
@@ -554,6 +561,7 @@ def _register_skip_sentinel_if_appropriate(
     *,
     aaak_col=None,
     palace_path: Optional[str] = None,
+    prune_wing: Optional[frozenset] = None,
 ) -> None:
     """Write the ``file_already_mined`` sentinel ONLY when the skip is durable.
 
@@ -577,6 +585,7 @@ def _register_skip_sentinel_if_appropriate(
         empty=empty,
         aaak_col=aaak_col,
         palace_path=palace_path,
+        prune_wing=prune_wing,
     )
 
 
@@ -590,6 +599,7 @@ def _register_file(
     empty: bool = False,
     aaak_col=None,
     palace_path: Optional[str] = None,
+    prune_wing: Optional[frozenset] = None,
 ) -> None:
     """Write a sentinel so file_already_mined() returns True for 0-chunk files.
 
@@ -600,7 +610,8 @@ def _register_file(
     needs to match it.
 
     ``empty`` means the file now holds no text, so its earlier format drawers
-    are stale and are replaced by the sentinel.
+    are stale and are replaced by the sentinel: those of ``prune_wing`` when
+    it is given, since each wing keeps its own copy.
     """
     sentinel_id = f"sentinel_{wing}_{hashlib.sha256(source_file.encode()).hexdigest()[:24]}"
     meta = {
@@ -632,7 +643,42 @@ def _register_file(
             aaak_col=aaak_col,
             owner="format",
             palace_path=palace_path,
+            prune_wing=prune_wing,
         )
+
+
+def _copy_to_file(
+    collection, source_file: str, wing: str, keep_filed: bool, other_wings: Optional[dict]
+):
+    """The wing's copy of ``source_file`` this mine has to write, or None.
+
+    None means it is already filed. As in a project mine, each wing a file is
+    mined into holds its own copy. With ``keep_filed`` nobody named ``wing``,
+    and a file that only another wing holds stays there instead (see
+    :func:`~mempalace.palace.project_copy`): ``other_wings`` records that wing.
+    """
+
+    def filed(name):
+        # check_mtime: an updated source is mined again. The mode and owner
+        # leave out the drawers other miners filed for the same path.
+        return file_already_mined(
+            collection,
+            source_file,
+            check_mtime=True,
+            extract_mode="format",
+            owner="format",
+            wing=name,
+        )
+
+    if filed(wing):
+        return None
+    copy = project_copy(collection, source_file, wing, keep_filed, owner="format")
+    if copy.wing != wing:
+        if other_wings is not None:
+            other_wings[source_file] = (copy.wing,)
+        if filed(copy.wing):
+            return None
+    return copy
 
 
 def _file_chunks_locked(
@@ -647,12 +693,17 @@ def _file_chunks_locked(
     source_dir_ino: Optional[str] = None,
     aaak_col=None,
     palace_path: Optional[str] = None,
+    keep_filed: bool = False,
+    other_wings: Optional[dict] = None,
 ):
     """Lock the source file and replace its format drawers with fresh chunks.
 
     ``write_file_drawers`` files the new drawers before any previous format
-    drawer is deleted. Only this file's format drawers are replaced; project
-    and convo drawers for the same path stay.
+    drawer is deleted. Only this file's format drawers in the same wing are
+    replaced; project and convo drawers for the same path stay, and so do the
+    copies other wings hold. ``other_wings`` collects those wings for the
+    summary, or with ``keep_filed`` the one the file stays in (see
+    :func:`_copy_to_file`).
 
     Each drawer's metadata includes:
       - ``source_mtime`` — for mtime-based idempotency (file_already_mined
@@ -680,14 +731,12 @@ def _file_chunks_locked(
 
     with mine_lock(source_file):
         # Re-check after lock — another agent may have just finished this file.
-        # Use check_mtime=True so an updated source file is re-mined even
-        # though a prior drawer set exists (matches miner.py semantics).
-        # ``extract_mode="format"`` scopes the idempotency check to format-mode
-        # drawers only — drawers from convo_miner / project miner on the same
-        # source_file don't falsely indicate "already mined" to the format
-        # miner.
-        if file_already_mined(collection, source_file, check_mtime=True, extract_mode="format"):
+        copy = _copy_to_file(collection, source_file, wing, keep_filed, other_wings)
+        if copy is None:
             return 0, True
+        if other_wings is not None and not keep_filed:
+            other_wings[source_file] = copy.others
+        wing, room = copy.wing, copy.room or room
 
         filed_at = utc_now_iso()
         drawers = []
@@ -738,6 +787,7 @@ def _file_chunks_locked(
             aaak_col=aaak_col,
             owner="format",
             palace_path=palace_path,
+            prune_wing=copy.replaces,
         )
     return drawers_added, False
 
@@ -783,6 +833,8 @@ def mine_formats(
         Path to the ChromaDB palace (the destination of the drawers).
     wing :
         Wing name. Defaults to the basename of ``format_dir`` (normalized).
+        A named wing gets its own copy of files another wing already holds.
+        Without a name, such files stay, and are updated, in that other wing.
     agent :
         Identifier recorded in each drawer's ``added_by`` metadata.
     limit :
@@ -832,6 +884,8 @@ def _mine_formats_impl(
     writes_at_start = palace_write_serial()
 
     format_path = Path(format_dir).expanduser().resolve()
+    # A wing nobody named is only where new files go; see project_copy().
+    keep_filed = not wing
     if not wing:
         wing = normalize_wing_name(format_path.name)
 
@@ -874,6 +928,7 @@ def _mine_formats_impl(
     files_failed: list = []
     files_processed = 0
     status_counts: dict = defaultdict(int)
+    other_wings: dict = {}  # source file -> the other wings that hold it
     interrupted = None
 
     try:
@@ -911,13 +966,13 @@ def _mine_formats_impl(
                 with contextlib.suppress(OSError):
                     source_mtime = os.path.getmtime(source_file)
 
-                # Pass extract_mode="format" so format-mode idempotency is
-                # scoped to its own drawer set — drawers from convo_miner /
-                # project miner on the same source_file don't falsely
-                # indicate "already mined" to the format miner.
-                if not dry_run and file_already_mined(
-                    collection, source_file, check_mtime=True, extract_mode="format"
-                ):
+                # Before the extraction, which is the slow part.
+                copy = (
+                    None
+                    if dry_run
+                    else _copy_to_file(collection, source_file, wing, keep_filed, other_wings)
+                )
+                if copy is None and not dry_run:
                     files_skipped += 1
                     continue
 
@@ -929,12 +984,13 @@ def _mine_formats_impl(
                         _register_skip_sentinel_if_appropriate(
                             collection,
                             source_file,
-                            wing,
+                            copy.wing,
                             agent,
                             status,
                             source_mtime,
                             aaak_col=aaak_col,
                             palace_path=palace_path,
+                            prune_wing=copy.replaces,
                         )
                     print(f"  - [{i:4}/{len(files)}] {filepath.name[:50]:50} {status.name}")
                     continue
@@ -953,12 +1009,13 @@ def _mine_formats_impl(
                         _register_file(
                             collection,
                             source_file,
-                            wing,
+                            copy.wing,
                             agent,
                             source_mtime,
                             empty=True,
                             aaak_col=aaak_col,
                             palace_path=palace_path,
+                            prune_wing=copy.replaces,
                         )
                     print(f"  - [{i:4}/{len(files)}] {filepath.name[:50]:50} EMPTY_AFTER_CHUNK")
                     continue
@@ -989,6 +1046,8 @@ def _mine_formats_impl(
                     source_dir_ino=source_directory_identity(filepath),
                     aaak_col=aaak_col,
                     palace_path=palace_path,
+                    keep_filed=keep_filed,
+                    other_wings=other_wings,
                 )
                 if skipped:
                     files_skipped += 1
@@ -1070,6 +1129,10 @@ def _mine_formats_impl(
         files_errored=len(files_failed),
         total_drawers=total_drawers,
         status_counts=status_counts,
+        other_wings=other_wings,
+        files=files[:files_processed],
+        wing=wing,
+        keep_filed=keep_filed,
     )
     if interrupted is not None:
         raise interrupted

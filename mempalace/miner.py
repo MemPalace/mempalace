@@ -15,7 +15,7 @@ import re
 import shlex
 import stat
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -57,6 +57,7 @@ from .palace import (
     palace_write_serial,
     prefetch_complete_mtimes,
     print_files_failed,
+    project_copy,
     purge_file_closets,
     raise_if_files_failed,
     upsert_closet_lines,
@@ -1884,8 +1885,16 @@ def process_file(
     mined_mtimes: Optional[dict] = None,
     aaak_col=None,
     palace_path: Optional[str] = None,
+    keep_filed: bool = False,
+    other_wings: Optional[dict] = None,
 ) -> tuple:
     """Read, chunk, route, and file one file.
+
+    Each wing a file is mined into holds its own copy of it. With
+    ``keep_filed`` nobody named ``wing``, and a file that only another wing
+    holds stays there instead (:func:`~mempalace.palace.project_copy`).
+    ``other_wings`` collects, per source file, the wing it stays in instead of
+    ``wing`` or, without ``keep_filed``, the wings that keep a copy beside it.
 
     Returns ``(drawer_count, room_name, skip_reason)``. ``skip_reason`` is
     ``None`` on success and on every non-chunk-cap skip path: already
@@ -1909,7 +1918,7 @@ def process_file(
     source_file = str(filepath)
     if not dry_run and (
         _prefetched_as_mined(source_file, mined_mtimes)
-        or file_already_mined(collection, source_file, check_mtime=True, owner="project")
+        or file_already_mined(collection, source_file, check_mtime=True, owner="project", wing=wing)
     ):
         return 0, "general", None
 
@@ -1954,8 +1963,15 @@ def process_file(
     # prunes. Without the lock, two agents can both pass file_already_mined()
     # and both file the file — creating duplicates or losing data.
     with mine_lock(source_file):
+        copy = project_copy(collection, source_file, wing, keep_filed)
+        if other_wings is not None:
+            stays = () if copy.wing == wing else (copy.wing,)
+            other_wings[source_file] = stays if keep_filed else copy.others
+        wing, room = copy.wing, copy.room or room
         # Re-check after acquiring lock — another agent may have just finished
-        if file_already_mined(collection, source_file, check_mtime=True, owner="project"):
+        if file_already_mined(
+            collection, source_file, check_mtime=True, owner="project", wing=wing
+        ):
             return 0, room, None
 
         # source_mtime is the mtime paired with the content actually read
@@ -2012,9 +2028,10 @@ def process_file(
             # end up with zero closets, not stale ones dangling on deleted drawer
             # IDs (see #24). Only the closet rebuild itself is conditional on
             # there being new drawers to point at. A re-file that changed nothing
-            # keeps the closets it has, including LLM-generated ones.
+            # keeps the closets it has, including LLM-generated ones, and so
+            # does another wing's copy.
             if closets_col:
-                purge_file_closets(closets_col, source_file)
+                purge_file_closets(closets_col, source_file, *copy.others)
             if closets_col and drawers_added > 0:
                 # Pass drawer_metas so build_closet_lines can emit the
                 # 4-segment pointer (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``)
@@ -2045,7 +2062,8 @@ def process_file(
                 upsert_closet_lines(closets_col, closet_id_base, closet_lines, closet_meta)
 
         # The project miner's own drawers for this path are replaced; a
-        # conversation, diary or manual drawer filed under the same path stays.
+        # conversation, diary or manual drawer filed under the same path stays,
+        # and so does the copy of any other wing.
         # A failed stale-drawer purge or an id collision is an error the mine
         # counts, not a skip, and does not stop the files after this one.
         try:
@@ -2056,6 +2074,7 @@ def process_file(
                 aaak_col=aaak_col,
                 owner="project",
                 palace_path=palace_path,
+                prune_wing=copy.replaces,
                 before_complete=rebuild_closets,
             )
         except (StaleDrawerPurgeFailed, CollisionError) as exc:
@@ -2431,6 +2450,9 @@ def _mine_impl(
         print(f"  Include: {', '.join(sorted(normalize_include_paths(include_ignored)))}")
     print(f"{'-' * 55}\n")
 
+    # A wing nobody named is only where new files go; see project_copy().
+    keep_filed = not wing_override
+    other_wings: dict = {}  # source file -> the other wings that hold it
     if not dry_run:
         collection = get_collection(palace_path)
         closets_col = get_closets_collection(palace_path)
@@ -2438,7 +2460,12 @@ def _mine_impl(
         # One sqlite pass instead of one get(where=source_file) per file,
         # which costs ~0.1 s each on a 1M-drawer palace. None on
         # other backends: every file then takes the per-file check.
-        mined_mtimes = prefetch_complete_mtimes(collection, [str(f) for f in files])
+        mined_mtimes = prefetch_complete_mtimes(
+            collection,
+            [str(f) for f in files],
+            wing=wing,
+            kept_in=other_wings if keep_filed else None,
+        )
     else:
         collection = None
         closets_col = None
@@ -2454,6 +2481,7 @@ def _mine_impl(
     files_processed = 0
     last_file = None
     room_counts = defaultdict(int)
+    mined_wings = {wing: None}  # in order; more than one when files stay in another wing
     effective_chunk_cap = _resolve_max_chunks_per_file(max_chunks_per_file)
 
     try:
@@ -2480,6 +2508,8 @@ def _mine_impl(
                     # per file.
                     max_chunks_per_file=effective_chunk_cap,
                     mined_mtimes=mined_mtimes,
+                    keep_filed=keep_filed,
+                    other_wings=other_wings,
                 )
             except KeyboardInterrupt:
                 # Re-raise so the outer handler prints the summary; we
@@ -2503,6 +2533,8 @@ def _mine_impl(
                 _note_too_short(files_too_short, skip_reason, filepath)
             else:
                 total_drawers += drawers
+                if keep_filed:
+                    mined_wings.update(dict.fromkeys(other_wings.get(str(filepath), ())))
                 room_counts[room] += 1
                 files_mined += 1
                 if not dry_run:
@@ -2529,23 +2561,10 @@ def _mine_impl(
                     file=sys.stderr,
                 )
 
-            _compute_hallways_after_mine(wing, collection, graph_config)
+            for name in mined_wings:
+                _compute_hallways_after_mine(name, collection, graph_config)
 
-            # Cross-wing entity tunnels: derived from the hallway records
-            # materialized just above. When an entity appears in hallways of
-            # this wing AND another wing, a tunnel bridges them. Runs in
-            # parallel with topic tunnels — both kinds coexist via
-            # ``kind="entity"`` / ``kind="topic"``. Same fault-tolerance
-            # pattern: never fail a mine over a derived analytic.
-            try:
-                entity_tunnels_added = _compute_entity_tunnels_for_wing(wing, config=graph_config)
-                if entity_tunnels_added:
-                    print(f"\n  Entity tunnels: +{entity_tunnels_added} cross-wing entity link(s)")
-            except Exception as e:
-                print(
-                    f"\n  WARNING: entity tunnel computation skipped — {e}",
-                    file=sys.stderr,
-                )
+            _compute_entity_tunnels_after_mine(mined_wings, graph_config)
 
             _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
@@ -2569,6 +2588,7 @@ def _mine_impl(
                 f"set 0 to disable)"
             )
         print(f"  Drawers filed: {total_drawers}")
+        _print_other_wings(other_wings, files[:files_processed], wing, keep_filed)
         _print_room_counts(room_counts)
         print('\n  Next: mempalace search "what you\'re looking for"')
         print(f"{'=' * 55}\n")
@@ -2623,6 +2643,38 @@ def _mine_impl(
 
     # After the summary, so the operator still sees what was filed.
     raise_if_files_failed(files_failed, files_processed)
+
+
+def _compute_entity_tunnels_after_mine(wings, graph_config) -> None:
+    """Link each mined wing to the other wings that share one of its entities.
+
+    Derived from the hallway records, so it runs after they are computed. An
+    entity in the hallways of two wings gets a tunnel between them. These
+    coexist with topic tunnels via ``kind="entity"`` / ``kind="topic"``. Like
+    those, a failure here must never fail a mine.
+    """
+    try:
+        added = sum(_compute_entity_tunnels_for_wing(name, config=graph_config) for name in wings)
+        if added:
+            print(f"\n  Entity tunnels: +{added} cross-wing entity link(s)")
+    except Exception as e:
+        print(f"\n  WARNING: entity tunnel computation skipped — {e}", file=sys.stderr)
+
+
+def _print_other_wings(other_wings: dict, files: list, wing: str, keep_filed: bool) -> None:
+    """Say which of the processed ``files`` other wings hold, so no copy is a surprise."""
+    counts = Counter(name for path in files for name in other_wings.get(str(path), ()))
+    if not counts:
+        return
+    listed = ", ".join(f"{name} ({n} files)" for name, n in counts.most_common())
+    if keep_filed:
+        print(f"  Already filed in another wing, and kept there: {listed}")
+        print(
+            f"    --wing {shlex.quote(wing)} files a copy in {wing} too, unless the drawers "
+            "were moved out of it"
+        )
+    else:
+        print(f"  Also filed in another wing, which keeps its own copy: {listed}")
 
 
 def _print_room_counts(room_counts) -> None:

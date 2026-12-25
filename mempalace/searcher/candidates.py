@@ -63,11 +63,13 @@ def _source_chunk_index(metadata, fallback: int) -> int:
 
 
 def _ordered_source_chunks(source_drawers) -> list:
+    """``(chunk_index, document, wing)`` of a source's drawers, in order."""
     docs = list(getattr(source_drawers, "documents", None) or [])
     metadatas = list(getattr(source_drawers, "metadatas", None) or [])
     indexed = []
     for index, (document, metadata) in enumerate(zip(docs, metadatas)):
-        indexed.append((_source_chunk_index(metadata, index), document or ""))
+        wing = metadata.get("wing") if isinstance(metadata, dict) else None
+        indexed.append((_source_chunk_index(metadata, index), document or "", wing))
     indexed.sort(key=lambda pair: pair[0])
     return indexed
 
@@ -87,6 +89,15 @@ def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawe
         return None
     cache[cache_key] = _ordered_source_chunks(source_drawers)
     return cache[cache_key]
+
+
+def _one_copy(indexed: list, wing) -> list:
+    """The chunks of the copy in ``wing``: every wing a file is mined into holds one.
+
+    A chunk that only another wing has stays: someone may have moved it there.
+    """
+    own = {index for index, _document, stored in indexed if stored == wing}
+    return [(i, document) for i, document, stored in indexed if stored == wing or i not in own]
 
 
 def _matched_chunk_offset(hit: dict, indexed: list):
@@ -141,7 +152,8 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
             full_source,
             hit.get("_parent_drawer_id") or None,
         )
-        if not indexed or len(indexed) <= 1:
+        indexed = _one_copy(indexed or [], hit.get("wing"))
+        if len(indexed) <= 1:
             continue
         matched = _matched_chunk_offset(hit, indexed)
         if matched is None:
