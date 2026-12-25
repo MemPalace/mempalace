@@ -361,7 +361,9 @@ Atomically replace a fact with its successor at a single shared boundary. Use wh
 | `new_object` | string | **Yes** | New value |
 | `at` | string | No | Boundary instant (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; default: now UTC) |
 
-**Returns:** `{ success, triple_id, fact, superseded }`
+**Returns:** `{ success, triple_id, fact, matched, superseded, active_values }`
+
+If no open fact matches `old_object`, the new value is still added: `matched` is `0` and `superseded` is `null`. `active_values` lists the values still open for the same subject and predicate.
 
 ---
 

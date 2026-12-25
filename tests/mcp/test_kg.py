@@ -88,6 +88,34 @@ class TestKGTools:
         assert result["superseded"] is None
         assert result["active_values"] == ["Acme Corp", "Initech"]
 
+    def test_kg_supersede_active_values_normalize_the_predicate(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """The graph stores "Works At" as works_at; active_values must look it up that way."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_supersede
+
+        kg.add_triple("Max", "Works At", "Acme Corp", valid_from="2026-01-01")
+        missed = tool_kg_supersede(
+            subject="Max",
+            predicate="Works At",
+            old_object="Acme",
+            new_object="Initech",
+            at="2026-06-02",
+        )
+        assert missed["matched"] == 0
+        assert missed["active_values"] == ["Acme Corp", "Initech"]
+
+        closed = tool_kg_supersede(
+            subject="Max",
+            predicate="Works At",
+            old_object="Acme Corp",
+            new_object="Initech",
+            at="2026-06-02",
+        )
+        assert closed["matched"] == 1
+        assert closed["active_values"] == ["Initech"]
+
     def test_kg_add_forwards_valid_to(self, monkeypatch, config, palace_path, kg):
         """Regression #1314 case 1: valid_to must round-trip through kg_add."""
         _patch_mcp_server(monkeypatch, config, kg)

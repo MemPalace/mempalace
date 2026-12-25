@@ -268,11 +268,13 @@ def tool_kg_supersede(
             subject, predicate, old_object, new_object, at=at, return_match=True
         )
     )
+    # The graph stores predicates normalized; compare in the same form.
+    stored_predicate = predicate.lower().replace(" ", "_")
     active_values = _call_kg(
         lambda kg: sorted(
             row["object"]
             for row in kg.query_entity(subject, direction="outgoing")
-            if row["predicate"] == predicate and row["current"]
+            if row["predicate"] == stored_predicate and row["current"]
         ),
         read=True,
     )
