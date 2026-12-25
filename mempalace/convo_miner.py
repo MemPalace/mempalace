@@ -322,8 +322,15 @@ def chunk_exchanges(
     quote_lines = sum(1 for line in lines if line.strip().startswith(">"))
 
     if quote_lines >= 3:
-        return _chunk_by_exchange(lines, chunk_size, min_chunk_size)
-    return _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+        chunks = _chunk_by_exchange(lines, chunk_size, min_chunk_size)
+    else:
+        chunks = _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+
+    # Splitting a long run of whitespace can leave a slice with no text in it.
+    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
+    for index, chunk in enumerate(chunks):
+        chunk["chunk_index"] = index
+    return chunks
 
 
 def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> list:
@@ -447,10 +454,6 @@ def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> l
         else:
             gap += part
 
-    # Splitting a long run of whitespace can leave a slice with no text in it.
-    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
-    for index, chunk in enumerate(chunks):
-        chunk["chunk_index"] = index
     return chunks
 
 

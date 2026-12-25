@@ -107,8 +107,9 @@ NORMALIZE_VERSION = 3
 #               line in a response, text before the first user turn, and units
 #               at or below the min chunk size) and splits oversized units at
 #               whitespace instead of mid-word.
-# v3 (2026-12): drawers keep the indentation of their first line. Sessions
-#               with one or two prompts lost it at every paragraph.
+# v3 (2026-12): paragraphs keep the indentation of their first line. Sessions
+#               with one or two prompts lost it at every paragraph. A slice of
+#               a long blank run is no longer filed as a drawer of its own.
 CONVO_CHUNKER_VERSION = 3
 
 # Revision of ``general_extractor.extract_memories``, stamped on general-mode
