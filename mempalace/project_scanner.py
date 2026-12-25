@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from . import paths
+
 try:
     import tomllib  # Python 3.11+
 except ImportError:  # pragma: no cover
@@ -49,7 +51,7 @@ SKIP_DIRS = {
     ".terraform",
     "vendor",
     "target",
-    ".mempalace",
+    paths.DIRNAME,
     ".cache",
     ".pytest_cache",
     ".mypy_cache",
@@ -189,6 +191,14 @@ _GRADLE_ROOT_PROJECT_NAME_PATTERNS = [
 
 def _parse_gradle_root_project_name(path: Path) -> Optional[str]:
     try:
+        # Reached two ways: with the walk-vetted manifest path, and from
+        # ``_parse_gradle`` with a ``settings.gradle`` sibling it builds next
+        # to a vetted ``build.gradle`` — that one no walk ever saw. Opening a
+        # FIFO for reading blocks in the kernel until a writer appears;
+        # ``is_file()`` stats instead. It goes inside this ``try``, which
+        # already absorbs the PermissionError an unsearchable parent raises.
+        if not path.is_file():
+            return None
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -254,10 +264,18 @@ def _run_git(cwd: Path, *args: str, timeout: int = GIT_TIMEOUT) -> str:
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=True,
+            # git emits UTF-8 on every platform, but bare text=True decodes
+            # with the locale codepage (e.g. cp1254 on Turkish Windows), which
+            # crashes the stdout reader thread on non-ASCII names ("Ş" is
+            # 0xc5 0x9e in UTF-8; 0x9e is undefined in cp1254) and silently
+            # leaves r.stdout as None. Decode explicitly; errors="replace"
+            # keeps legacy-encoded history from aborting a whole scan.
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-        return r.stdout if r.returncode == 0 else ""
+        return (r.stdout or "") if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -275,6 +293,9 @@ def _global_git_identity() -> tuple[str, str]:
             ["git", "config", "--global", "user.name"],
             capture_output=True,
             text=True,
+            # Same UTF-8 rationale as _run_git above.
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
             check=False,
         ).stdout.strip()
@@ -282,6 +303,8 @@ def _global_git_identity() -> tuple[str, str]:
             ["git", "config", "--global", "user.email"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
             check=False,
         ).stdout.strip()
@@ -421,7 +444,16 @@ def _collect_manifest_names(repo_root: Path) -> list[tuple[str, str, Path]]:
             parser = MANIFEST_PARSERS.get(fname)
             if not parser:
                 continue
-            name = parser(dirpath / fname)
+            manifest_path = dirpath / fname
+            # Every parser below opens the path. A FIFO named
+            # ``package.json`` would park that open in the kernel until a
+            # writer appears; ``is_file()`` stats instead and never blocks.
+            # ``os.path.isfile`` rather than ``Path.is_file``: each parser
+            # swallows OSError itself, so the gate must swallow it too — an
+            # unsearchable directory used to yield "no name", not a traceback.
+            if not os.path.isfile(manifest_path):
+                continue
+            name = parser(manifest_path)
             if name:
                 found.append((fname, name, dirpath))
     return sorted(found, key=lambda entry: _manifest_sort_key(entry, repo_root))

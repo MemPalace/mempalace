@@ -9,77 +9,53 @@ caller's terminal.
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import os
 import sys
 from typing import Any
 
 from .config import MempalaceConfig
+from .tool_capabilities import classify_tool
 
 _EXPLICIT_BACKEND_ENV = "MEMPALACE_BACKEND_EXPLICIT"
 _PALACE_PATH_ENV = "MEMPALACE_PALACE_PATH"
+
+
+def _restores_palace_env(fn):
+    """Restore ``MEMPALACE_PALACE_PATH`` after the call that stamped it.
+
+    Each ``run_*`` entrypoint sets the variable so downstream config resolution sees THIS
+    call's palace. In the daemon that costs nothing — one call, one process. In any process
+    that makes two calls it leaks: ``config.py`` reads this variable with priority OVER the
+    config file, so the first call's palace silently becomes the second caller's, and a
+    tmpdir palace that has since been removed reads back as ``PalaceNotFoundError`` from an
+    unrelated code path.
+
+    ``daemon.py`` already saves and restores exactly these keys around its own dispatch.
+    This gives the service entrypoints the same discipline.
+    """
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        previous = os.environ.get(_PALACE_PATH_ENV)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if previous is None:
+                os.environ.pop(_PALACE_PATH_ENV, None)
+            else:
+                os.environ[_PALACE_PATH_ENV] = previous
+
+    return _wrapped
+
+
 _BACKEND_ENV = "MEMPALACE_BACKEND"
 # Env vars a job may mutate via _apply_backend / palace_path injection. They are
 # snapshotted per job and restored afterward so a job that switches the backend
 # (e.g. qdrant) cannot poison every later job in the same daemon process —
 # including mcp_tool jobs, which read MempalaceConfig (and thus the leaked env).
 _PER_JOB_ENV = (_PALACE_PATH_ENV, _BACKEND_ENV, _EXPLICIT_BACKEND_ENV)
-
-
-READ_TOOLS = frozenset(
-    {
-        "mempalace_status",
-        "mempalace_list_wings",
-        "mempalace_list_rooms",
-        "mempalace_get_taxonomy",
-        "mempalace_get_aaak_spec",
-        "mempalace_traverse",
-        "mempalace_find_tunnels",
-        "mempalace_graph_stats",
-        "mempalace_list_tunnels",
-        "mempalace_list_hallways",
-        "mempalace_follow_tunnels",
-        "mempalace_search",
-        "mempalace_check_duplicate",
-        "mempalace_get_drawer",
-        "mempalace_list_drawers",
-        "mempalace_diary_read",
-        "mempalace_memories_filed_away",
-        "mempalace_kg_query",
-        "mempalace_kg_stats",
-        "mempalace_kg_timeline",
-    }
-)
-
-WRITE_TOOLS = frozenset(
-    {
-        "mempalace_add_drawer",
-        "mempalace_checkpoint",
-        "mempalace_delete_by_source",
-        "mempalace_delete_drawer",
-        "mempalace_update_drawer",
-        "mempalace_diary_write",
-        "mempalace_kg_add",
-        "mempalace_kg_invalidate",
-        "mempalace_create_tunnel",
-        "mempalace_delete_tunnel",
-        "mempalace_delete_hallway",
-        "mempalace_hook_settings",
-    }
-)
-
-MAINTENANCE_TOOLS = frozenset({"mempalace_mine", "mempalace_sync", "mempalace_reconnect"})
-
-
-def classify_tool(name: str) -> str:
-    """Return ``read``, ``write``, ``maintenance``, or ``unknown`` for an MCP tool."""
-    if name in READ_TOOLS:
-        return "read"
-    if name in WRITE_TOOLS:
-        return "write"
-    if name in MAINTENANCE_TOOLS:
-        return "maintenance"
-    return "unknown"
 
 
 def _apply_backend(backend: str | None) -> None:
@@ -109,6 +85,8 @@ def execute_job(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
             return run_mine(payload)
         if kind == "sync":
             return run_sync(payload)
+        if kind == "sweep":
+            return run_sweep(payload)
         if kind == "diary_write":
             return run_diary_write(payload)
         if kind == "mcp_tool":
@@ -140,6 +118,7 @@ def execute_job(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+@_restores_palace_env
 def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
     """Run the same mine operation as the CLI, without daemon transport concerns."""
     palace_path = os.path.abspath(
@@ -149,21 +128,102 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
     _apply_backend(payload.get("backend"))
 
     source = payload.get("source") or payload.get("dir")
+    source_adapter = payload.get("source_adapter")
     mode = payload.get("mode") or "projects"
     wing = payload.get("wing")
     agent = payload.get("agent") or "mempalace"
     limit = int(payload.get("limit") or 0)
     dry_run = bool(payload.get("dry_run"))
 
-    if payload.get("redetect_origin"):
+    raw_files = payload.get("files")
+    files = None
+
+    if raw_files is not None:
+        if source_adapter:
+            return {
+                "success": False,
+                "error": ("mine files payload cannot be combined with a source adapter"),
+                "exit_code": 2,
+            }
+
+        if mode != "projects":
+            return {
+                "success": False,
+                "error": "mine files payload is supported only in projects mode",
+                "exit_code": 2,
+            }
+
+        if not isinstance(raw_files, list):
+            return {
+                "success": False,
+                "error": "mine files payload must be a list",
+                "exit_code": 2,
+            }
+
+        if not isinstance(source, str) or not source.strip():
+            return {
+                "success": False,
+                "error": "mine source is required when files are provided",
+                "exit_code": 2,
+            }
+
+        from pathlib import Path
+
+        project_root = Path(source).expanduser().resolve(strict=False)
+        files = []
+
+        for index, raw_file in enumerate(raw_files):
+            if not isinstance(raw_file, str) or not raw_file.strip():
+                return {
+                    "success": False,
+                    "error": (
+                        "mine files payload entries must be non-empty strings; "
+                        f"invalid entry at index {index}"
+                    ),
+                    "exit_code": 2,
+                }
+
+            candidate = Path(raw_file).expanduser()
+            if not candidate.is_absolute():
+                candidate = project_root / candidate
+
+            resolved_file = candidate.resolve(strict=False)
+
+            try:
+                resolved_file.relative_to(project_root)
+            except ValueError:
+                return {
+                    "success": False,
+                    "error": (
+                        f"mine files payload contains a path outside the project root: {raw_file}"
+                    ),
+                    "exit_code": 2,
+                }
+
+            files.append(resolved_file)
+
+    if payload.get("redetect_origin") and not source_adapter:
         from .cli import _run_pass_zero
 
         _run_pass_zero(project_dir=source, palace_dir=palace_path, llm_provider=None)
 
-    from .palace import MineAlreadyRunning, MineValidationError
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .palace import MineAlreadyRunning, MineFileErrors, MineValidationError
 
     try:
-        if mode == "convos":
+        if source_adapter:
+            from .cli import mine_source_adapter
+
+            mine_source_adapter(
+                source_name=source_adapter,
+                source_path=source,
+                palace_path=palace_path,
+                dry_run=dry_run,
+                project=wing,
+                related_drawer_id=payload.get("related_drawer_id"),
+                explicit_palace=bool(payload.get("explicit_palace")),
+            )
+        elif mode == "convos":
             from .convo_miner import mine_convos
 
             mine_convos(
@@ -174,6 +234,7 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 limit=limit,
                 dry_run=dry_run,
                 extract_mode=payload.get("extract") or "exchange",
+                include_subagents=bool(payload.get("include_subagents")),
             )
         elif mode == "extract":
             from .format_miner import mine_formats
@@ -200,6 +261,7 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 respect_gitignore=not bool(payload.get("no_gitignore")),
                 include_ignored=include_ignored,
                 max_chunks_per_file=payload.get("max_chunks_per_file"),
+                files=files,
             )
         else:
             return {"success": False, "error": f"invalid mine mode: {mode}", "exit_code": 2}
@@ -207,7 +269,15 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "success": False,
             "error": str(exc),
-            "error_class": "LockHeldByOtherProcess",
+            "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            "exit_code": 1,
+        }
+    except MineFileErrors as exc:
+        return {
+            "success": False,
+            "error": str(exc),
+            "error_class": "MineFileErrors",
+            "files_failed": len(exc.failed_files),
             "exit_code": 1,
         }
     except MineValidationError as exc:
@@ -228,9 +298,102 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         return {"success": False, "error": f"mine failed: {exc}", "exit_code": 1}
 
-    return {"success": True, "kind": "mine", "mode": mode, "dry_run": dry_run, "exit_code": 0}
+    result_mode = "source" if source_adapter else mode
+    return {
+        "success": True,
+        "kind": "mine",
+        "mode": result_mode,
+        "dry_run": dry_run,
+        "exit_code": 0,
+    }
 
 
+@_restores_palace_env
+def run_sweep(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run transcript sweep through the daemon worker."""
+
+    palace_path = os.path.abspath(
+        os.path.expanduser(payload.get("palace_path") or MempalaceConfig().palace_path)
+    )
+    os.environ["MEMPALACE_PALACE_PATH"] = palace_path
+    _apply_backend(payload.get("backend"))
+
+    target_raw = payload.get("target")
+    if not isinstance(target_raw, str) or not target_raw.strip():
+        return {
+            "success": False,
+            "error": "sweep target must be a non-empty path",
+            "exit_code": 2,
+        }
+
+    target = os.path.abspath(os.path.expanduser(target_raw))
+
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .palace import MineAlreadyRunning
+    from .sweeper import sweep, sweep_directory
+
+    try:
+        if os.path.isfile(target):
+            result = sweep(target, palace_path)
+            print(
+                f" Swept {target}: +{result['drawers_added']} new, "
+                f"{result['drawers_already_present']} already present, "
+                f"{result['drawers_skipped']} skipped (< cursor)."
+            )
+        elif os.path.isdir(target):
+            result = sweep_directory(target, palace_path)
+            print(
+                f" Swept {result['files_succeeded']}/"
+                f"{result['files_attempted']} files from {target}: "
+                f"+{result['drawers_added']} new, "
+                f"{result['drawers_already_present']} already present, "
+                f"{result['drawers_skipped']} skipped (< cursor)."
+            )
+        else:
+            return {
+                "success": False,
+                "error": f"Not a file or directory: {target}",
+                "exit_code": 1,
+            }
+    except MineAlreadyRunning as exc:
+        return {
+            "success": False,
+            "error": str(exc),
+            "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            "exit_code": 1,
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "error": f"sweep failed: {exc}",
+            "exit_code": 1,
+        }
+
+    failures = result.get("failures") or []
+    if failures:
+        print(
+            f" WARNING: {len(failures)} file(s) failed to sweep - see stderr / logs for details.",
+            file=sys.stderr,
+        )
+        return {
+            "success": False,
+            "kind": "sweep",
+            "target": target,
+            "result": result,
+            "error": f"{len(failures)} file(s) failed to sweep",
+            "exit_code": 2,
+        }
+
+    return {
+        "success": True,
+        "kind": "sweep",
+        "target": target,
+        "result": result,
+        "exit_code": 0,
+    }
+
+
+@_restores_palace_env
 def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     """Run sync and render the same operator-facing summary shape as the CLI."""
     palace_path = os.path.abspath(
@@ -240,6 +403,7 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     _apply_backend(payload.get("backend"))
 
     from .backends import detect_backend_for_path
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
     from .palace import MineAlreadyRunning, _backend_artifact_label, resolve_backend_name
 
     if not os.path.isdir(palace_path):
@@ -271,7 +435,7 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     dry_run = bool(payload.get("dry_run", True))
 
     print(f"\n{'=' * 55}")
-    print("  MemPalace Sync — Gitignore-aware drawer prune")
+    print("  MemPalace Sync -- Gitignore-aware drawer prune")
     print(f"{'=' * 55}")
     print(f"  Palace:   {palace_path}")
     if payload.get("wing"):
@@ -299,7 +463,7 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "success": False,
             "error": str(exc),
-            "error_class": "LockHeldByOtherProcess",
+            "error_class": LOCK_REFUSAL_ERROR_CLASS,
             "exit_code": 1,
         }
     except ValueError as exc:
@@ -312,8 +476,13 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     print(f"  Kept:           {report['kept']}")
     print(f"  Gitignored:     {report['gitignored']}  {removed_suffix}")
     print(f"  Missing:        {report['missing']}  {removed_suffix}")
+    print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
     print(f"  Out of scope:   {report['out_of_scope']}  (kept)")
+    if report.get("preserved"):
+        print(
+            f"  Preserved:      {report['preserved']}  (kept: conversation, diary or manual memory)"
+        )
 
     by_source = report.get("by_source") or {}
     if by_source:
@@ -322,6 +491,17 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
         print(f"\n  {label}:")
         for src, n in top:
             print(f"    {src}  ({n})")
+
+    if report["unresolved"]:
+        print("\n  Unresolved drawers are kept: nothing here could show their source file is gone.")
+        unresolved_sources = report.get("unresolved_by_source") or {}
+        if unresolved_sources:
+            top = sorted(unresolved_sources.items(), key=lambda kv: -kv[1])[:5]
+            for src, n in top:
+                print(f"    {src}  ({n})")
+            rest = len(unresolved_sources) - len(top)
+            if rest:
+                print(f"    and {rest} more source file(s)")
 
     if dry_run:
         if report["gitignored"] + report["missing"] > 0:
@@ -335,6 +515,7 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     return {"success": True, "report": report, "exit_code": 0}
 
 
+@_restores_palace_env
 def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
     palace_path = payload.get("palace_path")
     if palace_path:
@@ -348,22 +529,78 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
         entry=payload.get("entry") or "",
         topic=payload.get("topic") or "general",
         wing=payload.get("wing") or "",
+        **(
+            {"idempotency_key": payload["idempotency_key"]}
+            if payload.get("idempotency_key")
+            else {}
+        ),
     )
-    result.setdefault("exit_code", 0 if result.get("success") else 1)
+    if not isinstance(result, dict):
+        return {"success": False, "error": "Malformed diary write result", "exit_code": 1}
+    result = dict(result)
+    success = result.get("success")
+    if success is not True and success is not False:
+        # No proof of a completed write or a pre-write lock refusal. Do not
+        # let execute_job invent success, or let the daemon retry this write.
+        result["success"] = False
+        result["error_class"] = "InvalidDiaryResult"
+        result.setdefault("error", "Diary write returned no boolean success")
+    result.setdefault("exit_code", 0 if result["success"] else 1)
     return result
 
 
+_MCP_USAGE_ERROR_CODES = frozenset({-32600, -32601, -32602, -32700})
+
+
+def _daemon_result_from_mcp_refusal(error: dict[str, Any]) -> dict[str, Any]:
+    """Turn a refused or failed tools/call into a failed daemon job result.
+
+    A peer writer holding the palace is the same deferral as the write lock
+    held by another process, so it carries that ``error_class`` and the worker
+    retries it later instead of dead-lettering the write.
+    """
+    code = error.get("code")
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    out: dict[str, Any] = {
+        "success": False,
+        "error": str(data.get("message") or error.get("message") or "MCP tool call failed"),
+        "exit_code": 2 if code in _MCP_USAGE_ERROR_CODES else 1,
+        "jsonrpc_code": code,
+    }
+    for key in ("tool", "error_class"):
+        if data.get(key):
+            out[key] = data[key]
+    if data.get("failure_kind") == "peer_contention":
+        from .daemon import LOCK_REFUSAL_ERROR_CLASS
+
+        out["error_class"] = LOCK_REFUSAL_ERROR_CLASS
+    return out
+
+
+@_restores_palace_env
 def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute an MCP tool by name over the daemon queue.
 
     The daemon is a durable, retried write surface — not a general MCP transport.
     Restrict ``mcp_tool`` to write-classified tools only: read tools would
-    exfiltrate verbatim palace content into the queue DB and the job result
-    (stored world-readable-by-default without the perms fix, and returned over
-    /jobs), and maintenance tools already have their own dedicated kinds
-    (mine/sync). No internal caller currently uses ``mcp_tool``; this allowlist
-    bounds the blast radius of the generic escape hatch.
+    exfiltrate verbatim palace content into the queue DB and the job result,
+    and maintenance tools already have their own dedicated kinds (mine/sync).
+
+    Dispatch goes through ``mcp_server.call_tool``, the tools/call path of
+    ``handle_request``, so the read-only, sqlite-integrity, stale-library,
+    diverged-index, and peer-writer gates run, and argument filtering and type
+    coercion match a real tools/call.
+
+    A payload carrying ``daemon_forward.MCP_REPLY_FLAG`` comes from an MCP
+    server that handed this call over because the daemon owns the palace. Its
+    result also keeps the tool's own return value, or the JSON-RPC error the
+    call was refused with, so that server can answer its client exactly as a
+    local call would have. Such a call is not ``internal``: the client sees
+    what it would have seen locally, not the daemon's fuller error text.
     """
+    from .daemon_forward import MCP_ERROR_KEY, MCP_REPLY_FLAG, MCP_RESULT_KEY
+
+    reply_as_mcp = bool(payload.get(MCP_REPLY_FLAG))
     name = payload.get("name")
     arguments = payload.get("arguments") or {}
     if not isinstance(arguments, dict):
@@ -375,11 +612,36 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
             "error": f"daemon mcp_tool only accepts write tools; {name!r} is {classification}",
             "exit_code": 2,
         }
-    from .mcp_server import TOOLS
+    from . import mcp_server
 
-    if name not in TOOLS:
+    # A daemon serves the one palace it was started for. Point the server at it
+    # as --palace would, which is also what puts knowledge-graph writes beside
+    # that palace rather than in the per-user default graph. The decorator
+    # restores the environment variable; the server's --palace flag stays raised
+    # for the daemon's lifetime, as it would for a server started with --palace.
+    mcp_server._apply_server_flags(palace=payload.get("palace_path"))
+
+    if name not in mcp_server.TOOLS:
         return {"success": False, "error": f"unknown MCP tool: {name}", "exit_code": 2}
-    result = TOOLS[name]["handler"](**arguments)
+    refusal, result = mcp_server.call_tool(
+        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=not reply_as_mcp
+    )
+    if refusal is not None:
+        out = _daemon_result_from_mcp_refusal(refusal["error"])
+        if reply_as_mcp:
+            out[MCP_ERROR_KEY] = refusal["error"]
+        return out
+    if reply_as_mcp:
+        # Copied before the success/exit_code keys below are added to it.
+        reply = dict(result) if isinstance(result, dict) else result
+        out = _mcp_tool_job_result(result)
+        out[MCP_RESULT_KEY] = reply
+        return out
+    return _mcp_tool_job_result(result)
+
+
+def _mcp_tool_job_result(result: Any) -> dict[str, Any]:
+    """Shape a tool's raw return value as an ``mcp_tool`` job result."""
     if isinstance(result, dict):
         # Several write tools signal failure with a bare {"error": ...} and no
         # explicit success flag (e.g. tool_create_tunnel / tool_delete_tunnel
@@ -393,13 +655,22 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def print_job_result(result: dict[str, Any]) -> int:
-    """Replay captured daemon job output and return the intended process exit code."""
+    """Replay daemon output; only an explicit boolean success can exit zero."""
+    if not isinstance(result, dict):
+        print("mempalace: malformed daemon result", file=sys.stderr)
+        return 1
     stdout = result.get("stdout")
     stderr = result.get("stderr")
     if stdout:
         print(stdout, end="")
     if stderr:
         print(stderr, end="", file=sys.stderr)
-    if not result.get("success", True) and result.get("error") and not stderr:
+    succeeded = result.get("success") is True
+    if not succeeded and result.get("error") and not stderr:
         print(f"mempalace: {result['error']}", file=sys.stderr)
-    return int(result.get("exit_code", 0 if result.get("success", True) else 1) or 0)
+    code = result.get("exit_code", 0 if succeeded else 1)
+    # POSIX truncates exit statuses to eight bits: 256 would become success.
+    # A supplied null, bool, string or float is not an integer exit status.
+    if type(code) is not int or not 0 <= code <= 255:
+        return 1
+    return code if succeeded or code else 1
