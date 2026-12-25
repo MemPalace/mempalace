@@ -188,6 +188,22 @@ def _stable_embedding_function_for_tests(request, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _index_load_check_passes(request, monkeypatch):
+    """Skip the child process that searches a rebuilt index (seconds per rebuild).
+
+    Many repair tests also mock the backend, so there is no index to search.
+    ``test_index_load`` runs the real check.
+    """
+    if getattr(request.module, "__name__", "").rpartition(".")[2] == "test_index_load":
+        return
+    from mempalace import index_load
+
+    monkeypatch.setattr(
+        index_load, "check_index_load", lambda *_, **__: index_load.IndexLoad(index_load.OK)
+    )
+
+
 def _reset_loaded_mcp_writer_state(mcp_server) -> None:
     """Release process-global MCP writer state between tests.
 

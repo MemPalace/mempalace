@@ -580,9 +580,21 @@ def main():
     )
 
     # repair-status — read-only HNSW capacity health check
-    sub.add_parser(
+    p_repair_status = sub.add_parser(
         "repair-status",
-        help="Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client)",
+        help=(
+            "Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client "
+            "unless --deep is given)"
+        ),
+    )
+    p_repair_status.add_argument(
+        "--deep",
+        action="store_true",
+        help=(
+            "Also open each index and search it once, in a separate process, to catch damage "
+            "that the counts do not show. Opens the palace like a search does; takes a few "
+            "seconds. Exits 1 unless every index answers"
+        ),
     )
 
     p_integrity = sub.add_parser(

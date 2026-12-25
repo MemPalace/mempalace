@@ -187,6 +187,23 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | `--from-sidecar` | Pre-corruption `chroma.sqlite3` to copy clean `max_seq_id` values from |
 | `--confirm-truncation-ok` | Override the truncation safety guard. Disables the abort that protects you when the collection layer returns fewer drawers than SQLite holds |
 
+Every rebuild ends by opening the new index in a separate process and searching it once.
+If that fails, `repair` says why and exits 1 instead of reporting success.
+
+### Checking an index
+
+```bash
+mempalace repair-status          # compare row counts, open nothing
+mempalace repair-status --deep   # also search each index once
+```
+
+`repair-status` alone reads files and never opens the vector index, so it is safe to run on a
+damaged palace. An index can have the right counts and still crash the process that searches it.
+`--deep` finds that out in a separate process. It opens the palace the way `mempalace search`
+does, takes a few seconds, and exits 1 unless every index answers. The result tells a crash
+(`CRASHED`), an ordinary error (`ERROR`) and a check without a verdict, such as a timeout
+(`UNVERIFIED`), apart.
+
 ### Rebuilding only the full-text index
 
 When search or `repair` reports a malformed FTS5 index (`malformed inverted
