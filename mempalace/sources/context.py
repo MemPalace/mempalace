@@ -152,32 +152,39 @@ class PalaceContext:
         if self.agent:
             meta.setdefault("added_by", self.agent)
         drawer_id = _build_drawer_id(record)
-        self._settle_wing(drawer_id, meta)
+        surprise = self._settle_wing(drawer_id, meta)
         self.drawer_collection.upsert(
             documents=[record.content],
             ids=[drawer_id],
             metadatas=[meta],
         )
+        # Counted after the write, so a drawer that failed is not reported.
+        if surprise is not None:
+            counter, wing = surprise
+            counter[wing] += 1
 
-    def _settle_wing(self, drawer_id: str, meta: dict) -> None:
+    def _settle_wing(self, drawer_id: str, meta: dict) -> Optional[tuple[Counter, Any]]:
         """Keep a filed drawer in its wing when ``--wing`` names another one.
 
         The drawer id does not contain the wing, so writing the requested wing
         over a drawer filed earlier would move it. Without ``--wing`` the
-        adapter's own routing stands, as before, and a change is only counted.
+        adapter's own routing stands, as before, and a change is only reported.
+        An adapter that gives no wing never takes a drawer out of the one it
+        has: Chroma would keep the old wing and sqlite_exact would drop it.
+
+        Returns the counter and key to report the drawer under, if any.
         """
         wing = meta.get("wing")
         existing = self.drawer_collection.get(ids=[drawer_id], include=["metadatas"])
         stored = next((m.get("wing") for m in existing.get("metadatas") or [] if m), None)
-        if self.requested_wing and wing != self.requested_wing and stored in (None, "", wing):
-            self._wing_not_applied[wing] += 1
-        elif stored and stored != wing:
-            if not self.requested_wing:
-                self._wing_changed[(stored, wing)] += 1
-                return
+        asked = self.requested_wing
+        moves = bool(stored) and stored != wing
+        if moves and (asked or not wing):
             meta["wing"] = stored
-            if stored != self.requested_wing:
-                self._wing_kept[stored] += 1
+            return (self._wing_kept, stored) if asked and stored != asked else None
+        if moves:
+            return self._wing_changed, (stored, wing)
+        return (self._wing_not_applied, wing) if asked and wing != asked else None
 
     def skip_current_item(self) -> None:
         """Signal to core that the current ``SourceItemMetadata`` is up-to-date

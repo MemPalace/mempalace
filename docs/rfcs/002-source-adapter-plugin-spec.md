@@ -346,7 +346,7 @@ An adapter instance is long-lived and serves many mine operations. Adapters MUST
 Routing is the adapter's responsibility. The filesystem adapter reads `mempalace.yaml` (hall keywords, rooms list) via `MempalaceConfig()` and returns `RouteHint(wing=..., room=..., hall=...)` on each drawer. This relocates `detect_room()` and `detect_hall()` (currently in `miner.py` and `convo_miner.py`) into their respective adapters.
 
 Order of precedence for routing:
-1. Explicit `--wing` / `--room` CLI flags → passed through `SourceRef.options` (`options["wing"]`, `options["room"]`) → adapter honors verbatim. Core reports the drawers an adapter filed in another wing, and leaves a drawer that is already filed in the wing it has.
+1. Explicit `--wing` / `--room` CLI flags → passed through `SourceRef.options` (`options["wing"]`, `options["room"]`; `mempalace mine` has no `--room` flag yet, so only `wing` is set) → adapter honors verbatim. Core reports the drawers an adapter filed in another wing, and leaves a drawer that is already filed in the wing it has, also when no wing was asked for and the adapter gives none.
 2. Palace config match (`mempalace.yaml` hall keywords, room keywords) → adapter computes.
 3. Adapter-internal fallback (e.g., filesystem adapter falls back to `"general"` room).
 

@@ -396,9 +396,8 @@ def _report_source_wings(context, dry_run: bool) -> None:
         )
     for (old, new), count in context._wing_changed.items():
         print(
-            f"  {count} drawer(s) moved from wing {old!r} to "
-            f"{f'wing {new!r}' if new else 'no wing'}: without --wing, source adapter "
-            f"{context.adapter_name!r} chooses the wing.",
+            f"  {count} drawer(s) moved from wing {old!r} to wing {new!r}: without --wing, "
+            f"source adapter {context.adapter_name!r} chooses the wing.",
             file=sys.stderr,
         )
     if dry_run and asked:
@@ -465,6 +464,7 @@ def mine_source_adapter(
     lock = mine_palace_lock(palace_path) if not dry_run else contextlib.nullcontext()
     with lock:
         knowledge_graph = None
+        context = None
         try:
             if dry_run:
                 drawer_collection = _DryRunCollectionProxy()
@@ -554,11 +554,13 @@ def mine_source_adapter(
                     raise MediaAssetError(
                         f"all {media_failures} discovered media assets failed; none were indexed"
                     )
-            _report_source_wings(context, dry_run)
             return drawers_written
         finally:
             if knowledge_graph is not None and hasattr(knowledge_graph, "close"):
                 knowledge_graph.close()
+            # Also when the adapter failed: the drawers before that are filed.
+            if context is not None:
+                _report_source_wings(context, dry_run)
 
 
 def cmd_sweep(args):
