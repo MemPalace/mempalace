@@ -22,9 +22,14 @@ Design notes
   by a ``turn_fp`` fingerprint of the raw user message (survives
   representation differences, restarts, and compression) with exact-text
   matching as a fallback. Empty session_id or a failed scan disables
-  dedup — the failure direction is a duplicate drawer, never a lost
-  turn. Interrupted turns, which Hermes never syncs (hermes-agent
-  #15218), are captured here. ``on_delegation`` synthetic turns overlap
+  dedup, so dedup errs toward a duplicate drawer rather than a lost
+  turn. That does not cover a write that cannot finish: Hermes calls
+  ``on_session_end`` and then ``shutdown()``, which waits 5 seconds for the
+  worker, and a held palace lock is no longer waited out once shutdown has
+  begun. A safety net that meets a running mine at exit can drop the turns
+  it was filing; each one is counted in ``write_failures`` and logged.
+  Interrupted turns, which Hermes never syncs (hermes-agent #15218), are
+  captured here. ``on_delegation`` synthetic turns overlap
   raw tool results by design; convo-miner ingest of Hermes transcripts
   from disk files under a different source_file and is not deduped.
 
@@ -1145,8 +1150,9 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
     ) -> None:
         # Repoint subsequent writes at the new session. /reset and /new flush
         # per-session counters; /resume and /branch keep them.
-        # "branch" / "resume" are Hermes-protocol reason strings (see the
-        # on_session_switch call sites in hermes-agent's cli.py). If Hermes
+        # "branch" / "resume" / "compression" are Hermes-protocol reason
+        # strings (see the on_session_switch call sites in hermes-agent's
+        # cli.py and agent/conversation_compression.py). If Hermes
         # renames them, the branch arm silently falls to the else (clears →
         # re-files, duplication-safe but noisy) — a rename upstream must
         # update this match.
@@ -1154,9 +1160,14 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
         if reset:
             # Fresh conversation — no inherited transcript.
             self._session_lineage = []
-        elif reason == "branch" and parent_session_id:
-            # The branch carries the parent transcript forward; the parent's
-            # drawers cover those turns, so the dedup scan must include them.
+        elif parent_session_id and (
+            reason == "branch" or (reason == "compression" and new_session_id != self._session_id)
+        ):
+            # A branch carries the parent transcript forward, and so does a
+            # compression that moves to a child session (``in_place: false``):
+            # the kept turns were filed under the parent, so the dedup scan
+            # must include it. In-place compression keeps the id and lands in
+            # the no-op arm below.
             self._session_lineage.append(parent_session_id)
         elif rewound or new_session_id == self._session_id:
             # Same conversation (rewind / no-op switch) — ancestry unchanged.

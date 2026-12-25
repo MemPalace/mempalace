@@ -1740,6 +1740,33 @@ def test_session_end_after_compression_files_no_summary(initialized_provider):
     assert not any("GENERATED_SUMMARY" in d for d in docs)
 
 
+def test_compression_into_a_child_session_does_not_refile_kept_turns(initialized_provider):
+    """With ``in_place: false`` Hermes compresses into a child session. The
+    kept turns were filed under the parent, so the scan must still see them."""
+    msgs = [
+        {"role": "user", "content": "kept across compression"},
+        {"role": "assistant", "content": "still here"},
+    ]
+    initialized_provider.sync_turn("kept across compression", "still here", messages=msgs)
+    initialized_provider._worker_queue.join()
+    pre = initialized_provider._collection.count()
+
+    initialized_provider.on_session_switch(
+        "child-session", parent_session_id="test-session-1", reset=False, reason="compression"
+    )
+    assert initialized_provider._session_lineage == ["test-session-1"]
+    initialized_provider.on_session_end(msgs)
+    initialized_provider._worker_queue.join()
+    assert initialized_provider._collection.count() == pre
+
+
+def test_in_place_compression_keeps_lineage_unchanged(provider):
+    provider._session_id = "same"
+    provider._session_lineage = ["older"]
+    provider.on_session_switch("same", parent_session_id="same", reason="compression")
+    assert provider._session_lineage == ["older"]
+
+
 def test_double_session_end_is_idempotent(initialized_provider):
     # session_end fires more than once in Hermes (best-effort interrupt hook
     # plus real shutdown). Drawers the first pass files carry turn_fp, so
