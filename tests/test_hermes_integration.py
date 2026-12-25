@@ -289,12 +289,13 @@ def test_on_turn_start_tracks_turn_number(provider):
 # ---------------------------------------------------------------------------
 
 
-def test_on_pre_compress_returns_hint_and_enqueues_safety_net(provider):
+def test_on_pre_compress_enqueues_safety_net_and_promises_nothing(provider):
     provider._cron_skipped = False
     provider._initialized = True
     pre = provider._worker_queue.qsize()
-    hint = provider.on_pre_compress([{"role": "user", "content": "hi"}])
-    assert "mempalace_search" in hint
+    # Nothing is filed yet when the hook returns, so it gives the
+    # summarizer no hint that the window is safe to discard.
+    assert provider.on_pre_compress([{"role": "user", "content": "hi"}]) == ""
     assert provider._worker_queue.qsize() == pre + 1
 
 
@@ -1631,7 +1632,7 @@ def test_pre_compress_skips_covered_turns_files_missing(initialized_provider):
     ]
     hint = initialized_provider.on_pre_compress(window)
     initialized_provider._worker_queue.join()
-    assert "mempalace_search" in hint
+    assert hint == ""
     assert initialized_provider._collection.count() == pre + 1
 
 
@@ -1769,7 +1770,7 @@ def test_pre_compress_scans_branch_lineage(initialized_provider):
     )
     hint = initialized_provider.on_pre_compress(msgs)
     initialized_provider._worker_queue.join()
-    assert "mempalace_search" in hint
+    assert hint == ""
     assert initialized_provider._collection.count() == pre
 
 

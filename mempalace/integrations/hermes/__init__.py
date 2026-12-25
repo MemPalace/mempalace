@@ -1079,12 +1079,12 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
             self._turn_count = 0
 
     def on_pre_compress(self, messages: List[Dict[str, Any]]) -> str:
-        """Capture turns the primary path missed, then hint the summarizer.
+        """Queue a scan that files the turns the primary path missed.
 
-        The hint is **only** returned when the worker can actually process
-        the payload — if the backend never came up or the queue is
-        saturated, say nothing so the summarizer falls back to its default
-        conservative discarding rather than acting on a false promise.
+        Returns no hint for the summarizer. The scan and its writes run
+        later on the worker, so at this point nothing is known to be filed,
+        and a hint saying the window is safe to discard could be false if
+        the write fails or the process exits first.
         """
         if self._cron_skipped or not self._initialized:
             return ""
@@ -1104,13 +1104,7 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
                 "MemPalace queue full at pre_compress — %d messages not checked for gaps",
                 len(messages or []),
             )
-            return ""
-        return (
-            "MemPalace has every conversation turn in this window filed "
-            "verbatim. Compressed content remains searchable via the "
-            "`mempalace_search` tool — the summarizer can be aggressive "
-            "about discarding raw turns."
-        )
+        return ""
 
     def on_memory_write(
         self,
