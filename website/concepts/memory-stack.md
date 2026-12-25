@@ -34,7 +34,7 @@ The generation process:
 1. Fetches a candidate window of the 2,000 most recently filed drawers
 2. Scores each by importance/emotional weight, breaking ties by filing time
 3. Takes the top 15 moments
-4. Groups by room for readability
+4. Groups by room for readability, the room of the best drawer first
 5. Truncates to fit within 3,200 characters
 
 Step 1 asks the storage backend for the newest drawers directly when it can

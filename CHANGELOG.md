@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **Layer 1 prints the room of its highest-ranked drawer first.** Rooms were
+  printed in alphabetical order before the limit of about 3,200 characters, so
+  the highest-ranked drawer could be cut because its room name sorted late, while
+  lower-ranked ones stayed. Rooms now print in the order of their highest-ranked
+  drawer. (#1629)
+
 - **`mempalace-native` finds the palace of an XDG install.** `stats`, `bench`
   and `search` defaulted `--db` to `~/.mempalace/palace/sqlite_exact.sqlite3`,
   so on an install whose config lives under `$XDG_CONFIG_HOME/mempalace` the

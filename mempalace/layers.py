@@ -535,7 +535,9 @@ class Layer1:
         if not top:
             return "## L1 — No memories yet."
 
-        # Group by room for readability
+        # Group by room for readability. ``top`` is best first and the rooms keep
+        # that order: sorted by name, MAX_CHARS cut the best drawer when its
+        # room came late in the alphabet.
         by_room = defaultdict(list)
         for meta, doc in top:
             room = meta.get("room", "general")
@@ -546,7 +548,7 @@ class Layer1:
         lines = []
 
         total_len = 0
-        for room, entries in sorted(by_room.items()):
+        for room, entries in by_room.items():
             # A name stored before miners validated it can hold newlines or be
             # any length. This line is only a label, so it stays on one line and
             # must not crowd out the story.
