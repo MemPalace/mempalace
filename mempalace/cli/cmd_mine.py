@@ -231,18 +231,14 @@ def cmd_mine(args):
         # instead of a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
-    except (EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
+    except (EmbeddingAPIError, EmbeddingModelDownloadError, HnswDiskGuardError) as exc:
         # The openai-compat endpoint refused the connection, failed, or sent
         # something other than embeddings; or the first embed of an offline
-        # machine could not fetch MiniLM. The miner has already printed its
-        # "Mine aborted" summary (drawers filed so far are kept, and a re-run
-        # resumes); the cause needs one line, not a traceback.
-        print(f"mempalace: {exc}", file=sys.stderr)
-        sys.exit(1)
-    except HnswDiskGuardError as exc:
-        # The disk is nearly full or an HNSW segment is running away. The
-        # write was refused before it reached Chroma, and the message already
-        # says what to do.
+        # machine could not fetch MiniLM; or the disk is nearly full or an HNSW
+        # segment is running away, and the write was refused before it reached
+        # Chroma. The miner has already printed its "Mine aborted" summary
+        # (drawers filed so far are kept, and a re-run resumes); the cause needs
+        # one line, not a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except MineValidationError as exc:
