@@ -1657,7 +1657,9 @@ def test_cmd_repair_no_palace(mock_config_cls, tmp_path, capsys):
     mock_config_cls.return_value.palace_path = str(tmp_path / "nonexistent")
     args = argparse.Namespace(palace=None)
     with patch("mempalace.backends.chroma.ChromaBackend"):
-        cmd_repair(args)
+        with pytest.raises(SystemExit) as exc:
+            cmd_repair(args)
+    assert exc.value.code == 1
     out = capsys.readouterr().out
     assert "No palace found" in out
 
@@ -1669,7 +1671,9 @@ def test_cmd_repair_requires_palace_database(mock_config_cls, tmp_path, capsys):
     mock_config_cls.return_value.palace_path = str(palace_dir)
     args = argparse.Namespace(palace=None)
     with patch("mempalace.backends.chroma.ChromaBackend"):
-        cmd_repair(args)
+        with pytest.raises(SystemExit) as exc:
+            cmd_repair(args)
+    assert exc.value.code == 1
     out = capsys.readouterr().out
     assert "No palace database found" in out
 
@@ -1685,7 +1689,9 @@ def test_cmd_repair_error_reading(mock_config_cls, tmp_path, capsys):
     mock_backend = MagicMock()
     mock_backend.get_collection.side_effect = Exception("corrupt db")
     with patch("mempalace.backends.chroma.ChromaBackend", return_value=mock_backend):
-        cmd_repair(args)
+        with pytest.raises(SystemExit) as exc:
+            cmd_repair(args)
+    assert exc.value.code == 1
     out = capsys.readouterr().out
     assert "Error reading palace" in out
 
@@ -1713,10 +1719,86 @@ def test_cmd_repair_error_reading_points_to_from_sqlite_not_remine(
     mock_backend = MagicMock()
     mock_backend.get_collection.return_value = mock_col
     with patch("mempalace.backends.chroma.ChromaBackend", return_value=mock_backend):
-        cmd_repair(args)
+        with pytest.raises(SystemExit) as exc:
+            cmd_repair(args)
+    assert exc.value.code == 1
     out = capsys.readouterr().out
     assert "mempalace repair --mode from-sqlite --archive-existing" in out
     assert "may need to be re-mined" not in out
+
+
+def _repair_palace_with_two_drawers(tmp_path, mock_config_cls):
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    sqlite3.connect(str(palace_dir / "chroma.sqlite3")).close()
+    mock_config_cls.return_value.palace_path = str(palace_dir)
+    mock_config_cls.return_value.collection_name = "mempalace_drawers"
+    mock_col = MagicMock()
+    mock_col.count.return_value = 2
+    mock_col.get.return_value = {
+        "ids": ["d1", "d2"],
+        "documents": ["one", "two"],
+        "metadatas": [{"wing": "w", "room": "r"}] * 2,
+    }
+    return _mock_backend_for(col=mock_col)
+
+
+@pytest.mark.parametrize("yes", [True, False])
+@pytest.mark.parametrize("refusal", ["truncated", "bad-backup"])
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_repair_refusal_exits_nonzero(mock_config_cls, tmp_path, capsys, refusal, yes):
+    stored = 5 if refusal == "truncated" else 2
+    backend = _repair_palace_with_two_drawers(tmp_path, mock_config_cls)
+    if refusal == "bad-backup":
+        (tmp_path / "palace.backup").mkdir()
+    with (
+        patch("mempalace.backends.chroma.ChromaBackend", return_value=backend),
+        patch("mempalace.repair.sqlite_drawer_count", return_value=stored),
+        patch("builtins.input", return_value="y"),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cmd_repair(argparse.Namespace(palace=None, yes=yes))
+    assert exc.value.code == 1
+    expected = "ABORT" if refusal == "truncated" else "Backup validation failed"
+    assert expected in capsys.readouterr().out
+    backend.create_collection.assert_not_called()
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_repair_read_error_after_the_prompt_exits_nonzero(mock_config_cls, tmp_path, capsys):
+    backend = _repair_palace_with_two_drawers(tmp_path, mock_config_cls)
+    broken = MagicMock()
+    broken.get_collection.side_effect = Exception("corrupt db")
+    with (
+        patch("mempalace.backends.chroma.ChromaBackend", side_effect=[backend, broken]),
+        patch("builtins.input", return_value="y"),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cmd_repair(argparse.Namespace(palace=None))
+    assert exc.value.code == 1
+    assert "Error reading palace: corrupt db" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "result, code",
+    [
+        ({"aborted": True, "reason": "palace-missing"}, 1),
+        ({"aborted": True, "reason": "db-missing"}, 1),
+        ({"aborted": True, "reason": "no-clean-value"}, 1),
+        ({"aborted": True, "reason": "writer-active"}, 2),
+        ({"aborted": True, "reason": "user-aborted"}, None),
+        ({"aborted": False}, None),
+    ],
+)
+def test_cmd_repair_max_seq_id_exit_status(tmp_path, result, code):
+    args = argparse.Namespace(palace=str(tmp_path), mode="max-seq-id")
+    with patch("mempalace.repair.repair_max_seq_id", return_value=result):
+        if code is None:
+            cmd_repair(args)
+        else:
+            with pytest.raises(SystemExit) as exc:
+                cmd_repair(args)
+            assert exc.value.code == code
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -2663,7 +2745,7 @@ def test_cmd_repair_trailing_slash_does_not_recurse():
     import os
 
     args = argparse.Namespace(palace="/tmp/fake_palace/")
-    with patch("mempalace.cli.os.path.isdir", return_value=False):
+    with patch("mempalace.cli.os.path.isdir", return_value=False), pytest.raises(SystemExit):
         cmd_repair(args)
     # Verify the rstrip logic: palace_path should not end with separator
     palace_path = os.path.expanduser(args.palace).rstrip(os.sep)

@@ -859,6 +859,32 @@ def test_set_embedder_refuses_a_near_miss_model_before_opening(
         assert not palace.exists()
 
 
+@pytest.mark.parametrize("unknown_model_palace", ["minilm"], indirect=True)
+def test_set_embedder_suggests_a_model_name_the_config_accepts(
+    unknown_model_palace, monkeypatch, capfd
+):
+    """An EmbeddingGemma 2 identity is not a valid ``embedding_model``."""
+    from mempalace.cli import main
+    from mempalace.embedding import _resolve_embedding_model
+
+    _project, palace, _config = unknown_model_palace
+
+    def set_embedder(path):
+        argv = ["mempalace", "--palace", str(path), "palace", "set-embedder"]
+        monkeypatch.setattr("sys.argv", [*argv, "--model", "embeddinggemma2"])
+        main()
+
+    set_embedder(palace)
+    out = capfd.readouterr().out
+    assert "recorded embedder identity: embeddinggemma2:" in out
+    suggested = out.split("MEMPALACE_EMBEDDING_MODEL=")[1].split()[0]
+    assert _resolve_embedding_model(suggested) == "embeddinggemma2"
+
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", suggested)
+    set_embedder(palace.with_name("aligned"))
+    assert "configured model is" not in capfd.readouterr().out
+
+
 @pytest.mark.parametrize("unknown_model_palace", ["embeddinggemm2"], indirect=True)
 def test_mine_source_media_refuses_a_near_miss_cleanly(unknown_model_palace, monkeypatch, capfd):
     project, palace, config = unknown_model_palace

@@ -407,6 +407,7 @@ class TestWriteTools:
         assert result["is_duplicate"] is False
         assert result["vector_disabled"] is True
         assert result["vector_disabled_reason"] == "capacity mismatch"
+        assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["hint"]
 
     def test_checkpoint_files_items_and_writes_diary(self, monkeypatch, config, palace_path, kg):
         _patch_mcp_server(monkeypatch, config, kg)
