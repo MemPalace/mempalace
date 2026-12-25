@@ -63,6 +63,8 @@ services:
       MEMPALACE_QDRANT_API_KEY: ${MEMPALACE_QDRANT_API_KEY:-}
       # Set to cuda/dml/coreml on an accelerated host (see Dockerfile.gpu).
       MEMPALACE_EMBEDDING_DEVICE: ${MEMPALACE_EMBEDDING_DEVICE:-auto}
+      # 0 = a hung write is only logged. See server.env.example before setting it.
+      MEMPALACE_MCP_WRITE_STALL_EXIT_SECS: ${MEMPALACE_MCP_WRITE_STALL_EXIT_SECS:-0}
     ports:
       - "8765:8765"
     volumes:

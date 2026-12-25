@@ -269,6 +269,44 @@ messages between machines.
   in. Set `MEMPALACE_MCP_IDLE_HOURS=0` to disable it, and make sure your
   supervisor restarts on a *clean* exit (`Restart=always` rather than
   `Restart=on-failure`), because the watchdog exits `0`.
+- **A write that hangs**: a ChromaDB write has no timeout. While one hangs,
+  the server keeps the palace's writer lease: searches and status through it
+  wait, and a direct mine from another process is refused. `/healthz` still
+  answers `ok`, so a liveness probe does not notice. The server times each call
+  that writes drawers (add, update, delete, checkpoint, diary, sync, mine):
+
+  | Variable | Default | What the server does after that many seconds |
+  |---|---|---|
+  | `MEMPALACE_MCP_WRITE_STALL_WARN_SECS` | `60` | Logs one warning that names the tool. `0` turns it off |
+  | `MEMPALACE_MCP_WRITE_STALL_EXIT_SECS` | `0` (never) | Logs an error and exits with status `75`, which releases the lease |
+
+  By default the server only warns, and stays blocked until you restart it.
+  Before you set an exit limit:
+
+  - **Something must restart the server.** The systemd, launchd, Compose and
+    Windows files [below](#one-command-deployments) all restart it on status
+    `75`. Do not set a limit on a server you start by hand, or on one an agent
+    session starts for itself.
+  - **Make it longer than your longest mine or sync.** The limit covers the
+    whole call, and a mine that the CLI or a save hook hands to the server is
+    one call. A limit of 600 stops a healthy 15-minute mine. The server logs
+    how long each took, in milliseconds, when it ends:
+    `CALL mempalace_mine write wait=… run=…`.
+  - **The exit is immediate.** Every request in progress loses its connection.
+    The write that hung is not confirmed and is probably not stored, so check
+    before you send it again. A mine keeps the files it finished; run it again
+    for the rest.
+
+  The server checks every 15 seconds at most, so it can act that much late. It
+  times one write at a time: if another write runs between two files of a mine,
+  the rest of that mine is no longer timed. If writes hang again after a
+  restart, the index may be damaged: compare its counts with
+  `mempalace repair-status`.
+- **Logs**: the server logs to stderr. Set `MEMPALACE_LOG_FILE` to a path to
+  append the same lines to a file, with timestamps. Over HTTP, a palace call
+  that waited or ran for `MEMPALACE_SLOW_CALL_WARN_SECS` (default `20`; `0`
+  turns it off) is logged as `SLOW CALL` when it ends. A call that never ends
+  gets no such line, only the warning above.
 - **Fronting proxies (Tailscale, nginx)**: the recommended personal-fleet
   setup is a loopback bind behind a tailnet-only proxy — nothing touches the
   physical LAN and the tailnet provides encryption plus device identity:

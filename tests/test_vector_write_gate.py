@@ -250,3 +250,66 @@ def test_watchdog_thread_not_started_when_both_thresholds_are_zero(monkeypatch):
 
     after = [t.name for t in threading.enumerate()]
     assert after == before
+
+
+def _run_stall_watchdog(monkeypatch, *, tool, elapsed, ticks=2):
+    """Run the watchdog loop in this thread against a write ``elapsed`` seconds old."""
+    from types import SimpleNamespace
+
+    from mempalace import mcp_server
+
+    class _Done(Exception):
+        pass
+
+    clock = {"now": 0.0, "ticks": 0}
+    exits = []
+
+    def _sleep(_seconds):
+        clock["ticks"] += 1
+        if clock["ticks"] > ticks:
+            raise _Done
+
+    def _exit(code):
+        exits.append(code)
+        raise _Done
+
+    loops = []
+    monkeypatch.setattr(
+        mcp_server, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=_sleep)
+    )
+    monkeypatch.setattr(
+        mcp_server.threading,
+        "Thread",
+        lambda target, **_kw: SimpleNamespace(start=lambda: loops.append(target)),
+    )
+    monkeypatch.setattr(mcp_server.os, "_exit", _exit)
+    mcp_server._start_write_stall_watchdog()
+    with mcp_server._write_stall_watch(tool):
+        clock["now"] = elapsed
+        with pytest.raises(_Done):
+            loops[0]()
+    return exits
+
+
+def test_stall_warning_names_the_command_that_compares_the_index(monkeypatch, caplog):
+    """``repair --dry-run`` only lists rebuild steps; ``repair-status`` reads both counts."""
+    from mempalace import mcp_server
+
+    monkeypatch.delenv(mcp_server._WRITE_STALL_WARN_ENV, raising=False)
+    monkeypatch.delenv(mcp_server._WRITE_STALL_EXIT_ENV, raising=False)
+    with caplog.at_level("WARNING"):
+        exits = _run_stall_watchdog(monkeypatch, tool="mempalace_add_drawer", elapsed=3600.0)
+
+    assert exits == []  # the default never ends the server
+    warnings = [r.getMessage() for r in caplog.records if "write path" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "mempalace repair-status" in warnings[0]
+
+
+def test_stall_exit_limit_covers_a_whole_mine(monkeypatch):
+    """Documented in remote-server.md: the limit must be above the longest mine."""
+    from mempalace import mcp_server
+
+    monkeypatch.setenv(mcp_server._WRITE_STALL_EXIT_ENV, "600")
+    assert _run_stall_watchdog(monkeypatch, tool="mempalace_mine", elapsed=599.0) == []
+    assert _run_stall_watchdog(monkeypatch, tool="mempalace_mine", elapsed=600.0) == [75]

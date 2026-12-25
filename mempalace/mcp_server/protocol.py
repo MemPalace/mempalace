@@ -1374,7 +1374,7 @@ def _start_write_stall_watchdog() -> None:
                     "%s has been inside the palace write path for %.0fs and has not "
                     "returned. chromadb writes have no timeout: this server now answers "
                     "nothing else and holds the writer lease, so peer sessions are "
-                    "read-only. Check `mempalace repair --dry-run` for HNSW divergence; "
+                    "read-only. Check `mempalace repair-status` for HNSW divergence; "
                     "restarting this MCP server releases the locks.",
                     tool,
                     elapsed,
