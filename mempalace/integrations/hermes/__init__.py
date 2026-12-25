@@ -143,9 +143,9 @@ def _l1_story_from_collection(
             if val is not None:
                 try:
                     importance = float(val)
+                    break
                 except (TypeError, ValueError):
-                    pass
-                break
+                    continue
         recency = str(meta.get("filed_at") or "")
         scored.append((importance, recency, meta, doc))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
