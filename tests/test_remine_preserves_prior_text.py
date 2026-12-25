@@ -152,14 +152,14 @@ def test_a_failed_journal_append_replaces_nothing_and_the_next_mine_converges(
     def full_disk(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(revisions, "append_drawer_revisions", full_disk)
-    convo.write(_answer("replacement"))
-    _touch(convo.doc)
-    with pytest.raises(MineFileErrors):
-        convo.mine()
-    assert sorted(doc for _, doc, _ in convo.rows()) == before
+    with monkeypatch.context() as failure_patch:
+        failure_patch.setattr(revisions, "append_drawer_revisions", full_disk)
+        convo.write(_answer("replacement"))
+        _touch(convo.doc)
+        with pytest.raises(MineFileErrors):
+            convo.mine()
+        assert sorted(doc for _, doc, _ in convo.rows()) == before
 
-    monkeypatch.undo()
     convo.mine()
     assert all("replacement" in doc for _, doc, _ in convo.rows())
     assert sorted(r["content"] for r in load_drawer_revisions(convo.palace)) == before

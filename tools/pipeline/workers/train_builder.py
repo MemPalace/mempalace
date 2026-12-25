@@ -1,17 +1,18 @@
-"""Phase 2 Track 1 Train Builder: assembles atomic-commit wave branches + Neon Blind Audit Packets.
+"""Phase 2 Track 1 Train Builder: assembles atomic-commit wave branches + Blind Audit Packets.
 
 Multi-layer defense-in-depth per stacked PR:
   Layer 0: Clean git merge onto `train/<wave_id>` in an isolated worktree + ruff + AST invariants
-  Layer 1: `embeddinggemma-2` existing-helper & sibling-handler lookup
+  Layer 1: embedding-based existing-helper & sibling-handler lookup
   Layer 3: `/v1/systemone` veto-only surgical defect gate (NEVER approves!)
   Layer 4: Per-commit impacted `pytest` verification + auto-quarantine on failure
-  Output:  Local atomic-commit branch (`Co-authored-by` preserved) + Neon Blind Wave Audit Packet.
+  Output:  Local atomic-commit branch (`Co-authored-by` preserved) + Blind Wave Audit Packet.
            Never pushes to GitHub or merges without explicit human approval.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -27,6 +28,12 @@ from tools.pipeline.review.systemone_gate import GateDecision, SystemOneDefectGa
 logger = logging.getLogger("tools.pipeline.train_builder")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+
+# One `Name <local@domain>` identity: no angle brackets in the name, no
+# whitespace in the address, no control characters anywhere.
+CO_AUTHOR_IDENTITY_RE = re.compile(
+    r"[^<>\x00-\x1f\x7f]*[^<>\s\x00-\x1f\x7f] <[^<>\s\x00-\x1f\x7f]+@[^<>\s\x00-\x1f\x7f]+>"
+)
 
 
 @dataclass
@@ -199,33 +206,62 @@ class TrainBuilder:
         base_ref: str,
         fallback_co_author: str,
     ) -> list[str]:
-        """Extract `Co-authored-by:` trailers from non-merge content commits (never merge commits)."""
-        # One line per commit author, then one per `Co-authored-by:` trailer the
-        # contributor wrote: the squash drops the original messages, so trailers
-        # not copied here would lose their credit.
+        """Credit the authors of non-merge content commits, plus the co-authors they named."""
+        # The squash drops the original messages, so a `Co-authored-by:` trailer
+        # the contributor wrote would lose its credit unless it is copied here.
+        seen: set[str] = set()
+        trailers: list[str] = []
+        for identity in [
+            *self._commit_author_identities(pr_ref, base_ref),
+            *self._trailer_identities(pr_ref, base_ref),
+        ]:
+            low = identity.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            trailers.append(f"Co-authored-by: {identity}")
+        if not trailers and fallback_co_author:
+            trailers.append(fallback_co_author)
+        return trailers
+
+    def _commit_author_identities(self, pr_ref: str, base_ref: str) -> list[str]:
+        proc = self._git(["log", "--no-merges", "--format=%an <%ae>", f"{base_ref}..{pr_ref}"])
+        if proc.returncode != 0:
+            return []
+        return [ln.strip() for ln in proc.stdout.splitlines() if "<" in ln]
+
+    def _trailer_identities(self, pr_ref: str, base_ref: str) -> list[str]:
+        """`Name <email>` values of `Co-authored-by:` trailers in the source commits.
+
+        Trailer text is free-form and written by the contributor, so anything that
+        is not a single well-formed identity is dropped rather than copied into a
+        commit message on the target branch.
+        """
         proc = self._git(
             [
                 "log",
                 "--no-merges",
-                "--format=%an <%ae>%n%(trailers:key=Co-authored-by,valueonly,unfold)",
+                "--format=%(trailers:key=Co-authored-by,valueonly,unfold)",
                 f"{base_ref}..{pr_ref}",
             ]
         )
-        seen: set[str] = set()
-        trailers: list[str] = []
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                identity = line.strip()
-                if not identity or "<" not in identity:
-                    continue
-                low = identity.lower()
-                if low in seen:
-                    continue
-                seen.add(low)
-                trailers.append(f"Co-authored-by: {identity}")
-        if not trailers and fallback_co_author:
-            trailers.append(fallback_co_author)
-        return trailers
+        if proc.returncode != 0:
+            return []
+        identities: list[str] = []
+        for line in proc.stdout.splitlines():
+            identity = line.strip()
+            if identity and CO_AUTHOR_IDENTITY_RE.fullmatch(identity):
+                identities.append(identity)
+        return identities
+
+    def _trailer_only_credits(self, pr_ref: str, base_ref: str) -> list[str]:
+        """Trailer identities that authored no commit in the PR: credit nobody can verify from git."""
+        authors = {a.lower() for a in self._commit_author_identities(pr_ref, base_ref)}
+        credits: list[str] = []
+        for identity in self._trailer_identities(pr_ref, base_ref):
+            if identity.lower() not in authors and identity not in credits:
+                credits.append(identity)
+        return credits
 
     def _build_commit_message(
         self,
@@ -471,12 +507,17 @@ class TrainBuilder:
                         )
                         continue
                 elif doc_flags or structural_flags:
-                    s1_decision = GateDecision.FLAG_FOR_NEON.value
+                    s1_decision = GateDecision.FLAG_FOR_REVIEW.value
 
                 # 4. Commit atomically preserving true non-merge content authors (never merge commits)
                 co_authors = self._resolve_content_co_authors(
                     pr_ref, wave.target_branch, item.co_author
                 )
+                for credit in self._trailer_only_credits(pr_ref, wave.target_branch):
+                    flags.append(
+                        f"Co-author credit `{credit}` comes from a trailer the contributor wrote, "
+                        "not from a commit author — confirm before merging"
+                    )
                 commit_msg = self._build_commit_message(item, co_authors=co_authors)
                 commit_proc = self._git(["commit", "-m", commit_msg], cwd=worktree_path)
                 if commit_proc.returncode != 0:
@@ -554,7 +595,7 @@ class TrainBuilder:
                     )
                 )
 
-            # Write combined wave diff + Neon Blind Wave Audit Packet
+            # Write combined wave diff + Blind Wave Audit Packet
             diff_file = out_dir / f"{wave.wave_id}.diff"
             packet_file = out_dir / f"{wave.wave_id}.md"
             combined_diff = self._git(
@@ -562,7 +603,7 @@ class TrainBuilder:
             ).stdout
             diff_file.write_text(combined_diff, encoding="utf-8")
             packet_file.write_text(
-                self._render_neon_audit_packet(wave, result, diff_file),
+                self._render_audit_packet(wave, result, diff_file),
                 encoding="utf-8",
             )
             result.diff_path = str(diff_file)
@@ -575,16 +616,16 @@ class TrainBuilder:
         return result
 
     @staticmethod
-    def _render_neon_audit_packet(
+    def _render_audit_packet(
         wave: SubsystemWave,
         res: TrainBuildResult,
         diff_file: Path,
     ) -> str:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         lines = [
-            f"# Neon Blind Wave Audit Packet — `{wave.wave_id}`",
+            f"# Blind Wave Audit Packet — `{wave.wave_id}`",
             "",
-            f"> **Generated**: {now} | **Branch**: `{res.branch_name}` -> `{res.base_ref}` | **Status**: AWAITING NEON & HUMAN APPROVAL",
+            f"> **Generated**: {now} | **Branch**: `{res.branch_name}` -> `{res.base_ref}` | **Status**: AWAITING HUMAN APPROVAL",
             "> **Safety Policy**: Local NInfer `/v1/systemone` is **veto/flag-only** and NEVER approves PRs. Review this packet before pushing or opening a Train PR.",
             "",
             f"- **Landed Atomic Commits**: **{len(res.landed)}**",
@@ -604,7 +645,7 @@ class TrainBuilder:
 
         flagged = [lc for lc in res.landed if lc.flags or lc.helper_overlaps]
         if flagged:
-            lines.extend(["", "## 2. Layer 1 & Layer 3 Flags for Neon Attention", ""])
+            lines.extend(["", "## 2. Layer 1 & Layer 3 Flags for Reviewer Attention", ""])
             for lc in flagged:
                 lines.append(f"### PR #{lc.pr_number} (`{lc.commit_sha[:8]}`)")
                 for fl in lc.flags:

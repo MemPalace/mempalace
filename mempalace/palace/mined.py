@@ -345,10 +345,16 @@ def prefetch_mined_set(
     # some group is complete, and never while any of its rows is unprovable.
     groups: dict[str, dict] = {}
     unprovable: set = set()
+    # Per source_file: the state its registry row names. A re-file that left
+    # an appended transcript's settled drawers alone (see write_file_drawers)
+    # can leave an older state complete too; the registry row, written last,
+    # names the one the file was last filed at.
+    marked: dict = {}
 
     def _reset():
         groups.clear()
         unprovable.clear()
+        marked.clear()
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
@@ -376,6 +382,8 @@ def prefetch_mined_set(
             entry[2] = True
         else:
             entry[1] = max(entry[1], chunk_total)
+        if meta.get("ingest_mode") == "registry":
+            marked[src] = state_key
 
     def _scan_all():
         _scan_collection_metadata(collection, _MINED_SCAN_KEYS, _absorb, _reset)
@@ -408,6 +416,10 @@ def prefetch_mined_set(
     for src, by_state in groups.items():
         if src in unprovable:
             continue
+        if src in marked:
+            # A registry row makes its own state complete: it carries no chunk_total.
+            mined[src] = marked[src]
+            continue
         for state_key, (count, largest, untracked) in by_state.items():
             # Legacy / registry rows carry no completion marker: trusted.
             if untracked or count >= largest:
@@ -429,6 +441,22 @@ _PROJECT_MINED_KEYS = (
     "adapter_name",
     "id_recipe",
 )
+
+
+# Most files the project-miner prefetch scopes a Qdrant scan to. The scan
+# runs one scroll per _MATCH_ANY_BATCH files (see backends/qdrant.py).
+_QDRANT_SCOPE_MAX_FILES = 50000
+
+
+def _is_qdrant_collection(inner) -> bool:
+    """True for a Qdrant collection, without importing the Qdrant backend.
+
+    A QdrantCollection can only exist once its module is loaded, so a
+    palace on another backend never pays for loading it here.
+    """
+    module = sys.modules.get("mempalace.backends.qdrant")
+    cls = getattr(module, "QdrantCollection", None) if module is not None else None
+    return cls is not None and isinstance(inner, cls)
 
 
 def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tuple]]:
@@ -456,13 +484,18 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     from ..backends.sqlite_exact import SQLiteExactCollection
 
     inner = collection._inner if isinstance(collection, EmbeddingCollection) else collection
-    scope = (
-        {"source_file": wanted}
-        if isinstance(inner, SQLiteExactCollection)
-        and 1 <= len(wanted) <= 5000
-        and all(isinstance(x, str) for x in wanted)
-        else None
-    )
+    if not wanted or not all(isinstance(x, str) for x in wanted):
+        scope = None
+    elif isinstance(inner, SQLiteExactCollection):
+        scope = {"source_file": wanted} if len(wanted) <= 5000 else None
+    elif _is_qdrant_collection(inner):
+        # Pushed down as match.any on the indexed metadata.source_file field,
+        # in bounded batches; without this every mine streams every drawer of
+        # the palace. Past the cap the mine covers so much of the palace that
+        # one full scan is cheaper than a scroll per batch.
+        scope = {"source_file": wanted} if len(wanted) <= _QDRANT_SCOPE_MAX_FILES else None
+    else:
+        scope = None
     rows = _fast_collection_metadata(
         collection, _PROJECT_MINED_KEYS, require_key="source_file", equals=scope
     )

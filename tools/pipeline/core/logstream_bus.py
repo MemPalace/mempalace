@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 from typing import Any, Optional
 
@@ -17,11 +18,13 @@ class LogstreamBus:
 
     def __init__(
         self,
-        agent_id: str = "windows:antigravity:mempalace",
+        agent_id: Optional[str] = None,
         palace_dir: Optional[str] = None,
         dry_run: bool = False,
     ):
-        self.agent_id = agent_id
+        self.agent_id = agent_id or os.environ.get(
+            "MEMPALACE_PIPELINE_AGENT_ID", "pipeline:mempalace"
+        )
         self.palace_dir = palace_dir
         self.dry_run = dry_run
 

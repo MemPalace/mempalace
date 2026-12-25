@@ -36,6 +36,19 @@ MEMPAL_STATE_DIR="${MEMPAL_STATE_DIR:-$HOME/.mempalace/hook_state}"
 mkdir -p "$MEMPAL_STATE_DIR" 2>/dev/null
 MEMPAL_CURSOR_LOG="$MEMPAL_STATE_DIR/cursor_hook.log"
 
+# Use the installed CLI's interpreter for routing and mining. The Python
+# used for parsing Cursor input may not have MemPalace installed.
+mempal_cursor_mine() {
+    if [ -n "${MEMPAL_PYTHON:-}" ]; then
+        "$MEMPAL_PYTHON" -c 'import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import runpy
+runpy.run_module("mempalace", run_name="__main__", alter_sys=True)' mine --hook-routing "$@"
+    else
+        mempalace mine --hook-routing "$@"
+    fi
+}
+
 # ── Python interpreter resolution ─────────────────────────────────────
 #
 # Same contract as the Claude Code hooks:
