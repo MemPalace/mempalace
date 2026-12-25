@@ -2230,6 +2230,33 @@ def hook_precompact(data: dict, harness: str):
     _output({})
 
 
+_AUTO_SAVE_HOOK_CONFIG_KEYS = {
+    "stop": "stop",
+    "precompact": "pre_compact",
+    "session-end": "session_end",
+}
+
+
+def _hook_auto_save_enabled(hook_name: str) -> bool:
+    """Return effective auto-save enablement for one dispatched hook.
+
+    ``hooks.auto_save`` and ``MEMPALACE_HOOKS_AUTO_SAVE`` remain the master
+    switch. Individual ``hooks.stop``, ``hooks.pre_compact``, and
+    ``hooks.session_end`` booleans may opt out independently. Missing or
+    non-boolean per-hook values preserve the historical enabled behavior.
+    """
+    config_key = _AUTO_SAVE_HOOK_CONFIG_KEYS.get(hook_name)
+    if config_key is None:
+        return True
+    try:
+        config = MempalaceConfig()
+        return config.hooks_auto_save_for(config_key, on_invalid=_log)
+    except Exception:
+        # Preserve the existing save-on-config-read-failure behavior: a broken
+        # config read must not silently suppress memory capture.
+        return True
+
+
 def run_hook(hook_name: str, harness: str):
     """Main entry point: read stdin JSON, dispatch to hook handler."""
     try:
@@ -2249,5 +2276,20 @@ def run_hook(hook_name: str, harness: str):
     if handler is None:
         print(f"Unknown hook: {hook_name}", file=sys.stderr)
         sys.exit(1)
+
+    if not _hook_auto_save_enabled(hook_name):
+        if hook_name == "session-end":
+            session_id = "unknown"
+            transcript_path = ""
+            try:
+                parsed = _parse_harness_input(data, harness)
+                session_id = parsed["session_id"]
+                transcript_path = parsed["transcript_path"]
+            except Exception:
+                pass
+            _clear_session_last_save(session_id)
+            _clear_transcript_cursor(transcript_path)
+        _output({})
+        return
 
     handler(data, harness)
