@@ -119,10 +119,10 @@ def test_a_failed_write_keeps_the_previous_entries(diary, monkeypatch):
     def crash(self, *args, **kwargs):
         raise RuntimeError("killed during the write")
 
-    monkeypatch.setattr(col_type, "upsert", crash)
-    with pytest.raises(RuntimeError):
-        ingest_diaries(str(diary_dir), palace)
-    monkeypatch.undo()
+    with monkeypatch.context() as failure_patch:
+        failure_patch.setattr(col_type, "upsert", crash)
+        with pytest.raises(RuntimeError):
+            ingest_diaries(str(diary_dir), palace)
 
     assert _rows(palace, path) == before
     ingest_diaries(str(diary_dir), palace)
