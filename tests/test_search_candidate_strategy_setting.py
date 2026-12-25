@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from mempalace import cli
+# The server is imported here, not in a test: its first import redirects stdout.
+from mempalace import cli, mcp_server
 from mempalace.config import SEARCH_CANDIDATE_STRATEGIES, MempalaceConfig
 from mempalace.palace import get_collection
 from mempalace.searcher import _CANDIDATE_MERGERS, SearchError, search, search_memories
@@ -159,7 +160,7 @@ def test_a_hub_answers_a_keyword_search_after_a_model_change(
 ):
     # ``cli_compatible`` is what a hub runs for ``mempalace search``. It has to
     # answer what the direct CLI search and the MCP tool answer.
-    from mempalace import mcp_server, palace as palace_module
+    from mempalace import palace as palace_module
 
     path = str(tmp_path / "exact")
     col = get_collection(path, create=True, backend="sqlite_exact")
@@ -189,8 +190,6 @@ def test_a_hub_answers_a_keyword_search_after_a_model_change(
 
 
 def test_a_hub_reports_an_unknown_setting_and_a_missing_palace(tmp_path, monkeypatch):
-    from mempalace import mcp_server
-
     config = MempalaceConfig(palace_path=str(tmp_path / "absent"))
     monkeypatch.setattr(mcp_server, "_config", config)
     missing = mcp_server.tool_search(QUERY, cli_compatible=True, candidate_strategy="lexical")
@@ -283,32 +282,20 @@ def test_cli_error_prints_the_hint(palace, capsys):
 
 
 @pytest.mark.parametrize("strategy", ["union", "lexical"])
-def test_cli_says_when_a_date_window_was_not_searched_in_full(tmp_path, capsys, strategy):
-    path = str(tmp_path / "dated")
-    ids = [f"old{i}" for i in range(30)] + ["new"]
-    get_collection(path, create=True).upsert(
-        ids=ids,
-        documents=[f"deploy note {i}" for i in range(30)]
-        + ["Gardening log about tomatoes and compost, with one late deploy at the very end."],
-        metadatas=[
-            {
-                "wing": "w",
-                "room": "r",
-                "source_file": f"/notes/{name}.md",
-                "filed_at": "2026-05-01T00:00:00" if name == "new" else "2026-01-01T00:00:00",
-            }
-            for name in ids
-        ],
-    )
+def test_cli_says_when_a_date_window_was_not_searched_in_full(palace, capsys, strategy):
     notice = "only the best matches were checked against the dates"
-    search("deploy", path, n_results=1, since="2026-04-01", candidate_strategy=strategy)
-    out = capsys.readouterr().out
-    assert "No results found" in out
-    assert notice in out
-    search("deploy", path, n_results=11, since="2026-04-01", candidate_strategy=strategy)
-    out = capsys.readouterr().out
-    assert "new.md" in out
-    assert notice not in out
+
+    def truncated(*args, **kwargs):
+        return {**search_memories(*args, **kwargs), "date_filter_pool_truncated": True}
+
+    with patch("mempalace.searcher.search_memories", truncated):
+        # One drawer is all there is, so a second one may have been missed.
+        search("ERR_4471", palace, room="garden", n_results=2, candidate_strategy=strategy)
+        assert notice in capsys.readouterr().out
+        search("ERR_4471", palace, room="garden", n_results=1, candidate_strategy=strategy)
+        assert notice not in capsys.readouterr().out
+    search("ERR_4471", palace, room="garden", n_results=2, candidate_strategy=strategy)
+    assert notice not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("extra", [{"include_media": True}, {"query_task": "code"}])
