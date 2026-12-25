@@ -560,7 +560,7 @@ def _keep_moved_drawers(
     limited to some wings has to be told of it. One whose text someone
     also rewrote (:data:`~mempalace.retention.REWRITTEN_KEY`) never came from
     the source, so the mine neither replaces nor removes it. Nor does a project
-    mine touch a drawer moved into its wing out of another wing's copy.
+    or extract mine touch a drawer moved into its wing out of another wing's copy.
 
     Returns ``(drawers, spared, journaled, dropped)``: ``spared`` are the ids of
     those drawers it leaves alone, ``journaled`` the ids of the other drawers found
@@ -611,7 +611,7 @@ def _keep_moved_drawers(
             spared.add(row_id)
         elif ours:
             moved[row_id] = meta
-        elif owner == "project" and prune_wings is not None:
+        elif owner in ("project", "format") and prune_wings is not None:
             if _home_wing(handles[row_id], meta, wings) in wings - prune_wings:
                 spared.add(row_id)
     journaled = {i for i in elsewhere if i not in spared and texts.get(i) not in source_texts}
@@ -713,7 +713,7 @@ def write_file_drawers(
     ``prune_wing`` limits stale-drawer pruning to that destination wing.
     Conversation mining supplies it so a legacy re-mine into another wing
     preserves the original wing's active drawers as well as their text. Project
-    mining does too, with every name that wing's copy is stored under; the
+    and extract mining do too, with every name that wing's copy is stored under; the
     prune then also takes the drawers moved out of that wing whose text the
     source no longer has.
 

@@ -196,8 +196,10 @@ def _same_wing(name, wing) -> bool:
     return bool(slug) and slug == normalize_wing_name(str(wing or ""))
 
 
-def _project_copies(rows: list, wing: str) -> dict:
+def _project_copies(rows: list, wing: str, owner: str = "project") -> dict:
     """Split a source's project drawers by the wing each was mined into.
+
+    ``owner="format"`` does the same for the drawers of an extract mine.
 
     Every wing a file is mined into holds its own copy of it. A drawer someone
     moved to another wing still belongs to the copy of the wing its id names,
@@ -206,7 +208,7 @@ def _project_copies(rows: list, wing: str) -> dict:
     """
     from ..retention import owns
 
-    rows = [(row_id, meta) for row_id, meta in rows if owns("project", meta)]
+    rows = [(row_id, meta) for row_id, meta in rows if owns(owner, meta)]
     wings = {wing, *(meta.get("wing") for _, meta in rows)}
     copies: dict = {}
     for row_id, meta in rows:
@@ -217,7 +219,7 @@ def _project_copies(rows: list, wing: str) -> dict:
 
 
 class ProjectCopy(NamedTuple):
-    """Where a project mine files one source; see :func:`project_copy`."""
+    """Where a project or extract mine files one source; see :func:`project_copy`."""
 
     wing: str
     room: Optional[str]  # None: the room the miner detects
@@ -225,26 +227,33 @@ class ProjectCopy(NamedTuple):
     others: tuple  # wings that hold a copy of their own, which stays
 
 
-def project_copy(collection, source_file: str, wing: str, keep_filed: bool) -> ProjectCopy:
-    """The copy of ``source_file`` that a project mine into ``wing`` writes.
+def project_copy(
+    collection, source_file: str, wing: str, keep_filed: bool, owner: str = "project"
+) -> ProjectCopy:
+    """The copy of ``source_file`` that a mine by ``owner`` into ``wing`` writes.
 
     With ``keep_filed`` nobody named ``wing``: it is the default of the folder.
     A source that only other wings hold then stays where it is, in the copy
     filed last and the room of most of its drawers, instead of getting another.
     """
+    from ..metadata_types import is_bookkeeping
 
     def filed_last(name):
         stamps = [meta.get("source_mtime") for _, meta in copies[name]]
         return max(filter(_is_plain_number, stamps), default=0), len(stamps)
 
-    copies = _project_copies(_source_rows(collection, source_file), wing)
+    copies = _project_copies(_source_rows(collection, source_file), wing, owner)
     names = {name for name in copies if _same_wing(name, wing)}
     room = None
     if keep_filed and copies and not names:
         wing = max(sorted(copies), key=filed_last)
         names = {wing}
-        rooms = [str(meta.get("room") or "general") for _, meta in copies[wing]]
-        room = max(sorted(set(rooms)), key=rooms.count)
+        rooms = [
+            str(meta.get("room") or "general")
+            for row_id, meta in copies[wing]
+            if not is_bookkeeping(meta, row_id)
+        ]
+        room = max(sorted(set(rooms)), key=rooms.count, default=None)
     others = tuple(sorted(name for name in copies if name not in names))
     # None: a drawer without a wing counts to the copy being written.
     return ProjectCopy(wing, room, frozenset({wing, *names, None}), others)
@@ -292,8 +301,8 @@ def file_already_mined(
     When ``wing`` is supplied, only that wing's drawers establish freshness
     and completion. Copies retained in other wings cannot complete a partial
     destination generation or prevent its legacy upgrade. With
-    ``owner="project"`` that wing's drawers are its copy of the file, wherever
-    someone moved them since (see :func:`_project_copies`).
+    ``owner="project"`` or ``"format"`` that wing's drawers are its copy of the
+    file, wherever someone moved them since (see :func:`_project_copies`).
 
     A drawer whose metadata carries ``chunk_total`` is only
     counted toward a match once its stored_mtime group has accumulated at
@@ -328,8 +337,8 @@ def file_already_mined(
     unprovable = False
     rows = _source_rows(collection, source_file)
     if wing is not None:
-        if owner == "project":
-            copies = _project_copies(rows, wing)
+        if owner in ("project", "format"):
+            copies = _project_copies(rows, wing, owner)
             rows = [row for name in copies if _same_wing(name, wing) for row in copies[name]]
         else:
             rows = [row for row in rows if row[1].get("wing") == wing]
