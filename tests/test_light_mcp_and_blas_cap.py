@@ -504,6 +504,46 @@ def test_light_hub_proxy_retries_a_hub_restarted_on_the_same_port(monkeypatch) -
     assert len(writes) == 1
 
 
+def test_light_hub_proxy_does_not_replay_mutating_error_after_restart_retry(monkeypatch) -> None:
+    """Mid-flight failure on a restarted-hub retry must never replay a write locally."""
+    from mempalace.hub_client import HubIdentityError
+
+    old = HubClient("/palace", {"host": "127.0.0.1", "port": 8765, "listener_key": "old-key"})
+    new = HubClient("/palace", {"host": "127.0.0.1", "port": 8765, "listener_key": "new-key"})
+    proxy = mcp_light_server._LightHubProxy(old, "/palace")
+    monkeypatch.setattr(HubClient, "discover", classmethod(lambda cls, _p: new))
+
+    local_calls = []
+    proxy._fallback_local = lambda req, degraded=False: (
+        local_calls.append((req, degraded)) or {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    )
+
+    def forward(request):
+        if proxy.hub is old:
+            raise HubIdentityError("stale listener key")
+        if request.get("method") == "tools/list":
+            return {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}
+        raise urllib.error.URLError("timed out reading response")
+
+    proxy._forward = forward
+    resp = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "palace_exec",
+                "arguments": {"action": "add_drawer", "wing": "w", "room": "r", "content": "hi"},
+            },
+        }
+    )
+    assert resp["error"]["code"] == -32000
+    assert "timed out reading response" in resp["error"]["message"]
+    assert local_calls == []
+    assert proxy._tool_schemas is None
+    assert proxy._wings_cache is None
+
+
 def test_light_server_subprocess_hub_proxy_stays_light(tmp_path) -> None:
     """Running mempalace.mcp_light_server against a live hub never imports chromadb/numpy."""
     from mempalace import server_registry
