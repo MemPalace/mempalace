@@ -60,16 +60,17 @@ def _open_search_collection(
 
 
 def _query_drawers_with_filter_fallback(
-    drawers_col, dkwargs, query, n_results, wing, room, source_file=None
+    drawers_col, dkwargs, query, n_results, wing, room, source_file=None, allow_narrow=True
 ):
-    """Run the filtered drawer query, falling back to an unfiltered query plus a
-    Python-side post-filter when ChromaDB raises on the filtered query.
+    """Retry a failed scoped query while preserving its metadata constraints.
 
-    A ChromaDB HNSW/SQLite index mismatch makes filtered queries fail with
-    "Error finding id" even when unfiltered search works fine — it happens when
-    drawers are ingested via two different paths (e.g. bulk import vs MCP tool
-    calls), leaving the vector index inconsistent with the metadata store. We
-    retry unfiltered (over-fetching) and re-apply the wing/room/source_file filter in Python.
+    Try a wide unfiltered pool first, then optionally a narrow scoped query.
+    These are degraded retrieval attempts, not index repair or a recall guarantee.
+    MCP disables the narrow attempt until its existing reset/retry has run, so
+    a partial narrow result cannot suppress that recovery step. Empty recovery
+    pools advance to the next permitted attempt; only after exhausting those
+    attempts is the error surfaced instead of an empty successful search.
+    All returned rows are checked against wing, room and source scope.
     """
     where = dkwargs.get("where")
     try:
@@ -81,38 +82,78 @@ def _query_drawers_with_filter_fallback(
             "Filtered search failed (%s); falling back to unfiltered + post-filter",
             filter_err,
         )
-        raw = drawers_col.query(
-            query_texts=[query],
-            n_results=min(n_results * 15, 500),
-            include=["documents", "metadatas", "distances"],
-        )
-        raw_docs = _first_or_empty(raw, "documents")
-        raw_ids = _aligned_query_ids(raw, len(raw_docs))
-        fids, fdocs, fmetas, fdists = [], [], [], []
+        # Keep width and scope explicit: a wide width equal to n_results
+        # must still be unfiltered. Preserve an already widened refill pool;
+        # shrinking back to the original page's width can hide distinct hits.
+        wide_n = max(dkwargs["n_results"], _candidate_pool_size(n_results, True))
+        attempts = [(wide_n, None)]
+        if allow_narrow:
+            attempts.append((n_results, where))
+        last_err = filter_err
         wings = set(palace_wing_aliases(wing, drawers_col)) if wing else None
-        for stored_drawer_id, doc, meta, dist in zip(
-            raw_ids,
-            raw_docs,
-            _first_or_empty(raw, "metadatas"),
-            _first_or_empty(raw, "distances"),
-        ):
-            meta = meta or {}
-            if wings and meta.get("wing") not in wings:
+        for candidate_n, candidate_where in attempts:
+            query_kwargs = {
+                "query_texts": [query],
+                "n_results": candidate_n,
+                "include": ["documents", "metadatas", "distances"],
+            }
+            if candidate_where is not None:
+                query_kwargs["where"] = candidate_where
+            try:
+                raw = drawers_col.query(**query_kwargs)
+            except Exception as candidate_err:
+                if _model_error_class(candidate_err) is not None:
+                    raise
+                last_err = candidate_err
                 continue
-            if room and meta.get("room") != room:
-                continue
-            if source_file and meta.get("source_file") != source_file:
-                continue
-            fids.append(stored_drawer_id)
-            fdocs.append(doc)
-            fmetas.append(meta)
-            fdists.append(dist)
-        return {
-            "ids": [fids],
-            "documents": [fdocs],
-            "metadatas": [fmetas],
-            "distances": [fdists],
-        }
+            raw_docs = _first_or_empty(raw, "documents")
+            raw_ids = _aligned_query_ids(raw, len(raw_docs))
+            fids, fdocs, fmetas, fdists = [], [], [], []
+            for stored_drawer_id, doc, meta, dist in zip(
+                raw_ids,
+                raw_docs,
+                _first_or_empty(raw, "metadatas"),
+                _first_or_empty(raw, "distances"),
+            ):
+                meta = meta or {}
+                if wings and meta.get("wing") not in wings:
+                    continue
+                if room and meta.get("room") != room:
+                    continue
+                if source_file and meta.get("source_file") != source_file:
+                    continue
+                fids.append(stored_drawer_id)
+                fdocs.append(doc)
+                fmetas.append(meta)
+                fdists.append(dist)
+            # Log the surviving scope and explicitly identify degraded recall.
+            logger.warning(
+                "Filter-fallback (recovery + post-filter) after a filtered "
+                "failure at width=%d: recovery pool=%d row(s), %d row(s) "
+                "survived the wing/room/source_file post-filter (wing=%r "
+                "room=%r source_file=%r); recovered results may be incomplete.",
+                candidate_n,
+                len(raw_docs),
+                len(fids),
+                wing,
+                room,
+                source_file,
+            )
+            if fids:
+                return {
+                    "ids": [fids],
+                    "documents": [fdocs],
+                    "metadatas": [fmetas],
+                    "distances": [fdists],
+                    "_filter_fallback": True,
+                }
+            # A wide pool dominated by another scope does not rule out the
+            # permitted narrow filtered query. Do not return an empty success
+            # or skip that recovery; the initial MCP gate still forbids it.
+            continue
+
+        # Every permitted attempt failed or had no in-scope rows.
+        raise last_err from None
 
 
 def _backend_capabilities(col) -> frozenset:
@@ -122,6 +163,12 @@ def _backend_capabilities(col) -> frozenset:
         backend = getattr(inner, "_backend", None) if inner is not None else None
     caps = getattr(backend, "capabilities", None) if backend is not None else None
     return caps if isinstance(caps, (set, frozenset)) else frozenset()
+
+
+# Only the first five closet rows can carry a rank boost, so fetching fewer
+# than that at a small ``n_results`` would boost fewer sources than the same
+# query does at a larger one.
+_MIN_CLOSET_HITS = 5
 
 
 def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> dict:
@@ -162,7 +209,7 @@ def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> d
             )
         ]
 
-    n_hits = max(1, n_results * 2)
+    n_hits = max(_MIN_CLOSET_HITS, n_results * 2)
     rows = fetch(n_hits)
     closets = [row for row in rows if not is_aaak_row(row[1])]
     if len(closets) < len(rows) and len(rows) >= n_hits:
@@ -299,6 +346,7 @@ def search_memories(
     _pool_scale: int = 1,
     include_media: bool = False,
     query_task: str = "search",
+    allow_narrow: bool = True,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -340,13 +388,15 @@ def search_memories(
             load.
         candidate_strategy: How candidates for the hybrid re-rank are gathered.
 
-            * ``"vector"`` (default) — preserves historical behavior: top
-              ``n_results * 4`` rows from the vector index are the rerank pool.
-              Cheap; works well when query and target docs agree in the
-              embedding space.
-            * ``"union"`` — also pull top ``n_results * 3`` lexical candidates
-              through the backend's ``lexical_search`` capability and merge
-              them into the rerank pool (deduped by source_file). Catches docs
+            * ``"vector"`` (default) — the top rows from the vector index
+              are the rerank pool: ``n_results * 4`` of them, and never
+              fewer than ``_MIN_RERANK_POOL``, so small requests do not
+              starve the rerank pool. Works well when
+              query and target docs agree in the embedding space.
+            * ``"union"`` — also pull the top lexical candidates
+              (``n_results * 3``, with the same floor) through the backend's
+              ``lexical_search`` capability and merge them into the whole
+              vector pool (deduped by stored chunk). Catches docs
               with strong BM25 signal that are vector-distant from the query.
               Perf depends on the selected backend; opt in until the cost is
               characterized.
@@ -361,6 +411,11 @@ def search_memories(
             ``MEMPAL_LANG`` or ``config.json["lang"]``. Palaces without an
             explicit language skip filtering entirely, preserving pre-PR
             byte-identical scoring.
+        allow_narrow: When True (default), the filter-fallback helper may
+            retry the drawer query at the narrow ``n_results`` width.
+            MCP passes False until its existing index reset/retry has run,
+            preventing partial narrow results from bypassing that recovery.
+            Propagated unchanged when duplicate folding widens the pool.
     """
     # Validate the strategy eagerly so invalid values fail the same way
     # regardless of whether the call routes through the vector path or
@@ -481,7 +536,14 @@ def search_memories(
         if where:
             dkwargs["where"] = where
         drawer_results = _query_drawers_with_filter_fallback(
-            drawers_col, dkwargs, query, n_results, wing, room, source_file
+            drawers_col,
+            dkwargs,
+            query,
+            n_results,
+            wing,
+            room,
+            source_file,
+            allow_narrow=allow_narrow,
         )
     except Exception as e:
         # The configured embedding function could not be built: the
@@ -582,15 +644,13 @@ def search_memories(
     scored.sort(key=lambda h: h["_sort_key"])
     hits = scored[:pre_enrichment_limit]
 
-    hits = _enrich_closet_hits(hits, drawers_col)
-
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K
     # backend lexical candidates. See `_apply_candidate_strategy`.
     # ``max_distance`` is forwarded so union mode checks its BM25-only
     # candidates against the same cutoff where their distance is computable.
-    # The helper also runs the final BM25 hybrid re-rank and strips internal
-    # dedup fields before returning.
+    # The helper also runs the final BM25 hybrid re-rank, attaches closet
+    # neighbor context to the returned hits and strips internal dedup fields.
     hits, strategy_error = _finalize_candidate_hits(
         candidate_strategy=candidate_strategy,
         hits=hits,
@@ -644,8 +704,16 @@ def search_memories(
                 collection_name=collection_name,
                 lang=lang,
                 _pool_scale=_pool_scale * 4,
+                allow_narrow=allow_narrow,
             )
         envelope["distinct_results_truncated"] = True
+    if drawer_results.get("_filter_fallback") is True:
+        envelope["filter_fallback_used"] = True
+        if len(hits) < n_results:
+            # Post-filtering or narrow recovery can leave fewer candidates
+            # than pool_size. That is not evidence the scoped corpus is
+            # exhausted, even when the normal refill predicate is false.
+            envelope["distinct_results_truncated"] = True
     return envelope
 
 

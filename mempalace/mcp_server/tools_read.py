@@ -741,6 +741,7 @@ def tool_search(
         candidate_strategy=candidate_strategy,
         collection_name=_config.collection_name,
         **experimental,
+        allow_narrow=False,
     )
     if _is_transient_index_error(result):
         # Post-bulk-write HNSW flush window: drop caches, give
@@ -763,8 +764,18 @@ def tool_search(
             candidate_strategy=candidate_strategy,
             collection_name=_config.collection_name,
             **experimental,
+            allow_narrow=True,
         )
-        if not _is_transient_index_error(result):
+        if (
+            "error" not in result
+            and isinstance(result.get("results"), list)
+            and not _vector_disabled
+            and not result.get("vector_disabled")
+            and not result.get("filter_fallback_used")
+            and "fallback" not in result
+            and candidate_strategy != "lexical"
+            and result.get("strategy") != "lexical"
+        ):
             result["index_recovered"] = True
     if _vector_disabled:
         result["vector_disabled"] = True
