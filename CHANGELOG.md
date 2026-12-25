@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Improvements
+
+- **Layer 1 picks its moments by what they say.** Wake-up showed up to 15 drawers
+  by importance and filing time alone. It now looks at the text of the first 60 in
+  that order and shows up to 15 of them. Importance stays the first key. Among
+  equals, a drawer with a word that reports a result comes first; text that starts
+  with a lowercase letter or does not read as prose ranks lower. The same text in
+  the same room of the same wing takes one line, and the size limit cuts the
+  lowest-ranked drawers. No LLM call. (#1629)
+
 ### Bug Fixes
 
 - **Layer 1 prints the room of its highest-ranked drawer first.** Rooms were
