@@ -40,6 +40,7 @@ from ._inproc_sqlite import (
 )
 from ._magic import has_sqlite_magic
 from ._sidecar import EMBEDDER_SIDECAR_FILENAME, read_embedder_sidecar, write_embedder_sidecar
+from ._windows_close import close_explicit_client
 from .base import (
     BaseBackend,
     BaseCollection,
@@ -3834,6 +3835,7 @@ class ChromaBackend(BaseBackend):
         self._freshness: dict[str, tuple[int, float]] = {}
         # palace_path -> system generation the cached client was opened on.
         self._system_generation: dict[str, int] = {}
+        self._lifecycle_lock = threading.Lock()
         self._closed = False
         _LIVE_BACKENDS.add(self)
 
@@ -3971,7 +3973,9 @@ class ChromaBackend(BaseBackend):
         * Mtime change uses an epsilon (0.01 s) to tolerate FS timestamp
           granularity without thrashing.
         """
-        if self._closed:
+        with self._lifecycle_lock:
+            closed = self._closed
+        if closed:
             from .base import BackendClosedError  # late import avoids cycles at module load
 
             raise BackendClosedError("ChromaBackend has been closed")
@@ -4055,13 +4059,29 @@ class ChromaBackend(BaseBackend):
             import chromadb
 
             cached = chromadb.PersistentClient(path=palace_path, settings=_client_settings())
-            self._clients[palace_path] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
             # may still be (0, 0.0) on first open.
-            self._freshness[palace_path] = self._db_stat(palace_path)
-            self._system_generation[palace_path] = _SYSTEM_GENERATION
-            _note_own_db_stamp(palace_path, self._freshness[palace_path])
+            stamp = self._db_stat(palace_path)
+            with self._lifecycle_lock:
+                closed = self._closed
+                if not closed:
+                    self._clients[palace_path] = cached
+                    self._freshness[palace_path] = stamp
+                    self._system_generation[palace_path] = _SYSTEM_GENERATION
+            if closed:
+                from .base import BackendClosedError
+
+                # Construction raced shutdown. Never publish the late client;
+                # release it once while the caller still owns this path lock.
+                try:
+                    close_explicit_client(cached, palace_path)
+                except Exception as error:
+                    raise BackendClosedError(
+                        "ChromaBackend closed while opening; late client cleanup failed"
+                    ) from error
+                raise BackendClosedError("ChromaBackend closed while opening")
+            _note_own_db_stamp(palace_path, stamp)
         return cached
 
     def _restamp(self, palace_path: str) -> None:
@@ -4315,24 +4335,47 @@ class ChromaBackend(BaseBackend):
         return ChromaRecentReader(palace_path, collection_name)
 
     def close_palace(self, palace) -> None:
-        """Drop cached handles for ``palace`` and release its SQLite file lock.
+        """Close and evict this backend's cached client for ``palace``.
 
         Accepts ``PalaceRef`` or legacy path str. chromadb's rust-side file
         lock is held until ``PersistentClient.close()`` is called, so plain
         dict eviction would leave the palace path unreopenable and
-        unremovable in the same process.
+        unremovable in the same process. On Windows, a successful last-System
+        close also makes a bounded delete-sharing observation. A sharing timeout
+        is logged as unavailable with an unknown handle owner, not reported as
+        a failed native close or a guarantee of global file release. Unexpected
+        probe errors still propagate. A separate live client sharing that System
+        is left alone; callers needing exclusive access must verify that access.
         """
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if path is None:
             return
         with palace_db_lock(os.path.join(path, "chroma.sqlite3")):
-            _close_client(self._clients.pop(path, None))
-            self._freshness.pop(path, None)
-            self._system_generation.pop(path, None)
+            try:
+                close_explicit_client(self._clients.pop(path, None), path)
+            finally:
+                self._freshness.pop(path, None)
+                self._system_generation.pop(path, None)
 
     def close(self) -> None:
-        self._drain_clients()
-        self._closed = True
+        # Explicit shutdown observes Windows release per palace, without making
+        # cold/stale/global-reset drains acquire additional palace locks. One
+        # failed observation must not leave the other owned clients unclosed.
+        with self._lifecycle_lock:
+            self._closed = True
+            paths = list(self._clients)
+        failure = None
+        for path in paths:
+            try:
+                self.close_palace(path)
+            except Exception as exc:
+                logger.debug("Explicit palace close failed: %s", path, exc_info=True)
+                if failure is None:
+                    failure = exc
+        self._freshness.clear()
+        self._system_generation.clear()
+        if failure is not None:
+            raise failure
 
     def health(self, palace: Optional[PalaceRef] = None) -> HealthStatus:
         if self._closed:
