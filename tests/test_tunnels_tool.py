@@ -111,8 +111,157 @@ def test_prune_removes_generic_dangling_and_duplicate_spellings():
         },
     ]
     kept, report = prune_tunnels(tunnels, WINGS)
-    assert report == {"total": 5, "generic": 1, "dangling": 1, "duplicates": 1, "removed": 3}
+    assert report == {
+        "total": 5,
+        "generic": 1,
+        "dangling": 1,
+        "duplicates": 1,
+        "removed": 3,
+        "kept_shared": [],
+    }
     assert [t["source"]["room"] for t in kept] == ["entity:ChatStore", "decisions"]
+
+
+def _tunnel(wing_a, wing_b, room="decisions"):
+    return {
+        "id": f"{wing_a}/{wing_b}/{room}",
+        "source": {"wing": wing_a, "room": room},
+        "target": {"wing": wing_b, "room": room},
+    }
+
+
+def test_prune_keeps_and_reports_what_another_palace_may_own():
+    theirs = _tunnel("b-api", "b_db")
+    half_theirs = _tunnel("b_api", "gone")
+    their_generic = _tunnel("b_api", "b_db", "entity:content")
+    ours = _tunnel("meshkit", "ringdb")
+    orphans = [_tunnel("meshkit", "gone"), _tunnel("gone", "gone_too")]
+    tunnels = [theirs, half_theirs, their_generic, ours, *orphans]
+
+    kept, report = prune_tunnels(tunnels, WINGS, {"beta": {"b_api", "b-db"}})
+    assert kept == [theirs, half_theirs, their_generic, ours]
+    assert (report["dangling"], report["generic"], report["removed"]) == (2, 0, 2)
+    assert [t for t, _ in report["kept_shared"]] == [theirs, half_theirs, their_generic]
+    assert all("beta" in reason for _, reason in report["kept_shared"])
+
+    # A palace whose wings cannot be listed may own any tunnel that is
+    # dangling here, but not a generic one between two wings of this palace.
+    generic = _tunnel("meshkit", "ringdb", "entity:content")
+    kept, report = prune_tunnels([*tunnels, generic], WINGS, {"beta": None})
+    assert kept == tunnels
+    assert report["generic"] == report["removed"] == 1
+    assert len(report["kept_shared"]) == 5
+
+
+def _palace(path, wings):
+    from mempalace.palace import get_collection
+
+    get_collection(str(path), create=True, backend="sqlite_exact").upsert(
+        ids=[f"drawer_{w}" for w in wings],
+        documents=[f"notes of {w}" for w in wings],
+        metadatas=[{"wing": w, "room": "decisions"} for w in wings],
+        embeddings=[[1.0, 0.0] for _ in wings],
+    )
+    return str(path)
+
+
+def test_cmd_prune_keeps_tunnels_of_a_sibling_palace(tmp_path, capsys):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api", "a_db"])
+    _palace(tmp_path / "beta", ["b_api", "b_db"])
+    # A backup of alpha still lists the wing alpha has since dropped, and a
+    # plain folder is not a palace: neither may keep alpha's orphan alive.
+    _palace(tmp_path / "alpha.pre-migrate.20260101_000000", ["a_api", "a_gone"])
+    (tmp_path / "notes").mkdir()
+    theirs, ours = _tunnel("b_api", "b_db"), _tunnel("a_api", "a_db")
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([theirs, ours, _tunnel("a_api", "a_gone")]))
+    before = tunnel_file.read_bytes()
+
+    args = Namespace(tunnels_action="prune", yes=False, palace=alpha)
+    cli.cmd_tunnels(args)
+    out = capsys.readouterr().out
+    assert "1 of 3 tunnels are artifacts" in out
+    assert "Keeping 1 tunnel(s)" in out
+    assert "b_api/decisions <-> b_db/decisions" in out and "palace 'beta'" in out
+    assert "a_gone" not in out
+    assert tunnel_file.read_bytes() == before
+
+    args.yes = True
+    cli.cmd_tunnels(args)
+    assert "Removed 1." in capsys.readouterr().out
+    assert json.loads(tunnel_file.read_text()) == [theirs, ours]
+
+    # The owning palace can still prune its own orphans.
+    tunnel_file.write_text(json.dumps([theirs, ours, _tunnel("b_api", "b_gone")]))
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=str(tmp_path / "beta")))
+    assert json.loads(tunnel_file.read_text()) == [theirs, ours]
+
+
+def test_cmd_prune_keeps_dangling_tunnels_when_a_sibling_cannot_be_read(tmp_path, capsys):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api", "a_db"])
+    (tmp_path / "remote").mkdir()
+    (tmp_path / "remote" / "qdrant_backend.json").write_text("{}")
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([_tunnel("x_api", "x_db")]))
+    before = tunnel_file.read_bytes()
+
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=alpha))
+    out = capsys.readouterr().out
+    assert "0 of 1 tunnels are artifacts" in out
+    assert "x_api/decisions <-> x_db/decisions" in out and "palace 'remote'" in out
+    assert tunnel_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("content", [bytes(8192), b""], ids=["damaged-header", "truncated"])
+@pytest.mark.parametrize("db_name", ["chroma.sqlite3", "sqlite_exact.sqlite3"])
+def test_cmd_prune_keeps_tunnels_of_a_sibling_with_a_damaged_database(
+    tmp_path, capsys, db_name, content
+):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api", "a_db"])
+    # Backend detection needs a readable SQLite header, so it does not see
+    # this palace. It may still be repaired and must not lose its tunnels.
+    (tmp_path / "beta").mkdir()
+    (tmp_path / "beta" / db_name).write_bytes(content)
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([_tunnel("b_api", "b_db"), _tunnel("a_api", "a_db")]))
+    before = tunnel_file.read_bytes()
+
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=alpha))
+    out = capsys.readouterr().out
+    assert "0 of 2 tunnels are artifacts" in out
+    assert "b_api/decisions <-> b_db/decisions" in out and "palace 'beta'" in out
+    assert tunnel_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "name, is_backup",
+    [
+        ("alpha.backup", True),
+        ("alpha.old.20260101_000000.4242", True),
+        ("alpha.pre-migrate.20260101_000000", True),
+        ("alpha.pre-rebuild-20260101-000000", True),
+        ("alpha.backup-server", False),
+        ("alpha.old.project", False),
+        ("alpha.pre-migrate.notes", False),
+        ("alpha.pre-rebuild-notes", False),
+    ],
+)
+def test_cmd_prune_skips_only_backups_of_this_palace(tmp_path, name, is_backup):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api"])
+    _palace(tmp_path / name, ["b_api", "b_db"])
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([_tunnel("b_api", "b_db")]))
+
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=alpha))
+    assert len(json.loads(tunnel_file.read_text())) == (0 if is_backup else 1)
 
 
 def test_cmd_tunnels_propose_prune_and_dispatch(tmp_path, monkeypatch, capsys):
