@@ -1342,6 +1342,16 @@ class SQLiteVecBackend(BaseBackend):
             raise BackendClosedError("SQLiteVecBackend has been closed")
         if create and read_only:
             raise ValueError("sqlite_vec read-only connections cannot create a palace")
+        # IRIS n4834 finding A: a palace is ONE key. The rw path used to take
+        # the path as passed while the ro handle derives os.path.dirname
+        # (db_path) - a trailing separator gave _clients, _palace_lifetimes
+        # and mine_palace_lock the form 'x/' and the read side 'x', so
+        # close_palace evicted one key and left the read-only lifetime alive:
+        # an explicitly closed palace resurrected on the next ro read.
+        # Normalize once here; every cache key, lifetime token and lease
+        # below is derived from this form (also in _connect_read_only,
+        # close_palace and delete_collection, which lease directly).
+        palace_path = os.path.normpath(palace_path)
         db_path = self._db_path(palace_path)
         if not os.path.isfile(db_path):
             if not create:
@@ -1422,7 +1432,16 @@ class SQLiteVecBackend(BaseBackend):
 
     @classmethod
     def _fts_rowid_drift(cls, conn: sqlite3.Connection) -> bool:
-        """True when docs_fts no longer aliases documents.seq one-to-one."""
+        """True when docs_fts no longer aliases documents.seq one-to-one.
+
+        Named limit (IRIS n4834 finding B, recorded not fixed): the probe
+        watches existence and rowid pairing, not CONTENT. An out-of-band
+        UPDATE of documents.document through a raw connection leaves stale
+        fts text undetected until the row is rewritten - acceptable because
+        fts text is derived by index_text() in Python and no in-house path
+        updates documents.document without writing docs_fts in the same
+        transaction.
+        """
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'fts5_available'").fetchone()
             if not row or row[0] != "1":
@@ -1462,6 +1481,11 @@ class SQLiteVecBackend(BaseBackend):
         -wal/-shm on connect). Never runs _init_schema — a read-only
         inspection must not mutate the palace.
         """
+        # Same one-key rule as _connect (IRIS n4834 finding A): normalize the
+        # db path so _ro_clients, the handle's palace_path attribute (its
+        # dirname) and the lifetime token agree for every spelling of the
+        # same palace (trailing separator, mixed separators on Windows).
+        db_path = os.path.normpath(db_path)
         with self._clients_lock:
             if self._closed:
                 raise BackendClosedError("SQLiteVecBackend has been closed")
@@ -1788,6 +1812,10 @@ class SQLiteVecBackend(BaseBackend):
             palace_path = palace
         if not palace_path:
             raise ValueError("sqlite_vec backend requires a local palace")
+        # Lease-key unity (IRIS n4834 finding A): this method takes
+        # mine_palace_lock directly below, so it must lease the SAME string
+        # every other writer leases - the normalized path.
+        palace_path = os.path.normpath(palace_path)
         # The collection name is concatenated into the DROP DDL below; it must
         # pass the SAME identifier charset the collection constructor enforces
         # (multi-statement is refused by sqlite3.execute, but a rejected name
@@ -1870,6 +1898,10 @@ class SQLiteVecBackend(BaseBackend):
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if not path:
             return
+        # One key per palace (IRIS n4834 finding A): the caches and lifetimes
+        # are keyed normalized, so the eviction must normalize the same way -
+        # otherwise close_palace('x/') pops nothing that 'x' inserted.
+        path = os.path.normpath(path)
         db_path = self._db_path(path)
         with self._clients_lock:
             self._palace_lifetimes.pop(path, None)

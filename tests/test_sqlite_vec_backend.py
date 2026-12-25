@@ -7,6 +7,7 @@ str-path call shape), magic-header detection, and the rowid->doc_id vec table
 migration. Parity with test_sqlite_exact_backend.py.
 """
 
+import os
 import sqlite3
 import struct
 
@@ -972,6 +973,41 @@ def test_close_palace_evicts_writer_and_reader_handles(tmp_path):
     backend2, col2 = _collection(tmp_path)
     assert col2.get(ids=["cp"])["ids"] == ["cp"]
     backend2.close()
+
+
+def test_close_palace_normalizes_trailing_separator(tmp_path):
+    """IRIS n4834 finding A: a trailing-separator palace path keyed the
+    writable handle/lifetime as 'x/' while the read-only handle derived 'x'
+    via os.path.dirname(db_path). close_palace then evicted HALF the palace:
+    the read binding survived the close and RESURRECTED on the next get(),
+    because _refresh_read_handle matched its still-live token. One palace,
+    one normalized key, whatever the spelling."""
+    backend = SQLiteVecBackend()
+    palace_dir = os.path.normpath(str(tmp_path)) + os.sep
+    palace = PalaceRef(id=palace_dir, local_path=palace_dir)
+    col = backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=True)
+    col.add(documents=["ts"], ids=["ts"], embeddings=[_vec(0.3)])
+    ro = backend.get_collection(
+        palace=palace,
+        collection_name="mempalace_drawers",
+        create=False,
+        options={"read_only": True},
+    )
+    key = os.path.normpath(palace_dir)
+    assert set(backend._palace_lifetimes) == {key}, (
+        f"one palace must hold exactly one lifetime key, got {sorted(backend._palace_lifetimes)}"
+    )
+    assert key in backend._clients
+
+    backend.close_palace(palace)
+    assert not backend._palace_lifetimes
+    assert not backend._clients
+    assert not backend._ro_clients
+    with pytest.raises(BackendClosedError):
+        col.get(ids=["ts"])
+    with pytest.raises(BackendClosedError):
+        ro.get(ids=["ts"])
+    backend.close()
 
 
 def test_get_all_metadata_and_rows_are_single_pass(tmp_path):
