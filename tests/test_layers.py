@@ -1038,21 +1038,26 @@ def test_layer2_returns_the_newest_drawers_first(dated_palace):
     ]
 
 
-def test_layer2_newest_page_is_filled_past_bookkeeping_rows(dated_palace):
+@pytest.mark.parametrize("n", [30, 2100])
+def test_layer2_newest_page_is_filled_past_bookkeeping_rows(dated_palace, n):
+    """However many registry rows are newer than the drawers: re-mining a wing of
+    touched transcripts refiles every registry row and no drawer."""
     path, col = dated_palace
-    n = 30
     col.add(
         ids=[f"_reg_{i}" for i in range(n)],
         documents=[f"<registry_{i}>" for i in range(n)],
         metadatas=[
             {"wing": "acme", "room": "_registry", "ingest_mode": "registry"}
-            | {"filed_at": f"2026-03-01T00:00:{i:02d}+00:00"}
+            | {"filed_at": f"2026-03-01T00:{i // 60:02d}:{i % 60:02d}+00:00"}
             for i in range(n)
         ],
         embeddings=[[float(i), 0.5, 1.0] for i in range(n)],
     )
-    recalled = _recalled(MemoryStack(palace_path=path).recall(wing="acme", n_results=3))
-    assert recalled == _L2_NEWEST_FIRST[:3]
+    stack = MemoryStack(palace_path=path)
+    assert _recalled(stack.recall(wing="acme", n_results=3)) == _L2_NEWEST_FIRST[:3]
+    assert _recalled(stack.recall(wing="acme", n_results=20)) == _L2_NEWEST_FIRST
+    registry_only = stack.recall(wing="acme", room="_registry", n_results=3)
+    assert registry_only == "No drawers found for wing=acme room=_registry."
 
 
 def test_layer2_scans_without_documents_when_storage_cannot_order():

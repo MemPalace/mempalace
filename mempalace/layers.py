@@ -263,18 +263,18 @@ def _without_bookkeeping(docs, metas) -> tuple[list, list]:
 _MAX_QUERY_POOL = 1000
 
 
-def _recent_drawer_rows(col, where, n: int, max_scan: int = 2000) -> tuple[list, list, bool]:
-    """The ``n`` most recently filed drawers of a scope, newest first.
+def _recent_drawer_rows(col, where, n: int) -> tuple[list, list]:
+    """``(docs, metas)`` of the ``n`` most recently filed drawers, newest first.
 
-    Returns ``(docs, metas, capped)``. Drawers without a ``filed_at`` come last
-    and ties keep a stable order. A backend that orders by date in storage is
-    asked for ``n`` rows, and for more only while bookkeeping rows leave the
-    page short; ``capped`` says that stopped at ``max_scan`` rows. On any other
-    backend every id and date in the scope is read before the ``n`` documents:
-    the rows it lists first are not its newest.
+    Drawers without a ``filed_at`` come last and ties keep a stable order. A
+    backend that orders by date in storage is asked for ``n`` rows, and for
+    more while bookkeeping rows leave the page short. That has no ceiling:
+    re-mining touched transcripts refiles every registry row and no drawer, so
+    any number of them can be newer than the drawers. On any other backend every
+    id and date in the scope is read before the ``n`` documents.
     """
     if n <= 0:
-        return [], [], False
+        return [], []
     capabilities = getattr(getattr(col, "_backend", None), "capabilities", ())
     if "supports_recency_order" in (capabilities or ()):
         pool = n
@@ -282,10 +282,8 @@ def _recent_drawer_rows(col, where, n: int, max_scan: int = 2000) -> tuple[list,
             rows = col.get_recent(limit=pool, where=where, include=["documents", "metadatas"])
             docs, metas = _without_bookkeeping(rows.documents, rows.metadatas)
             if len(docs) >= n or len(rows.ids) < pool:
-                return docs[:n], metas[:n], False
-            if pool >= max_scan:
-                return docs, metas, True
-            pool = min(pool * 4, max_scan)
+                return docs[:n], metas[:n]
+            pool *= 4
 
     rows = col.get_all_rows(where=where, include=["metadatas"])
     dated = [
@@ -296,11 +294,11 @@ def _recent_drawer_rows(col, where, n: int, max_scan: int = 2000) -> tuple[list,
     dated.sort(key=lambda row: row[0], reverse=True)
     chosen = [drawer_id for _, drawer_id in dated[:n]]
     if not chosen:
-        return [], [], False
+        return [], []
     page = col.get(ids=chosen, include=["documents", "metadatas"])
     found = dict(zip(page.ids, zip(page.documents, page.metadatas)))
     kept = [found[drawer_id] for drawer_id in chosen if drawer_id in found]
-    return [doc for doc, _ in kept], [meta for _, meta in kept], False
+    return [doc for doc, _ in kept], [meta for _, meta in kept]
 
 
 def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
@@ -622,20 +620,17 @@ class Layer2:
         where = build_where_filter(wing, room, col=col) or None
 
         try:
-            docs, metas, capped = _recent_drawer_rows(col, where, n_results)
+            docs, metas = _recent_drawer_rows(col, where, n_results)
         except Exception as e:
             return f"Retrieval error: {e}"
 
         label = f"wing={wing}" if wing else ""
         if room:
             label += f" room={room}" if label else f"room={room}"
-        capped_note = "  (stopped after scanning 2000 rows; narrow the scope for more)"
         if not docs:
-            return f"No drawers found for {label}." + (capped_note if capped else "")
+            return f"No drawers found for {label}."
 
         lines = [f"## L2 — ON-DEMAND ({len(docs)} drawers)"]
-        if capped:
-            lines.append(capped_note)
         for doc, meta in zip(docs[:n_results], metas[:n_results]):
             meta = meta or {}
             doc = doc or ""
