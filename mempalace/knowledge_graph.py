@@ -45,7 +45,6 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -411,6 +410,25 @@ def _sql_temporal_end_expr(column: str) -> str:
     )
 
 
+def fact_period(valid_from: Optional[str], valid_to: Optional[str], at: str) -> str:
+    """Where the UTC instant ``at`` falls for a fact: "future", "active" or "historical".
+
+    This is the one definition of "current at time t": the fact has started
+    (``valid_from <= t``) and has not ended (``t < valid_to``, or no end). An
+    end that is known but still ahead does not make a fact less current.
+    ``_temporal_filter_sql`` is the same rule in SQL.
+    """
+    if valid_from and _temporal_start_key(valid_from) > at:
+        return "future"
+    if valid_to and _temporal_end_key(valid_to) <= at:
+        return "historical"
+    return "active"
+
+
+def _is_current(row, now: str) -> bool:
+    return fact_period(row["valid_from"], row["valid_to"], now) == "active"
+
+
 def _temporal_filter_sql(as_of: str) -> tuple[str, list[str]]:
     """Return SQL and parameters for an as-of temporal filter.
 
@@ -437,7 +455,7 @@ def _temporal_filter_sql(as_of: str) -> tuple[str, list[str]]:
 
     return (
         f" AND (t.valid_from IS NULL OR {valid_from_expr} <= ?) "
-        f"AND (t.valid_to IS NULL OR {valid_to_expr} > ?)",
+        f"AND (COALESCE(t.valid_to, '') = '' OR {valid_to_expr} > ?)",
         [as_of_key, as_of_key],
     )
 
@@ -815,37 +833,52 @@ class KnowledgeGraph:
     def invalidate(self, subject: str, predicate: str, obj: str, ended: str = None):
         """Mark a relationship as no longer valid (set valid_to date/time).
 
+        A fact with a known end that is still ahead can be ended earlier. An
+        end that has passed is never changed, and no fact is extended.
+        ``ended`` defaults to the current UTC instant, so the fact stops being
+        current at once; a date without a time ends it when that UTC day ends.
+
         Returns the number of active triples that were ended. ``0`` means no
         active fact matched, so nothing changed.
         """
         pred = predicate.lower().replace(" ", "_")
-        ended = sanitize_iso_temporal(ended or date.today().isoformat(), "ended")
+        ended = sanitize_iso_temporal(ended or utc_now_z(), "ended")
 
         with self._lock, self._write_txn() as conn:
             sub_id = self._resolve_entity_id(conn, subject)
             obj_id = self._resolve_entity_id(conn, obj)
-            rows = conn.execute(
-                "SELECT id, valid_from FROM triples "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (sub_id, pred, obj_id),
-            ).fetchall()
-
-            for row in rows:
-                valid_from = row["valid_from"]
-                if valid_from is not None and _temporal_end_key(ended) < _temporal_start_key(
-                    valid_from
-                ):
-                    raise ValueError(
-                        f"valid_to={ended!r} is before valid_from={valid_from!r}; "
-                        "an inverted interval would be invisible to every KG query"
-                    )
-
+            ending = self._triples_to_end(conn, sub_id, pred, obj_id, ended, "valid_to")
             cur = conn.execute(
-                "UPDATE triples SET valid_to=? "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (ended, sub_id, pred, obj_id),
+                f"UPDATE triples SET valid_to=? WHERE id IN ({', '.join('?' for _ in ending)})",
+                (ended, *ending),
             )
             return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _triples_to_end(conn, sub_id: str, pred: str, obj_id: str, end: str, label: str) -> list:
+        """Ids of the rows of one fact that a new end ``end`` applies to.
+
+        Those are the rows current at ``end`` that have not already ended by
+        now: ending a fact twice must not rewrite its history. When there is
+        none but an open row starts after ``end``, raises ``ValueError``.
+        """
+        now = utc_now_z()
+        end_key = _temporal_end_key(end)
+        rows = conn.execute(
+            "SELECT id, valid_from, valid_to FROM triples "
+            "WHERE subject=? AND predicate=? AND object=?",
+            (sub_id, pred, obj_id),
+        ).fetchall()
+        rows = [r for r in rows if fact_period(r["valid_from"], r["valid_to"], now) != "historical"]
+        ending = [r["id"] for r in rows if _is_current(r, end_key)]
+        if not ending:
+            for row in rows:
+                if not row["valid_to"]:
+                    raise ValueError(
+                        f"{label}={end!r} is before valid_from={row['valid_from']!r}; "
+                        "an inverted interval would be invisible to every KG query"
+                    )
+        return ending
 
     @_sqlite_retry()
     def supersede(
@@ -863,9 +896,10 @@ class KnowledgeGraph:
     ):
         """Atomically replace one fact with another at a single shared boundary.
 
-        Closes the currently-open ``(subject, predicate, old_obj)`` triple with
-        ``valid_to = at`` and opens ``(subject, predicate, new_obj)`` with
-        ``valid_from = at`` in one transaction, at a single shared instant.
+        Closes the ``(subject, predicate, old_obj)`` triple that is current at
+        ``at``, also when it has a later known end, with ``valid_to = at`` and
+        opens ``(subject, predicate, new_obj)`` with ``valid_from = at`` in one
+        transaction, at a single shared instant.
         Paired with the half-open upper bound in ``_temporal_filter_sql``, an
         as-of query at that instant returns only the successor.
 
@@ -880,7 +914,7 @@ class KnowledgeGraph:
         normalized to ``<date>T00:00:00Z`` so both sides carry the same precise
         value rather than the asymmetric whole-day expansion.
 
-        Returns the new triple's id. If no open ``old_obj`` triple exists the
+        Returns the new triple's id. If no such ``old_obj`` triple exists the
         successor is still opened, so ``supersede`` degrades to ``add_triple``.
         """
         if at is None:
@@ -907,35 +941,24 @@ class KnowledgeGraph:
                     (eid, name),
                 )
 
-            # Reject a boundary that precedes the old fact's start — an
-            # inverted interval would be invisible to every KG query.
-            rows = conn.execute(
-                "SELECT valid_from FROM triples "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (sub_id, pred, old_id),
-            ).fetchall()
-            for row in rows:
-                valid_from = row["valid_from"]
-                if valid_from is not None and _temporal_end_key(boundary) < _temporal_start_key(
-                    valid_from
-                ):
-                    raise ValueError(
-                        f"at={boundary!r} is before valid_from={valid_from!r}; "
-                        "an inverted interval would be invisible to every KG query"
-                    )
+            # Rejects a boundary that precedes the old fact's start.
+            ending = self._triples_to_end(conn, sub_id, pred, old_id, boundary, "at")
 
             # Close the open old fact at the shared boundary.
             conn.execute(
                 "UPDATE triples SET valid_to=? "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (boundary, sub_id, pred, old_id),
+                # By id: other periods of the same fact keep their own end.
+                f"WHERE id IN ({', '.join('?' for _ in ending)})",
+                (boundary, *ending),
             )
 
             # Open the successor at the same instant (idempotent if already open).
+            # One that only starts later would leave a gap with no current value.
             existing = conn.execute(
                 "SELECT id FROM triples "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (sub_id, pred, new_id),
+                "WHERE subject=? AND predicate=? AND object=? AND COALESCE(valid_to, '') = '' "
+                f"AND (valid_from IS NULL OR {_sql_temporal_start_expr('valid_from')} <= ?)",
+                (sub_id, pred, new_id, boundary),
             ).fetchone()
             if existing:
                 return existing["id"]
@@ -1077,6 +1100,8 @@ class KnowledgeGraph:
 
         direction: "outgoing" (entity → ?), "incoming" (? → entity), "both"
         as_of: ISO date or canonical UTC datetime — only return facts valid then
+
+        ``current`` in each result refers to now, also when ``as_of`` is given.
         """
         as_of = sanitize_iso_temporal(as_of, "as_of")
         results = []
@@ -1089,6 +1114,7 @@ class KnowledgeGraph:
         with self._lock:
             conn = self._conn()
             eid = self._resolve_entity_id(conn, name)
+            now = utc_now_z()
 
             if direction in ("outgoing", "both"):
                 query = (
@@ -1109,7 +1135,7 @@ class KnowledgeGraph:
                             "confidence": row["confidence"],
                             "source_closet": row["source_closet"],
                             "source_file": row["source_file"],
-                            "current": row["valid_to"] is None,
+                            "current": _is_current(row, now),
                         }
                     )
 
@@ -1132,7 +1158,7 @@ class KnowledgeGraph:
                             "confidence": row["confidence"],
                             "source_closet": row["source_closet"],
                             "source_file": row["source_file"],
-                            "current": row["valid_to"] is None,
+                            "current": _is_current(row, now),
                         }
                     )
 
@@ -1154,6 +1180,7 @@ class KnowledgeGraph:
                                 direction,
                                 temporal_sql,
                                 temporal_params,
+                                now,
                             )
                         )
 
@@ -1199,7 +1226,14 @@ class KnowledgeGraph:
         return out
 
     def _triples_for_entity(
-        self, conn, eid: str, name: str, direction: str, temporal_sql: str, temporal_params: list
+        self,
+        conn,
+        eid: str,
+        name: str,
+        direction: str,
+        temporal_sql: str,
+        temporal_params: list,
+        now: str,
     ) -> list:
         results = []
         if direction in ("outgoing", "both"):
@@ -1218,7 +1252,7 @@ class KnowledgeGraph:
                         "valid_to": row["valid_to"],
                         "confidence": row["confidence"],
                         "source_closet": row["source_closet"],
-                        "current": row["valid_to"] is None,
+                        "current": _is_current(row, now),
                     }
                 )
         if direction in ("incoming", "both"):
@@ -1237,7 +1271,7 @@ class KnowledgeGraph:
                         "valid_to": row["valid_to"],
                         "confidence": row["confidence"],
                         "source_closet": row["source_closet"],
-                        "current": row["valid_to"] is None,
+                        "current": _is_current(row, now),
                     }
                 )
         return results
@@ -1262,6 +1296,7 @@ class KnowledgeGraph:
             query += temporal_sql
             params.extend(temporal_params)
 
+        now = utc_now_z()
         results = []
         with self._lock:
             conn = self._conn()
@@ -1273,7 +1308,7 @@ class KnowledgeGraph:
                         "object": row["obj_name"],
                         "valid_from": row["valid_from"],
                         "valid_to": row["valid_to"],
-                        "current": row["valid_to"] is None,
+                        "current": _is_current(row, now),
                     }
                 )
         return results
@@ -1318,6 +1353,7 @@ class KnowledgeGraph:
                     (limit, offset),
                 ).fetchall()
 
+        now = utc_now_z()
         return [
             {
                 "subject": r["sub_name"],
@@ -1325,7 +1361,7 @@ class KnowledgeGraph:
                 "object": r["obj_name"],
                 "valid_from": r["valid_from"],
                 "valid_to": r["valid_to"],
-                "current": r["valid_to"] is None,
+                "current": _is_current(r, now),
             }
             for r in rows
         ]
@@ -1413,10 +1449,17 @@ class KnowledgeGraph:
             conn = self._conn()
             entities = conn.execute("SELECT COUNT(*) as cnt FROM entities").fetchone()["cnt"]
             triples = conn.execute("SELECT COUNT(*) as cnt FROM triples").fetchone()["cnt"]
+            now = utc_now_z()
+            current_sql, params = _temporal_filter_sql(now)
             current = conn.execute(
-                "SELECT COUNT(*) as cnt FROM triples WHERE valid_to IS NULL"
+                "SELECT COUNT(*) as cnt FROM triples t WHERE 1=1" + current_sql, params
             ).fetchone()["cnt"]
-            expired = triples - current
+            future = conn.execute(
+                "SELECT COUNT(*) as cnt FROM triples "
+                f"WHERE {_sql_temporal_start_expr('valid_from')} > ?",
+                (now,),
+            ).fetchone()["cnt"]
+            expired = triples - current - future
             predicates = [
                 r["predicate"]
                 for r in conn.execute(
@@ -1428,6 +1471,7 @@ class KnowledgeGraph:
             "triples": triples,
             "current_facts": current,
             "expired_facts": expired,
+            "future_facts": future,
             "relationship_types": predicates,
         }
 

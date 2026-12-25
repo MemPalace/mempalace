@@ -6,25 +6,6 @@ if __name__ != "mempalace.mcp_server":
 # ==================== KNOWLEDGE GRAPH ====================
 
 
-def _temporal_bound_key(value, *, end: bool = False) -> Optional[str]:
-    if not value:
-        return None
-    text = str(value)
-    if "T" in text:
-        return text
-    return f"{text}T23:59:59Z" if end else f"{text}T00:00:00Z"
-
-
-def _fact_interval_bucket(row: dict, now_key: str) -> str:
-    start_key = _temporal_bound_key(row.get("valid_from"), end=False)
-    end_key = _temporal_bound_key(row.get("valid_to"), end=True)
-    if start_key and start_key > now_key:
-        return "future"
-    if end_key and end_key < now_key:
-        return "historical"
-    return "active"
-
-
 def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
     """Query the knowledge graph for an entity's relationships."""
     try:
@@ -45,7 +26,9 @@ def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
         historical = []
         future = []
         for row in results:
-            bucket = _fact_interval_bucket(row, now_key)
+            bucket = fact_period(row["valid_from"], row["valid_to"], now_key)
+            # The graph read its own clock; keep the flag and the bucket equal.
+            row["current"] = bucket == "active"
             if bucket == "future":
                 future.append(row)
             elif bucket == "historical":
@@ -159,8 +142,8 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     """Mark a fact as no longer true.
 
     Returns the actual ``ended`` date/time that was stored. When the caller
-    omits ``ended``, the underlying graph stamps ``date.today()`` and the
-    response reflects that resolved value.
+    omits ``ended``, the underlying graph stamps the current UTC instant and
+    the response reflects that resolved value.
 
     ``matched`` is the number of active facts that were ended. If no active
     fact matches, the call fails with ``success: False`` and ``matched: 0``
@@ -177,7 +160,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
-    resolved_ended = ended or date.today().isoformat()
+    resolved_ended = ended or utc_now_z()
 
     _wal_log(
         "kg_invalidate",
