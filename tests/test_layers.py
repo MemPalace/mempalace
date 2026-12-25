@@ -1408,6 +1408,20 @@ def test_layer3_lock_conflict_is_not_reported_as_missing_palace():
 # ── Layer1 on the backend's recent reader ───────────────────────────────
 
 
+@pytest.fixture
+def roomy_read_budget(monkeypatch):
+    """A read budget no healthy read overruns, for tests that compare real reads.
+
+    These tests check which drawers L1 prints, not how fast a read is. Under
+    the real 300 ms budget, a slow CI runner can time a read out, and L1 then
+    prints the "could not be read" line instead. The budget's own behaviour
+    is tested with blocked reads elsewhere in this file.
+    """
+    monkeypatch.setattr("mempalace.layers._RECENT_READ_BUDGET", 30.0)
+    # A failed reader leaves the collection what is left of the hook budget.
+    monkeypatch.setattr("mempalace.layers._HOOK_BUDGET", 60.0)
+
+
 def _real_palace(tmp_path, total=40):
     """A Chroma palace with more drawers than L1 shows, plus bookkeeping rows."""
     from mempalace.backends import PalaceRef, chroma
@@ -1444,6 +1458,7 @@ def _real_palace(tmp_path, total=40):
     return path
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 @pytest.mark.parametrize("wing", [None, "acme_app", "acme-app", "nobody"])
 def test_layer1_reader_text_equals_the_collection_text(tmp_path, wing):
     """The two-stage read through the recent reader picks and prints exactly
@@ -1460,6 +1475,7 @@ def test_layer1_reader_text_equals_the_collection_text(tmp_path, wing):
         assert "memory number 38" not in through_reader  # registry row
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     """Stage one asks for the scoring keys of the window and no documents;
     stage two fetches the chosen drawers, at most MAX_DRAWERS of them."""
@@ -1492,6 +1508,7 @@ def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     assert len(chosen["ids"]) == Layer1.MAX_DRAWERS
 
 
+@pytest.mark.usefixtures("roomy_read_budget")
 def test_layer1_falls_back_to_the_collection_when_the_reader_cannot_answer(tmp_path):
     path = _real_palace(tmp_path)
 
@@ -1505,6 +1522,90 @@ def test_layer1_falls_back_to_the_collection_when_the_reader_cannot_answer(tmp_p
         expected = Layer1(palace_path=path).generate()
     with patch("mempalace.layers._open_recent_reader", return_value=Broken()):
         assert Layer1(palace_path=path).generate() == expected
+
+
+def test_layer1_falls_back_when_retry_sleep_exhausts_reader_budget(tmp_path):
+    from mempalace import layers
+
+    path = _real_palace(tmp_path)
+    reader = MagicMock(_palace_path=path)
+    reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+    budgets = []
+    real_fetch = layers.fetch_recent_window
+
+    def fetch_inline(col, **kwargs):
+        # Record the budget L1 computed, then read with no deadline: under
+        # the frozen clock the deadline would become a real 0.1 s join on a
+        # real Chroma read, which a slow CI runner can overrun.
+        budgets.append(kwargs["budget"])
+        return real_fetch(col, **{**kwargs, "budget": None})
+
+    with (
+        patch("mempalace.layers._open_recent_reader", return_value=reader),
+        patch("mempalace.layers.fetch_recent_window", side_effect=fetch_inline),
+        patch("mempalace.layers.time") as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def oversleep(delay):
+            clock.monotonic.return_value += delay * 4
+
+        clock.sleep.side_effect = oversleep
+        text = Layer1(palace_path=path).generate()
+
+    assert "memory number" in text
+    assert reader.get_recent.call_count == 2
+    assert budgets == [pytest.approx(0.1)]
+
+
+@pytest.mark.usefixtures("roomy_read_budget")
+def test_layer1_fallback_budget_does_not_count_a_slow_cold_open(tmp_path):
+    """Opens run outside the read budget, so a slow first open of the palace
+    must not leave the collection fallback with no time to read."""
+    from mempalace import layers
+
+    path = _real_palace(tmp_path)
+    reader = MagicMock(_palace_path=path)
+    reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+
+    with patch("mempalace.layers.time") as clock:
+        clock.monotonic.return_value = 0.0
+
+        def slow_open(_palace_path):
+            # A cold open longer than the whole hook budget.
+            clock.monotonic.return_value += 2 * layers._HOOK_BUDGET
+            return reader
+
+        with (
+            patch("mempalace.layers._open_recent_reader", side_effect=slow_open),
+            patch(
+                "mempalace.layers.fetch_recent_window", wraps=layers.fetch_recent_window
+            ) as fetch,
+        ):
+            text = Layer1(palace_path=path).generate()
+
+    assert "memory number" in text
+    assert fetch.call_args.kwargs["budget"] == pytest.approx(layers._RECENT_READ_BUDGET)
+
+
+def test_layer1_reports_reader_error_when_no_time_remains_for_fallback():
+    reader = MagicMock(_palace_path="/fake")
+    reader.get_recent.side_effect = sqlite3.OperationalError("database is locked")
+    with (
+        patch("mempalace.layers._open_recent_reader", return_value=reader),
+        patch("mempalace.layers._open_for_read") as open_collection,
+        patch("mempalace.layers.time") as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def oversleep(delay):
+            clock.monotonic.return_value = 0.5
+
+        clock.sleep.side_effect = oversleep
+        text = Layer1(palace_path="/fake").generate()
+
+    assert "(OperationalError)" in text
+    open_collection.assert_not_called()
 
 
 def test_layer1_does_not_read_twice_when_the_reader_times_out(tmp_path):
