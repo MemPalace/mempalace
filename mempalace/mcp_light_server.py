@@ -1425,12 +1425,17 @@ class _LightHubProxy:
                         request, tool_name, query_target, underlying, parsed
                     )
                 except FORWARD_ERRORS as retry_exc:
+                    retry_url = self.base_url
                     self.hub = None
-                    if isinstance(retry_exc, urllib.error.HTTPError):
-                        return proxy_error_response(request, self.base_url, retry_exc)
+                    self._tool_schemas = None
+                    self._wings_cache = None
+                    if isinstance(retry_exc, urllib.error.HTTPError) or (
+                        underlying in READ_ONLY_REFUSED_TOOLS and not sent_nothing(retry_exc)
+                    ):
+                        return proxy_error_response(request, retry_url, retry_exc)
                     logger.warning(
                         "Hub at %s unreachable (%s); handling request locally",
-                        self.base_url,
+                        retry_url,
                         retry_exc,
                     )
                     return self._fallback_local(request, degraded=True)
