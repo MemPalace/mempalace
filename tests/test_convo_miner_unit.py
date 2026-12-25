@@ -898,10 +898,14 @@ class TestFileChunksLocked:
         assert "rag/foo.py" in entities
         assert "do_thing_now" in entities
 
-    def test_a_failed_stale_drawer_purge_raises_and_keeps_the_marker(self, monkeypatch):
+    @pytest.mark.parametrize("reads_before_failure, written", [(0, []), (1, [4, 4, 4])])
+    def test_a_failed_stale_drawer_purge_raises_and_keeps_the_marker(
+        self, monkeypatch, reads_before_failure, written
+    ):
         """#105: a failed purge is an error the mine counts. The fresh chunks
         are already written and stay marked unfinished, so the next mine
-        finishes the job instead of skipping the file."""
+        finishes the job instead of skipping the file. When the file's stored
+        drawers cannot be read at all, nothing is written."""
         import mempalace.convo_miner as convo_miner
         from mempalace.palace import StaleDrawerPurgeFailed
 
@@ -909,10 +913,13 @@ class TestFileChunksLocked:
             def __init__(self):
                 self.upserted = []
                 self.update_called = False
+                self.reads_left = reads_before_failure
 
             def get(self, where=None, ids=None, **kwargs):
                 if where is not None:
-                    raise RuntimeError("simulated transient backend error")
+                    if not self.reads_left:
+                        raise RuntimeError("simulated transient backend error")
+                    self.reads_left -= 1
                 return {"ids": [], "metadatas": []}
 
             def delete(self, *args, **kwargs):
@@ -935,7 +942,7 @@ class TestFileChunksLocked:
         with pytest.raises(StaleDrawerPurgeFailed):
             _file_chunks_locked(col, "chat.txt", chunks, "wing", "general", "agent", "exchange")
 
-        assert [m["chunk_total"] for m in col.upserted] == [4, 4, 4]
+        assert [m["chunk_total"] for m in col.upserted] == written
         assert col.update_called is False, "the new drawers were marked finished"
 
     def test_stamps_chunk_total_for_completion_check(self, monkeypatch):

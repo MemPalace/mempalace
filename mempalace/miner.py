@@ -22,6 +22,7 @@ from typing import Optional
 
 from . import paths
 from ._env import env_str, parse_number
+from .collision_scan import CollisionError
 from .entity_detector import (
     _apply_known_systems_prepass,
     _entity_blocklist,
@@ -1894,7 +1895,8 @@ def process_file(
     surface a separate counter in the mine summary. It is
     ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
     stay marked unfinished, and the mine counts it as an error rather than a
-    skip.
+    skip. A file whose drawer ids belong to another source is refused and
+    counted the same way.
 
     ``mined_mtimes`` is :func:`prefetch_complete_mtimes`'s map for this
     mine. A file it proves already filed is skipped without querying the
@@ -2002,7 +2004,7 @@ def process_file(
             for chunk in chunks
         ]
 
-        def rebuild_closets(drawers_added):
+        def rebuild_closets(drawers_added, drawers):
             # Build closet — the searchable index pointing to these drawers.
             # Purge unconditionally: the old drawers this closet pointed at are
             # gone, so a re-mine that ends up with zero filed drawers must still
@@ -2043,7 +2045,8 @@ def process_file(
 
         # The project miner's own drawers for this path are replaced; a
         # conversation, diary or manual drawer filed under the same path stays.
-        # A failed stale-drawer purge is an error the mine counts, not a skip.
+        # A failed stale-drawer purge or an id collision is an error the mine
+        # counts, not a skip, and does not stop the files after this one.
         try:
             drawers_added = write_file_drawers(
                 collection,
@@ -2053,7 +2056,7 @@ def process_file(
                 owner="project",
                 before_complete=rebuild_closets,
             )
-        except StaleDrawerPurgeFailed as exc:
+        except (StaleDrawerPurgeFailed, CollisionError) as exc:
             print(f"  ! [error] {filepath.name[:50]:50} {exc}", file=sys.stderr)
             return 0, room, "purge_failed"
 

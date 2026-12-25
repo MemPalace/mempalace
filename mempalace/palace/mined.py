@@ -88,8 +88,10 @@ class MinedSetUnavailable(RuntimeError):
 
 
 # A file that fails is recorded and the mine moves on; these mean the palace
-# or the run is unusable, so every miner aborts on them instead.
-MINE_ABORTS = (BackendError, CollisionError, MineAlreadyRunning, MinedSetUnavailable)
+# or the run is unusable, so every miner aborts on them instead. A
+# CollisionError is not one: it refuses one file's drawers before they
+# overwrite another source's, and says nothing about the next file.
+MINE_ABORTS = (BackendError, MineAlreadyRunning, MinedSetUnavailable)
 
 
 def _fast_collection_metadata(collection, keys, require_key=None, equals=None):

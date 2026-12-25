@@ -330,25 +330,17 @@ def _plan_settling_refile(
     Returns ``(stale_ids, owned_rows, kept)``: the ids to delete, their stored
     ``(id, document, metadata)`` rows when ``owner`` is given (journaled first
     by a preserving owner), and how many rows of the scope another producer
-    filed and the re-file keeps. A file whose completion row is stored in
-    another wing takes the two-pass rewrite instead (None): the row id
-    carries no wing, and taking it over would leave that wing's drawers
-    unmarked.
+    filed and the re-file keeps.
 
     A failed read only means the cheaper path is not proven safe, so it
     answers None and the two-pass rewrite runs as before; an error in
     :data:`MINE_ABORTS` propagates.
     """
-    completion_id, _, completion_meta = completion
     fresh = {drawer_id for drawer_id, _, _ in drawers}
-    fresh.add(completion_id)
+    fresh.add(completion[0])
     owned: list = []
     kept = 0
     try:
-        stored = collection.get(ids=[completion_id], include=["metadatas"])
-        for meta in stored.get("metadatas") or []:
-            if (meta or {}).get("wing") != completion_meta.get("wing"):
-                return None
         stale = [
             drawer_id
             for drawer_id in _source_file_delete_ids(
@@ -449,6 +441,163 @@ def _settling_refile(
     return filed
 
 
+# ``drawer_<wing>_<room>_<hash>``, as every miner has built ids. Ingested diary
+# entries carry a fixed prefix instead of their wing and room.
+_PLACED_ID = re.compile(r"drawer_(?!diary_v2_)(?P<place>.+)_[0-9a-f]{16,}")
+
+
+def _was_moved(row_id: str, meta: dict, wing, incoming: dict, prune_wing) -> bool:
+    """True when a stored drawer is no longer where its miner filed it.
+
+    ``wings split``, ``migrate-wings``, ``rooms apply`` and
+    ``mempalace_update_drawer`` rewrite ``wing`` or ``room`` and keep the id,
+    which names the place the drawer was filed to. ``incoming`` maps the ids
+    about to be filed into ``wing`` to their metadata. With ``prune_wing``,
+    each wing keeps its own copy of the source, so only a drawer filed to
+    that wing counts.
+    """
+    place = (meta.get("wing"), meta.get("room"))
+    if row_id in incoming:
+        return place != (incoming[row_id].get("wing"), incoming[row_id].get("room"))
+    named = _PLACED_ID.fullmatch(row_id)
+    if named is None or named["place"] == f"{place[0]}_{place[1]}":
+        return False
+    if prune_wing is not None:
+        return named["place"].startswith(f"{prune_wing}_")
+    # Moved into the wing this mine files to, in its old room: an ordinary
+    # drawer of that wing from here on.
+    return not (
+        place[0] == wing
+        and not named["place"].startswith(f"{wing}_")
+        and named["place"].endswith(f"_{place[1]}")
+    )
+
+
+def _shingles(text, step: int = 1) -> set:
+    text = text or ""
+    return {text[i : i + 8] for i in range(0, max(1, len(text) - 7), step)}
+
+
+def _documents(collection, ids: list) -> dict:
+    found: dict = {}
+    for start in range(0, len(ids), DRAWER_UPSERT_BATCH_SIZE):
+        got = collection.get(
+            ids=ids[start : start + DRAWER_UPSERT_BATCH_SIZE], include=["documents"]
+        )
+        found.update(zip(got.get("ids") or [], got.get("documents") or []))
+    return found
+
+
+def _keep_moved_drawers(collection, source_file, drawers, extract_mode, owner, prune_wing) -> list:
+    """Return ``drawers`` with the source's moved drawers left where they are.
+
+    Someone moved a drawer of this source to another wing or room. The drawer
+    whose text it holds is filed under the moved drawer's id, wing and room
+    instead of a second time where the miner would put it. When its text
+    changed in the source, the most similar of the drawers with new text takes
+    its place, if it holds at least half of the old text: position alone is no
+    guide, since an insertion shifts every chunk after it. A drawer whose id a
+    moved one holds gets another id (:func:`~mempalace.ids.make_displaced_id`).
+
+    A moved drawer whose text the source no longer has is not in the result:
+    the prune treats it like any other stale drawer.
+    """
+    from ..ids import make_displaced_id
+    from ..metadata_types import is_bookkeeping
+    from ..retention import owns
+
+    incoming = {row_id: meta for row_id, _, meta in drawers}
+    wing = drawers[0][2].get("wing")
+    moved: dict = {}
+    others: list = []
+    offset = 0
+    while True:
+        got = collection.get(
+            where={"source_file": source_file}, limit=1000, offset=offset, include=["metadatas"]
+        )
+        ids = got.get("ids") or []
+        for row_id, meta in zip(ids, got.get("metadatas") or []):
+            meta = coerce_metadata_types(meta or {})
+            if (
+                is_bookkeeping(meta, row_id)
+                or not owns(owner, meta)
+                or not _metadata_matches_extract_mode(meta, extract_mode)
+            ):
+                continue
+            if _was_moved(row_id, meta, wing, incoming, prune_wing):
+                moved[row_id] = meta
+            elif prune_wing in (None, meta.get("wing")):
+                others.append(row_id)
+        if not ids:
+            break
+        offset += len(ids)
+    if not moved:
+        return drawers
+
+    texts = _documents(collection, list(moved))
+    at_position = {meta.get("chunk_index"): i for i, (_, _, meta) in enumerate(drawers)}
+    kept_as: dict = {}  # index in drawers -> id of the moved drawer that holds it
+    for row_id, meta in moved.items():
+        i = at_position.get(meta.get("chunk_index"))
+        if i is not None and i not in kept_as and drawers[i][1] == texts.get(row_id):
+            kept_as[i] = row_id
+    with_text: dict = {}
+    for i in reversed(range(len(drawers))):
+        if i not in kept_as:
+            with_text.setdefault(drawers[i][1], []).append(i)
+    unmatched = []
+    matched = set(kept_as.values())
+    for row_id in moved:
+        if row_id in matched:
+            continue
+        if with_text.get(texts.get(row_id)):
+            kept_as[with_text[texts[row_id]].pop()] = row_id
+        else:
+            unmatched.append(row_id)
+    if unmatched:
+        stored_texts = set(_documents(collection, others).values())
+        changed = {
+            i: _shingles(doc)
+            for i, (_, doc, _) in enumerate(drawers)
+            if i not in kept_as and doc not in stored_texts
+        }
+        for row_id in unmatched:
+            old = _shingles(texts.get(row_id), step=4)
+            i = max(changed, key=lambda i: len(old & changed[i]), default=None)
+            if i is not None and 2 * len(old & changed[i]) >= len(old):
+                kept_as[i] = row_id
+                del changed[i]
+
+    placed = []
+    for i, (row_id, doc, meta) in enumerate(drawers):
+        if i in kept_as:
+            row_id = kept_as[i]
+            stored = moved[row_id]
+            meta = {**meta, "wing": stored.get("wing"), "room": stored.get("room")}
+        else:
+            while row_id in moved:
+                row_id = make_displaced_id(row_id)
+        placed.append((row_id, doc, meta))
+    return placed
+
+
+def _own_marker(collection, row: tuple) -> tuple:
+    """``row``, a bookkeeping row, under an id no other wing's marker holds.
+
+    The marker of a source says one wing's drawers are complete. Its id does
+    not name the wing, or names the one it had before ``wings split`` moved
+    it, so another wing's marker can hold it. That one is left to its wing.
+    """
+    from ..ids import make_displaced_id
+
+    row_id, doc, meta = row
+    while True:
+        stored = collection.get(ids=[row_id], include=["metadatas"]).get("metadatas") or [{}]
+        if (stored[0] or {}).get("wing") in (None, meta.get("wing")):
+            return (row_id, doc, meta)
+        row_id = make_displaced_id(row_id)
+
+
 def write_file_drawers(
     collection,
     source_file: str,
@@ -509,14 +658,19 @@ def write_file_drawers(
     removed. Without ``owner`` the prune takes every row in the scope and
     nothing is journaled.
 
+    With ``owner``, a drawer someone moved to another wing or room stays
+    there: its text is filed under the moved drawer's id, wing and room (see
+    :func:`_keep_moved_drawers`). ``before_complete`` is called with the count
+    of drawers written and the drawers as they were filed.
+
     ``aaak_col`` is the palace's AAAK collection, if ``compress`` made one.
     A pruning re-file deletes the summaries of drawers it rewrote or removed,
     since they quote text the file no longer has; drawers whose text did not
     change keep theirs.
 
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
-    :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
-    removed and :class:`PriorTextArchiveFailed` when prior text could not be
+    :class:`StaleDrawerPurgeFailed` when the stored drawers could not be read
+    or the stale ones removed and :class:`PriorTextArchiveFailed` when prior text could not be
     journaled; an error in :data:`MINE_ABORTS` (a dead backend) propagates
     as is.
     """
@@ -525,6 +679,25 @@ def write_file_drawers(
     if owner is not None and owner not in OWNERS:
         raise ValueError(f"unknown drawer owner {owner!r}")
     preserving = owner in PRESERVING_OWNERS
+    try:
+        if owner is not None and drawers:
+            from ..metadata_types import is_bookkeeping
+
+            if is_bookkeeping(drawers[0][2], drawers[0][0]):
+                drawers = [_own_marker(collection, row) for row in drawers]
+            else:
+                drawers = _keep_moved_drawers(
+                    collection, source_file, drawers, extract_mode, owner, prune_wing
+                )
+        if completion is not None:
+            completion = _own_marker(collection, completion)
+    except MINE_ABORTS:
+        raise
+    except Exception as exc:
+        raise StaleDrawerPurgeFailed(
+            f"could not read the stored drawers of {source_file!r} ({exc!r}); nothing was "
+            "written and the next mine retries"
+        ) from exc
     if prune and completion is not None and before_complete is None:
         stale_plan = _plan_settling_refile(
             collection, source_file, drawers, extract_mode, prune_wing, owner, completion
@@ -610,7 +783,7 @@ def write_file_drawers(
     # Publish completeness only after the pointers to these drawers exist.
     # The next mine must finish the index even if it reuses every vector.
     if before_complete and (unfinished or rewritten or stale or not written):
-        before_complete(len(written))
+        before_complete(len(written), drawers)
     for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
         batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
         collection.update(
