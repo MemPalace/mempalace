@@ -18,6 +18,32 @@ class _MempalaceLogFilter(logging.Filter):
         return name == "mempalace" or name.startswith("mempalace.")
 
 
+# The default log file is on for every standalone server with an existing
+# ~/.mempalace, so it is bounded: rotated at 5 MB, one backup kept. Several
+# servers sharing it can each rotate it, which may drop the older backup early.
+_DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+_DEFAULT_LOG_BACKUPS = 1
+
+
+class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """Rotating log file readable by its owner only (0o600), like hooks' hook.log.
+
+    Tracebacks can carry user text. The mode is set on every open, so a file
+    left with a wider mode by an earlier version, and each new file after a
+    rotation, are owner-only too.
+    """
+
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
 # Preserved across importlib.reload via globals(): a reload re-executes this
 # module body, so a plain ``= False`` would reset the guard and let
 # _init_logging() stack a duplicate file handler. globals().get keeps the prior
@@ -82,12 +108,43 @@ def _init_logging() -> None:
     # MEMPALACE_LOG_FILE is operator-supplied and opt-in; this is a
     # local-first server (CLAUDE.md design principle), so no path
     # sanitization — the operator's process UID is the trust boundary.
+    # When unset, default to ~/.mempalace/mcp_server.log so an unhandled crash
+    # leaves a persistent record on disk — the MCP client swallows stderr, so
+    # stderr-only is a silent-death black hole.
+    #
+    # Two things bound the default:
+    #
+    # * Standalone only. An unconfigured root logger is the standalone
+    #   ``mempalace-mcp`` process — the one whose stderr the client swallows.
+    #   When a host app already owns root, "with MEMPALACE_LOG_FILE
+    #   unset the root logger is not touched at all" stays literally true;
+    #   defaulting there would attach a handler the host never asked for.
+    # * Only if ~/.mempalace ALREADY exists. The module must never create the
+    #   state home on import — a missing ~/.mempalace is part of the documented
+    #   kill-switch (hooks_cli._palace_root_exists()) for disabling
+    #   autosave/mining hooks, and recreating it would silently re-arm them.
+    #   When the dir is absent we stay stderr-only, matching that intent.
     log_file = env_str("MEMPALACE_LOG_FILE", "")
     file_handler: logging.Handler | None = None
+    default_log = False
+    if not log_file and not logging.getLogger().handlers:
+        default_log_dir = paths.state_home()
+        if default_log_dir.is_dir():
+            log_file = str(default_log_dir / "mcp_server.log")
+            default_log = True
     file_handler_error: Exception | None = None
     if log_file:
         try:
-            file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+            if default_log:
+                file_handler = _PrivateRotatingFileHandler(
+                    log_file,
+                    mode="a",
+                    maxBytes=_DEFAULT_LOG_MAX_BYTES,
+                    backupCount=_DEFAULT_LOG_BACKUPS,
+                    encoding="utf-8",
+                )
+            else:
+                file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
             # Pin the format: the embedded path never calls basicConfig, so
             # both paths set it here instead of relying on logging's default.
             # The file stream adds a timestamp + level so an appended line can
@@ -118,11 +175,55 @@ def _init_logging() -> None:
 
     if file_handler_error is not None:
         logging.getLogger(__name__).warning(
-            "MEMPALACE_LOG_FILE=%r could not be opened (%s); file logging disabled",
+            "%s=%r could not be opened (%s); file logging disabled",
+            "default log file" if default_log else "MEMPALACE_LOG_FILE",
             log_file,
             file_handler_error,
         )
 
 
+# Taken before _init_logging() configures root: an unconfigured root logger is
+# the standalone server. A host app that imports mempalace.mcp_server (the
+# Hermes integration does) has configured its own logging, and keeps its own
+# crash hooks. Preserved across importlib.reload, when root is already ours.
+_owns_crash_hooks = globals().get("_owns_crash_hooks", not logging.getLogger().handlers)
 _init_logging()
 logger = logging.getLogger(__name__)
+
+
+def _log_uncaught(exc_type, exc_value, exc_tb) -> None:
+    """sys.excepthook: log the full traceback before the process dies.
+
+    The MCP client does not surface a crashed server's stderr, so an
+    unhandled exception escaping ``main()`` (or raised during the import /
+    startup path) otherwise leaves no record — the silent-death failure
+    mode. Routing it through ``logger`` ensures the persistent logfile
+    (see ``_init_logging``) captures a full stack trace. KeyboardInterrupt
+    is delegated to the default hook so Ctrl-C stays clean.
+    """
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        return
+    logger.critical(
+        "Uncaught exception — server is exiting", exc_info=(exc_type, exc_value, exc_tb)
+    )
+
+
+def _log_uncaught_in_thread(args) -> None:
+    """threading.excepthook: log a background thread's crash, which sys.excepthook misses.
+
+    SystemExit is ignored, as the default threading hook does.
+    """
+    if issubclass(args.exc_type, SystemExit):
+        return
+    thread_name = args.thread.name if args.thread is not None else "unknown"
+    logger.critical(
+        "Uncaught exception in thread %r",
+        thread_name,
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+if _owns_crash_hooks:
+    sys.excepthook = _log_uncaught
+    threading.excepthook = _log_uncaught_in_thread
