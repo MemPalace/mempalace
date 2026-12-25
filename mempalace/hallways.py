@@ -431,9 +431,11 @@ def _save_hallways(hallways: list[dict], config=None) -> None:
 
     For the whole-store rewrites (``--prune-spellings``). A mine replaces
     only its own wing (:func:`compute_hallways_for_wing`); a crash at any
-    point leaves the previous records in place.
+    point leaves the previous records in place. The new records were not
+    computed from drawers, so every wing's computed note goes.
     """
     with _writing(config) as conn:
+        conn.execute("DELETE FROM meta WHERE key GLOB ?", (_computed_key("*"),))
         conn.execute("DELETE FROM hallways")
         conn.executemany(_UPSERT, [_row(h) for h in hallways if isinstance(h, dict)])
 
@@ -463,8 +465,11 @@ def _wing_state(col, wing: str) -> Optional[tuple[int, str]]:
     return None
 
 
-def _note_computed(conn, wing: str, state: Optional[tuple[int, str]], min_count: int) -> None:
-    """Inside the transaction that saves a recompute: note the drawers it read."""
+def _note_computed(conn, wing: str, state: Optional[tuple[int, str]], min_count: int = 0) -> None:
+    """Inside the transaction that saves a recompute: note the drawers it read.
+
+    ``state`` None drops the note, so the next mine recomputes the wing.
+    """
     conn.execute("DELETE FROM meta WHERE key = ?", (_computed_key(wing),))
     if state is not None:
         conn.execute(
@@ -479,6 +484,7 @@ def hallways_current(wing: str, col, config=None) -> bool:
     A recompute notes the wing's state in the transaction that saves its
     records, so a mine killed before that point, or drawers removed or edited
     since, answer False. So does a backend that cannot report a wing's state.
+    A write that puts records there any other way must drop the note.
     """
     from .config import MempalaceConfig
 
@@ -1663,7 +1669,7 @@ def delete_hallway(hallway_id: str, config=None) -> bool:
 def drop_wing_hallways(wing: str, config=None) -> int:
     """Remove every hallway record of ``wing``. Returns how many were removed."""
     with _hallway_file_lock(config), _writing(config) as conn:
-        conn.execute("DELETE FROM meta WHERE key = ?", (_computed_key(wing),))
+        _note_computed(conn, wing, None)
         return conn.execute("DELETE FROM hallways WHERE wing = ?", (wing,)).rowcount
 
 
@@ -1693,6 +1699,7 @@ def rekey_hallway_wings(rename_map: dict, config=None) -> int:
 
     Colliding entity pairs sum counts/accesses, union rooms and keep the
     stronger, more recent dynamics. Returns the number of source rows moved.
+    The sums are not a recompute, so the next mine of these wings makes one.
     The one-time legacy JSON import and all row changes share one transaction;
     unrelated rows (including unrelated duplicate pairs) are never rewritten.
     """
@@ -1708,6 +1715,7 @@ def rekey_hallway_wings(rename_map: dict, config=None) -> int:
             groups = defaultdict(list)
             # Read only source and destination wings, using the wing index.
             for wing in sorted(set(renames) | set(renames.values())):
+                _note_computed(conn, wing, None)
                 for hid, raw in conn.execute(
                     "SELECT id, record FROM hallways WHERE wing = ? ORDER BY rowid", (wing,)
                 ):

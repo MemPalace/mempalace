@@ -1,5 +1,7 @@
 """A project mine that changes nothing does not read the whole wing again."""
 
+import contextlib
+import os
 import sqlite3
 
 import pytest
@@ -7,6 +9,7 @@ import yaml
 
 from mempalace import hallways, miner
 from mempalace.config import MempalaceConfig
+from mempalace.migrate import migrate_wing_names
 from mempalace.palace import get_collection
 
 TEXT = "Alice met Bob in Paris. Alice and Bob said Alice trusts Bob. Bob told Alice.\n"
@@ -148,6 +151,72 @@ def test_dropped_hallways_are_rebuilt(project, palace, wing_reads):
     hallways.drop_wing_hallways("w", config=MempalaceConfig(palace_path=palace))
     assert _mine(project, palace, wing_reads) == 1
     assert _records(palace)
+
+
+def test_hallways_merged_by_a_resumed_wing_migration_are_recomputed(
+    project, palace, wing_reads, monkeypatch
+):
+    """The re-key adds up the counts of both wings, so its result is not a recompute."""
+    config = MempalaceConfig(palace_path=palace)
+    _mine(project, palace, wing_reads)
+    computed = {h["id"]: h["co_occurrence_count"] for h in _records(palace)}
+    # The palace as an older release left it: everything under ``_w``.
+    col = get_collection(palace)
+    ids = col.get(where={"wing": "w"})["ids"]
+    col.update(ids=ids, metadatas=[{"wing": "_w"}] * len(ids))
+    assert hallways.rekey_hallway_wings({"w": "_w"}, config) == len(computed)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk went away")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hallways, "rekey_hallway_wings", broken)
+        assert migrate_wing_names(palace, confirm=True)
+    # The drawers have moved to ``w`` and its hallways are computed from them.
+    assert _mine(project, palace, wing_reads) == 1
+    # The resumed migration adds the ones still under ``_w`` on top.
+    assert migrate_wing_names(palace, confirm=True)
+    assert {h["id"]: h["co_occurrence_count"] for h in _records(palace)} != computed
+
+    assert _mine(project, palace, wing_reads) == 1
+    assert {h["id"]: h["co_occurrence_count"] for h in _records(palace)} == computed
+    assert _mine(project, palace, wing_reads) == 0
+
+
+def test_pruned_spellings_are_recomputed(project, palace, wing_reads):
+    """``hallways --prune-spellings`` picks among stored records; it reads no drawers."""
+    config = MempalaceConfig(palace_path=palace)
+    _mine(project, palace, wing_reads)
+    computed = _records(palace)
+    loop = {**computed[0], "id": "loop", "entity_b": computed[0]["entity_a"]}
+    with hallways._writing(config) as conn:
+        conn.execute(hallways._UPSERT, hallways._row(loop))
+    # A dry run changes nothing, so the wing stays current.
+    assert hallways.prune_spelling_hallways(config)["self_links"] == 1
+    assert _mine(project, palace, wing_reads) == 0
+
+    assert hallways.prune_spelling_hallways(config, apply=True)["removed"] == 1
+    assert _mine(project, palace, wing_reads) == 1
+    assert _records(palace) == computed
+
+
+def test_wing_with_a_blob_seq_id_recomputes(project, palace, wing_reads):
+    """A BLOB sorts after every integer, so the newest write position says nothing."""
+    _mine(project, palace, wing_reads)
+    col = get_collection(palace)
+    ids = col.get(where={"wing": "w"})["ids"]
+    with contextlib.closing(sqlite3.connect(os.path.join(palace, "chroma.sqlite3"))) as conn:
+        with conn:
+            changed = conn.execute(
+                "UPDATE embeddings SET seq_id = ? WHERE embedding_id = ?",
+                (b"\x11\x11000001", ids[0]),
+            ).rowcount
+    assert changed == 1
+    assert _mine(project, palace, wing_reads) == 1
+
+    col.update(ids=ids[1:], metadatas=[{"entities": "Erin;Frank"}] * (len(ids) - 1))
+    assert _mine(project, palace, wing_reads) == 1
+    assert any({"Erin", "Frank"} == {h["entity_a"], h["entity_b"]} for h in _records(palace))
 
 
 def test_wing_over_the_cap_is_reported_without_reading_it(

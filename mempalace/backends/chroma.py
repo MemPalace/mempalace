@@ -3372,7 +3372,7 @@ class ChromaCollection(BaseCollection):
         )
 
     def wing_state(self, wing: str) -> Optional[tuple[int, str]]:
-        """The wing's drawer count and a value that changes whenever its drawers do.
+        """The wing's drawer count and a value that changes with every write to its drawers.
 
         ``None`` when chroma.sqlite3 cannot say (see :func:`.chroma_sqlite.sqlite_wing_state`).
         """

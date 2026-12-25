@@ -1439,12 +1439,15 @@ def sqlite_wing_state(
 ) -> Optional[tuple[int, str]]:
     """``(drawer count, state)`` of one wing, or ``None`` when it cannot be read.
 
-    ``state`` differs after any change to the wing's drawers: Chroma gives
+    ``state`` differs after any write to the wing's drawers: Chroma gives
     every add and update a new, higher ``seq_id``, a removed drawer lowers the
-    count, and a rebuilt collection has a new id. Reads two integers per
-    drawer through the ``(key, string_value)`` index, no metadata. ``None``
-    also while queued writes have not reached the metadata segment, since the
-    count would not include them.
+    count, and a rebuilt collection has a new id. It only orders writes to one
+    copy of the database: a palace restored from a backup and then written to
+    can reach a state it had before. Reads two integers per drawer through the
+    ``(key, string_value)`` index, no metadata. ``None`` also while queued
+    writes have not reached the metadata segment, since the count would not
+    include them, and when a drawer still has a BLOB ``seq_id``: those sort
+    after every integer, so the highest one would hide later writes.
     """
     try:
         with _ready_snapshot(palace_path, collection_name) as snapshot:
@@ -1452,15 +1455,17 @@ def sqlite_wing_state(
                 return None
             conn, (collection_id, segment_id) = snapshot
             _require_collection_identity(conn, collection_name, expected_collection_id)
-            count, newest = conn.execute(
+            count, newest, unordered = conn.execute(
                 """
-                SELECT COUNT(*), quote(MAX(e.seq_id))
+                SELECT COUNT(*), MAX(e.seq_id), SUM(typeof(e.seq_id) != 'integer')
                 FROM embedding_metadata w JOIN embeddings e ON e.id = w.id
                 WHERE w.key = 'wing' AND w.string_value = ? AND e.segment_id = ?
                 """,
                 (encode_filter(wing), segment_id),
             ).fetchone()
     except (sqlite3.Error, CollectionIdentityChanged):
+        return None
+    if unordered:
         return None
     return count, f"{collection_id}:{count}:{newest}"
 
