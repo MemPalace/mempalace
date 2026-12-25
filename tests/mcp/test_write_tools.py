@@ -413,11 +413,11 @@ class TestWriteTools:
         assert result["vector_disabled_reason"] == "capacity mismatch"
         assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["hint"]
 
-    def test_check_duplicate_reports_an_index_that_lost_every_drawer(
-        self, monkeypatch, config, palace_path, kg
-    ):
-        """An index that lost its vectors after Chroma purged the queue reopens
-        empty. The capacity probe cannot tell, and the query matches nothing."""
+    @staticmethod
+    def _seed_pier_drawers(palace_path, *, lose_vectors):
+        """Eight drawers whose vectors sit in Chroma's queue, the index not being
+        flushed yet. Purging the queue as Chroma does, up to its newest row,
+        leaves one vector, and Chroma reopens that index without complaint."""
         import sqlite3
         from contextlib import closing
 
@@ -425,28 +425,103 @@ class TestWriteTools:
         from mempalace.backends import PalaceRef
         from mempalace.backends.chroma import ChromaBackend
 
-        text = "The harbour office moved to pier 7."
+        texts = [f"The harbour office moved to pier {i}." for i in range(8)]
         backend = ChromaBackend()
         try:
             backend.get_collection(
                 palace=PalaceRef(id=palace_path, local_path=palace_path),
                 collection_name="mempalace_drawers",
                 create=True,
-            ).add(ids=["d7"], documents=[text], metadatas=[{"wing": "w", "room": "r"}])
+            ).add(
+                ids=[f"d{i}" for i in range(8)],
+                documents=texts,
+                metadatas=[{"wing": "w", "room": "r"}] * 8,
+            )
         finally:
             backend.close()
-        with closing(sqlite3.connect(Path(palace_path) / "chroma.sqlite3")) as conn:
-            conn.execute("DELETE FROM embeddings_queue")
-            conn.commit()
-        _patch_mcp_server(monkeypatch, config, kg)
+        if lose_vectors:
+            with closing(sqlite3.connect(Path(palace_path) / "chroma.sqlite3")) as conn:
+                conn.execute(
+                    "DELETE FROM embeddings_queue"
+                    " WHERE seq_id < (SELECT MAX(seq_id) FROM embeddings_queue)"
+                )
+                conn.commit()
         mcp_server._force_chroma_cache_reset()
+        return texts
 
-        result = mcp_server.tool_check_duplicate(text)
+    @pytest.mark.parametrize("later_writes", [0, 1, 6])
+    def test_check_duplicate_reports_an_index_that_lost_its_drawers(
+        self, monkeypatch, config, palace_path, kg, later_writes
+    ):
+        """The capacity probe cannot tell, and the query still answers, from the
+        surviving vector and whatever was filed since."""
+        from mempalace import mcp_server
+
+        texts = self._seed_pier_drawers(palace_path, lose_vectors=True)
+        _patch_mcp_server(monkeypatch, config, kg)
+        for i in range(later_writes):
+            added = mcp_server.tool_add_drawer(wing="w", room="r", content=f"Banana recipe {i}.")
+            assert added["success"]
+
+        result = mcp_server.tool_check_duplicate(texts[3])
 
         assert "is_duplicate" not in result
         assert result["error"] == "Duplicate check unavailable"
-        assert "none of the 1 stored rows" in result["details"]
+        assert f"7 of {8 + later_writes} drawers" in result["details"]
         assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["hint"]
+        assert "mempalace_reconnect" in result["hint"]
+
+    def test_check_duplicate_trusts_an_index_that_is_not_flushed_yet(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import mcp_server
+
+        texts = self._seed_pier_drawers(palace_path, lose_vectors=False)
+        _patch_mcp_server(monkeypatch, config, kg)
+        assert mcp_server.tool_add_drawer(wing="w", room="r", content="Banana bread.")["success"]
+
+        assert mcp_server.tool_check_duplicate(texts[3])["is_duplicate"] is True
+        unrelated = mcp_server.tool_check_duplicate("Quarterly tax forms are due in April.")
+        assert unrelated == {"is_duplicate": False, "matches": []}
+
+    @pytest.mark.parametrize(
+        "flushed, looked_up", [(None, True), (900, True), (990, False), (1000, False)]
+    )
+    def test_check_duplicate_looks_drawers_up_only_when_the_flushed_index_is_short(
+        self, monkeypatch, config, kg, flushed, looked_up
+    ):
+        from mempalace import mcp_server
+        from mempalace.backends import chroma
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        capacity = {"hnsw_count": flushed, "sqlite_count": 1000}
+        monkeypatch.setattr(mcp_server, "_vector_capacity_status", capacity)
+        lookup = MagicMock(return_value={"degraded": False, "message": ""})
+        monkeypatch.setattr(chroma, "searchable_coverage", lookup)
+
+        assert mcp_server._index_loss_reason(MagicMock(), returned=5) == ""
+        assert lookup.called is looked_up
+
+    @pytest.mark.parametrize("chroma_backend", [True, False])
+    def test_check_duplicate_reports_a_query_that_returns_nothing(
+        self, monkeypatch, config, kg, chroma_backend
+    ):
+        """The last resort where drawers cannot be looked up: another backend, or
+        a Chroma palace too large for it. Only Chroma gets the Chroma repair."""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(mcp_server, "_is_chroma_backend", lambda: chroma_backend)
+        col = MagicMock()
+        col.query.return_value = {"ids": [[]], "distances": [[]], "metadatas": [[]]}
+        col.count.return_value = 12
+        monkeypatch.setattr(mcp_server, "_get_collection", lambda *a, **k: col)
+
+        result = mcp_server.tool_check_duplicate("content")
+
+        assert "is_duplicate" not in result
+        assert result["details"] == "The vector index returned none of the 12 stored rows."
+        assert ("mempalace repair" in result["hint"]) is chroma_backend
 
     def test_check_duplicate_in_an_empty_palace_is_not_an_error(
         self, monkeypatch, config, palace_path, collection, kg

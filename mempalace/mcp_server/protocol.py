@@ -54,9 +54,8 @@ def _mcp_read_only_refusal(req_id, tool_name: str):
 def _mcp_diverged_index_refusal(req_id, tool_name: str):
     """Refuse vector writes while the HNSW segment is known to be diverged.
 
-    The capacity probe already routes *reads* around a diverged index:
-    ``search`` falls back to BM25-only sqlite and ``check_duplicate`` reports that
-    it cannot answer. Writes had
+    The capacity probe already routes *reads* around a diverged index: ``search``
+    falls back to BM25-only sqlite, ``check_duplicate`` reports an error. Writes had
     no such gate — they went straight to chromadb, where an upsert into that same
     index can never come back. Observed on a 3.7.0 palace whose flushed segment
     held 803 of 820 embeddings: three of five freshly generated vectors blocked
