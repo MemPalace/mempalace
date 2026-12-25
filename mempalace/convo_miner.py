@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import sys
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
@@ -30,6 +31,7 @@ from .ids import (
 )
 from .normalize import (
     UnparsedCodexTranscriptError,
+    ink_length,
     normalize_conversations_with_mtime,
     recording_transforms,
 )
@@ -760,8 +762,43 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
 # =============================================================================
 
 
+def _date_chunks(chunks: list, exchange_times: list) -> None:
+    """Give each chunk of a transcript the time of the exchange it begins in.
+
+    ``exchange_times`` is :attr:`NormalizeRun.exchange_times`. Every chunk of
+    an exchange gets that exchange's time, and a chunk that also holds a short
+    next exchange keeps the time of the first. None means the exchange has no
+    valid timestamp. Chunks are left as they are when the list is empty.
+    """
+    if not exchange_times:
+        return
+    starts = [start for start, _ in exchange_times]
+    position = 0
+    for chunk in chunks:
+        chunk["authored_at"] = exchange_times[bisect_right(starts, position) - 1][1]
+        position += ink_length(chunk["content"])
+
+
+def _source_timestamps(path: Path):
+    """The valid line timestamps of a JSONL transcript, as written, in file order."""
+    with path.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ts = json.loads(line).get("timestamp")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if parse_timestamp(ts) is not None:
+                yield ts
+
+
 def _extract_authored_at(filepath):
-    """Most-recent message timestamp in a transcript, used as the drawer's authored date.
+    """Most-recent message timestamp in a transcript: the date of the whole file.
+
+    It dates the file's registry row, and the drawers :func:`_date_chunks`
+    could not date by exchange.
 
     Both Claude Code and Codex JSONL transcripts carry a top-level ISO-8601
     ``timestamp`` on each line. We take the max so ``authored_at`` reflects when the
@@ -773,25 +810,10 @@ def _extract_authored_at(filepath):
     path = Path(filepath)
     if path.suffix != ".jsonl":
         return None
-    latest = None
-    latest_instant = None
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ts = json.loads(line).get("timestamp")
-                except (ValueError, TypeError, AttributeError):
-                    continue
-                instant = parse_timestamp(ts)
-                if instant is not None and (latest_instant is None or instant > latest_instant):
-                    latest = ts
-                    latest_instant = instant
+        return max(_source_timestamps(path), key=parse_timestamp, default=None)
     except OSError:
         return None
-    return latest
 
 
 def _drawer_ids(collection, source_file: str, wing: str, extract_mode: str, chunks: list) -> list:
@@ -943,6 +965,8 @@ def _file_chunks_locked(
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
             meta.update(file_stamps)
+            if "authored_at" in chunk:
+                meta["authored_at"] = chunk["authored_at"] or filed_at
             drawers.append((chunk["content"], meta))
         drawer_ids = _drawer_ids(
             collection,
@@ -1415,6 +1439,7 @@ def _mine_convos_impl(
                     chunk_size=cfg_chunk_size,
                     min_chunk_size=cfg_min_chunk_size,
                 )
+                _date_chunks(chunks, normalize_run.exchange_times)
 
             if not chunks:
                 if not dry_run:

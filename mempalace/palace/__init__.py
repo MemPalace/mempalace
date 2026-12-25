@@ -48,6 +48,7 @@ from ..entity_detector import (
     _use_english_filters,
 )
 from ..metadata_types import coerce_metadata_types
+from ..timeutil import recency_key
 
 logger = logging.getLogger(__name__)
 
