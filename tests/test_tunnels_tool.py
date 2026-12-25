@@ -392,3 +392,53 @@ def test_prune_collapses_an_unambiguous_suffix_chain_in_every_order():
         kept, report = prune_tunnels(rows, {"alpha", "beta"})
         assert [row["id"] for row in kept] == [ordering[0]]
         assert report["duplicates"] == report["removed"] == 2
+
+
+def test_cmd_tunnels_prune_keeps_rows_the_readers_ignore(tmp_path, monkeypatch, capsys):
+    from mempalace import cli, palace_graph
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    path = tmp_path / "tunnels.json"
+    good = {
+        "id": "good",
+        "source": {"wing": "alpha", "room": "r"},
+        "target": {"wing": "beta", "room": "r"},
+    }
+    dangling = {**good, "id": "dangling", "target": {"wing": "gone", "room": "r"}}
+    half = {"id": "half", "source": {"wing": "alpha", "room": "r"}}
+    path.write_text(json.dumps([None, half, dangling, good]), encoding="utf-8")
+    monkeypatch.setattr(cli, "_wings_from_sqlite", lambda *a: {"alpha", "beta"})
+    args = Namespace(tunnels_action="prune", palace=str(palace), yes=True)
+
+    def fail(*a, **k):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    before = path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(palace_graph, "_save_tunnels", fail)
+        with pytest.raises(SystemExit) as exit_info:
+            cli.cmd_tunnels(args)
+    assert exit_info.value.code == 1
+    assert "Nothing removed" in capsys.readouterr().out
+    assert path.read_bytes() == before
+
+    cli.cmd_tunnels(args)
+    assert "Removed 1." in capsys.readouterr().out
+    assert json.loads(path.read_text(encoding="utf-8")) == [good, None, half]
+
+
+def test_cmd_tunnels_apply_reports_a_refused_write(tmp_path, monkeypatch, capsys):
+    from mempalace import cli
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    path = tmp_path / "tunnels.json"
+    path.write_text("{broken", encoding="utf-8")
+    config = MempalaceConfig(palace_path=str(palace))
+    save_proposal(config, propose_tunnels(HALLWAYS, WINGS))
+    monkeypatch.setattr(cli, "_wings_from_sqlite", lambda *a: WINGS)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_tunnels(Namespace(tunnels_action="propose", palace=str(palace), yes=True, max=60))
+    assert exit_info.value.code == 1
+    assert str(path) in capsys.readouterr().out

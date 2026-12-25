@@ -836,6 +836,7 @@ def tool_mine(
     extract: str = "exchange",
     include_ignored: Optional[list[str]] = None,
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     """Mine a directory into the palace — the MCP equivalent of ``mempalace mine``.
 
@@ -850,7 +851,8 @@ def tool_mine(
         ``"extract"``            — office documents (PDF/DOCX/RTF/…) via
                                    ``format_miner.mine_formats``; requires the
                                    optional ``mempalace[extract]`` dependency.
-    wing:    target wing (default: derived from the source directory name).
+    wing:    target wing (default: derived from the source directory name; a
+             conversation file already filed in another wing stays there).
     agent:   recorded on every drawer (default ``"mempalace"``).
     limit:   max files to process (0 = all).
     dry_run: walk + chunk and report, but file nothing.
@@ -861,6 +863,8 @@ def tool_mine(
     include_subagents: also mine Claude Code ``subagents/`` transcript dirs,
                        matching the CLI's ``--include-subagents``; convos mode
                        only, ignored by the other modes.
+    keep_wing: ``wing`` only places conversation files not filed yet, matching
+               the CLI's ``--keep-wing``; convos mode only.
 
     Runs synchronously and mirrors the :func:`tool_sync` contract: success
     returns ``{success: True, mode, dry_run, output[, output_truncated]}`` where ``output`` is
@@ -958,6 +962,7 @@ def tool_mine(
                 dry_run=dry_run,
                 extract_mode=extract,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
         if mode == "extract":
             from ..format_miner import mine_formats
@@ -1692,6 +1697,8 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                 new_meta["room"] = room
 
         new_meta["last_modified"] = utc_now_iso()
+        if new_doc != old_doc and is_mined(old_meta):
+            new_meta[REWRITTEN_KEY] = new_meta["last_modified"]
 
         chunk_size = max(1, int(getattr(_config, "chunk_size", 800) or 800))
         should_chunk = bool(record.get("chunked")) or len(new_doc) > chunk_size
