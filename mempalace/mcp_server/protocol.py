@@ -1383,8 +1383,9 @@ def _start_write_stall_watchdog() -> None:
                 logger.error(
                     "%s stalled in the palace write path for %.0fs (limit %s=%.0fs); "
                     "exiting so the palace locks are released and the client can "
-                    "reconnect. The stalled write is lost — rebuild the index before "
-                    "retrying it.",
+                    "reconnect. The stalled write is probably not stored: check "
+                    "before you send it again, and if it stalls again compare the "
+                    "index with `mempalace repair-status`.",
                     tool,
                     elapsed,
                     _WRITE_STALL_EXIT_ENV,
