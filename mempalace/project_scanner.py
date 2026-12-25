@@ -255,6 +255,112 @@ JAVA_MANIFESTS = {
 }
 
 
+# ==================== DEPENDENCIES ====================
+
+
+def _is_registry_version(spec) -> bool:
+    """Whether a dependency is fetched from a package registry.
+
+    One that comes from a path, a workspace, a git repo or a URL may be the
+    user's own project, so it does not count as somebody else's library.
+    """
+    if isinstance(spec, dict):  # Cargo.toml, Poetry
+        return "version" in spec and not {"path", "git", "url"} & spec.keys()
+    if not isinstance(spec, str):
+        return False
+    return spec.startswith(("npm:", "catalog:")) or not re.search(r"[:/]", spec)
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _registry_names(tables) -> list[str]:
+    return [
+        name
+        for table in tables
+        for name, spec in _as_dict(table).items()
+        if _is_registry_version(spec)
+    ]
+
+
+def _npm_dependencies(path: Path) -> list[str]:
+    try:
+        data = _as_dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+    except (json.JSONDecodeError, OSError):
+        return []
+    return _registry_names(
+        data.get(key) for key in ("dependencies", "devDependencies", "peerDependencies")
+    )
+
+
+def _cargo_dependencies(path: Path) -> list[str]:
+    data = _parse_toml(path)
+    sections = [data, data.get("workspace"), *_as_dict(data.get("target")).values()]
+    return _registry_names(
+        _as_dict(section).get(key)
+        for section in sections
+        for key in ("dependencies", "dev-dependencies", "build-dependencies")
+    )
+
+
+def _python_dependencies(path: Path) -> list[str]:
+    data = _parse_toml(path)
+    project, tool = _as_dict(data.get("project")), _as_dict(data.get("tool"))
+    requirement_lists = [
+        project.get("dependencies"),
+        *_as_dict(project.get("optional-dependencies")).values(),
+        *_as_dict(data.get("dependency-groups")).values(),
+    ]
+    names = []
+    for requirements in requirement_lists:
+        for requirement in requirements if isinstance(requirements, list) else ():
+            if isinstance(requirement, str) and "@" not in requirement:  # "name @ url"
+                names += re.findall(r"^\s*([\w.-]+)", requirement)
+
+    poetry = _as_dict(tool.get("poetry"))
+    groups = [poetry, *_as_dict(poetry.get("group")).values()]
+    names += _registry_names(_as_dict(group).get("dependencies") for group in groups)
+
+    # uv keeps the path or git location of a dependency in a table of its own.
+    sources = _as_dict(_as_dict(tool.get("uv")).get("sources"))
+    return [name for name in names if name not in sources]
+
+
+DEPENDENCY_PARSERS = {
+    "package.json": _npm_dependencies,
+    "Cargo.toml": _cargo_dependencies,
+    "pyproject.toml": _python_dependencies,
+}
+
+
+def _manifest_terms(root: Path) -> tuple[set[str], set[str]]:
+    """Return ``(own project names, dependency names)`` from every manifest
+    under ``root``, as ``entity_detector.term_key`` keys.
+
+    A scoped npm package is known by its scope (``@angular/core`` is Angular),
+    except for a scope the user publishes under.
+    """
+    from mempalace.entity_detector import term_key
+
+    own: set[str] = set()
+    dependencies: set[str] = set()
+    for dirpath, _dirs, files in _walk(root):
+        for fname in files:
+            path = dirpath / fname
+            # ``isfile`` first: opening a FIFO would block (see
+            # ``_collect_manifest_names``).
+            if fname not in MANIFEST_PARSERS or not os.path.isfile(path):
+                continue
+            name = MANIFEST_PARSERS[fname](path)
+            if name:
+                own.update(term_key(part) for part in (name, *name.split("/")))
+            if fname in DEPENDENCY_PARSERS:
+                names = DEPENDENCY_PARSERS[fname](path)
+                dependencies.update(term_key(name.split("/")[0]) for name in names)
+    return own, dependencies - own
+
+
 # ==================== GIT HELPERS ====================
 
 
@@ -706,6 +812,23 @@ def _merge_detected(primary: dict, secondary: dict, drop_secondary_uncertain: bo
     return merged
 
 
+def _code_terms(root: Path, projects: list[ProjectInfo]) -> dict:
+    """``detect_entities`` arguments that tell programming words from own projects.
+
+    The user's own names are the ones manifests, repos and the folder itself
+    carry, plus the projects confirmed in an earlier ``init``.
+    """
+    from mempalace.entity_detector import term_key
+    from mempalace.miner import _load_known_entities_raw
+
+    own, dependencies = _manifest_terms(root)
+    names = [root.name, *(_load_known_entities_raw().get("projects") or [])]
+    for project in projects:
+        names += [project.name, project.repo_root.name]
+    own.update(term_key(str(name)) for name in names)
+    return {"dependencies": frozenset(dependencies), "own_names": frozenset(own)}
+
+
 def discover_entities(
     project_dir: str | os.PathLike,
     languages: tuple = ("en",),
@@ -728,7 +851,8 @@ def discover_entities(
       3. Claude Code conversation dirs (~/.claude/projects/) → per-session
          project names (pulled from each session's ``cwd`` metadata)
       4. Regex entity detection on prose files → supplementary names only
-         mentioned in docs/notes (not code)
+         mentioned in docs/notes (not code). Without an LLM, the libraries,
+         languages and types a code folder uses are left out
       5. Optional LLM refinement pass — reclassifies ambiguous candidates
          using the caller-supplied provider
       6. Optional corpus-origin persona filter — when the corpus is
@@ -778,8 +902,10 @@ def discover_entities(
     from mempalace.entity_detector import detect_entities, scan_for_detection
 
     prose_files = scan_for_detection(str(project_dir), max_files=prose_file_cap)
+    # The LLM files frameworks and languages as topics, so it still sees them.
+    code_terms = _code_terms(root_path, projects) if prose_files and llm_provider is None else {}
     prose_detected = (
-        detect_entities(prose_files, languages=languages)
+        detect_entities(prose_files, languages=languages, **code_terms)
         if prose_files
         else {"people": [], "projects": [], "topics": [], "uncertain": []}
     )

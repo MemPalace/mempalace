@@ -638,6 +638,79 @@ def classify_entity(name: str, frequency: int, scores: dict) -> dict:
     }
 
 
+# ==================== PROGRAMMING WORDS ====================
+#
+# A folder with little prose is sampled from its source files, where the
+# words that repeat are types and libraries (String, Vec, React), not the
+# user's projects. Evidence decides, not a word list: the folder's manifests
+# say what it depends on, and a type is a word that only code uses and that no
+# sampled file defines.
+
+# No manifest names the language itself. Languages that are also people's names
+# or everyday words (Ruby, Julia, Ada, Swift, Go) are left out on purpose.
+_LANGUAGE_NAMES = frozenset(
+    "clojure erlang fortran golang haskell java javascript kotlin perl python rust scala "
+    "typescript".split()
+)
+
+_DOUBLE_QUOTED = r'"(?:\\.|[^"\\\n])*"'
+_SINGLE_QUOTED = r"'(?:\\.|[^'\\\n])*'"
+_SLASH_COMMENT = r"(?s:/\*.*?(?:\*/|\Z))|//[^\n]*"
+_HASH_TEXT_RX = re.compile(
+    r'(?s:""".*?(?:"""|\Z))|' + r"(?s:'''.*?(?:'''|\Z))|"
+    rf"{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|#[^\n]*"
+)
+_SLASH_TEXT_RX = re.compile(rf"{_SLASH_COMMENT}|{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|`[^`]*`")
+# ``'`` opens a lifetime in Rust, so it does not delimit a string there.
+_RUST_TEXT_RX = re.compile(rf"{_SLASH_COMMENT}|{_DOUBLE_QUOTED}")
+
+# How to find the comments and strings of a source file. The whole content of
+# any other file type counts as text.
+_CODE_TEXT_RX = {
+    **dict.fromkeys((".py", ".rb", ".sh", ".ps1"), _HASH_TEXT_RX),
+    **dict.fromkeys(
+        (
+            *(".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".kt", ".kts", ".swift", ".cs"),
+            *(".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".inl", ".php"),
+        ),
+        _SLASH_TEXT_RX,
+    ),
+    ".rs": _RUST_TEXT_RX,
+}
+
+
+def term_key(name: str) -> str:
+    """Spelling-insensitive key: ``socket.io``, ``Socket IO`` and ``SocketIO`` match."""
+    return re.sub(r"[\W_]+", "", name).lower()
+
+
+def _is_foreign_identifier(name: str, texts: list) -> bool:
+    """Whether ``name`` is only an identifier that comes from outside the folder.
+
+    False when a file that is not source code mentions it, when comments and
+    strings repeat it as often as a candidate must be repeated, or when the
+    sampled code defines it: such a name can be the user's own. ``texts`` is a
+    list of ``(suffix, content)`` pairs.
+    """
+    if not name.isalpha():
+        return False  # phrases and versioned names are not type names
+    word = re.compile(rf"\b{name}\b")
+    defined = re.compile(
+        r"(?<!import )\b(?:class|struct|enum|trait|interface|type|union|object|protocol|record"
+        r"|module|mod|def|func|function|fun|fn|const|let|var)\s+"
+        rf"{name}\b(?!\s*=\s*require\b)"
+    )
+    mentions = 0
+    for suffix, content in texts:
+        if not word.search(content):
+            continue
+        text_rx = _CODE_TEXT_RX.get(suffix)
+        if text_rx is None or defined.search(text_rx.sub(" ", content)):
+            return False
+        mentions += sum(len(word.findall(text)) for text in text_rx.findall(content))
+    return mentions < 3
+
+
 # ==================== MAIN DETECT ====================
 
 
@@ -646,6 +719,8 @@ def detect_entities(
     max_files: int = 10,
     languages=("en",),
     corpus_origin: dict | None = None,
+    dependencies: frozenset | None = None,
+    own_names: frozenset = frozenset(),
 ) -> dict:
     """
     Scan files and detect entity candidates.
@@ -663,6 +738,12 @@ def detect_entities(
             agent persona are moved out of ``people``/``uncertain`` and
             into a new ``agent_personas`` bucket. Shape:
             ``{"schema_version": 1, "result": {"agent_persona_names": [...], ...}}``.
+        dependencies: ``term_key`` of every library the folder depends on.
+            Passing a set, even an empty one, leaves programming words out of
+            ``projects`` and ``uncertain``: these libraries, languages, and
+            types that only code uses. ``people`` is never filtered.
+        own_names: ``term_key`` of the user's own projects, which stay
+            whatever else shares their name.
 
     Returns:
         {
@@ -680,6 +761,7 @@ def detect_entities(
     # Collect text from files
     all_text = []
     all_lines = []
+    texts = []
     files_read = 0
 
     MAX_BYTES_PER_FILE = 5_000  # first 5KB per file — enough to catch recurring entities
@@ -698,6 +780,7 @@ def detect_entities(
             with open(filepath, encoding="utf-8", errors="replace") as f:
                 content = f.read(MAX_BYTES_PER_FILE)
             all_text.append(content)
+            texts.append((Path(filepath).suffix.lower(), content))
             all_lines.extend(content.splitlines())
             files_read += 1
         except OSError:
@@ -719,12 +802,20 @@ def detect_entities(
     projects = []
     uncertain = []
 
+    def is_programming_word(name: str) -> bool:
+        key = term_key(name)
+        if dependencies is None or key in own_names:
+            return False
+        return key in dependencies or key in _LANGUAGE_NAMES or _is_foreign_identifier(name, texts)
+
     for name, frequency in sorted(candidates.items(), key=lambda x: x[1], reverse=True):
         scores = score_entity(name, combined_text, all_lines, languages=langs)
         entity = classify_entity(name, frequency, scores)
 
         if entity["type"] == "person":
             people.append(entity)
+        elif is_programming_word(name):
+            continue
         elif entity["type"] == "project":
             projects.append(entity)
         else:

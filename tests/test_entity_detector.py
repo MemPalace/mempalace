@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from hypothesis import given, strategies as st
 
 from mempalace.entity_detector import (
@@ -1299,3 +1300,38 @@ def test_entity_metadata_english_filters_unchanged(tmp_path, monkeypatch):
     assert "Markdown" in entities
     assert "The" not in entities
     assert "Code" not in entities
+
+
+# ── issue #348: programming words ───────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "kept"),
+    [
+        ("a.py", "from x import Widget\nWidget()\nWidget()\n", False),
+        ("a.py", "class Widget:\n    pass\nWidget()\nWidget()\n", True),
+        ("a.py", "# Widget ships today. Widget is ours.\nNAME = 'Widget'\n", True),
+        ("a.py", '"""Widget ships. Widget is ours. Widget wins."""\n', True),
+        ("a.py", "# A Widget.\nWidget()\nWidget()\n", False),
+        ("a.rs", "fn f<'a>(x: &'a Widget, y: &'a Widget, z: &'a Widget) {}\n", False),
+        ("a.rs", "#[derive(Widget)]\n#[derive(Widget)]\n#[derive(Widget)]\n", False),
+        ("a.ts", "import type Widget from 'w';\nlet a: Widget, b: Widget;\n", False),
+        ("a.js", "const Widget = require('w');\nWidget();\nWidget();\n", False),
+        ("a.ts", "export const Widget = () => 1;\nWidget();\nWidget();\n", True),
+        ("a.md", "Widget one. Widget two. Widget three.\n", True),
+        ("a.yaml", "- Widget\n- Widget\n- Widget\n", True),
+    ],
+)
+def test_detect_entities_tells_types_from_names(tmp_path, filename, content, kept):
+    """A word that only code uses, and that the code does not define, is a type."""
+    path = tmp_path / filename
+    path.write_text(content, encoding="utf-8")
+
+    def found(**kwargs):
+        detected = detect_entities([path], **kwargs)
+        return {e["name"] for entries in detected.values() for e in entries}
+
+    assert found() == {"Widget"}
+    assert found(dependencies=frozenset()) == ({"Widget"} if kept else set())
+    assert found(dependencies=frozenset({"widget"})) == set()
+    assert found(dependencies=frozenset({"widget"}), own_names=frozenset({"widget"})) == {"Widget"}

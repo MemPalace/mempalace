@@ -18,6 +18,7 @@ from mempalace.project_scanner import (
     _global_git_identity,
     _is_bot,
     _looks_like_real_name,
+    _manifest_terms,
     _merge_detected,
     _parse_cargo,
     _parse_gomod,
@@ -783,6 +784,187 @@ def test_discover_entities_collapses_case_variants_between_manifest_and_convo(tm
     # is the winner since it was seeded first.
     assert len(project_names) == 1
     assert project_names[0].lower() == "myproj"
+
+
+# ── programming words are not the user's projects (#348) ───────────────
+
+
+def _write_tree(root: Path, files: dict) -> None:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _found_names(root: Path) -> set:
+    detected = discover_entities(str(root))
+    return {e["name"] for entries in detected.values() for e in entries}
+
+
+RUST_SOURCE = """use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Files that Harbor has indexed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeMap { files: Vec<String>, index: HashMap<String, Vec<String>> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry { path: String, tags: Vec<String>, seen: HashMap<String, u8> }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Page { map: HashMap<String, u8> }
+
+impl CodeMap { fn new() -> CodeMap { CodeMap { files: Vec::new() } } }
+"""
+STACK_README = (
+    "Built with Rust, React and Tauri. Needs React-18, Tauri-2.0 and Rust-1.80.\n"
+    "Rust does the scanning. React draws the window. Tauri glues both.\n"
+    "We ship Harbor next. Harbor v2 is the back end. Deploy Harbor first.\n"
+)
+
+
+def test_discover_entities_drops_types_that_only_code_uses(tmp_path):
+    _write_tree(
+        tmp_path,
+        {
+            "main.rs": RUST_SOURCE,
+            "README.md": "Harbor maps a code base. Harbor is fast. Try Harbor.\n",
+        },
+    )
+
+    names = _found_names(tmp_path)
+
+    assert names.isdisjoint({"String", "Vec", "HashMap", "Clone", "Serialize", "Deserialize"})
+    # Harbor is written about; CodeMap is a type this folder defines itself.
+    assert {"Harbor", "CodeMap"} <= names
+
+
+def test_discover_entities_drops_declared_dependencies_and_languages(tmp_path):
+    _write_tree(
+        tmp_path,
+        {
+            "README.md": STACK_README,
+            "package.json": json.dumps({"name": "desk", "dependencies": {"react": "^18"}}),
+            "src-tauri/Cargo.toml": '[package]\nname = "desk"\n[dependencies]\ntauri = "2"\n',
+        },
+    )
+
+    assert _found_names(tmp_path) == {"desk", "Harbor"}
+
+
+DEPENDS_ON_TAURI = '[package]\nname = "app"\n[dependencies]\ntauri = "2"\n'
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"crates/tauri/Cargo.toml": '[package]\nname = "tauri"\n', "Cargo.toml": DEPENDS_ON_TAURI},
+        {
+            "core/package.json": json.dumps({"name": "@tauri/core"}),
+            "package.json": json.dumps({"name": "app", "dependencies": {"@tauri/ui": "2"}}),
+        },
+        # Not from a registry: the dependency may be the user's own code.
+        {"Cargo.toml": DEPENDS_ON_TAURI.replace('"2"', '{ path = "../tauri" }')},
+        {"package.json": json.dumps({"name": "app", "dependencies": {"tauri": "workspace:*"}})},
+        {"pyproject.toml": '[project]\nname = "app"\ndependencies = ["tauri @ file:///t"]\n'},
+    ],
+)
+def test_discover_entities_keeps_own_project_named_like_a_dependency(tmp_path, files):
+    _write_tree(tmp_path, {**files, "README.md": STACK_README})
+
+    assert "tauri" in {name.lower() for name in _found_names(tmp_path)}
+
+
+def test_discover_entities_keeps_a_project_named_after_its_folder(tmp_path):
+    root = tmp_path / "Rust"
+    _write_tree(root, {"README.md": STACK_README})
+
+    assert "Rust" in _found_names(root)
+
+
+def test_discover_entities_keeps_a_confirmed_project(tmp_path, monkeypatch):
+    from mempalace import miner
+
+    monkeypatch.setattr(miner, "_ENTITY_REGISTRY_PATH", str(tmp_path / "known_entities.json"))
+    root = tmp_path / "notes"
+    _write_tree(root, {"README.md": STACK_README})
+    assert "Rust" not in _found_names(root)
+
+    miner.add_to_known_entities({"people": [], "projects": ["Rust"]})
+
+    assert "Rust" in _found_names(root)
+
+
+def test_discover_entities_keeps_a_person_named_like_a_dependency(tmp_path):
+    _write_tree(
+        tmp_path,
+        {
+            "pyproject.toml": '[project]\nname = "app"\ndependencies = ["dana>=13"]\n',
+            "notes.md": "Ask Dana. Dana said she knows. Dana wrote it, she did.\n",
+        },
+    )
+
+    assert [e["name"] for e in discover_entities(str(tmp_path))["people"]] == ["Dana"]
+
+
+def test_discover_entities_leaves_technology_words_to_the_llm(tmp_path):
+    """The model files them as topics, which link wings to each other."""
+    _write_tree(
+        tmp_path,
+        {
+            "README.md": STACK_README,
+            "package.json": json.dumps({"name": "desk", "dependencies": {"react": "^18"}}),
+        },
+    )
+
+    class FakeProvider:
+        def classify(self, _system, _user, json_mode=True):
+            return SimpleNamespace(
+                text='{"classifications": [{"name": "React", "label": "TOPIC"},'
+                ' {"name": "Rust", "label": "TOPIC"}]}'
+            )
+
+    d = discover_entities(str(tmp_path), llm_provider=FakeProvider(), show_progress=False)
+
+    assert {e["name"] for e in d["topics"]} == {"React", "Rust"}
+
+
+def test_registry_dependencies_reads_every_supported_manifest(tmp_path):
+    _write_tree(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "@acme/shop",
+                    "dependencies": {
+                        "@angular/core": "17",
+                        "@acme/ui": "1.0",
+                        "lib-a": "github:me/lib-a",
+                        "socket.io": "npm:socket.io@4",
+                    },
+                    "devDependencies": {"vite": "~5"},
+                }
+            ),
+            "Cargo.toml": '[workspace.dependencies]\nserde = { version = "1" }\n'
+            '[target."cfg(unix)".dependencies]\nnix = "0.29"\n'
+            '[dev-dependencies]\nlocal = { git = "https://example.com/local" }\n',
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["Django>=5", "mine"]\n'
+            "[project.optional-dependencies]\nweb = [\"flask[async]>=3 ; python_version > '3'\"]\n"
+            '[dependency-groups]\ndev = ["pytest", {include-group = "web"}]\n'
+            '[tool.poetry.dependencies]\npython = "^3.12"\ncelery = "*"\n'
+            '[tool.poetry.group.dev.dependencies]\nblack = "24"\n'
+            '[tool.uv.sources]\nmine = { path = "../mine" }\n',
+            "broken/package.json": '{"dependencies": ["react"]}',
+        },
+    )
+
+    own, dependencies = _manifest_terms(tmp_path)
+
+    assert {"acme", "shop", "x"} <= own
+    assert dependencies == {
+        *("angular", "socketio", "vite", "serde", "nix"),
+        *("django", "flask", "pytest", "python", "celery", "black"),
+    }
 
 
 # ── _UnionFind basics ──────────────────────────────────────────────────
