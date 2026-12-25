@@ -1076,157 +1076,39 @@ def _return_freed_heap_to_os() -> None:
         pass
 
 
-def tool_delete_by_source(source_file: str, dry_run: bool = True):
-    """Delete every drawer whose ``source_file`` metadata matches exactly.
+def tool_delete_by_source(
+    source_file: str, dry_run: bool = True, wing: str = None, fallback_source_file: str = None
+):
+    """Preview or remove exact-source drawers and their derived memory.
 
-    Bulk cleanup for benchmark/eval files (ShareGPT dumps,
-    ``results_mempal_*.jsonl``, language config JSON) mined into the same
-    wing as real user data, where they drown out semantic search.
-
-    Matching is exact on the stored ``source_file`` value and pushed down to
-    the backend via ``delete(where=...)`` — the same idiom used by the miner
-    and diary ingest paths — so there is no client-side id list and the
-    SQLite "too many variables" limit cannot be hit, regardless of how many
-    drawers share the source.
-
-    Also purges the matching closets (the AAAK index layer) so deleting the
-    drawers doesn't strand stale index pointers at the dead source.
-
-    Defaults to a dry run: it reports the drawer match count, how many of
-    those are preserved memory rather than an index of the file
-    (``by_class``, see :mod:`mempalace.retention`), the closet match count,
-    and a small sample so the caller can confirm the blast radius before
-    anything is removed. Pass ``dry_run=False`` to commit the deletion
-    (irreversible).
+    Optional wing scope matches the palace's normal wing aliases. A fallback
+    source is another exact stored value, used only when the first has no
+    matches. Full-source removal includes historical revisions; wing-scoped
+    removal keeps re-mine history. Both are irreversible on apply.
     """
-    global _metadata_cache
+    from ..source_delete import delete_source
+
     if not isinstance(source_file, str) or not source_file.strip():
         return {"success": False, "error": "source_file must be a non-empty string"}
-    # Mirror the ingestion-side normalization (tool_add_drawer strips lone
-    # surrogates from source_file before storing) so exact matching still hits
-    # rows mined from non-ASCII paths that arrived via a cp1252 stdin.
-    source_file = strip_lone_surrogates(source_file)
-
     col = _get_collection()
     if not col:
         return _collection_error_or_no_palace()
-
-    where = {"source_file": source_file}
     try:
-        # Paginated to survive palaces larger than the 10k get() truncation.
-        metas = _fetch_all_metadata(col, where=where)
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-    match_count = len(metas)
-    # One path can hold a project file's index and conversation, diary or
-    # manual memory filed under the same path; say how much of each the
-    # delete would take.
-    from ..retention import retention_class
-
-    by_class = {"preserve": 0, "index_current": 0, "unknown": 0}
-    for meta in metas:
-        by_class[retention_class(_safe_meta(meta)) or "unknown"] += 1
-    # Distinct (wing, room) pairs so the caller sees where the hits live.
-    sample = []
-    seen = set()
-    for meta in metas:
-        meta = _safe_meta(meta)
-        # Default missing wing/room to "" for consistency with the rest of the
-        # file (drawers are always stored with both, but be defensive).
-        wing = meta.get("wing", "")
-        room = meta.get("room", "")
-        key = (wing, room)
-        if key in seen:
-            continue
-        seen.add(key)
-        sample.append({"wing": wing, "room": room})
-        if len(sample) >= 5:
-            break
-
-    from ..palace import drawers_removed, purge_source_closets
-
-    if dry_run:
-        closet_match_count = purge_source_closets(_config.palace_path, source_file, commit=False)
-        hint = (
-            "No drawers were deleted. Re-run with dry_run=false to remove "
-            f"these {match_count} drawer(s) and {closet_match_count} index "
-            "entr(y/ies)."
-            if match_count
-            else "No drawers match this source_file."
-        )
-        if by_class["preserve"]:
-            hint += (
-                f" {by_class['preserve']} of them are conversation, diary or manual "
-                "memory, not an index of the file; a re-mine will not bring them back."
-            )
-        from ..revisions import count_source_revisions
-
-        try:
-            revision_match_count = count_source_revisions(_config.palace_path, source_file)
-        except OSError:
-            revision_match_count = None
-        if revision_match_count:
-            hint += (
-                f" The delete also erases {revision_match_count} earlier text "
-                "revision(s) recorded for this source."
-            )
-        return {
-            "success": True,
-            "dry_run": True,
-            "source_file": source_file,
-            "match_count": match_count,
-            "by_class": by_class,
-            "revision_match_count": revision_match_count,
-            "closet_match_count": closet_match_count,
-            "sample": sample,
-            "hint": hint,
-        }
-
-    if match_count == 0:
-        # Idempotent: deleting an absent source is a no-op, not an error. Its
-        # journaled earlier text can outlive its drawers (deleting one drawer
-        # keeps the re-mine history of its slot), so it still goes here.
-        purged = drawers_removed(_config.palace_path, revision_source=source_file)
-        return {
-            "success": True,
-            "dry_run": False,
-            "source_file": source_file,
-            "deleted": 0,
-            **purged,
-        }
-
-    _wal_log(
-        "delete_by_source",
-        {"source_file": source_file, "match_count": match_count, "sample": sample},
-    )
-    try:
-        col.delete(where=where)
-        _invalidate_overview_caches()
-        purged = drawers_removed(
+        return delete_source(
             _config.palace_path,
-            aaak_source=source_file,
-            closet_sources=[source_file],
-            revision_source=source_file,
-        )
-        closets_deleted = purged.pop("closets_deleted")
-        logger.info(
-            "Deleted %d drawer(s) and %d closet(s) from source: %s",
-            match_count,
-            closets_deleted,
+            col,
             source_file,
+            wing=wing,
+            dry_run=dry_run,
+            fallback_source_file=fallback_source_file,
+            wal_log=_wal_log,
+            wal_result=_wal_result,
         )
-        return {
-            "success": True,
-            "dry_run": False,
-            "source_file": source_file,
-            "deleted": match_count,
-            "by_class": by_class,
-            "closets_deleted": closets_deleted,
-            **purged,
-        }
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+    finally:
+        if dry_run is False:
+            _invalidate_overview_caches()
 
 
 def tool_sync(project_dir: str = None, wing: str = None, apply: bool = False):

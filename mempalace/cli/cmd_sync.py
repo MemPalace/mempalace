@@ -3,6 +3,37 @@ if __name__ != "mempalace.cli":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.cli")
 
 
+def cmd_unmine(args):
+    """Remove one exact source, with dry-run and existing write routing."""
+    from ..service import run_unmine
+
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    routing = _resolve_cli_write_routing_or_exit(args, "unmine")
+    payload = {
+        "source_file": args.source_file,
+        # Resolve in the caller's cwd, not the hub/daemon's.
+        "fallback_source_file": os.path.realpath(os.path.expanduser(args.source_file)),
+        "wing": args.wing,
+        "dry_run": args.dry_run,
+    }
+    if routing.use_daemon:
+        _submit_daemon_cli_job(
+            "unmine",
+            payload,
+            args,
+            background=bool(getattr(args, "background", False)),
+            auto_start=routing.decision.auto_start_daemon,
+        )
+        return
+    if not _backend_arg(args) and _forward_unmine_to_hub(palace_path, payload):
+        return
+
+    result = run_unmine({**payload, "palace_path": palace_path, "backend": _backend_arg(args)})
+    if result.get("success") is not True:
+        print(f"mempalace: {result.get('error', 'unmine failed')}", file=sys.stderr)
+        sys.exit(result.get("exit_code") or 1)
+
+
 def cmd_sync(args):
     """Prune drawers whose source files are gitignored, deleted, or moved."""
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path

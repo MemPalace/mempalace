@@ -614,6 +614,14 @@ TOOLS = {
                     "type": "string",
                     "description": "Exact source_file metadata value to remove (e.g. the full path that was mined)",
                 },
+                "wing": {
+                    "type": "string",
+                    "description": "Limit removal to this wing and its normal aliases (optional)",
+                },
+                "fallback_source_file": {
+                    "type": "string",
+                    "description": "Another exact stored source value, tried only if the first has no matches (optional)",
+                },
                 "dry_run": {
                     "type": "boolean",
                     "description": "Preview the match count without deleting; default true. Pass false to actually delete.",

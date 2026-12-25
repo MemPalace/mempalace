@@ -334,6 +334,16 @@ def main():
 
     # search
     add_cli_write_routing_flags(p_sync)
+    p_unmine = sub.add_parser(
+        "unmine", help="Remove one exact source from the palace (dry-run by default)"
+    )
+    p_unmine.add_argument("source_file", help="Exact stored source path")
+    p_unmine.add_argument("--wing", default=None, help="Limit removal to one wing and its aliases")
+    mode = p_unmine.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
+    mode.add_argument("--apply", dest="dry_run", action="store_false", help="Commit the removal")
+    add_cli_write_routing_flags(p_unmine)
+
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument(
@@ -1259,6 +1269,7 @@ def main():
         "search": cmd_search,
         "sweep": cmd_sweep,
         "sync": cmd_sync,
+        "unmine": cmd_unmine,
         "mcp": cmd_mcp,
         "serve": cmd_serve,
         "compress": cmd_compress,

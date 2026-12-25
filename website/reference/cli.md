@@ -71,6 +71,30 @@ mempalace mine <dir> --wing myapp
 
 Exits `1` when one or more files could not be mined (a stale-drawer purge failed). The summary shows `Files failed: N`, and stderr reports the failed files. Those files keep their existing drawers and are retried by the next mine.
 
+## `mempalace unmine`
+
+Recover from an accidental or duplicate mine by removing one exact stored
+source. It previews by default and never deletes the original file.
+
+```bash
+mempalace unmine notes/clients.md
+mempalace unmine notes/clients.md --wing demo
+mempalace unmine notes/clients.md --wing demo --apply
+```
+
+The command tries the exact path as typed first, then its resolved absolute
+path if nothing matched. It reports the value matched, counts of drawers,
+closets, AAAK summaries, revisions, and preserved memory that a re-mine
+cannot restore. `--apply` is irreversible; preview the same source and wing
+first. A full-source removal deletes earlier revisions; a wing-scoped
+removal only deletes derived records tied to the removed IDs and keeps
+re-mine history. The original file may be mined again if it is still in a
+mined folder.
+
+The usual `--daemon`, `--direct`, and `--background` routing flags apply.
+A live hub must support the scoped deletion schema; restart older hubs
+before using this command.
+
 ## `mempalace search`
 
 Find anything by semantic search.
