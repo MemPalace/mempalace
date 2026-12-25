@@ -63,57 +63,89 @@ def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
         lambda kg: kg.query_entity(entity, as_of=as_of, direction=direction), read=True
     )
     total = len(results) if isinstance(results, list) else None
+    narrow_hint = "narrow with as_of= or direction= to see the rest"
     # Cap before bucketing: the active / historical / future split and the flat
     # facts list are all views of the same rows, so capping only one of them
     # would leave the response as large as it was. One capped set feeds all four.
-    facts, notice = _cap_facts(
-        results, narrow_hint="narrow with as_of= or direction= to see the rest"
-    )
-    if as_of is None:
-        now_key = utc_now_z()
-        active = []
-        historical = []
-        future = []
-        for row in facts:
-            bucket = _fact_interval_bucket(row, now_key)
-            if bucket == "future":
-                future.append(row)
-            elif bucket == "historical":
-                historical.append(row)
-            else:
-                active.append(row)
-    else:
-        active = facts
-        historical = []
-        future = []
-    payload = {
-        "entity": entity,
-        "as_of": as_of,
-        "active_facts": active,
-        "historical_facts": historical,
-        "future_facts": future,
-        "facts": facts,
-        "count": len(facts),
-    }
-    if notice is not None:
-        payload["total"] = total
-        payload["truncated"] = True
-        payload["truncation_notice"] = notice
-    if facts:
-        resolved_names = {
-            r.get("subject") if r.get("direction") == "outgoing" else r.get("object") for r in facts
+    facts, notice = _cap_facts(results, narrow_hint=narrow_hint)
+
+    def build(rows: list, notice: Optional[str]) -> dict:
+        if as_of is None:
+            now_key = utc_now_z()
+            active = []
+            historical = []
+            future = []
+            for row in rows:
+                bucket = _fact_interval_bucket(row, now_key)
+                if bucket == "future":
+                    future.append(row)
+                elif bucket == "historical":
+                    historical.append(row)
+                else:
+                    active.append(row)
+        else:
+            active = rows
+            historical = []
+            future = []
+        payload = {
+            "entity": entity,
+            "as_of": as_of,
+            "active_facts": active,
+            "historical_facts": historical,
+            "future_facts": future,
+            "facts": rows,
+            "count": len(rows),
         }
-        resolved_names.discard(None)
-        if len(resolved_names) == 1:
-            resolved = next(iter(resolved_names))
-            if resolved != entity:
-                payload["resolved_from"] = entity
-                payload["entity"] = resolved
-    else:
-        candidates = _call_kg(lambda kg: kg.find_entity_candidates(entity), read=True)
-        if candidates:
-            payload["candidates"] = candidates
-    return _with_kg_notice(payload)
+        if notice is not None:
+            payload["total"] = total
+            payload["truncated"] = True
+            payload["truncation_notice"] = notice
+        if results:
+            # Resolve from every matched row, not just the rows that ship, so
+            # trimming the response cannot change which entity it names.
+            resolved_names = {
+                r.get("subject") if r.get("direction") == "outgoing" else r.get("object")
+                for r in results
+            }
+            resolved_names.discard(None)
+            if len(resolved_names) == 1:
+                resolved = next(iter(resolved_names))
+                if resolved != entity:
+                    payload["resolved_from"] = entity
+                    payload["entity"] = resolved
+        else:
+            candidates = _call_kg(lambda kg: kg.find_entity_candidates(entity), read=True)
+            if candidates:
+                payload["candidates"] = candidates
+        return _with_kg_notice(payload)
+
+    def fits(payload: dict) -> bool:
+        return len(json.dumps(payload, indent=2, ensure_ascii=False)) <= MAX_RESPONSE_CHARS
+
+    payload = build(facts, notice)
+    if isinstance(facts, list) and facts and not fits(payload):
+        # Each fact appears twice (in ``facts`` and in one bucket), so the
+        # response-size backstop, which trims only the largest list, would
+        # leave the lists and ``count`` disagreeing. Lower the fact count here
+        # instead, before bucketing, so every list comes from the same rows.
+        def size_notice(kept: int) -> str:
+            return (
+                f"{total - kept} more fact(s) omitted (showing first {kept} of {total}); "
+                f"more would exceed the {MAX_RESPONSE_CHARS}-char response cap. {narrow_hint}"
+            )
+
+        best = build([], size_notice(0))
+        lo, hi = 1, len(facts) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            trial = build(facts[:mid], size_notice(mid))
+            if fits(trial):
+                best = trial
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        payload = best
+    return payload
 
 
 def tool_kg_add(
