@@ -56,6 +56,7 @@ from .fsio import (
 )
 from .metadata_types import is_bookkeeping
 from .timeutil import recency_key, utc_now_iso
+from .version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +436,67 @@ def _save_hallways(hallways: list[dict], config=None) -> None:
     with _writing(config) as conn:
         conn.execute("DELETE FROM hallways")
         conn.executemany(_UPSERT, [_row(h) for h in hallways if isinstance(h, dict)])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Which drawers a wing's records were computed from
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _computed_key(wing: str) -> str:
+    return f"computed:{wing}"
+
+
+def _computed_from(state: str, min_count: int) -> str:
+    """Everything a wing's records follow from: its drawers, the threshold, this release's code."""
+    return json.dumps([state, min_count, __version__])
+
+
+def _wing_state(col, wing: str) -> Optional[tuple[int, str]]:
+    """``(drawer count, state)`` from a backend that can tell cheaply, else ``None``."""
+    from .backends.base import BaseCollection
+    from .palace import EmbeddingCollection
+
+    inner = col._inner if isinstance(col, EmbeddingCollection) else col
+    if isinstance(inner, BaseCollection) and hasattr(inner, "wing_state"):
+        return inner.wing_state(wing)
+    return None
+
+
+def _note_computed(conn, wing: str, state: Optional[tuple[int, str]], min_count: int) -> None:
+    """Inside the transaction that saves a recompute: note the drawers it read."""
+    conn.execute("DELETE FROM meta WHERE key = ?", (_computed_key(wing),))
+    if state is not None:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            (_computed_key(wing), _computed_from(state[1], min_count)),
+        )
+
+
+def hallways_current(wing: str, col, config=None) -> bool:
+    """Whether the stored hallways of ``wing`` were computed from its drawers as they are now.
+
+    A recompute notes the wing's state in the transaction that saves its
+    records, so a mine killed before that point, or drawers removed or edited
+    since, answer False. So does a backend that cannot report a wing's state.
+    """
+    from .config import MempalaceConfig
+
+    state = _wing_state(col, wing)
+    if state is None:
+        return False
+    try:
+        conn = _reader(config)
+        if conn is None:
+            return False
+        with contextlib.closing(conn):
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (_computed_key(wing),)
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    min_count = (config or MempalaceConfig()).hallway_min_count
+    return row is not None and row[0] == _computed_from(state[1], min_count)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1150,6 +1212,11 @@ def compute_hallways_for_wing(
     #    streams metadata (over the drawers holding entities when uncapped,
     #    over every drawer, counted, when capped); elsewhere, wing-scoped pages.
     cap = max(0, int(max_wing_drawers or 0)) or None
+    # Before the drawers are read: a write that lands in between then leaves
+    # the noted state behind the wing, and the next mine recomputes.
+    state = _wing_state(col, wing)
+    if cap and state is not None and state[0] > cap:
+        raise WingTooLargeForHallways(wing, cap, _mined_palace(config))
     try:
         metadatas = _wing_metadata_from_sqlite(col, wing, cap)
         if metadatas is None:
@@ -1322,6 +1389,7 @@ def compute_hallways_for_wing(
             [(row[0],) for row in stored if row[0] not in kept_ids],
         )
         conn.executemany(_UPSERT, [_row(h) for h in changed])
+        _note_computed(conn, wing, state, min_count)
 
     return created
 
@@ -1595,6 +1663,7 @@ def delete_hallway(hallway_id: str, config=None) -> bool:
 def drop_wing_hallways(wing: str, config=None) -> int:
     """Remove every hallway record of ``wing``. Returns how many were removed."""
     with _hallway_file_lock(config), _writing(config) as conn:
+        conn.execute("DELETE FROM meta WHERE key = ?", (_computed_key(wing),))
         return conn.execute("DELETE FROM hallways WHERE wing = ?", (wing,)).rowcount
 
 

@@ -82,6 +82,7 @@ from .chroma_sqlite import (
     sqlite_room_wing_hall_counts as sqlite_room_wing_hall_counts,
     sqlite_wing_names as sqlite_wing_names,
     sqlite_wing_source_counts as sqlite_wing_source_counts,
+    sqlite_wing_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -3367,6 +3368,20 @@ class ChromaCollection(BaseCollection):
             keys,
             require_key,
             equals,
+            expected_collection_id=self._fast_read_identity(),
+        )
+
+    def wing_state(self, wing: str) -> Optional[tuple[int, str]]:
+        """The wing's drawer count and a value that changes whenever its drawers do.
+
+        ``None`` when chroma.sqlite3 cannot say (see :func:`.chroma_sqlite.sqlite_wing_state`).
+        """
+        if self._palace_path is None or self._collection_id is None:
+            return None
+        return sqlite_wing_state(
+            self._palace_path,
+            self._collection.name,
+            wing,
             expected_collection_id=self._fast_read_identity(),
         )
 
