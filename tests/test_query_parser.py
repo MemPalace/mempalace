@@ -363,6 +363,34 @@ class TestPalaceExecParser:
             "at": "2026-09-01",
         }
 
+        target, params = parse_exec_input("KG INVALIDATE Alice -> works_on -> Proj AT 2026-01-15")
+        assert target == "kg_invalidate"
+        assert params == {
+            "subject": "Alice",
+            "predicate": "works_on",
+            "object": "Proj",
+            "ended": "2026-01-15",
+        }
+
+        target, params = parse_exec_input("KG INVALIDATE Alice -> works_on -> Proj DATE 2026-01-15")
+        assert target == "kg_invalidate"
+        assert params == {
+            "subject": "Alice",
+            "predicate": "works_on",
+            "object": "Proj",
+            "ended": "2026-01-15",
+        }
+
+        target, params = parse_exec_input("KG SUPERSEDE Max -> grade: 6 => 7 DATE 2026-09-01")
+        assert target == "kg_supersede"
+        assert params == {
+            "subject": "Max",
+            "predicate": "grade",
+            "old_object": "6",
+            "new_object": "7",
+            "at": "2026-09-01",
+        }
+
         target, params = parse_exec_input("KG ADD Alice -> website -> https://example.com")
         assert target == "kg_add"
         assert params["object"] == "https://example.com"
