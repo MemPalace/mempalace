@@ -985,6 +985,20 @@ class MempalaceConfig:
         hooks = self._file_config.get("hooks", {})
         return hooks.get("auto_save", True)
 
+    def hooks_auto_save_for(self, key: str, *, on_invalid=None) -> bool:
+        """Resolve a per-hook boolean under the existing master switch."""
+        if not self.hooks_auto_save:
+            return False
+        hooks = self._file_config.get("hooks", {})
+        if not isinstance(hooks, dict):
+            return True
+        value = hooks.get(key, True)
+        if isinstance(value, bool):
+            return value
+        if on_invalid is not None:
+            on_invalid(f"WARNING: Ignoring non-boolean hooks.{key}; hook stays enabled")
+        return True
+
     @property
     def convo_spellcheck(self):
         """Whether the conversation miner spell-corrects user turns. Off by default.

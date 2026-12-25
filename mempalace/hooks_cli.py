@@ -2243,14 +2243,7 @@ def _hook_auto_save_enabled(hook_name: str) -> bool:
         return True
     try:
         config = MempalaceConfig()
-        if not config.hooks_auto_save:
-            return False
-        file_config = getattr(config, "_file_config", {})
-        hooks = file_config.get("hooks", {}) if isinstance(file_config, dict) else {}
-        if not isinstance(hooks, dict):
-            return True
-        value = hooks.get(config_key, True)
-        return value if isinstance(value, bool) else True
+        return config.hooks_auto_save_for(config_key, on_invalid=_log)
     except Exception:
         # Preserve the existing save-on-config-read-failure behavior: a broken
         # config read must not silently suppress memory capture.

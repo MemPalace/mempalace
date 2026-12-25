@@ -66,7 +66,12 @@ def test_env_master_true_still_allows_per_hook_opt_out(tmp_path, monkeypatch):
 def test_non_boolean_per_hook_value_preserves_enabled_behavior(tmp_path, monkeypatch):
     cfg = _config(tmp_path, monkeypatch, {"stop": "false"})
     _install_config(monkeypatch, cfg)
+    log = []
+    monkeypatch.setattr(hooks_cli, "_log", log.append)
     assert hooks_cli._hook_auto_save_enabled("stop") is True
+    assert len(log) == 1
+    assert "hooks.stop" in log[0]
+    assert "non-boolean" in log[0]
 
 
 @pytest.mark.parametrize(

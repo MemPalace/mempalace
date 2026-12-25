@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Independent Stop, PreCompact, and SessionEnd auto-save opt-outs for Python-dispatched hooks; the existing master switch remains authoritative (#2294).
+
 ### Bug Fixes
 
 - **`mempalace-native` finds the palace of an XDG install.** `stats`, `bench`
