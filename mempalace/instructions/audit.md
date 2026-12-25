@@ -131,6 +131,9 @@ non-zero, ask:
 > 1. Run `mempalace tunnels prune` then `--yes` (Recommended)
 > 2. Keep them
 
+Palaces in one folder share `tunnels.json`. The audit counts a tunnel to
+another palace's wing as dangling, but the prune keeps it and says why.
+
 If `tunnels.unlinked_wings` is non-empty, offer `mempalace tunnels propose`:
 it skips links that already exist, gives every unlinked wing its strongest
 link first, then fills by strength, and writes a plan; show the user the

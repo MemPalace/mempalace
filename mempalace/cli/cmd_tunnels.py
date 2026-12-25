@@ -12,6 +12,35 @@ def _wings_from_sqlite(config, palace_path):
     return {str(r[1]) for r in rows if r[1]}
 
 
+def _sibling_palace_wings(tunnel_file, palace_path):
+    """``{name: wings}`` of the other palaces that share ``tunnel_file``.
+
+    The file sits beside the palace, so every palace in that folder uses it.
+    ``None`` instead of wings means they cannot be listed (a remote backend,
+    an unreadable or empty database). Backups that repair and migrate made of
+    this palace are skipped: they hold its own old wings.
+    """
+    from ..backends.registry import detect_backends_for_path
+
+    own_name = os.path.basename(os.path.normpath(palace_path))
+    own_backups = tuple(
+        own_name + suffix for suffix in (".backup", ".pre-migrate.", ".pre-rebuild-", ".old.")
+    )
+    siblings = {}
+    with os.scandir(os.path.dirname(tunnel_file) or ".") as entries:
+        for entry in sorted(entries, key=lambda e: e.name):
+            if (
+                not entry.is_dir()
+                or entry.name.startswith(own_backups)
+                or os.path.samefile(entry.path, palace_path)
+                or not detect_backends_for_path(entry.path)
+            ):
+                continue
+            wings = _wings_from_sqlite(MempalaceConfig(palace_path=entry.path), entry.path)
+            siblings[entry.name] = wings or None
+    return siblings
+
+
 def cmd_tunnels(args):
     from ..hallways import list_hallways
     from ..palace import mine_lock
@@ -42,13 +71,16 @@ def cmd_tunnels(args):
     apply = getattr(args, "yes", False)
 
     if action == "prune":
+        tunnel_file = _get_tunnel_file(config)
         if not apply:
-            kept, report = prune_tunnels(_load_tunnels(config), wings)
+            siblings = _sibling_palace_wings(tunnel_file, palace_path)
+            kept, report = prune_tunnels(_load_tunnels(config), wings, siblings)
         else:
             # Load, prune and save under the same lock every tunnel writer
             # takes, or a mine's create_tunnel in between is silently lost.
-            with mine_lock(_get_tunnel_file(config)):
-                kept, report = prune_tunnels(_load_tunnels(config), wings)
+            with mine_lock(tunnel_file):
+                siblings = _sibling_palace_wings(tunnel_file, palace_path)
+                kept, report = prune_tunnels(_load_tunnels(config), wings, siblings)
                 if report["removed"]:
                     _save_tunnels(kept, config)
         print(
@@ -56,6 +88,16 @@ def cmd_tunnels(args):
             f"{report['generic']} generic tokens, {report['dangling']} dangling endpoints, "
             f"{report['duplicates']} duplicate spellings."
         )
+        shared = report["kept_shared"]
+        if shared:
+            print(f"  Keeping {len(shared)} tunnel(s) that another palace in this folder may own:")
+            for tunnel, reason in shared[:30]:
+                ends = " <-> ".join(
+                    f"{tunnel[end]['wing']}/{tunnel[end]['room']}" for end in ("source", "target")
+                )
+                print(f"    {ends}  ({reason})")
+            if len(shared) > 30:
+                print(f"    ... {len(shared) - 30} more")
         if not report["removed"]:
             return
         if apply:
