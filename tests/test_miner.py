@@ -2413,6 +2413,46 @@ def test_detect_room_filename_match_uses_token_boundary(tmp_path):
     assert detect_room(f3, "x", rooms3, project) == "foo"
 
 
+@pytest.mark.parametrize(
+    "relative, expected",
+    [
+        ("src/stripe.py", "payments"),
+        ("src/Stripe_Client.py", "payments"),
+        ("src/stripe.min.js", "payments"),
+        ("notes/Stripe notes.md", "payments"),
+        ("src/credit-card-refunds.py", "payments"),
+        ("src/api.py", "backend"),
+        # Part of a word is not the keyword, and neither is part of the keyword.
+        ("src/pinstripes.py", "general"),
+        ("src/capitals.py", "general"),
+        ("src/card.py", "general"),
+    ],
+)
+def test_detect_room_matches_whole_keywords_in_filename(tmp_path, relative, expected):
+    rooms = [
+        {"name": "payments", "keywords": ["stripe", "Credit Card"]},
+        {"name": "backend", "keywords": ["api"]},
+        {"name": "general", "keywords": []},
+    ]
+    assert detect_room(tmp_path / relative, "x = 1", rooms, tmp_path) == expected
+
+
+def test_detect_room_filename_keyword_ranks_below_names_and_above_content(tmp_path):
+    rooms = [
+        {"name": "payments", "keywords": ["stripe"]},
+        {"name": "webhooks", "keywords": ["callback"]},
+        {"name": "general", "keywords": []},
+    ]
+
+    def room_of(relative, content="x = 1"):
+        return detect_room(tmp_path / relative, content, rooms, tmp_path)
+
+    assert room_of("callback/stripe.py") == "webhooks"  # folder
+    assert room_of("src/stripe-webhooks.py") == "webhooks"  # a later room's name
+    assert room_of("src/stripe.py", "callback callback") == "payments"  # content
+    assert room_of("src/other.py", "callback") == "webhooks"  # content still decides the rest
+
+
 def test_add_drawer_stamps_normalize_version(tmp_path):
     """Fresh drawers carry the current schema version so future upgrades work."""
     from mempalace.miner import add_drawer
