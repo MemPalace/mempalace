@@ -922,15 +922,16 @@ def chunk_text(
     if not isinstance(min_chunk_size, int) or min_chunk_size < 0:
         raise ValueError(f"min_chunk_size must be a non-negative int, got {min_chunk_size!r}")
 
-    # Whitespace after the last line and blank lines before the first one are
-    # not filed. They are skipped, not cut off, so newline counts stay those of
-    # the real source.
+    # Whitespace around the text is not filed. It is skipped, not cut off, so
+    # newline counts stay those of the real source. The first window begins at
+    # the text, not at its indentation, which could fill the window and leave
+    # too little text in it to file.
     content = content.rstrip()
     if not content:
         return []
 
     chunks = []
-    start = content.rfind("\n", 0, len(content) - len(content.lstrip())) + 1
+    start = len(content) - len(content.lstrip())
     chunk_index = 0
 
     # Running newline tallies for the 1-indexed (line_start, line_end)

@@ -3292,14 +3292,24 @@ class TestChunkTextKeepsTheRealFile:
             assert [c["content"] for c in chunks] == before
             assert [c["chunk_index"] for c in chunks] == list(range(len(before)))
 
-    def test_indented_text_keeps_its_chunk_numbering(self):
+    @pytest.mark.parametrize("prefix", ["", "\n\n    # indented\n"])
+    def test_indented_text_keeps_its_chunk_numbering(self, prefix):
         """Only the indentation in front of a chunk is new."""
         from mempalace.miner import chunk_text
 
-        before = _chunks_before_leading_whitespace_fix(_PYTHON_SOURCE)
-        after = [c["content"] for c in chunk_text(_PYTHON_SOURCE, "/x.py")]
+        text = prefix + _PYTHON_SOURCE
+        before = _chunks_before_leading_whitespace_fix(text)
+        after = [c["content"] for c in chunk_text(text, "/x.py")]
         assert after != before
         assert [text.strip() for text in after] == before
+
+    def test_text_after_a_window_of_indentation_is_filed(self):
+        """The first window must not be spent on whitespace: 30 of these 60
+        characters would be left in it, and 30 in the next, both too short."""
+        from mempalace.miner import chunk_text
+
+        (chunk,) = chunk_text(" " * 770 + "w" * 60, "/x.txt", 800, 0, 50)
+        assert chunk["content"].strip() == "w" * 60
 
 
 class TestProcessFileLineNumbers:
