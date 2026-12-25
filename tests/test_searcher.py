@@ -475,13 +475,10 @@ class TestSearchCLI:
         with pytest.raises(SearchError, match="No palace found"):
             search("anything", str(tmp_path / "missing"))
 
-    def test_search_no_results(self, palace_path, collection, capsys):
-        """Empty collection returns no results message."""
-        # collection is empty (no seeded data)
+    def test_search_no_results(self, palace_path, collection):
+        """search() returns None when no matches are found in the collection."""
         result = search("xyzzy_nonexistent_query", palace_path, n_results=1)
-        captured = capsys.readouterr()
-        # Either prints "No results" or returns None
-        assert result is None or "No results" in captured.out
+        assert result is None
 
     def test_search_query_error_raises(self, fake_palace_path):
         """search raises SearchError when query fails."""
@@ -1399,13 +1396,14 @@ class TestSearchMemoriesDateFilter:
         assert "since" in result["error"]
 
     def test_pool_truncated_flag_set_when_widened_pool_full(self, palace_path):
-        # n_results=1 -> widened pool = 15; seed 16 in-window drawers so the
-        # backend returns a full pool and the honesty flag must fire.
+        # n_results=1 -> the widened pool sits at the 50-row floor; seed 51
+        # in-window drawers so the backend returns a full pool and the
+        # honesty flag must fire.
         from mempalace.palace import get_collection
 
         col = get_collection(palace_path, create=True)
         ids, docs, metas = [], [], []
-        for i in range(16):
+        for i in range(51):
             ids.append(f"flag{i}")
             docs.append(f"standup summary entry number {i} about deploy status.")
             metas.append(
@@ -1421,7 +1419,7 @@ class TestSearchMemoriesDateFilter:
             "standup deploy status", palace_path, n_results=1, since="2026-04-01"
         )
         assert result.get("date_filter_pool_truncated") is True
-        assert result["total_before_filter"] >= 15
+        assert result["total_before_filter"] >= 50
 
     def test_pool_truncated_flag_absent_on_small_corpus(self, palace_path, seeded_collection):
         result = search_memories(

@@ -520,6 +520,43 @@ def _legacy_tunnel_file() -> str:
     return str(paths.state_path("tunnels.json"))
 
 
+def _valid_tunnel_endpoint(endpoint) -> bool:
+    return isinstance(endpoint, dict) and all(
+        isinstance(endpoint.get(key), str) and bool(endpoint[key].strip())
+        for key in ("wing", "room")
+    )
+
+
+def _validated_tunnel_records(data, path) -> list[dict]:
+    """Keep the minimum traversable legacy shape without logging contents."""
+    if not isinstance(data, list):
+        logger.warning("Mempalace tunnels file '%s': expected a JSON list.", path)
+        return []
+    kept = [
+        record
+        for record in data
+        if isinstance(record, dict)
+        and isinstance(record.get("id"), str)
+        and bool(record["id"].strip())
+        and _valid_tunnel_endpoint(record.get("source"))
+        and _valid_tunnel_endpoint(record.get("target"))
+    ]
+    skipped = len(data) - len(kept)
+    if skipped:
+        logger.warning("Mempalace tunnels file '%s': ignored %d invalid record(s).", path, skipped)
+    return kept
+
+
+def _validated_tunnel_write_records(data, path):
+    """Refuse partial writes while keeping legacy/unknown records intact."""
+    if not isinstance(data, list):
+        raise OSError("Invalid tunnel list; refusing to overwrite the original file")
+    valid = _validated_tunnel_records(data, path)
+    if len(valid) != len(data):
+        raise OSError("Invalid tunnel records; refusing to overwrite the original file")
+    return valid
+
+
 def _load_tunnels(config=None, *, for_write=False):
     """Load explicit tunnels from disk.
 
@@ -544,10 +581,11 @@ def _load_tunnels(config=None, *, for_write=False):
     """
     current_tunnel_file = _get_tunnel_file(config)
     if for_write:
-        return list(_read_json_for_update(current_tunnel_file, expect=list) or [])
+        data = _read_json_for_update(current_tunnel_file, expect=list) or []
+        return _validated_tunnel_write_records(data, current_tunnel_file)
     if os.path.exists(current_tunnel_file):
         try:
-            with open(current_tunnel_file, "r", encoding="utf-8") as f:
+            with open(current_tunnel_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
         except Exception:
             logger.warning(
@@ -555,7 +593,7 @@ def _load_tunnels(config=None, *, for_write=False):
                 current_tunnel_file,
             )
             return []
-        return data if isinstance(data, list) else []
+        return _validated_tunnel_records(data, current_tunnel_file)
 
     legacy = _legacy_tunnel_file()
     if legacy != current_tunnel_file and os.path.exists(legacy):
@@ -860,14 +898,14 @@ def create_tunnel(
     return stored
 
 
-def list_tunnels(wing: str = None):
+def list_tunnels(wing: str = None, config=None):
     """List all explicit tunnels, optionally filtered by wing.
 
     Returns tunnels where ``wing`` appears as either source or target
     (tunnels are symmetric, so either endpoint is a valid filter match).
     """
     norm_wing = _normalize_wing(wing)
-    tunnels = _load_tunnels()
+    tunnels = _load_tunnels(config)
     if norm_wing:
         # Normalize stored wings too: older tunnels.json records hold the
         # underscore form (from the prior write-path normalization), while
@@ -884,12 +922,19 @@ def list_tunnels(wing: str = None):
     return tunnels
 
 
-def delete_tunnel(tunnel_id: str):
+def delete_tunnel(tunnel_id: str, config=None):
     """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``."""
-    with mine_lock(_get_tunnel_file()):
-        tunnels = _load_tunnels(for_write=True)
-        tunnels = [t for t in tunnels if t.get("id") != tunnel_id]
-        _save_tunnels(tunnels)
+    config = config or MempalaceConfig()
+    with mine_lock(_get_tunnel_file(config)):
+        # Inspect the original list before write validation. An absent id is
+        # a no-op even when unrelated records are malformed; never purge them.
+        original = _read_json_for_update(_get_tunnel_file(config), expect=list) or []
+        if not any(isinstance(t, dict) and t.get("id") == tunnel_id for t in original):
+            return {"deleted": tunnel_id}
+        tunnels = _validated_tunnel_write_records(original, _get_tunnel_file(config))
+        remaining = [t for t in tunnels if t.get("id") != tunnel_id]
+        if len(remaining) != len(tunnels):
+            _save_tunnels(remaining, config)
     return {"deleted": tunnel_id}
 
 
@@ -916,7 +961,21 @@ def rekey_tunnel_wings(rename_map: dict, config=None) -> int:
     if not renames:
         return 0
     with mine_lock(_get_tunnel_file(config)):
-        tunnels = _load_tunnels(config, for_write=True)
+        # Migration transforms storage, not the filtered traversal view. Keep
+        # opaque non-dict values in place; they are not tunnel candidates.
+        # Reject ambiguous dictionaries before changing any record, rather
+        # than silently dropping them or guessing their endpoint identity.
+        tunnels = list(_read_json_for_update(_get_tunnel_file(config), expect=list) or [])
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            if not (
+                isinstance(tunnel.get("id"), str)
+                and tunnel["id"].strip()
+                and _valid_tunnel_endpoint(tunnel.get("source"))
+                and _valid_tunnel_endpoint(tunnel.get("target"))
+            ):
+                raise OSError("Ambiguous tunnel record; refusing wing migration without changes")
         groups = defaultdict(list)
         changed = 0
         removed = set()
@@ -971,8 +1030,17 @@ def record_tunnel_traversal(tunnel_ids, config=None) -> int:
     touched = 0
     try:
         with mine_lock(_get_tunnel_file(config)):
-            # A read path: a corrupt file reads as empty and is left in place.
-            tunnels = _load_tunnels(config)
+            # Traversal is best-effort and must never quarantine or rewrite
+            # unreadable state. Parse once, then validate the entire original
+            # list before modifying any record. A missing requested ID is a no-op.
+            tunnel_file = _get_tunnel_file(config)
+            with open(tunnel_file, "r", encoding="utf-8-sig") as source:
+                original = json.load(source)
+            if not isinstance(original, list):
+                return 0
+            if not any(isinstance(t, dict) and t.get("id") in wanted for t in original):
+                return 0
+            tunnels = _validated_tunnel_write_records(original, tunnel_file)
             for t in tunnels:
                 if isinstance(t, dict) and t.get("id") in wanted:
                     initialize_dynamics_fields(t)

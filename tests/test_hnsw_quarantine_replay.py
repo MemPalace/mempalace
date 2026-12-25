@@ -56,7 +56,8 @@ def _make_palace(tmp_path: Path, *, embedded: int, queued_from: int | None) -> P
         CREATE TABLE embeddings (
             id INTEGER PRIMARY KEY, segment_id TEXT, embedding_id TEXT, seq_id
         );
-        CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT, id TEXT);
+        CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT, id TEXT,
+            operation INTEGER, vector BLOB);
         """
     )
     conn.execute("INSERT INTO collections VALUES (?, ?)", (COLLECTION_ID, COLLECTION_NAME))
@@ -73,9 +74,9 @@ def _make_palace(tmp_path: Path, *, embedded: int, queued_from: int | None) -> P
     )
     if queued_from is not None:
         conn.executemany(
-            "INSERT INTO embeddings_queue VALUES (?, ?, ?)",
+            "INSERT INTO embeddings_queue VALUES (?, ?, ?, 0, ?)",
             [
-                (seq, f"persistent://default/default/{COLLECTION_ID}", f"d{seq}")
+                (seq, f"persistent://default/default/{COLLECTION_ID}", f"d{seq}", b"\x00" * 16)
                 for seq in range(queued_from, embedded + 1)
             ],
         )
@@ -111,6 +112,80 @@ def test_empty_queue_counts_every_row_as_unreplayable(tmp_path):
     palace = _make_palace(tmp_path, embedded=50, queued_from=None)
 
     assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) == 50
+
+
+def test_queue_gap_is_not_hidden_by_an_older_retained_row(tmp_path):
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+        conn.execute("DELETE FROM embeddings_queue WHERE id = 'd2'")
+    assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) == 1
+
+
+@pytest.mark.parametrize(
+    "operation, vector, expected",
+    [(1, None, 1), (1, b"vector", None), (2, b"vector", 0), (99, b"vector", None)],
+)
+def test_replay_respects_deletion_and_operation_semantics(tmp_path, operation, vector, expected):
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+        topic = f"persistent://default/default/{COLLECTION_ID}"
+        conn.execute("INSERT INTO embeddings_queue VALUES (6, ?, 'd2', 3, NULL)", (topic,))
+        conn.execute(
+            "INSERT INTO embeddings_queue VALUES (7, ?, 'd2', ?, ?)", (topic, operation, vector)
+        )
+        conn.execute("UPDATE embeddings SET seq_id=7 WHERE embedding_id='d2'")
+    assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) == expected
+
+
+def test_foreign_collection_vector_does_not_supply_missing_payload(tmp_path):
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+        conn.execute(
+            "UPDATE embeddings_queue SET topic='persistent://default/default/other' WHERE id='d2'"
+        )
+    assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) == 1
+
+
+@pytest.mark.parametrize("missing", [None, b"", "not a blob"])
+def test_empty_or_nonblob_payload_is_not_a_vector(tmp_path, missing):
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+        conn.execute("UPDATE embeddings_queue SET vector=? WHERE id='d2'", (missing,))
+    assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) == 1
+
+
+def test_required_replay_refuses_unknown_without_moving_bytes(tmp_path):
+    from mempalace.backends.chroma import HNSWReplayIncompleteError
+
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    segment = _write_bloated_segment(palace)
+    before = {p.name: p.read_bytes() for p in segment.iterdir()}
+    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+        conn.execute("DROP TABLE embeddings_queue")
+    for _ in range(2):
+        with pytest.raises(HNSWReplayIncompleteError, match="could not be established"):
+            quarantine_stale_hnsw(str(palace), require_replay=True)
+        assert before == {p.name: p.read_bytes() for p in segment.iterdir()}
+        assert _ledger(palace) == {}
+
+
+@pytest.mark.parametrize("quarantine", [quarantine_stale_hnsw, quarantine_invalid_hnsw_metadata])
+def test_required_replay_does_not_swallow_failed_rename(tmp_path, monkeypatch, quarantine):
+    from mempalace.backends.chroma import HNSWReplayIncompleteError
+
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    segment = _write_bloated_segment(palace)
+    (segment / "index_metadata.pickle").write_bytes(b"invalid metadata")
+    before = {p.name: p.read_bytes() for p in segment.iterdir()}
+
+    def fail_rename(*args):
+        raise PermissionError("synthetic rename failure")
+
+    monkeypatch.setattr(os, "rename", fail_rename)
+    with pytest.raises(HNSWReplayIncompleteError, match="quarantine failed"):
+        quarantine(str(palace), require_replay=True)
+    assert before == {p.name: p.read_bytes() for p in segment.iterdir()}
+    assert _ledger(palace) == {}
 
 
 def test_full_queue_and_unknown_segments_lose_nothing(tmp_path):

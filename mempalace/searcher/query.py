@@ -54,33 +54,14 @@ def _open_search_collection(
 def _query_drawers_with_filter_fallback(
     drawers_col, dkwargs, query, n_results, wing, room, source_file=None, allow_narrow=True
 ):
-    """Run the filtered drawer query, falling back to an unfiltered query plus a
-    Python-side post-filter when ChromaDB raises on the filtered query.
+    """Retry a failed scoped query while preserving its metadata constraints.
 
-    A ChromaDB HNSW/SQLite index mismatch makes filtered queries fail with
-    "Error finding id" even when unfiltered search works fine — it happens when
-    drawers are ingested via two different paths (e.g. bulk import vs MCP tool
-    calls), leaving the vector index inconsistent with the metadata store. We
-    retry and re-apply the wing/room/source_file filter in Python.
-
-    The retry is progressive — a wide unfiltered recall width first (over-
-    fetching across all wings to build a recovery pool), then a narrow
-    ``n_results`` width (``allow_narrow``) that mirrors the CLI by keeping the
-    wing scope inside the index (``where``) rather than post-filtering an
-    unfiltered pool. On convos-mined wings the wide pool can re-hit the same
-    stale pointer, while the narrow filtered width is the exact shape the
-    CLI's working query uses and stays out of the stale region the wing's
-    cluster sits in.
-
-    ``allow_narrow`` gates the last-resort narrow retry. The MCP *initial* call
-    passes ``allow_narrow=False``: on a transient (flush-window) index the
-    narrow last-resort can return a partial in-scope survivor set, and that
-    success-without-``error`` would short-circuit ``tool_search``'s cache-reset
-    + retry and hand the caller a thin result without ``index_recovered``. With
-    the narrow width blocked the helper raises the captured index error,
-    ``_is_transient_index_error()`` engages the transient-index reset, and the
-    post-reset attempt (``allow_narrow=True``) runs last. The CLI path and the
-    post-reset MCP attempt keep the narrow fallback (``allow_narrow=True``).
+    Try a wide unfiltered pool first, then optionally a narrow scoped query.
+    These are degraded retrieval attempts, not index repair or a recall guarantee.
+    MCP disables the narrow attempt until its existing reset/retry has run, so
+    a partial narrow result cannot suppress that recovery step. Empty recovery
+    pools preserve the error rather than masquerading as an empty successful
+    search. All returned rows are checked against wing, room and source scope.
     """
     where = dkwargs.get("where")
     try:
@@ -92,31 +73,16 @@ def _query_drawers_with_filter_fallback(
             "Filtered search failed (%s); falling back to unfiltered + post-filter",
             filter_err,
         )
-        # The filtered query tripped a stale HNSW pointer. Retry unfiltered,
-        # but progressively: first at the wide recall width (broadest), then
-        # narrow back to ``n_results`` — the width the CLI requests for its
-        # own filtered query and which demonstrably stays out of the stale
-        # region a convos-mined wing's cluster sits in. The wide width
-        # alone was not enough: at ``n_results * 15`` breadth the convos
-        # cluster IS in the top pool, so the unfiltered retry re-hit the same
-        # pointer and surfaced the raw "Error finding id" to the caller.
-        # Re-raising the last failure keeps the give-up path identical for a
-        # genuinely broken index, and (with ``allow_narrow`` blocked) lets the
-        # MCP transient-index recovery engage instead of a partial survivor
-        # set short-circuiting it.
+        # Keep width and scope explicit: a wide width equal to n_results
+        # must still be unfiltered. Preserve an already widened refill pool;
+        # shrinking back to the original page's width can hide distinct hits.
+        wide_n = max(dkwargs["n_results"], _candidate_pool_size(n_results, True))
+        attempts = [(wide_n, None)]
         if allow_narrow:
-            candidate_widths = (min(n_results * 15, 500), n_results)
-        else:
-            candidate_widths = (min(n_results * 15, 500),)
+            attempts.append((n_results, where))
         last_err = filter_err
         wings = set(palace_wing_aliases(wing, drawers_col)) if wing else None
-        # The CLI's working query is the *filtered* one at
-        # ``n_results`` (cli_search.py), so the narrow last-resort mirrors it:
-        # keep the wing scope inside the index (``where``) rather than
-        # post-filtering an unfiltered pool. The wide recall stays unfiltered
-        # — it is over-fetching across all wings to build a recovery pool.
-        for candidate_n in candidate_widths:
-            candidate_where = where if candidate_n == n_results else None
+        for candidate_n, candidate_where in attempts:
             query_kwargs = {
                 "query_texts": [query],
                 "n_results": candidate_n,
@@ -127,6 +93,8 @@ def _query_drawers_with_filter_fallback(
             try:
                 raw = drawers_col.query(**query_kwargs)
             except Exception as candidate_err:
+                if _model_error_class(candidate_err) is not None:
+                    raise
                 last_err = candidate_err
                 continue
             raw_docs = _first_or_empty(raw, "documents")
@@ -149,19 +117,12 @@ def _query_drawers_with_filter_fallback(
                 fdocs.append(doc)
                 fmetas.append(meta)
                 fdists.append(dist)
-            # Signal degraded recovery: this path is only reached after the
-            # filtered query failed.  The unfiltered pool spans all wings, so
-            # on a large palace the wing/room/source_file post-filter may
-            # keep far fewer rows than ``candidate_n`` requested.  Reporting
-            # pool size vs survivors is the "recovery ran but may be thin"
-            # signal; without it the user sees "no results" with no
-            # indication that a fallback path executed at all.
+            # Log the surviving scope and explicitly identify degraded recall.
             logger.warning(
                 "Filter-fallback (recovery + post-filter) after a filtered "
                 "failure at width=%d: recovery pool=%d row(s), %d row(s) "
                 "survived the wing/room/source_file post-filter (wing=%r "
-                "room=%r source_file=%r); the recovery pool spans all "
-                "wings, so recovered results may be thin or empty.",
+                "room=%r source_file=%r); recovered results may be incomplete.",
                 candidate_n,
                 len(raw_docs),
                 len(fids),
@@ -170,37 +131,18 @@ def _query_drawers_with_filter_fallback(
                 source_file,
             )
             if fids:
-                # The last-resort recovery surfaced real rows in the requested
-                # scope — return them. (Recovery ran via the degraded unfiltered
-                # path, but the caller gets usable matches.)
                 return {
                     "ids": [fids],
                     "documents": [fdocs],
                     "metadatas": [fmetas],
                     "distances": [fdists],
+                    "_filter_fallback": True,
                 }
-            # No rows survived the wing/room/source_file post-filter at this
-            # candidate width. Returning an empty result would hand the caller
-            # a success with an ``error``-free dict, so the upstream
-            # ``_is_transient_index_error()`` check (which drives the transient-index
-            # cache-reset + retry in ``tool_search``) sees ``False`` and the
-            # reset never runs — the wing-filtered query that succeeds on
-            # ``develop`` after a cache reset is never attempted, and the
-            # caller sees ``results: []`` instead of ``index_recovered: true``.
-            # Surface the last captured index error instead so that recovery
-            # path engages. This is the same outcome ``develop`` produces when
-            # the filtered + wide unfiltered retries both raise: the caller's
-            # ``_is_transient_index_error`` sees the ``"Error finding id"`` /
-            # ``"internal error"`` text, forces a Chroma cache reset, sleeps,
-            # and retries the (wing-filtered) query, which then recovers.
+            # Do not hide an index error behind a successful empty envelope;
+            # let the caller's existing recovery policy handle it.
             raise last_err from None
 
-        # Every candidate width (filtered + unfiltered at each n) raised.
-        # Surface the last captured index error so the caller's
-        # ``_is_transient_index_error()`` sees a transient signal and the
-        # cache-reset + retry recovery path can engage — not an empty
-        # ``error``-free success dict, which would short-circuit it and
-        # leave the caller looking like "no results" instead of index-recovered.
+        # All attempted queries failed; preserve the final error.
         raise last_err from None
 
 
@@ -211,6 +153,12 @@ def _backend_capabilities(col) -> frozenset:
         backend = getattr(inner, "_backend", None) if inner is not None else None
     caps = getattr(backend, "capabilities", None) if backend is not None else None
     return caps if isinstance(caps, (set, frozenset)) else frozenset()
+
+
+# Only the first five closet rows can carry a rank boost, so fetching fewer
+# than that at a small ``n_results`` would boost fewer sources than the same
+# query does at a larger one.
+_MIN_CLOSET_HITS = 5
 
 
 def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> dict:
@@ -251,7 +199,7 @@ def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> d
             )
         ]
 
-    n_hits = max(1, n_results * 2)
+    n_hits = max(_MIN_CLOSET_HITS, n_results * 2)
     rows = fetch(n_hits)
     closets = [row for row in rows if not is_aaak_row(row[1])]
     if len(closets) < len(rows) and len(rows) >= n_hits:
@@ -430,13 +378,15 @@ def search_memories(
             load.
         candidate_strategy: How candidates for the hybrid re-rank are gathered.
 
-            * ``"vector"`` (default) — preserves historical behavior: top
-              ``n_results * 4`` rows from the vector index are the rerank pool.
-              Cheap; works well when query and target docs agree in the
-              embedding space.
-            * ``"union"`` — also pull top ``n_results * 3`` lexical candidates
-              through the backend's ``lexical_search`` capability and merge
-              them into the rerank pool (deduped by source_file). Catches docs
+            * ``"vector"`` (default) — the top rows from the vector index
+              are the rerank pool: ``n_results * 4`` of them, and never
+              fewer than ``_MIN_RERANK_POOL``, so small requests do not
+              starve the rerank pool. Works well when
+              query and target docs agree in the embedding space.
+            * ``"union"`` — also pull the top lexical candidates
+              (``n_results * 3``, with the same floor) through the backend's
+              ``lexical_search`` capability and merge them into the whole
+              vector pool (deduped by stored chunk). Catches docs
               with strong BM25 signal that are vector-distant from the query.
               Perf depends on the selected backend; opt in until the cost is
               characterized.
@@ -453,10 +403,9 @@ def search_memories(
             byte-identical scoring.
         allow_narrow: When True (default), the filter-fallback helper may
             retry the drawer query at the narrow ``n_results`` width.
-            Pass False for the *initial* MCP call: with the narrow width
-            blocked, a partial survivor set there would short-circuit the
-            transient-index cache-reset + retry in ``tool_search``.  The post-reset
-            retry and the CLI path keep ``allow_narrow=True`` via default.
+            MCP passes False until its existing index reset/retry has run,
+            preventing partial narrow results from bypassing that recovery.
+            Propagated unchanged when duplicate folding widens the pool.
     """
     # Validate the strategy eagerly so invalid values fail the same way
     # regardless of whether the call routes through the vector path or
@@ -664,15 +613,13 @@ def search_memories(
     scored.sort(key=lambda h: h["_sort_key"])
     hits = scored[:pre_enrichment_limit]
 
-    hits = _enrich_closet_hits(hits, drawers_col)
-
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K
     # backend lexical candidates. See `_apply_candidate_strategy`.
     # ``max_distance`` is forwarded so union mode checks its BM25-only
     # candidates against the same cutoff where their distance is computable.
-    # The helper also runs the final BM25 hybrid re-rank and strips internal
-    # dedup fields before returning.
+    # The helper also runs the final BM25 hybrid re-rank, attaches closet
+    # neighbor context to the returned hits and strips internal dedup fields.
     hits, strategy_error = _finalize_candidate_hits(
         candidate_strategy=candidate_strategy,
         hits=hits,
@@ -726,8 +673,16 @@ def search_memories(
                 collection_name=collection_name,
                 lang=lang,
                 _pool_scale=_pool_scale * 4,
+                allow_narrow=allow_narrow,
             )
         envelope["distinct_results_truncated"] = True
+    if drawer_results.get("_filter_fallback") is True:
+        envelope["filter_fallback_used"] = True
+        if len(hits) < n_results:
+            # Post-filtering or narrow recovery can leave fewer candidates
+            # than pool_size. That is not evidence the scoped corpus is
+            # exhausted, even when the normal refill predicate is false.
+            envelope["distinct_results_truncated"] = True
     return envelope
 
 

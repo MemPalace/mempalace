@@ -1,27 +1,11 @@
-"""Regression tests for #1082 — MCP wing-scoped search on convos-mined wings.
+"""Scoped fallback controls for the reported convos-wing search failure.
 
-Repro conditions (from the issue / #1035 / #1245 / #1315 lineage):
-
-  * A convos-mined wing ("chats_general") in the same palace as a
-    projects-mined wing ("sample_repo").
-  * ChromaDB's HNSW layer in 1.5.x has stale neighbor pointers in the
-    vector region corresponding to the convos wing.  A filtered query
-    (``where={"wing": "chats_general"}``, ``n_results = pool_size``) trips
-    the pointer and Chroma raises ``"Error finding id"`` (Rust-core
-    HNSW/SQLite rowid mismatch).  The *unfiltered* pool used by
-    ``_query_drawers_with_filter_fallback`` has the same breadth
-    (``n_results * 15``), so it *also* trips the same pointer.  The CLI's
-    narrower request (``n_results`` = 5) walks a shorter HNSW segment and
-    misses the pointer, which is why the same query succeeds via CLI.
-
-These tests pin the contract that the fallback chain retries at
-``n_results`` as a last resort before giving up — the exact width the
-CLI uses — so wing-scoped MCP search on convos wings recovers a hit
-set instead of surfacing ``"Search error: Error executing plan:
-Internal error: Error finding id"``.
-
-See issue #1082, helpers at ``mempalace/searcher/query.py``
-(``_query_drawers_with_filter_fallback``, ``search_memories``).
+Mocks inject width-dependent query failures. Real Chroma collection controls
+use deterministic test embeddings with injected query failures; they do not
+reproduce a native stale-pointer cause or exercise ONNX model inference.
+The recovery contract is a wide unfiltered attempt, followed only when allowed
+by a narrow retry retaining the original filter. A wide result with zero
+post-filter survivors rethrows the original error instead of trying narrow.
 """
 
 import logging
@@ -84,10 +68,9 @@ def test_progressive_fallback_survives_double_error_finding_id_convos_wing():
     """
     convos_wing = "chats_general"
     n_results = 5
-    # Search_memories computes pool_size = candidate_strategy * n_results
-    # (4 * n = 20 for vector).  The filter-fallback helper then computes
-    # the unfiltered retry width as ``n_results * 15`` (``min(n*15, 500)``
-    # = 75).  Both widths hit the stale HNSW pointer in the convos cluster.
+    # Inject width 20 directly into this helper control; normal search has a
+    # floor of 50. The wide retry is 75 for n=5. Both configured widths fail
+    # synthetically; this is not a native-cause reproduction.
     col = _make_col(fail_filtered_widths={20}, fail_unfiltered_widths={75})
 
     result = _query_drawers_with_filter_fallback(
@@ -105,7 +88,7 @@ def test_progressive_fallback_survives_double_error_finding_id_convos_wing():
     metas_0 = result["metadatas"][0]
     dists_0 = result["distances"][0]
 
-    # Hit was recovered from the narrow unfiltered retry.
+    # Hit was recovered from the narrow filtered retry.
     assert ids_0, "expected at least one hit after progressive fallback"
     assert ids_0 == ["drawer_chats_general_decision_abc123def4567890123456"]
     assert "decisions" in docs_0[0]
@@ -190,7 +173,7 @@ def test_last_resort_fallback_empty_post_filter_raises_for_transient_recovery(ca
     """Last-resort fallback recovers into an EMPTY post-filter set.
 
     The filtered query fails (``"Error finding id"``), the wide unfiltered
-    retry also fails, and the narrow unfiltered retry (``n_results``) succeeds
+    retry also fails, and the narrow filtered retry (``n_results``) succeeds
     but returns rows whose wing/room/source_file all mismatch the request —
     so the Python-side post-filter keeps 0 rows.
 
@@ -235,7 +218,7 @@ def test_last_resort_fallback_empty_post_filter_raises_for_transient_recovery(ca
         },
     ]
 
-    with caplog.at_level(logging.WARNING, logger="mempalace_mcp"):
+    with caplog.at_level(logging.WARNING, logger="mempalace.searcher"):
         with pytest.raises(Exception) as exc:
             _query_drawers_with_filter_fallback(
                 drawers_col=col,
@@ -293,7 +276,7 @@ def test_last_resort_fallback_nonempty_post_filter_still_emits_warning(caplog):
         },
     ]
 
-    with caplog.at_level(logging.WARNING, logger="mempalace_mcp"):
+    with caplog.at_level(logging.WARNING, logger="mempalace.searcher"):
         result = _query_drawers_with_filter_fallback(
             drawers_col=col,
             dkwargs=_dkwargs(pool_n=20, wing=convos_wing),
@@ -474,7 +457,7 @@ def test_narrow_last_resort_mirrors_cli_filtered_query():
 #
 # The tests above drive ``_query_drawers_with_filter_fallback`` through a
 # ``MagicMock`` that *assumes* the width hypothesis.  These go one level down:
-# a genuine Chroma collection (native ONNX embeddings, real HNSW query) where
+# a genuine Chroma collection (deterministic test embeddings, real collection query) where
 # the *filtered* query is forced to raise the #1082 "Error finding id" and the
 # *unfiltered* query is let through to real Chroma I/O.  The Python-side
 # wing/room/source_file post-filter and the progressive ``allow_narrow`` gate
@@ -602,7 +585,7 @@ def test_real_chroma_allow_narrow_false_raises_when_wide_also_fails(collection):
     """The partial-survivor case, on a *real* Chroma collection.
 
     Both the filtered query AND the wide unfiltered retry raise "Error
-    finding id"; the narrow unfiltered top-N would succeed with convos-wing
+    finding id"; the narrow filtered top-N would succeed with convos-wing
     survivors.  With ``allow_narrow=False`` (the MCP *initial* call) the helper
     must RAISE the captured index error so ``tool_search``'s transient-index
     reset + retry engages — not return a thin partial survivor set that would
@@ -675,9 +658,8 @@ def test_real_chroma_allow_narrow_false_raises_when_wide_also_fails(collection):
     finally:
         del collection.query
 
-    # Control: the *same* real collection with the narrow gate open returns the
-    # convos-wing survivor.  This is the CLI/post-reset MCP path — it keeps the
-    # narrow fallback, so recovery yields usable matches there.
+    # This wrapper permits the wide unfiltered query to succeed on the same
+    # real collection; the positive control does not prove a narrow retry.
     collection.query = _ForcedFilteredFailure(collection)
     try:
         result = _query_drawers_with_filter_fallback(

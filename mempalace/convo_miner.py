@@ -11,9 +11,10 @@ Same palace as project mining. Different ingest strategy.
 import json
 import logging
 import os
+import re
 import stat
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
 
@@ -234,6 +235,35 @@ def _register_file(
     extended) is correctly detected as changed on the next mine instead of
     being skipped forever by this sentinel.
     """
+    write_file_drawers(
+        collection,
+        source_file,
+        [_registry_row(source_file, wing, agent, extract_mode, source_mtime, source_metadata)],
+        extract_mode=extract_mode,
+        prune=False,
+        owner="convo",
+    )
+
+
+def _registry_row(
+    source_file: str,
+    wing: str,
+    agent: str,
+    extract_mode: str,
+    source_mtime: Optional[float] = None,
+    source_metadata: Optional[dict] = None,
+    file_stamps: Optional[dict] = None,
+) -> tuple:
+    """The file's registry row: ``(drawer_id, document, metadata)``.
+
+    It holds no text, only the source state a mine finished filing. A file
+    with no chunks has nothing else; for one with drawers it is the
+    completion marker ``write_file_drawers`` writes last, so drawers an
+    appended transcript already had need not be rewritten to carry the new
+    source state. ``file_stamps`` are the facts about the whole file its
+    drawers carry too (how it decoded, what its parse did, where it was read
+    from), so the row describes the file as it was last filed.
+    """
     sentinel_id = make_convo_sentinel_id(source_file, extract_mode)
     meta = {
         "wing": wing,
@@ -252,14 +282,8 @@ def _register_file(
     if source_mtime is not None:
         meta["source_mtime"] = source_mtime
     meta.update(source_metadata or {})
-    write_file_drawers(
-        collection,
-        source_file,
-        [(sentinel_id, f"[registry] {source_file}", meta)],
-        extract_mode=extract_mode,
-        prune=False,
-        owner="convo",
-    )
+    meta.update(file_stamps or {})
+    return (sentinel_id, f"[registry] {source_file}", meta)
 
 
 # =============================================================================
@@ -421,6 +445,74 @@ def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> l
 # =============================================================================
 
 TOPIC_KEYWORDS = {
+    "architecture": [
+        "architecture",
+        "design",
+        "pattern",
+        "structure",
+        "schema",
+        "interface",
+        "module",
+        "component",
+        "service",
+        "layer",
+    ],
+    "planning": [
+        "plan",
+        "planning",
+        "roadmap",
+        "milestone",
+        "deadline",
+        "priority",
+        "sprint",
+        "backlog",
+        "scope",
+        "requirement",
+        "requirements",
+        "spec",
+    ],
+    "decisions": [
+        "decide",
+        "decided",
+        "decision",
+        "chose",
+        "picked",
+        "switched",
+        "migrated",
+        "replaced",
+        "trade-off",
+        "tradeoff",
+        "alternative",
+        "alternatives",
+        "option",
+        "options",
+        "approach",
+    ],
+    "problems": [
+        "problem",
+        "problems",
+        "issue",
+        "broken",
+        "failed",
+        "failure",
+        "crash",
+        "crashed",
+        "stuck",
+        "workaround",
+        "fix",
+        "solved",
+        "resolved",
+    ],
+    "documentation": [
+        "documentation",
+        "docs",
+        "readme",
+        "tutorial",
+        "guide",
+        "changelog",
+        "docstring",
+        "walkthrough",
+    ],
     "technical": [
         "code",
         "python",
@@ -436,67 +528,106 @@ TOPIC_KEYWORDS = {
         "debug",
         "refactor",
     ],
-    "architecture": [
-        "architecture",
-        "design",
-        "pattern",
-        "structure",
-        "schema",
-        "interface",
-        "module",
-        "component",
-        "service",
-        "layer",
-    ],
-    "planning": [
-        "plan",
-        "roadmap",
-        "milestone",
-        "deadline",
-        "priority",
-        "sprint",
-        "backlog",
-        "scope",
-        "requirement",
-        "spec",
-    ],
-    "decisions": [
-        "decided",
-        "chose",
-        "picked",
-        "switched",
-        "migrated",
-        "replaced",
-        "trade-off",
-        "alternative",
-        "option",
-        "approach",
-    ],
-    "problems": [
-        "problem",
-        "issue",
-        "broken",
-        "failed",
-        "crash",
-        "stuck",
-        "workaround",
-        "fix",
-        "solved",
-        "resolved",
-    ],
 }
+
+# Ubiquitous coding-session tokens appear as background vocabulary in almost
+# every engineering exchange. Down-weight them so specific topic rooms win
+# unless an exchange is genuinely generic implementation work, and require at
+# least two weak hits (or one strong hit) before assigning ``technical``.
+_WEAK_TECHNICAL_KEYWORDS = frozenset({"code", "test", "api", "deploy", "git"})
+_WEAK_TECHNICAL_WEIGHT = 0.25
+_TECHNICAL_MIN_SCORE = 0.5
+_SPECIFIC_ROOM_THRESHOLD = 2
+_ROOM_SAMPLE_CHARS = 6000
+
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_LS_LONG_LINE_RE = re.compile(r"(?m)^\s*[cbdlps-][rwxstST-]{9}[+@.]?\s+\d+\s+")
+_DEPLOY_PROGRESS_RE = re.compile(
+    r"(?im)(?:^\s*(?:deploy\s+id\b|deploying\s+\w+|deployment\s+status\b)"
+    r"|[█▓▒░=#>-]{5,}\s*\d{1,3}%)"
+)
+
+
+def _is_terminal_noise(sample: str) -> bool:
+    """Return True when a chunk is dominated by raw terminal or deploy log output."""
+    lines = [line for line in sample.splitlines() if line.strip()]
+    if not lines:
+        return False
+    ansi_lines = 0
+    ls_lines = 0
+    deploy_lines = 0
+    noise_lines = 0
+    for line in lines:
+        has_ansi = bool(_ANSI_CSI_RE.search(line))
+        has_ls = bool(_LS_LONG_LINE_RE.search(line))
+        has_deploy = bool(_DEPLOY_PROGRESS_RE.search(line))
+        if has_ansi:
+            ansi_lines += 1
+        if has_ls:
+            ls_lines += 1
+        if has_deploy:
+            deploy_lines += 1
+        if has_ansi or has_ls or has_deploy:
+            noise_lines += 1
+    if noise_lines < 2:
+        return False
+    if noise_lines / len(lines) >= 0.4:
+        return True
+    return max(ansi_lines, ls_lines, deploy_lines) >= 4
+
+
+def _keyword_matches(kw: str, tokens: set[str], sample_lower: str) -> bool:
+    """Match a keyword on word boundaries rather than raw substrings."""
+    if " " not in kw:
+        return kw in tokens
+    return bool(re.search(rf"\b{re.escape(kw)}\b", sample_lower))
 
 
 def detect_convo_room(content: str) -> str:
-    """Score conversation content against topic keywords."""
-    content_lower = content[:3000].lower()
-    scores = {}
+    """Classify a conversation chunk into a topic room.
+
+    Routes raw terminal/deploy log dumps to ``logs``, prefers specific rooms
+    (``architecture``, ``planning``, ``decisions``, ``problems``,
+    ``documentation``) over down-weighted generic coding tokens, and falls back
+    to ``technical`` or ``general`` when no specific room dominates.
+    """
+    if not content:
+        return "general"
+    sample = content[:_ROOM_SAMPLE_CHARS]
+    if _is_terminal_noise(sample):
+        return "logs"
+
+    sample_lower = sample.lower()
+    raw_tokens = _WORD_TOKEN_RE.findall(sample_lower)
+    tokens = set(raw_tokens)
+    for tok in raw_tokens:
+        if "-" in tok:
+            tokens.update(tok.split("-"))
+
+    specific_scores: dict[str, int] = {}
     for room, keywords in TOPIC_KEYWORDS.items():
-        score = sum(1 for kw in keywords if kw in content_lower)
+        if room == "technical":
+            continue
+        score = sum(1 for kw in keywords if _keyword_matches(kw, tokens, sample_lower))
         if score > 0:
-            scores[room] = score
-    if scores:
-        return max(scores, key=scores.get)
+            specific_scores[room] = score
+
+    tech_keywords = TOPIC_KEYWORDS.get("technical", ())
+    tech_score = sum(
+        _WEAK_TECHNICAL_WEIGHT if kw in _WEAK_TECHNICAL_KEYWORDS else 1.0
+        for kw in tech_keywords
+        if _keyword_matches(kw, tokens, sample_lower)
+    )
+
+    if specific_scores:
+        best_room = max(specific_scores, key=specific_scores.get)
+        best_specific = specific_scores[best_room]
+        if best_specific >= _SPECIFIC_ROOM_THRESHOLD or best_specific >= tech_score:
+            return best_room
+
+    if tech_score >= _TECHNICAL_MIN_SCORE:
+        return "technical"
     return "general"
 
 
@@ -543,6 +674,13 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
         ]
         for filename in filenames:
             if filename.endswith(".meta.json"):
+                continue
+            # Claude Code session artifacts, not conversations (workflow state, classifier dumps)
+            if filename == "auto-mode-classifier-error.txt" or (
+                filename.startswith("wf_")
+                and filename.endswith(".json")
+                and os.path.basename(root) == "workflows"
+            ):
                 continue
             filepath = Path(root) / filename
             if filepath.suffix.lower() in CONVO_EXTENSIONS:
@@ -693,10 +831,27 @@ def _file_chunks_locked(
         # ingest timestamp. Prefer the mtime captured with the read: a fresh
         # stat here can observe an append that this pass did not ingest.
         filed_at = utc_now_iso()
+        # Facts about the whole file, on each drawer and on its registry row.
+        file_stamps = {"authored_at": authored_at if authored_at is not None else filed_at}
+        if transforms:
+            # Every drawer of a file whose parse changed its text: the
+            # RFC 002 transformations it applied.
+            file_stamps["transforms"] = transforms
+        file_stamps.update(encoding_metadata(source_encoding))
+        if source_dir_ino:
+            # Which directory this transcript was read from, so ``sync``
+            # can tell a neighbour in the same directory from one on a
+            # volume mounted there since.
+            file_stamps["source_dir_ino"] = source_dir_ino
         drawers = []
         for chunk in chunks:
-            chunk_room = chunk.get("memory_type", room) if extract_mode == "general" else room
             if extract_mode == "general":
+                chunk_room = chunk.get("memory_type", room) or "general"
+                room_counts_delta[chunk_room] += 1
+            elif room is not None:
+                chunk_room = room
+            else:
+                chunk_room = chunk.get("room") or detect_convo_room(chunk["content"])
                 room_counts_delta[chunk_room] += 1
             meta = {
                 "wing": wing,
@@ -707,7 +862,6 @@ def _file_chunks_locked(
                 "added_by": agent,
                 "filed_at": filed_at,
                 "entities": entities_metadata(chunk["content"]),
-                "authored_at": authored_at if authored_at is not None else filed_at,
                 "ingest_mode": "convos",
                 "extract_mode": extract_mode,
                 "normalize_version": NORMALIZE_VERSION,
@@ -719,16 +873,7 @@ def _file_chunks_locked(
             if source_mtime is not None:
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
-            if transforms:
-                # Every drawer of a file whose parse changed its text: the
-                # RFC 002 transformations it applied.
-                meta["transforms"] = transforms
-            meta.update(encoding_metadata(source_encoding))
-            if source_dir_ino:
-                # Which directory this transcript was read from, so ``sync``
-                # can tell a neighbour in the same directory from one on a
-                # volume mounted there since.
-                meta["source_dir_ino"] = source_dir_ino
+            meta.update(file_stamps)
             drawer_id = make_convo_drawer_id(
                 wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
             )
@@ -742,6 +887,9 @@ def _file_chunks_locked(
             owner="convo",
             palace_path=palace_path,
             prune_wing=wing,
+            completion=_registry_row(
+                source_file, wing, agent, extract_mode, source_mtime, source_metadata, file_stamps
+            ),
         )
     return drawers_added, room_counts_delta, False
 
@@ -888,10 +1036,19 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     """
     if drawers_filed <= 0:
         return
-    try:
-        from .hallways import compute_hallways_for_wing
+    from .config import MempalaceConfig
+    from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+    try:
+        compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=config,
+            max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+        )
+    except WingTooLargeForHallways as exc:
+        # One line per mine: the wing, the cap setting and the rebuild command.
+        print(f"  {exc}")
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
@@ -955,7 +1112,7 @@ def _print_room_counts(room_counts) -> None:
     if room_counts:
         print("\n  By room:")
         for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
-            print(f"    {room:20} {count} files")
+            print(f"    {room:20} {count} drawers")
 
 
 def _yield_and_reopen(palace_path: str, collection, dry_run: bool):
@@ -1142,32 +1299,26 @@ def _mine_convos_impl(
                     )
                 continue
 
-            # Detect room from content (general mode uses memory_type instead)
+            # Classify each chunk into its own room rather than scoring only the
+            # file's opening characters and collapsing the whole transcript.
+            room = None
             if extract_mode != "general":
-                room = detect_convo_room(content)
-            else:
-                room = None  # set per-chunk below
+                for chunk in chunks:
+                    chunk.setdefault("room", detect_convo_room(chunk["content"]))
 
             if dry_run:
-                if extract_mode == "general":
-                    from collections import Counter
-
-                    type_counts = Counter(c.get("memory_type", "general") for c in chunks)
-                    types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
-                    print(f"    [DRY RUN] {filepath.name} -> {len(chunks)} memories ({types_str})")
-                    for t, n in type_counts.items():
-                        room_counts[t] += n
-                else:
-                    print(f"    [DRY RUN] {filepath.name} -> room:{room} ({len(chunks)} drawers)")
-                    room_counts[room] += 1
+                room_key = "memory_type" if extract_mode == "general" else "room"
+                label = "memories" if extract_mode == "general" else "drawers"
+                type_counts = Counter(c.get(room_key, "general") for c in chunks)
+                types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
+                print(f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str})")
+                for t, n in type_counts.items():
+                    room_counts[t] += n
                 total_drawers += len(chunks)
                 files_mined += 1
                 if limit > 0 and files_mined >= limit:
                     break
                 continue
-
-            if extract_mode != "general":
-                room_counts[room] += 1
 
             # Lock + file fresh chunks + drop stale ones. Lock serializes
             # concurrent agents; the prune removes pre-v2 drawers so the schema

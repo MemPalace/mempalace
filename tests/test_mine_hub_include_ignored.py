@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from mempalace import server_registry
+from tests._hub_fakes import LISTENER_KEY
 
 
 def test_cli_mines_ignored_note_while_http_hub_holds_writer_lease(tmp_path, monkeypatch, config):
@@ -33,6 +34,7 @@ def test_cli_mines_ignored_note_while_http_hub_holds_writer_lease(tmp_path, monk
     ok, reason = mcp_server._acquire_mcp_writer_lock()
     assert ok, reason
     httpd = mcp_server._build_http_server("127.0.0.1", 0)
+    httpd.listener_key = LISTENER_KEY
     thread = threading.Thread(
         target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
@@ -44,6 +46,7 @@ def test_cli_mines_ignored_note_while_http_hub_holds_writer_lease(tmp_path, monk
         scheme="http",
         read_only=False,
         capabilities=["mine_include_ignored"],
+        listener_key=LISTENER_KEY,
     )
     try:
         # A separate process cannot borrow the hub's process-local lock credit.
