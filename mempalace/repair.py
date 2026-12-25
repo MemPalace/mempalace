@@ -1882,7 +1882,7 @@ def maybe_repair_poisoned_max_seq_id_before_rebuild(
     A poisoned ``max_seq_id`` row can make Chroma believe it has already
     consumed every row in ``embeddings_queue``. Writes then report success
     because they land in the queue, but they never become visible in
-    ``embeddings``.
+    ``embeddings``. A BLOB in that row makes every read and write fail.
 
     If this precise corruption is present, do the narrow bookmark repair and
     stop instead of continuing into the legacy rebuild path. The rebuild path
@@ -1903,8 +1903,8 @@ def maybe_repair_poisoned_max_seq_id_before_rebuild(
 
     progress("\n  Detected poisoned max_seq_id rows before repair rebuild.")
     progress(
-        "  This can make writes report success while embeddings_queue grows "
-        "and embeddings stay static."
+        "  This can make reads and writes fail, or make writes report success while "
+        "embeddings_queue grows and embeddings stay static."
     )
     progress(
         "  Running the non-destructive max_seq_id repair instead of rebuilding the collection."
@@ -3285,6 +3285,10 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     ``flush_unreachable`` reaches the operator as its own line
     for the same reason.
 
+    ``max_seq_id`` rows Chroma cannot use (see :func:`repair_max_seq_id`) are
+    listed with the command that restores them, and their segment ids are
+    returned as ``bad_max_seq_ids``.
+
     ``status`` itself is deliberately unchanged: MCP gates vector search
     on it globally, so widening what it can say is a behaviour change for
     every consumer, not a diagnostic addition.
@@ -3298,7 +3302,7 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
 
     A state this gate cannot settle takes neither early return: the capacity
     report below answers for it instead, returning the ``{"drawers": …,
-    "closets": …}`` shape a healthy palace returns with both counts printed as
+    "closets": …, "bad_max_seq_ids": …}`` shape a healthy palace returns with both counts printed as
     unreadable. That report reaches its verdict through its own probes, not by
     opening the file: with ``sqlite3.connect`` instrumented, an unreadable
     directory, a broken link and a symlink loop each produce zero opens of
@@ -3401,6 +3405,26 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
                 "\n      mempalace repair --mode from-sqlite --archive-existing"
             )
 
+    bad_seq_ids = []
+    if drawer_row_count is not None:
+        try:
+            bad_seq_ids = _detect_poisoned_max_seq_ids(db_path)
+        except sqlite3.Error as exc:
+            print(f"\n  Could not check the max_seq_id table: {exc}")
+    if bad_seq_ids:
+        print(
+            f"\n  {len(bad_seq_ids)} max_seq_id row(s) hold a value ChromaDB cannot use. Reads and writes\n"
+            "  can fail with a 'mismatched types' error, or new drawers can stay queued\n"
+            "  and never show up. The stored drawers are intact:\n"
+        )
+        for seg_id, value in bad_seq_ids:
+            print(f"    {seg_id}  {_show_seq_id(value)}")
+        print(
+            "\n  Stop mines and MCP servers on this palace, then repair only these rows\n"
+            "  (chroma.sqlite3 is backed up first; --dry-run shows the new values):\n"
+            "\n      mempalace repair --mode max-seq-id"
+        )
+
     if drawers["diverged"] or closets["diverged"]:
         print(
             "\n  Recommended: rebuild the index from SQLite rather than re-mining:\n"
@@ -3412,7 +3436,11 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
             "  the MCP server and diary entries, which have no source file."
         )
     print()
-    return {"drawers": drawers, "closets": closets}
+    return {
+        "drawers": drawers,
+        "closets": closets,
+        "bad_max_seq_ids": [seg_id for seg_id, _value in bad_seq_ids],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3456,24 +3484,48 @@ def _detect_poisoned_max_seq_ids(
     *,
     segment: Optional[str] = None,
     threshold: int = MAX_SEQ_ID_SANITY_THRESHOLD,
-) -> list[tuple[str, int]]:
-    """Return ``[(segment_id, poisoned_seq_id), ...]`` for rows above threshold.
+) -> list[tuple[str, "int | bytes"]]:
+    """Return ``[(segment_id, stored_seq_id), ...]`` for rows Chroma cannot use.
 
-    If ``segment`` is given, the detection is restricted to that segment id
-    (still only returning it if it actually exceeds the threshold).
+    Those are integers above ``threshold`` and, where Chroma expects an
+    integer, any other type: chromadb 1.x reads the column as ``u64`` and
+    fails every read and write on a BLOB left by an older release. NULL is
+    fine, Chroma reads it as "nothing consumed yet".
+
+    A column still declared ``BLOB`` predates Chroma's own migration to
+    integers, which runs on the next open and converts those BLOBs. It
+    misreads integers, so BLOBs there must be left for it to convert.
+
+    If ``segment`` is given, only that segment's row is considered.
     """
-    with open_palace_writer(db_path) as conn:
-        if segment is not None:
-            rows = conn.execute(
-                "SELECT segment_id, seq_id FROM max_seq_id WHERE segment_id = ? AND seq_id > ?",
-                (segment, threshold),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT segment_id, seq_id FROM max_seq_id WHERE seq_id > ?",
-                (threshold,),
-            ).fetchall()
-    return [(str(sid), int(val)) for sid, val in rows]
+    with closing(open_palace_reader(db_path)) as conn:
+        columns = conn.execute("PRAGMA table_info(max_seq_id)").fetchall()
+        unmigrated = any(col[1] == "seq_id" and col[2].upper() == "BLOB" for col in columns)
+        rows = conn.execute(
+            "SELECT segment_id, seq_id, typeof(seq_id) FROM max_seq_id "
+            "WHERE seq_id > ? OR typeof(seq_id) NOT IN ('integer', 'null')",
+            (threshold,),
+        ).fetchall()
+    return [
+        (str(sid), val)
+        for sid, val, kind in rows
+        if (segment is None or sid == segment) and (kind == "integer" or not unmigrated)
+    ]
+
+
+def _decode_blob_seq_id(value: object) -> Optional[int]:
+    """The integer in an 8-byte big-endian BLOB, the format of older Chroma releases.
+
+    ``None`` when ``value`` is not such a BLOB or decodes to an impossible one.
+    """
+    if not isinstance(value, bytes) or len(value) != 8:
+        return None
+    decoded = int.from_bytes(value, "big")
+    return decoded if decoded <= MAX_SEQ_ID_SANITY_THRESHOLD else None
+
+
+def _show_seq_id(value: object) -> str:
+    return f"BLOB 0x{value.hex()}" if isinstance(value, bytes) else str(value)
 
 
 def _compute_heuristic_seq_id(cur: sqlite3.Cursor, segment_id: str) -> int:
@@ -3544,7 +3596,12 @@ def repair_max_seq_id(
     assume_yes: bool = False,
     progress: Callable[[str], None] = print,
 ) -> dict:
-    """Un-poison ``max_seq_id`` rows corrupted by ``_fix_blob_seq_ids`` misfire.
+    """Restore ``max_seq_id`` rows that hold a value Chroma cannot use.
+
+    A BLOB left by an older Chroma release makes every read and write fail
+    with "Rust type `u64` ... is not compatible with SQL type `BLOB`". It
+    still holds the right number, so it is decoded in place: that keeps each
+    segment's own position, and writes queued since then are replayed.
 
     The old shim ran ``int.from_bytes(blob, 'big')`` across every BLOB
     ``max_seq_id.seq_id`` row, including chromadb 1.5.x's native
@@ -3609,10 +3666,10 @@ def repair_max_seq_id(
     progress("  Report")
     progress(f"    poisoned rows        {len(poisoned):>6}")
     progress(f"    planned repairs      {len(plan):>6}")
-    source = "sidecar" if from_sidecar else "heuristic (collection MAX)"
+    source = "sidecar" if from_sidecar else "decoded BLOB, else heuristic (collection MAX)"
     progress(f"    clean-value source   {source}")
     for seg_id, old_val, new_val in plan:
-        progress(f"    {seg_id}  {old_val}  ->  {new_val}")
+        progress(f"    {seg_id}  {_show_seq_id(old_val)}  ->  {new_val}")
 
     if dry_run:
         progress("\n  DRY RUN -- no rows modified.\n" + "=" * 55 + "\n")
@@ -3656,10 +3713,10 @@ def _plan_max_seq_id_repair(
     threshold: int,
     sidecar_map: Optional[dict[str, int]],
     progress: Callable[[str], None],
-) -> tuple[list[tuple[str, int]], list[tuple[str, int, int]]]:
+) -> tuple[list[tuple[str, "int | bytes"]], list[tuple[str, "int | bytes", int]]]:
     """Return the poisoned rows and the ``(segment, old, new)`` repairs for them."""
     poisoned = _detect_poisoned_max_seq_ids(db_path, segment=segment, threshold=threshold)
-    plan: list[tuple[str, int, int]] = []
+    plan: list[tuple[str, "int | bytes", int]] = []
     if not poisoned:
         return poisoned, plan
     with open_palace_writer(db_path) as conn:
@@ -3671,7 +3728,9 @@ def _plan_max_seq_id_repair(
                     continue
                 new_val = sidecar_map[seg_id]
             else:
-                new_val = _compute_heuristic_seq_id(cur, seg_id)
+                new_val = _decode_blob_seq_id(old_val)
+                if new_val is None:
+                    new_val = _compute_heuristic_seq_id(cur, seg_id)
             plan.append((seg_id, old_val, new_val))
     return poisoned, plan
 
@@ -3694,7 +3753,7 @@ def _apply_max_seq_id_plan(
         if plan:
             progress("  The plan changed once the palace was locked; applying:")
             for seg_id, old_val, new_val in plan:
-                progress(f"    {seg_id}  {old_val}  ->  {new_val}")
+                progress(f"    {seg_id}  {_show_seq_id(old_val)}  ->  {new_val}")
     result["before"], result["after"] = before, after
     if not plan:
         return

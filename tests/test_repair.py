@@ -10,6 +10,7 @@ import sys
 from contextlib import closing
 from unittest.mock import MagicMock, call, patch
 
+import chromadb
 import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
@@ -1785,6 +1786,117 @@ def test_max_seq_id_heuristic_decodes_blob_embeddings_seq_id(tmp_path):
     result = repair.repair_max_seq_id(palace, dry_run=True)
     assert result["after"][seg["drawers_vec"]] == blob_max
     assert result["after"][seg["drawers_meta"]] == blob_max
+
+
+def _palace_with_blob_max_seq_ids(palace):
+    """A real Chroma palace whose ``max_seq_id`` rows an older release left as BLOBs.
+
+    The vector segment has flushed 4 of 5 drawers, so its position trails the
+    metadata segment's. Returns the position each segment really had.
+    """
+    client = chromadb.PersistentClient(path=palace)
+    col = client.create_collection(
+        "mempalace_drawers", metadata={"hnsw:batch_size": 2, "hnsw:sync_threshold": 4}
+    )
+    col.add(ids=list("abcd"), embeddings=[[i, 1.0] for i in range(4)], documents=list("abcd"))
+    col.add(ids=["e"], embeddings=[[4, 1.0]], documents=["e"])
+    client.close()
+    repair._close_chroma_handles(palace)
+
+    with closing(sqlite3.connect(os.path.join(palace, "chroma.sqlite3"))) as conn:
+        clean = dict(conn.execute("SELECT segment_id, seq_id FROM max_seq_id"))
+        conn.executemany(
+            "UPDATE max_seq_id SET seq_id = ? WHERE segment_id = ?",
+            [(value.to_bytes(8, "big"), seg) for seg, value in clean.items()],
+        )
+        conn.commit()
+    return clean
+
+
+def test_max_seq_id_blob_rows_are_decoded_and_writes_work_again(tmp_path, capsys):
+    """#1714: a BLOB in max_seq_id failed every read and write, and this repair too."""
+    palace = str(tmp_path / "palace")
+    clean = _palace_with_blob_max_seq_ids(palace)
+    assert sorted(clean.values()) == [4, 5]
+
+    client = chromadb.PersistentClient(path=palace)
+    with pytest.raises(chromadb.errors.InternalError, match="mismatched types"):
+        client.get_collection("mempalace_drawers").add(
+            ids=["f"], embeddings=[[5, 1.0]], documents=["f"]
+        )
+    client.close()
+
+    status = repair.status(palace_path=palace)
+    out = capsys.readouterr().out
+    assert sorted(status["bad_max_seq_ids"]) == sorted(clean)
+    assert "2 max_seq_id row(s) hold a value ChromaDB cannot use" in out
+    assert "BLOB 0x0000000000000004" in out
+    assert "mempalace repair --mode max-seq-id" in out
+
+    # The default `mempalace repair` runs this preflight, so it heals the rows too.
+    result = repair.maybe_repair_poisoned_max_seq_id_before_rebuild(palace, assume_yes=True)
+
+    assert result["after"] == clean
+    assert _max_seq_rows(palace) == clean
+    with closing(sqlite3.connect(result["backup"])) as conn:
+        kinds = conn.execute("SELECT DISTINCT typeof(seq_id) FROM max_seq_id").fetchall()
+    assert kinds == [("blob",)]
+    assert repair.status(palace_path=palace)["bad_max_seq_ids"] == []
+    assert "ChromaDB cannot use" not in capsys.readouterr().out
+
+    client = chromadb.PersistentClient(path=palace)
+    col = client.get_collection("mempalace_drawers")
+    col.add(ids=["g"], embeddings=[[6, 1.0]], documents=["g"])
+    # "f" is the write that failed: it was queued, and is applied now. "e" is
+    # vector-searchable only because its segment kept its own position.
+    assert sorted(col.get()["ids"]) == list("abcdefg")
+    assert sorted(col.query(query_embeddings=[[0, 1.0]], n_results=10)["ids"][0]) == list("abcdefg")
+    client.close()
+
+
+def test_max_seq_id_dry_run_leaves_blob_rows(tmp_path):
+    palace = str(tmp_path / "palace")
+    clean = _palace_with_blob_max_seq_ids(palace)
+    before = _max_seq_rows(palace)
+
+    lines = []
+    result = repair.repair_max_seq_id(palace, dry_run=True, progress=lines.append)
+
+    assert result["after"] == clean
+    assert _max_seq_rows(palace) == before
+    assert any("BLOB 0x0000000000000005  ->  5" in line for line in lines)
+
+
+def test_max_seq_id_leaves_blobs_that_chroma_will_migrate_itself(tmp_path):
+    """Before Chroma's own migration the column is a BLOB; converting early corrupts it."""
+    palace = str(tmp_path / "palace")
+    seg = _seed_poisoned_max_seq_id(palace)
+    with closing(sqlite3.connect(os.path.join(palace, "chroma.sqlite3"))) as conn:
+        conn.executescript(
+            "DROP TABLE max_seq_id;"
+            "CREATE TABLE max_seq_id(segment_id TEXT PRIMARY KEY, seq_id BLOB NOT NULL);"
+        )
+        conn.execute(
+            "INSERT INTO max_seq_id VALUES (?, ?)", (seg["drawers_meta"], (7).to_bytes(8, "big"))
+        )
+        conn.commit()
+
+    assert repair.maybe_repair_poisoned_max_seq_id_before_rebuild(palace, assume_yes=True) is None
+    result = repair.repair_max_seq_id(palace, assume_yes=True)
+
+    assert result["segment_repaired"] == []
+    assert _max_seq_rows(palace) == {seg["drawers_meta"]: (7).to_bytes(8, "big")}
+
+
+@pytest.mark.parametrize("stored", [b"\x11\x11502607", b"\x07", "junk"])
+def test_max_seq_id_uses_the_collection_max_for_an_undecodable_value(tmp_path, stored):
+    palace = str(tmp_path / "palace")
+    seg = _seed_poisoned_max_seq_id(palace, drawers_vec_poison=stored)
+
+    result = repair.repair_max_seq_id(palace, segment=seg["drawers_vec"], assume_yes=True)
+
+    assert result["before"] == {seg["drawers_vec"]: stored}
+    assert result["after"] == {seg["drawers_vec"]: seg["drawers_meta_max"]}
 
 
 def test_max_seq_id_no_poison_is_noop(tmp_path):
