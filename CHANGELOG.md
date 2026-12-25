@@ -34,6 +34,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   changed. A wing re-key can merge integer-convertible counts (for example,
   text "3" plus 2 becomes 5); an unparseable count such as "many"
   still stops the merge and rolls back. ([#2270](https://github.com/MemPalace/mempalace/issues/2270))
+- **The Stop hook no longer counts tool output as human messages.** Claude
+  Code records each tool's result as a `role: "user"` message whose content
+  is a list of `tool_result` blocks, and `mempalace hook run` counted every
+  one, so a tool-heavy session reached the 15-message save interval after
+  a few typed prompts. Messages whose content holds only `tool_result`
+  blocks, or is an empty list, are no longer counted; a message that mixes
+  a tool result with typed text still is. Stored transcript cursors are
+  recounted once under the new rule, and a session whose save marker was
+  written under the old, higher count has it lowered to the new count, so
+  its saves do not stall until the real count catches up. Codex transcripts
+  were not affected. ([#549](https://github.com/MemPalace/mempalace/issues/549))
 
 ## [3.13.0] — 2026-12-19
 
