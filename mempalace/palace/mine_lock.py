@@ -61,11 +61,18 @@ def _open_mine_lock_file(lock_path: str, *, create: bool):
 
 
 def _permission_error_is_lasting(lock_path: str) -> bool:
-    # A directory or a read-only file at the lock path will not settle; only a
-    # pending delete (the name may already be gone) is worth waiting out.
-    if os.path.isdir(lock_path):
+    # A directory or a read-only file at the lock path will not settle; a file
+    # another process is opening or deleting will, so it is worth waiting out.
+    # Judge from one stat: while a delete is under way, exists() can still see
+    # the name while access() fails, which read as "read-only" and gave up on
+    # an error that cleared a few milliseconds later.
+    try:
+        st = os.stat(lock_path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(st.st_mode):
         return True
-    return os.path.exists(lock_path) and not os.access(lock_path, os.W_OK)
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
 
 
 def _lock_mine_lock_file(lock_file, *, blocking: bool) -> bool:
@@ -317,14 +324,17 @@ _MINE_YIELD = threading.local()
 
 
 @contextlib.contextmanager
-def mine_yield_hook(fn):
-    """Call ``fn`` at every :func:`mine_yield_point` reached in this thread."""
+def mine_yield_hook(fn, *, readers_fn=None):
+    """Install file-boundary and optional CPU-only reader handoff hooks."""
     previous = getattr(_MINE_YIELD, "fn", None)
+    previous_readers = getattr(_MINE_YIELD, "readers_fn", None)
     _MINE_YIELD.fn = fn
+    _MINE_YIELD.readers_fn = readers_fn
     try:
         yield
     finally:
         _MINE_YIELD.fn = previous
+        _MINE_YIELD.readers_fn = previous_readers
 
 
 def mine_yield_point() -> bool:
@@ -343,3 +353,13 @@ def mine_yield_point() -> bool:
     if fn is None:
         return False
     return bool(fn())
+
+
+def mine_yield_readers_point() -> bool:
+    """Let queued Hub readers run during CPU work after a backend snapshot.
+
+    Unlike a file-boundary handoff, no other mutation may enter. This is a
+    no-op for CLI mines and outside an HTTP mine_yield_hook context.
+    """
+    fn = getattr(_MINE_YIELD, "readers_fn", None)
+    return bool(fn()) if fn is not None else False

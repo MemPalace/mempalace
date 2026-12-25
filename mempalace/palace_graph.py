@@ -38,7 +38,7 @@ from .fsio import (
     read_json_for_update as _read_json_for_update,
 )
 from .palace import get_collection as _get_palace_collection, mine_lock
-from .timeutil import utc_now_iso
+from .timeutil import recency_key, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -520,6 +520,43 @@ def _legacy_tunnel_file() -> str:
     return str(paths.state_path("tunnels.json"))
 
 
+def _valid_tunnel_endpoint(endpoint) -> bool:
+    return isinstance(endpoint, dict) and all(
+        isinstance(endpoint.get(key), str) and bool(endpoint[key].strip())
+        for key in ("wing", "room")
+    )
+
+
+def _validated_tunnel_records(data, path) -> list[dict]:
+    """Keep the minimum traversable legacy shape without logging contents."""
+    if not isinstance(data, list):
+        logger.warning("Mempalace tunnels file '%s': expected a JSON list.", path)
+        return []
+    kept = [
+        record
+        for record in data
+        if isinstance(record, dict)
+        and isinstance(record.get("id"), str)
+        and bool(record["id"].strip())
+        and _valid_tunnel_endpoint(record.get("source"))
+        and _valid_tunnel_endpoint(record.get("target"))
+    ]
+    skipped = len(data) - len(kept)
+    if skipped:
+        logger.warning("Mempalace tunnels file '%s': ignored %d invalid record(s).", path, skipped)
+    return kept
+
+
+def _validated_tunnel_write_records(data, path):
+    """Refuse partial writes while keeping legacy/unknown records intact."""
+    if not isinstance(data, list):
+        raise OSError("Invalid tunnel list; refusing to overwrite the original file")
+    valid = _validated_tunnel_records(data, path)
+    if len(valid) != len(data):
+        raise OSError("Invalid tunnel records; refusing to overwrite the original file")
+    return valid
+
+
 def _load_tunnels(config=None, *, for_write=False):
     """Load explicit tunnels from disk.
 
@@ -544,10 +581,11 @@ def _load_tunnels(config=None, *, for_write=False):
     """
     current_tunnel_file = _get_tunnel_file(config)
     if for_write:
-        return list(_read_json_for_update(current_tunnel_file, expect=list) or [])
+        data = _read_json_for_update(current_tunnel_file, expect=list) or []
+        return _validated_tunnel_write_records(data, current_tunnel_file)
     if os.path.exists(current_tunnel_file):
         try:
-            with open(current_tunnel_file, "r", encoding="utf-8") as f:
+            with open(current_tunnel_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
         except Exception:
             logger.warning(
@@ -555,7 +593,7 @@ def _load_tunnels(config=None, *, for_write=False):
                 current_tunnel_file,
             )
             return []
-        return data if isinstance(data, list) else []
+        return _validated_tunnel_records(data, current_tunnel_file)
 
     legacy = _legacy_tunnel_file()
     if legacy != current_tunnel_file and os.path.exists(legacy):
@@ -860,14 +898,14 @@ def create_tunnel(
     return stored
 
 
-def list_tunnels(wing: str = None):
+def list_tunnels(wing: str = None, config=None):
     """List all explicit tunnels, optionally filtered by wing.
 
     Returns tunnels where ``wing`` appears as either source or target
     (tunnels are symmetric, so either endpoint is a valid filter match).
     """
     norm_wing = _normalize_wing(wing)
-    tunnels = _load_tunnels()
+    tunnels = _load_tunnels(config)
     if norm_wing:
         # Normalize stored wings too: older tunnels.json records hold the
         # underscore form (from the prior write-path normalization), while
@@ -884,13 +922,98 @@ def list_tunnels(wing: str = None):
     return tunnels
 
 
-def delete_tunnel(tunnel_id: str):
+def delete_tunnel(tunnel_id: str, config=None):
     """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``."""
-    with mine_lock(_get_tunnel_file()):
-        tunnels = _load_tunnels(for_write=True)
-        tunnels = [t for t in tunnels if t.get("id") != tunnel_id]
-        _save_tunnels(tunnels)
+    config = config or MempalaceConfig()
+    with mine_lock(_get_tunnel_file(config)):
+        # Inspect the original list before write validation. An absent id is
+        # a no-op even when unrelated records are malformed; never purge them.
+        original = _read_json_for_update(_get_tunnel_file(config), expect=list) or []
+        if not any(isinstance(t, dict) and t.get("id") == tunnel_id for t in original):
+            return {"deleted": tunnel_id}
+        tunnels = _validated_tunnel_write_records(original, _get_tunnel_file(config))
+        remaining = [t for t in tunnels if t.get("id") != tunnel_id]
+        if len(remaining) != len(tunnels):
+            _save_tunnels(remaining, config)
     return {"deleted": tunnel_id}
+
+
+def _merge_tunnels(dst: dict, src: dict) -> None:
+    """Fold ``src`` into ``dst`` in place when two tunnels collapse onto the same
+    canonical id after a re-key. Dynamics keep the stronger and more-recent
+    signal so learned weights are not reset."""
+    dst["strength"] = max(float(dst.get("strength", 1.0)), float(src.get("strength", 1.0)))
+    dst["stability"] = max(float(dst.get("stability", 1.0)), float(src.get("stability", 1.0)))
+    if recency_key(src.get("last_activated")) > recency_key(dst.get("last_activated")):
+        dst["last_activated"] = src.get("last_activated")
+    dst["access_count"] = int(dst.get("access_count", 0)) + int(src.get("access_count", 0))
+    dst["updated_at"] = utc_now_iso()
+
+
+def rekey_tunnel_wings(rename_map: dict, config=None) -> int:
+    """Move entity/topic tunnel endpoints and canonical IDs after wing migration.
+
+    Pure renames preserve all other fields. Only affected endpoint collisions
+    merge dynamics; endpoints that become identical are removed. Returns the
+    number of source records moved (including those merged or removed).
+    """
+    renames = {old: new for old, new in rename_map.items() if old != new}
+    if not renames:
+        return 0
+    with mine_lock(_get_tunnel_file(config)):
+        # Migration transforms storage, not the filtered traversal view. Keep
+        # opaque non-dict values in place; they are not tunnel candidates.
+        # Reject ambiguous dictionaries before changing any record, rather
+        # than silently dropping them or guessing their endpoint identity.
+        tunnels = list(_read_json_for_update(_get_tunnel_file(config), expect=list) or [])
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            if not (
+                isinstance(tunnel.get("id"), str)
+                and tunnel["id"].strip()
+                and _valid_tunnel_endpoint(tunnel.get("source"))
+                and _valid_tunnel_endpoint(tunnel.get("target"))
+            ):
+                raise OSError("Ambiguous tunnel record; refusing wing migration without changes")
+        groups = defaultdict(list)
+        changed = 0
+        removed = set()
+        for index, tunnel in enumerate(tunnels):
+            if not isinstance(tunnel, dict):
+                continue
+            source = dict(tunnel.get("source") or {})
+            target = dict(tunnel.get("target") or {})
+            moved = source.get("wing") in renames or target.get("wing") in renames
+            if moved:
+                changed += 1
+                source["wing"] = renames.get(source.get("wing"), source.get("wing"))
+                target["wing"] = renames.get(target.get("wing"), target.get("wing"))
+                if (source.get("wing"), source.get("room")) == (
+                    target.get("wing"),
+                    target.get("room"),
+                ):
+                    removed.add(index)
+                    continue
+                tunnel["source"], tunnel["target"] = source, target
+            # Compare endpoint identity even for legacy IDs/reversed endpoints.
+            key = _canonical_tunnel_id(
+                source.get("wing"), source.get("room"), target.get("wing"), target.get("room")
+            )
+            groups[key].append((index, tunnel, moved))
+        for key, members in groups.items():
+            if not any(moved for _, _, moved in members):
+                continue
+            members.sort(key=lambda member: member[2])
+            index, survivor, _ = members[0]
+            survivor["id"] = key
+            for duplicate_index, other, _ in members[1:]:
+                _merge_tunnels(survivor, other)
+                removed.add(duplicate_index)
+            tunnels[index] = survivor
+        if changed:
+            _save_tunnels([t for i, t in enumerate(tunnels) if i not in removed], config)
+    return changed
 
 
 def record_tunnel_traversal(tunnel_ids, config=None) -> int:
@@ -907,8 +1030,17 @@ def record_tunnel_traversal(tunnel_ids, config=None) -> int:
     touched = 0
     try:
         with mine_lock(_get_tunnel_file(config)):
-            # A read path: a corrupt file reads as empty and is left in place.
-            tunnels = _load_tunnels(config)
+            # Traversal is best-effort and must never quarantine or rewrite
+            # unreadable state. Parse once, then validate the entire original
+            # list before modifying any record. A missing requested ID is a no-op.
+            tunnel_file = _get_tunnel_file(config)
+            with open(tunnel_file, "r", encoding="utf-8-sig") as source:
+                original = json.load(source)
+            if not isinstance(original, list):
+                return 0
+            if not any(isinstance(t, dict) and t.get("id") in wanted for t in original):
+                return 0
+            tunnels = _validated_tunnel_write_records(original, tunnel_file)
             for t in tunnels:
                 if isinstance(t, dict) and t.get("id") in wanted:
                     initialize_dynamics_fields(t)
@@ -1206,6 +1338,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
         _spelling_clusters,
         canonical_spelling,
         entity_spelling_key,
+        hallway_count,
         is_generic_entity,
     )
 
@@ -1234,7 +1367,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
             continue
         wing_norm = normalize_wing_name(h_wing.strip())
         # A record without a count is hand-made or legacy; it passes the bar.
-        count = int(h["co_occurrence_count"]) if "co_occurrence_count" in h else min_count
+        count = hallway_count(h, default=min_count)
         for ent_key in ("entity_a", "entity_b"):
             ent = h.get(ent_key)
             if not usable(ent):
