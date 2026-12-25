@@ -56,9 +56,11 @@ hub, or a client connected to an existing hub:
 npx skills add MemPalace/mempalace
 ```
 
-The repository exposes three skills: `mempalace` for guided installation and
-operations, `mempalace-recall` for search-before-answer recall, and
-`mempalace-task` for logstream delegation. Installing a skill does not by
+The repository exposes four skills: `mempalace` for guided installation and
+operations, `mempalace-recall` for search-before-answer recall,
+`mempalace-task` for logstream delegation, and `mempalace-logstream` for the
+coordination rules of agents that keep only the memory rules in their system
+prompt (`mempalace rules --coordination skill`). Installing a skill does not by
 itself install the MemPalace CLI or MCP server; the setup skill guides the
 agent through those system changes and verifies the live connection.
 
@@ -231,6 +233,24 @@ non-default backend is opt-in.
 
 Select with `--backend <name>`, `MEMPALACE_BACKEND=<name>`, or
 `"backend": "<name>"` in `config.json`. `rust_exact` uses the exact same `sqlite_exact.sqlite3` file on disk as `sqlite_exact` with zero data migration. See [native installation and vector CLI usage](crates/README.md) for the separately distributed wheel and executables.
+
+Before a large backfill with `sqlite_exact`, read the [SQLite exact scale and
+backend-switching guidance](website/guide/configuration.md#sqlite-exact).
+Its vector search scans the collection; warm caches do not turn it into an ANN
+index. Selecting a different backend does not copy an existing palace into it.
+
+New GitHub releases include a `SHA256SUMS` file for the native wheels and executables
+published by the release workflow. To download and check those files, replace
+`vX.Y.Z` with the release tag:
+
+```bash
+gh release download vX.Y.Z --repo MemPalace/mempalace --dir mempalace-release
+cd mempalace-release
+sha256sum --check SHA256SUMS  # macOS: shasum -a 256 -c SHA256SUMS
+```
+
+Older releases may not have this file. The manifest checks file integrity; it
+does not independently authenticate the release.
 
 ### Native vector search
 

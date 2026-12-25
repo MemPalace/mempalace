@@ -380,6 +380,58 @@ def test_convo_remine_of_an_appended_transcript_writes_only_its_new_exchanges(
     assert _mined_at_current_state(convo) == (True, True)
 
 
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+@pytest.mark.parametrize("field", ["source_mtime", "chunk_total"])
+def test_convo_remine_repairs_uncomparable_stamp_once(tmp_path, monkeypatch, field, backend):
+    """A bad stored stamp must not keep an unchanged source in a re-mine loop."""
+    import mempalace.backends.embedding_wrapper as embedding_wrapper
+    from mempalace.revisions import load_drawer_revisions
+
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", backend)
+    convo = _Convo(tmp_path)
+    convo.write(range(3))
+    convo.mine()
+    col = get_collection(convo.palace)
+    got = col.get(where={"source_file": str(convo.doc)}, include=["documents", "metadatas"])
+    before = {
+        row_id: (doc, meta)
+        for row_id, doc, meta in zip(got["ids"], got["documents"], got["metadatas"])
+        if not row_id.startswith("_reg_")
+    }
+    damaged_id = next(iter(before))
+    col.update(ids=[damaged_id], metadatas=[{field: "not-a-number"}])
+    assert _mined_at_current_state(convo) == (False, False)
+    writes = _record_writes(monkeypatch, convo.palace)
+    embedded = []
+    real_embed = embedding_wrapper._embed_texts
+
+    def record_embeddings(texts, **kwargs):
+        texts = list(texts)
+        embedded.extend(texts)
+        return real_embed(texts, **kwargs)
+
+    monkeypatch.setattr(embedding_wrapper, "_embed_texts", record_embeddings)
+
+    convo.mine()
+
+    assert _mined_at_current_state(convo) == (True, True)
+    written = [row_id for _, ids in writes for row_id in ids]
+    assert [row_id for row_id in written if not row_id.startswith("_reg_")] == [damaged_id]
+    after = col.get(ids=list(before), include=["documents", "metadatas"])
+    for row_id, doc, meta in zip(after["ids"], after["documents"], after["metadatas"]):
+        assert doc == before[row_id][0]
+        if row_id == damaged_id:
+            assert meta[field] == before[row_id][1][field]
+        else:
+            assert meta == before[row_id][1]
+    assert load_drawer_revisions(convo.palace) == []
+    assert embedded == [], "repairing stamps must reuse the unchanged text's vectors"
+
+    writes.clear()
+    convo.mine()
+    assert writes == [], "a repaired source must skip the next unchanged mine"
+
+
 def test_convo_remine_whose_last_exchange_changed_room_writes_only_what_changed(
     tmp_path, monkeypatch
 ):

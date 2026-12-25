@@ -278,7 +278,11 @@ def _settled(stored: Optional[tuple], doc, meta: dict, total: int) -> bool:
     if stored is None:
         return False
     old_doc, old_meta = stored
-    old_meta = old_meta or {}
+    old_meta = coerce_metadata_types(old_meta or {})
+    if not _is_comparable(old_meta, meta.get("extract_mode")):
+        # A malformed stamp makes the whole source unprovable to both mined
+        # checks. Repair it once instead of keeping it on every re-mine.
+        return False
     if meta.get("source_fingerprint") and not old_meta.get("source_fingerprint"):
         # Filed before source fingerprints: upgraded once, like the file.
         return False
