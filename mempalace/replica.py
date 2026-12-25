@@ -18,15 +18,17 @@ import json
 import os
 import re
 import secrets
-import tempfile
 from pathlib import Path
+
+from .fsio import fsync_directory, open_new_temp_file, unlink_quietly
 
 REPLICA_FILENAME = "replica.json"
 
 _REPLICA_ID_RE = re.compile(r"^rep_(?:[0-9a-f]{12}|[0-9a-f]{32})$")
 
+# Linux link(2) answers EPERM on a filesystem without hard links (FAT, exFAT).
 _UNSUPPORTED_HARD_LINK_ERRNOS = frozenset(
-    getattr(errno, name) for name in ("EOPNOTSUPP", "ENOTSUP") if hasattr(errno, name)
+    getattr(errno, name) for name in ("EPERM", "EOPNOTSUPP", "ENOTSUP") if hasattr(errno, name)
 )
 # Win32 ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.  Python exposes these
 # via ``winerror``; their translated POSIX errno is not stable enough to test.
@@ -52,19 +54,6 @@ def _read_replica_id(path: Path) -> str:
             "mint a second identity — restore or delete the file explicitly"
         )
     return replica_id
-
-
-def _fsync_directory(path: Path) -> None:
-    """Best-effort persistence for a newly linked directory entry."""
-    try:
-        dir_fd = os.open(str(path), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        # Windows and some special filesystems reject directory fds.
-        pass
 
 
 def _hard_link_is_unsupported(exc: OSError) -> bool:
@@ -109,8 +98,9 @@ def get_replica_id(palace_path: str) -> str:
     payload = (
         json.dumps({"replica_id": replica_id, "minted_at_note": "RFC 004 step 0"}, indent=2) + "\n"
     )
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
+    # 0o666 leaves the mode to the umask, as for any other shared palace file;
+    # the hard link publishes the temporary file's mode unchanged.
+    fd, tmp = open_new_temp_file(path.parent, f".{path.name}.", ".tmp", mode=0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
@@ -127,7 +117,7 @@ def get_replica_id(palace_path: str) -> str:
                 raise
             raise _unsupported_hard_link_error(path, exc) from exc
 
-        _fsync_directory(path.parent)
+        fsync_directory(path.parent)
         return replica_id
     finally:
         if fd >= 0:
@@ -135,7 +125,4 @@ def get_replica_id(palace_path: str) -> str:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        unlink_quietly(tmp)

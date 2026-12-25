@@ -216,7 +216,7 @@ class TestReplicaIdentity:
         assert not os.path.exists(os.path.join(palace_a, "replica.json"))
         assert os.listdir(palace_a) == []
 
-    @pytest.mark.parametrize("errno_name", ["EOPNOTSUPP", "ENOTSUP"])
+    @pytest.mark.parametrize("errno_name", ["EPERM", "EOPNOTSUPP", "ENOTSUP"])
     def test_unsupported_hard_link_errno_is_actionable_and_fail_closed(
         self, palace_a, monkeypatch, errno_name
     ):
@@ -259,6 +259,15 @@ class TestReplicaIdentity:
         assert "Move the palace to a filesystem with hard-link support" in str(exc_info.value)
         assert not os.path.exists(os.path.join(palace_a, "replica.json"))
         assert os.listdir(palace_a) == []
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+    def test_first_mint_leaves_the_file_mode_to_the_umask(self, palace_a):
+        previous = os.umask(0o022)
+        try:
+            get_replica_id(palace_a)
+        finally:
+            os.umask(previous)
+        assert os.stat(os.path.join(palace_a, "replica.json")).st_mode & 0o777 == 0o644
 
     def test_concurrent_first_mint_returns_the_persisted_winner(self, palace_a):
         ctx = multiprocessing.get_context("spawn")
