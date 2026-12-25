@@ -73,9 +73,7 @@ def test_non_boolean_per_hook_value_preserves_enabled_behavior(tmp_path, monkeyp
     ("hook_name", "config_key"),
     [("stop", "stop"), ("precompact", "pre_compact")],
 )
-def test_disabled_hook_short_circuits_before_handler(
-    tmp_path, monkeypatch, hook_name, config_key
-):
+def test_disabled_hook_short_circuits_before_handler(tmp_path, monkeypatch, hook_name, config_key):
     cfg = _config(tmp_path, monkeypatch, {config_key: False})
     _install_config(monkeypatch, cfg)
     output = []
@@ -123,3 +121,26 @@ def test_enabled_hook_dispatches_normally(tmp_path, monkeypatch):
     hooks_cli.run_hook("stop", "claude-code")
 
     handler.assert_called_once_with(payload, "claude-code")
+
+
+def test_disabled_session_end_removes_the_cursor_stop_left(tmp_path, monkeypatch):
+    """With Stop on and SessionEnd off, no per-transcript cursor may pile up."""
+    cfg = _config(tmp_path, monkeypatch, {"session_end": False})
+    _install_config(monkeypatch, cfg)
+    state_dir = tmp_path / "hook_state"
+    monkeypatch.setattr(hooks_cli, "STATE_DIR", state_dir)
+    monkeypatch.setattr(hooks_cli, "_palace_root_exists", lambda: True)
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(
+        json.dumps({"message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8"
+    )
+    payload = json.dumps({"session_id": "s", "transcript_path": str(transcript)})
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    hooks_cli.run_hook("stop", "claude-code")
+    sidecar = hooks_cli._cursor_sidecar(transcript)
+    assert sidecar.is_file()
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    hooks_cli.run_hook("session-end", "claude-code")
+    assert not sidecar.exists()

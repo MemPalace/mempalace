@@ -2279,12 +2279,16 @@ def run_hook(hook_name: str, harness: str):
 
     if not _hook_auto_save_enabled(hook_name):
         if hook_name == "session-end":
+            session_id = "unknown"
+            transcript_path = ""
             try:
                 parsed = _parse_harness_input(data, harness)
                 session_id = parsed["session_id"]
+                transcript_path = parsed["transcript_path"]
             except Exception:
-                session_id = "unknown"
+                pass
             _clear_session_last_save(session_id)
+            _clear_transcript_cursor(transcript_path)
         _output({})
         return
 

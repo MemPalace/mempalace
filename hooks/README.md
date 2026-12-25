@@ -149,6 +149,20 @@ export MEMPALACE_HOOKS_AUTO_SAVE=false
 
 When disabled, both the stop hook and precompact hook pass through without blocking. You can still save manually with `mempalace mine <dir> --mode convos`.
 
+### Disabling One Hook
+
+`hooks.stop`, `hooks.pre_compact` and `hooks.session_end` turn off a single hook. This keeps the saves before compaction and at session end, but skips the periodic one:
+
+```json
+{
+  "hooks": {
+    "stop": false
+  }
+}
+```
+
+Each key defaults to `true` and must be a JSON boolean; any other value is ignored. `auto_save: false` still turns off all three. The keys apply to hooks that run through `mempalace hook run`; integrations with their own scripts (Cursor, Antigravity, `plugins/mempalace`) read only `auto_save`.
+
 ### mempalace CLI
 
 The relevant commands are:
