@@ -321,27 +321,13 @@ def _tally_wings_rooms(all_meta, wings=None, rooms=None, taxonomy=None) -> int:
     return total
 
 
-def _relationship_file_state(path: str, *, hallway: bool) -> str:
-    """Report whether a list read can distinguish empty data from a bad file."""
-    try:
-        with open(path, encoding="utf-8") as source:
-            data = json.load(source)
-    except FileNotFoundError:
-        return "missing"
-    except (OSError, UnicodeError, ValueError):
-        return "unreadable"
-    if hallway and isinstance(data, dict):
-        data = data.get("hallways")
-    return "readable" if isinstance(data, list) else "unreadable"
-
-
 def _with_relationship_storage(result: dict) -> dict:
-    """Add content-free sidecar state to every status response path."""
+    """Add hallway and tunnel storage state, without contents, to a status response."""
     if not isinstance(result, dict):
         return result
     result["relationship_storage"] = {
-        "hallways": _relationship_file_state(_config.hallway_file, hallway=True),
-        "tunnels": _relationship_file_state(_config.tunnel_file, hallway=False),
+        "hallways": hallway_storage_state(_config),
+        "tunnels": tunnel_storage_state(_config),
     }
     return result
 

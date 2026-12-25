@@ -28,7 +28,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, NoReturn, Optional, Tuple, Union
 
 from ._source_state import SourceChangedDuringReadError, source_fingerprint
 from .timeutil import filename_stamp
@@ -437,7 +437,7 @@ class CorruptStateError(OSError):
         super().__init__(message)
 
 
-def refuse_unparsed(path: PathLike, reason: str) -> None:
+def refuse_unparsed(path: PathLike, reason: str) -> NoReturn:
     """Move ``path`` aside and raise. Never returns.
 
     A failed rename leaves the file where it was and still raises, so the
@@ -472,6 +472,47 @@ def read_json_for_update(path: PathLike, *, expect: Optional[type] = None):
     if expect is not None and not isinstance(loaded, expect):
         refuse_unparsed(path, f"is not a JSON {expect.__name__}")
     return loaded
+
+
+# ``json_document_state`` results, by path: the fingerprint they were read at.
+_JSON_DOCUMENT_STATES: dict = {}
+
+
+def json_document_state(path: PathLike, is_document: Callable[[Any], bool]) -> str:
+    """``missing``, ``readable`` or ``unreadable`` for a JSON state file.
+
+    Decodes as the state-file loaders do, byte-order mark included, and never
+    moves or writes the file. ``is_document`` says whether the parsed value has
+    the shape its loader accepts. The answer is remembered until the file's
+    fingerprint changes, so a repeated check of a large file costs one ``stat``.
+    """
+    path = os.fspath(path)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    # Opening a FIFO would block until something writes to it.
+    if not stat.S_ISREG(st.st_mode):
+        return "unreadable"
+    fingerprint = source_fingerprint(st)
+    known = _JSON_DOCUMENT_STATES.get(path)
+    if known is not None and known[0] == fingerprint:
+        return known[1]
+    try:
+        raw = read_published_bytes(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    try:
+        readable = is_document(json.loads(raw.decode("utf-8-sig")))
+    except (ValueError, RecursionError):
+        readable = False
+    state = "readable" if readable else "unreadable"
+    _JSON_DOCUMENT_STATES[path] = (fingerprint, state)
+    return state
 
 
 def move_aside(path: PathLike, *, label: str) -> Optional[str]:

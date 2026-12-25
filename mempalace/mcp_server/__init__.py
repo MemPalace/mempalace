@@ -139,6 +139,7 @@ from ..embedding import (  # noqa: E402
 )
 from ..hallways import (  # noqa: E402
     delete_hallway,
+    hallway_storage_state,
     list_hallways,
     list_hallways_page,
 )
@@ -158,6 +159,7 @@ from ..palace_graph import (  # noqa: E402
     graph_stats,
     list_tunnels,
     traverse,
+    tunnel_storage_state,
 )
 from ..query_sanitizer import sanitize_query, sanitizer_report  # noqa: E402
 from ..search_util import chroma_known_wings, known_wings  # noqa: E402
