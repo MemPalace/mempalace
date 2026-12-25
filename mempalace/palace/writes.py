@@ -240,7 +240,8 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
 # its text: the same bytes decoded the same way, and a transformation a later
 # turn first needed (a new ``transforms`` entry, a stray byte that changes the
 # file's ``source_encoding``) did not touch text that came out unchanged. The
-# registry row carries the file's current values.
+# registry row carries the file's current values. ``authored_at`` has one
+# exception, see ``_dated_too_late``.
 _REFILE_STATE_KEYS = frozenset(
     {
         "filed_at",
@@ -266,6 +267,20 @@ def _filed_fields(meta: Optional[dict]) -> dict:
     )
 
 
+def _dated_too_late(old_meta: dict, meta: dict) -> bool:
+    """True when the stored ``authored_at`` is later than the drawer's own date.
+
+    Older versions gave every drawer of a transcript the newest date in the
+    file. An earlier stored date stays: the text was already there then, and
+    its exchange has only grown since. So does any date when the new one is
+    only the filing time, which a source without timestamps falls back to.
+    """
+    old, new = old_meta.get("authored_at"), meta.get("authored_at")
+    if not old or not new or old == new or new == meta.get("filed_at"):
+        return False
+    return recency_key(old) > recency_key(new)
+
+
 def _settled(stored: Optional[tuple], doc, meta: dict, total: int) -> bool:
     """True when the stored ``(document, metadata)`` already holds this drawer.
 
@@ -285,6 +300,8 @@ def _settled(stored: Optional[tuple], doc, meta: dict, total: int) -> bool:
         return False
     if meta.get("source_fingerprint") and not old_meta.get("source_fingerprint"):
         # Filed before source fingerprints: upgraded once, like the file.
+        return False
+    if _dated_too_late(old_meta, meta):
         return False
     old_total = old_meta.get("chunk_total")
     if isinstance(old_total, (int, float)) and old_total > total:
