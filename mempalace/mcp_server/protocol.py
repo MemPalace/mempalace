@@ -1436,7 +1436,9 @@ def _start_idle_exit_watchdog() -> None:
     HNSW file handles on Windows.
 
     Set ``MEMPALACE_MCP_IDLE_HOURS=0`` to disable the watchdog. Requests passed on
-    to the hub count as activity, and so does each file a mine gets through.
+    to the hub count as activity, and so does each file a mine gets through. What a
+    mine does after its last file (hallways, tunnels, checking the search index)
+    counts as part of that file.
     """
     timeout = _mcp_idle_timeout_secs()
     if timeout <= 0:
