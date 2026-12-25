@@ -98,12 +98,12 @@ def test_an_interrupted_move_keeps_the_closet_copy_until_the_aaak_copy_is_stored
     def fail(*args, **kwargs):
         raise RuntimeError("killed before the copy was stored")
 
-    monkeypatch.setattr(type(aaak), "upsert", fail)
-    with pytest.raises(RuntimeError):
-        move_aaak_out_of_closets(palace)
-    assert "drawer_w_r_aaak" in closets.get(include=[])["ids"]
+    with monkeypatch.context() as failure_patch:
+        failure_patch.setattr(type(aaak), "upsert", fail)
+        with pytest.raises(RuntimeError):
+            move_aaak_out_of_closets(palace)
+        assert "drawer_w_r_aaak" in closets.get(include=[])["ids"]
 
-    monkeypatch.undo()
     assert move_aaak_out_of_closets(palace) == 1
     assert move_aaak_out_of_closets(palace) == 0
     assert get_aaak_collection(palace, create=False).get(ids=["drawer_w_r_aaak"])["ids"]
