@@ -135,8 +135,9 @@ _palace_flag_given: bool = globals().get("_palace_flag_given", False)
 # MCP server idle auto-exit.  Stale MCP servers from ended Claude
 # Code sessions do not self-terminate, accumulating ChromaDB/HNSW file
 # handles on Windows.  When MEMPALACE_MCP_IDLE_HOURS is set (or defaults
-# to 8 h), a background daemon thread exits the process once no request
-# has been handled for that long.  Set to 0 to disable.
+# to 8 h for HTTP servers; stdio servers default to off), a background
+# daemon thread exits the process once no request has been handled for that
+# long.  Set to 0 to disable.
 _MCP_IDLE_HOURS_ENV = "MEMPALACE_MCP_IDLE_HOURS"
 _MCP_IDLE_HOURS_DEFAULT = 8.0
 _last_request_time: float = time.monotonic()

@@ -14,8 +14,8 @@
   The systemd template stops on it because a server box has nothing else that
   should hold the lease. On a workstation the usual holder is an agent
   session's stdio MCP server that started before the hub did; it lets go when
-  its session closes or its idle watchdog fires, so the hub retries, more
-  slowly, and logs each refusal.
+  its session closes (or its idle watchdog fires, if MEMPALACE_MCP_IDLE_HOURS
+  opts in), so the hub retries, more slowly, and logs each refusal.
 
   Compatible with Windows PowerShell 5.1 and PowerShell 7.
 #>
@@ -31,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-# An always-on hub does not want the idle watchdog (default 8 h): it would
+# An always-on hub does not want the idle watchdog (8 h default for HTTP): it would
 # only churn the process. Unbuffered UTF-8 output keeps the log current and
 # readable, since Python's default encoding for a redirected stream is the ANSI
 # code page.
