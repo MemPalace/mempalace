@@ -123,3 +123,5 @@ Splits concatenated transcripts into per-session files based on session boundary
 ### `spellcheck.py` — Spell Checking
 
 Optional spell checking utility (requires `autocorrect` package). The conversation miner uses it only when `convo.spellcheck` (or `MEMPALACE_CONVO_SPELLCHECK`) is on, corrects user messages only, and adds `spellcheck_user` to the `transforms` stamp of every drawer from a file whose text the speller changed.
+
+The speller only knows English. When `lang` or `entity_languages` (`MEMPALACE_LANG`, `MEMPALACE_ENTITY_LANGUAGES`) names any other language, the miner leaves every message as written and says once that spellcheck is off. MemPalace does not detect the language of a message: if you write in another language, set `entity_languages` or leave spellcheck off.
