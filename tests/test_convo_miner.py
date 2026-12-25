@@ -2052,6 +2052,56 @@ def test_mine_convos_switching_tool_output_re_mines_instead_of_skipping(tmp_path
     assert all("convo_tool_output" not in m for m in metas)
 
 
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+def test_tool_output_stamp_covers_exchanges_whose_text_did_not_change(
+    tmp_path, monkeypatch, capsys, backend
+):
+    """A switch restamps exchanges without tool traffic, whose text is the
+    same under both settings, along with the registry row; an appended
+    transcript keeps the stamp and is skipped once filed."""
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", backend)
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    session = convos / "session.jsonl"
+    _claude_code_session(session)
+
+    def append(question, answer):
+        with session.open("a", encoding="utf-8") as f:
+            for role, text in (("user", question), ("assistant", answer)):
+                record = {"type": role, "message": {"role": role, "content": text}}
+                f.write("\n" + json.dumps(record))
+
+    append("Which database does it use?", "It uses PostgreSQL for all the stored records.")
+    append("Who owns the deploy script?", "The platform team owns the deploy script today.")
+    palace_path = str(tmp_path / "palace")
+
+    def mine(setting):
+        mine_convos(str(convos), palace_path, wing="test", tool_output=setting)
+        out = capsys.readouterr().out
+        rows = palace.get_collection(palace_path).get(include=["documents", "metadatas"])
+        assert any(m["ingest_mode"] == "registry" for m in rows["metadatas"])
+        stamps = {m.get("convo_tool_output") for m in rows["metadatas"]}
+        return "Files skipped (already filed): 1" in out, stamps, "\n".join(rows["documents"])
+
+    skipped, stamps, text = mine("capped")
+    assert (skipped, stamps) == (False, {None})
+    assert "TOOL_RESULT_MARKER" in text
+
+    skipped, stamps, text = mine("omit")
+    assert (skipped, stamps) == (False, {"omit"})
+    assert "TOOL_RESULT_MARKER" not in text and "PostgreSQL" in text
+
+    append("When is the next release?", "The next release is planned for early March.")
+    skipped, stamps, text = mine("omit")
+    assert (skipped, stamps) == (False, {"omit"})
+    assert "early March" in text
+    assert mine("omit")[0] is True
+
+    skipped, stamps, text = mine("capped")
+    assert (skipped, stamps) == (False, {None})
+    assert "TOOL_RESULT_MARKER" in text and "early March" in text
+
+
 def test_mine_convos_tool_output_switch_re_mines_a_registered_empty_file(tmp_path, capsys):
     """A file filed only as a registry sentinel is re-mined on a switch too."""
     convos = tmp_path / "convos"
