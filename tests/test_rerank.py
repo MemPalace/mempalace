@@ -6,7 +6,7 @@ import json
 import math
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -26,7 +26,6 @@ class _FakeEncoding:
     ids: list[int]
     attention_mask: list[int]
     type_ids: list[int]
-    overflowing: list = field(default_factory=list)
 
 
 class _FakeTokenizer:
@@ -519,3 +518,11 @@ def test_lexical_only_search_never_invokes_reranker(monkeypatch):
     )
     assert len(res["results"]) == 1
     assert "rerank_score" not in res["results"][0]
+
+
+def test_lazy_load_truncates_one_token_past_the_budget(monkeypatch):
+    _install_fake_onnx_stack(monkeypatch)
+    reranker = rerank.CrossEncoderReranker("minilm-l6", max_length=64)
+    reranker.score("q", ["doc"])
+    assert reranker._tokenizer.truncation_max_length == 65
+    assert reranker._tokenizer.padding_enabled

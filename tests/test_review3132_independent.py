@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from mempalace import rerank, searcher
+from mempalace.embedding import _prepare_tokenizer
 
 
 def _reranker_with_logits(logits):
@@ -16,7 +17,7 @@ def _reranker_with_logits(logits):
 
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "q": 1, "a": 2, "b": 3}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = Whitespace()
-    tokenizer.enable_padding()
+    tokenizer = _prepare_tokenizer(tokenizer, max_length=512)
     r = rerank.CrossEncoderReranker("review/custom-binary", batch_size=32)
     r._tokenizer = tokenizer
 

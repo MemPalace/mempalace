@@ -1,13 +1,11 @@
 """Long source passages must not be silently reranked from incomplete pairs."""
 
+import json
 from copy import deepcopy
 
 import numpy as np
 import pytest
 from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import Whitespace
-from tokenizers.processors import TemplateProcessing
 
 from mempalace import rerank, searcher
 
@@ -16,19 +14,42 @@ def _runner(max_length=16, batch_size=32):
     vocab = {
         w: i for i, w in enumerate(["[PAD]", "[UNK]", "[CLS]", "[SEP]", "q", "doc", "yes", "no"])
     }
-    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = Whitespace()
-    tokenizer.post_processor = TemplateProcessing(
-        single="[CLS] $A [SEP]",
-        pair="[CLS] $A [SEP] $B:1 [SEP]:1",
-        special_tokens=[("[CLS]", vocab["[CLS]"]), ("[SEP]", vocab["[SEP]"])],
+    # Built from tokenizer.json, the format tokenizers 0.x and 1.x both load:
+    # 1.0 changed the TemplateProcessing constructor.
+    cls, sep = ({"SpecialToken": {"id": t, "type_id": 0}} for t in ("[CLS]", "[SEP]"))
+    first, second = ({"Sequence": {"id": s, "type_id": i}} for i, s in enumerate("AB"))
+    tokenizer = Tokenizer.from_str(
+        json.dumps(
+            {
+                "version": "1.0",
+                "truncation": None,
+                "padding": None,
+                "added_tokens": [],
+                "normalizer": None,
+                "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": {
+                    "type": "TemplateProcessing",
+                    "single": [cls, first, sep],
+                    "pair": [
+                        cls,
+                        first,
+                        sep,
+                        second,
+                        {"SpecialToken": {"id": "[SEP]", "type_id": 1}},
+                    ],
+                    "special_tokens": {
+                        t: {"id": t, "ids": [vocab[t]], "tokens": [t]} for t in ("[CLS]", "[SEP]")
+                    },
+                },
+                "decoder": None,
+                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+            }
+        )
     )
-    tokenizer.enable_truncation(max_length=max_length)
-    tokenizer.enable_padding(pad_id=vocab["[PAD]"], pad_token="[PAD]")
     model = rerank.CrossEncoderReranker(
         "test/classifier", max_length=max_length, batch_size=batch_size
     )
-    model._tokenizer = tokenizer
+    model._tokenizer = rerank._prepare_pair_tokenizer(tokenizer, max_length)
 
     class Session:
         calls = 0
@@ -58,7 +79,7 @@ def test_opposite_late_decisions_cannot_be_scored_as_identical_prefixes(monkeypa
     before = deepcopy(hits)
     encodings = model._tokenizer.encode_batch([("q", h["text"]) for h in hits])
     assert encodings[0].ids == encodings[1].ids
-    assert all(e.overflowing for e in encodings)
+    assert all(len(e.ids) > max_length for e in encodings)
     result, stats = _apply(monkeypatch, model, "q", hits)
     assert stats == {"rerank_fallback": "RerankInputTruncatedError"}
     assert result == before

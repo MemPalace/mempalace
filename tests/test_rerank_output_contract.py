@@ -9,12 +9,13 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from mempalace import rerank, searcher
+from mempalace.embedding import _prepare_tokenizer
 
 
 def _runner(outputs, batch_size=32):
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "q": 1, "doc": 2}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = Whitespace()
-    tokenizer.enable_padding()
+    tokenizer = _prepare_tokenizer(tokenizer, max_length=512)
     model = rerank.CrossEncoderReranker("test/classifier", batch_size=batch_size)
     model._tokenizer = tokenizer
 

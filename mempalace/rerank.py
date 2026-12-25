@@ -21,6 +21,7 @@ from typing import Optional
 from .embedding import (
     _intra_op_session_options,
     _preload_cuda_dlls,
+    _prepare_tokenizer,
     _resolve_providers,
     _run_guard,
     embedding_section,
@@ -118,6 +119,16 @@ def _download_model_files(
     return model_path, tok_path
 
 
+def _prepare_pair_tokenizer(tokenizer, max_length: int):
+    """Return a tokenizer that shows when a pair exceeds ``max_length`` tokens.
+
+    Truncating one token past the budget makes an oversized pair come back with
+    ``max_length + 1`` tokens. ``Encoding.overflowing`` would say the same on
+    ``tokenizers`` 0.x, but 1.0 removed it.
+    """
+    return _prepare_tokenizer(tokenizer, max_length=max_length + 1)
+
+
 def _extract_relevance_logits(raw_output, count: int) -> list[float]:
     """Convert raw ONNX classifier logits to one scalar relevance score per pair."""
     import numpy as np
@@ -185,9 +196,7 @@ class CrossEncoderReranker:
 
             model_path, tok_path = _download_model_files(self.repo, self.revision, self.onnx_file)
 
-            tokenizer = Tokenizer.from_file(tok_path)
-            tokenizer.enable_truncation(max_length=self.max_length)
-            tokenizer.enable_padding()
+            tokenizer = _prepare_pair_tokenizer(Tokenizer.from_file(tok_path), self.max_length)
 
             so = _intra_op_session_options(self.num_threads) or ort.SessionOptions()
             so.log_severity_level = 3
@@ -220,7 +229,7 @@ class CrossEncoderReranker:
                 batch = docs[start : start + self.batch_size]
                 pairs = [(query_text, d if isinstance(d, str) else "") for d in batch]
                 encoded = self._tokenizer.encode_batch(pairs)
-                if any(e.overflowing for e in encoded):
+                if any(sum(e.attention_mask) > self.max_length for e in encoded):
                     # No query/source contents in the error: search logs it.
                     # Rerank attaches scores only after every batch succeeds.
                     raise RerankInputTruncatedError(
