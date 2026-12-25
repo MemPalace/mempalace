@@ -268,6 +268,26 @@ class TestSelectivePageIndexes:
             ({"topic": "coordination"}, "events_topic_rowid_idx", 1),
             ({"correlation_id": "task_123"}, "events_correlation_rowid_idx", 1),
             ({"to_agent": "windows-codex"}, "events_to_agent_rowid_idx", 2),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "correlation_id": "task_123"},
+                "events_correlation_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "to_agent": "windows-codex"},
+                "events_to_agent_rowid_idx",
+                2,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "type": "task.request"},
+                "events_type_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "topic": "coordination"},
+                "events_topic_rowid_idx",
+                1,
+            ),
         ],
     )
     def test_newest_pages_follow_append_order_without_a_sqlite_sort(

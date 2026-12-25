@@ -1085,6 +1085,9 @@ class Logstream:
             raise ValueError("limit must be a positive integer")
         limit = min(limit, MAX_LIST_LIMIT)
 
+        # A large room can bury a rare match. Keep SQLite on the filter's
+        # append-order index by excluding room from index selection only.
+        selective = any(value is not None for value in (topic, type, correlation_id, to_agent))
         where = []
         params = []
         # SQLite matches expression indexes by syntax. Opt in to the +stream
@@ -1115,6 +1118,8 @@ class Logstream:
             ("status", status),
         ):
             if value is not None:
+                if column == "room" and selective:
+                    column = "+room"
                 where.append(f"{column} = ?")
                 params.append(value)
         if since_created_at is not None:
