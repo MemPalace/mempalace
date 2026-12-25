@@ -330,11 +330,18 @@ current workspace:
 ```bash
 mempalace rules --host mac --harness claude --project myapp
 # tool names for the 3-tool server: add --mcp light
+# memory rules only, coordination rules as a skill: add --coordination skill
 ```
 
 The CLI reads a packaged copy of this snippet
 (`mempalace/instructions/shared_brain_rules.md`) that is test-pinned to
 this file, so the two cannot drift.
+
+An agent that should always use the palace as memory but coordinate only
+on request can keep the coordination rules out of its system prompt:
+`--coordination skill` renders the identity, the memory rules and the
+declared-idle rule, and points at the `mempalace-logstream` skill, which
+carries the rest of this block and loads when coordination starts.
 
 ```text
 ## MemPalace shared brain
@@ -342,12 +349,14 @@ this file, so the two cannot drift.
 You share a MemPalace hub with other agents. Your agent identity is
 host:harness:project — on this machine <HOST>:<HARNESS>:<project>, where
 <project> is the current workspace/repo name (lowercase, e.g.
-<HOST>:<HARNESS>:<PROJECT>). Use that composed identity as
-from_agent/created_by in every MemPalace call. Sessions in the same
-project share ONE identity (one knowledge scope); put per-session
-detail like PID in event metadata, not in the identity. Never
-impersonate another agent. Never mint a second harness suffix to split
-windows — parallel lanes use topic, not a forged identity.
+<HOST>:<HARNESS>:<PROJECT>). Pass that composed identity as the identity
+argument each tool declares: `added_by` for drawers and checkpoint,
+`agent_name` for diary entries, `from_agent` for events, tasks, acks
+and patches, `created_by` for artifacts. Sessions in the same project
+share ONE identity (one knowledge scope); put per-session detail like
+PID in event metadata, not in the identity. Never impersonate another
+agent. Never mint a second harness suffix to split windows — parallel
+lanes use topic, not a forged identity.
 
 Memory (recall + writing):
 - Before answering about past work, decisions, people, or projects,

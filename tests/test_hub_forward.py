@@ -23,6 +23,7 @@ import pytest
 
 from mempalace import cli, hub_client, server_registry
 from mempalace.config import MempalaceConfig
+from tests._hub_fakes import LISTENER_KEY, ProvingHub, answer_healthz
 
 
 @pytest.fixture
@@ -89,6 +90,7 @@ class TestServerRegistry:
             read_only=False,
             capabilities=["search_cli_compatible"],
             search_config_fingerprint="config-digest",
+            listener_key=LISTENER_KEY,
         )
         if os.name != "nt":
             assert oct(os.stat(path).st_mode & 0o777) == "0o600"
@@ -130,7 +132,12 @@ class TestServerRegistry:
     def test_clear_only_removes_own_record(self, isolated_home):
         palace = str(isolated_home / "palace")
         server_registry.write_serverinfo(
-            palace, host="127.0.0.1", port=8765, scheme="http", read_only=False
+            palace,
+            host="127.0.0.1",
+            port=8765,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         path = server_registry.serverinfo_path(palace)
         # Another (newer) hub's record must survive our atexit cleanup.
@@ -219,23 +226,22 @@ class _FakeHub:
         }
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *a):
                 pass
 
             def do_GET(self):
-                if self.path == "/healthz":
-                    body = b"ok\n"
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
+                if not answer_healthz(self):
                     self.send_error(404)
 
             def do_POST(self):
                 authorization = self.headers.get("Authorization")
                 outer.auth_headers.append(authorization)
                 if required_token is not None and authorization != f"Bearer {required_token}":
+                    # Like the real hub: read the body before refusing, or the
+                    # close can reset the connection ahead of the 401 on Windows.
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     self.send_error(401)
                     return
                 length = int(self.headers.get("Content-Length", "0"))
@@ -295,6 +301,7 @@ def _register_hub(palace, hub, read_only=False, capabilities=None, search_config
         read_only=read_only,
         capabilities=capabilities,
         search_config_fingerprint=search_config_fingerprint,
+        listener_key=LISTENER_KEY,
     )
 
 
@@ -392,7 +399,12 @@ class TestForwardMineToHub:
         dead_port = probe.server_address[1]
         probe.server_close()
         server_registry.write_serverinfo(
-            palace, host="127.0.0.1", port=dead_port, scheme="http", read_only=False
+            palace,
+            host="127.0.0.1",
+            port=dead_port,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         assert cli._forward_mine_to_hub(_mine_args(tmp_path), palace) is False
 
@@ -808,6 +820,36 @@ class TestForwardSearchToHub:
         cli.cmd_search(args)
         assert len(fake_hub.requests) == 1
 
+    def test_max_distance_is_forwarded_to_a_hub_that_supports_it(self, isolated_home, fake_hub):
+        # A live hub owns the palace index: a search with --max-distance must
+        # reach it with the cutoff, not cold-load a second index or lose it.
+        palace = str(isolated_home / "palace")
+        _register_hub(
+            palace, fake_hub, capabilities=["search_cli_compatible", "search_cli_max_distance"]
+        )
+        args = _search_args(max_distance=0.5)
+        assert cli._search_args_forwardable(args) is True
+        assert cli._forward_search_to_hub(args, palace) is True
+        (request,) = fake_hub.requests
+        assert request["params"]["arguments"]["max_distance"] == 0.5
+
+    def test_max_distance_keeps_direct_path_on_a_hub_without_support(self, isolated_home, fake_hub):
+        # An older hub refuses max_distance in cli-compatible mode. The direct
+        # search honours the cutoff; forwarding without it would drop it.
+        palace = str(isolated_home / "palace")
+        _register_hub(palace, fake_hub)
+        assert cli._forward_search_to_hub(_search_args(max_distance=0.5), palace) is False
+        assert fake_hub.requests == []
+
+    def test_search_without_max_distance_does_not_send_one(self, isolated_home, fake_hub):
+        palace = str(isolated_home / "palace")
+        _register_hub(
+            palace, fake_hub, capabilities=["search_cli_compatible", "search_cli_max_distance"]
+        )
+        assert cli._forward_search_to_hub(_search_args(), palace) is True
+        (request,) = fake_hub.requests
+        assert "max_distance" not in request["params"]["arguments"]
+
     def test_explicit_backend_is_not_forwardable(self):
         assert cli._search_args_forwardable(_search_args()) is True
         assert cli._search_args_forwardable(_search_args(backend="sqlite_exact")) is False
@@ -895,6 +937,31 @@ class TestForwardDiaryWriteToHub:
     ``cmd_mine`` forwards to the hub; the diary path had no such forward.
     """
 
+    def test_an_impostor_after_the_health_check_leaves_the_write_to_the_caller(
+        self, isolated_home, monkeypatch
+    ):
+        """The hub that passed the probe was replaced before the call: nothing was sent."""
+        from mempalace.hub_client import HubClient, forward_tool_call
+
+        palace = str(isolated_home / "palace")
+        impostor = ProvingHub(key="not-the-recorded-key")
+        try:
+            server_registry.write_serverinfo(
+                palace,
+                host="127.0.0.1",
+                port=impostor.port,
+                scheme="http",
+                read_only=False,
+                listener_key=LISTENER_KEY,
+            )
+            _disown_record(palace)
+            monkeypatch.setattr(HubClient, "healthy", lambda self, timeout=0: True)
+            result = forward_tool_call(palace, "mempalace_diary_write", {"entry": "private"})
+        finally:
+            impostor.stop()
+        assert result == (False, None)
+        assert impostor.bodies == [] and impostor.tokens == []
+
     def test_forwards_the_checkpoint_and_returns_the_hub_result(self, isolated_home, fake_hub):
         palace = str(isolated_home / "palace")
         _register_hub(palace, fake_hub)
@@ -952,7 +1019,12 @@ class TestForwardDiaryWriteToHub:
         probe.server_close()
         palace = str(isolated_home / "palace")
         server_registry.write_serverinfo(
-            palace, host="127.0.0.1", port=dead_port, scheme="http", read_only=False
+            palace,
+            host="127.0.0.1",
+            port=dead_port,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         assert hub_client.forward_tool_call(
             palace, "mempalace_diary_write", {"agent_name": "claude"}
@@ -1061,7 +1133,12 @@ class TestForwardDiaryWriteToHub:
         # every call to itself over HTTP.
         palace = str(isolated_home / "palace")
         server_registry.write_serverinfo(
-            palace, host="127.0.0.1", port=8765, scheme="http", read_only=False
+            palace,
+            host="127.0.0.1",
+            port=8765,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         assert hub_client.forward_tool_call(
             palace, "mempalace_diary_write", {"agent_name": "claude"}
@@ -1296,7 +1373,12 @@ class TestStdioProxy:
 
         local_calls = self._local_sentinel(monkeypatch)
         server_registry.write_serverinfo(
-            proxied_palace, host="127.0.0.1", port=1, scheme="http", read_only=False
+            proxied_palace,
+            host="127.0.0.1",
+            port=1,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         mcp_server._dispatch_stdio_request(request)
@@ -1319,7 +1401,12 @@ class TestStdioProxy:
         dead_port = probe.server_address[1]
         probe.server_close()
         server_registry.write_serverinfo(
-            palace, host="127.0.0.1", port=dead_port, scheme="http", read_only=False
+            palace,
+            host="127.0.0.1",
+            port=dead_port,
+            scheme="http",
+            read_only=False,
+            listener_key=LISTENER_KEY,
         )
         self._disown_record(palace)
 
@@ -1332,6 +1419,37 @@ class TestStdioProxy:
         response = mcp_server._dispatch_stdio_request(request)
         assert local_calls == [request]
         assert response["result"] == "local"
+
+    def test_an_impostor_listener_leaves_a_mutating_request_to_run_locally(
+        self, proxied_palace, monkeypatch
+    ):
+        """It never proved it is the hub, so nothing was sent and nothing can be replayed."""
+        from mempalace import mcp_server
+
+        local_calls = self._local_sentinel(monkeypatch)
+        impostor = ProvingHub(key="not-the-recorded-key")
+        try:
+            server_registry.write_serverinfo(
+                proxied_palace,
+                host="127.0.0.1",
+                port=impostor.port,
+                scheme="http",
+                read_only=False,
+                listener_key=LISTENER_KEY,
+            )
+            self._disown_record(proxied_palace)
+            request = {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "mempalace_add_drawer", "arguments": {"content": "x"}},
+            }
+            response = mcp_server._dispatch_stdio_request(request)
+        finally:
+            impostor.stop()
+        assert local_calls == [request]
+        assert response["result"] == "local"
+        assert impostor.bodies == [] and impostor.tokens == []
 
     def test_unreachable_hub_mutating_request_errors_without_local_replay(
         self, proxied_palace, monkeypatch
@@ -1428,7 +1546,9 @@ class TestThinStdioProxyTokenRetry:
             monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "current-token")
             request = {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
 
-            client = hub_client.HubClient(palace, {"host": "127.0.0.1", "port": hub.port})
+            client = hub_client.HubClient(
+                palace, {"host": "127.0.0.1", "port": hub.port, "listener_key": LISTENER_KEY}
+            )
             response = client.post(request)
 
             assert response["id"] == 7
@@ -1458,6 +1578,7 @@ class TestServeHttpRegistersServerinfo:
 
             def serve_forever(self, poll_interval=0.5):
                 observed["during"] = server_registry.read_live_serverinfo(palace)
+                observed["served_key"] = getattr(self, "listener_key", None)
                 raise KeyboardInterrupt
 
         monkeypatch.setattr(mcp_server, "_build_http_server", lambda h, p: DummyHTTPd())
@@ -1467,6 +1588,12 @@ class TestServeHttpRegistersServerinfo:
         assert observed["during"]["read_only"] is mcp_server._READ_ONLY
         assert "mine_include_ignored" in observed["during"]["capabilities"]
         assert "mine_include_subagents" in observed["during"]["capabilities"]
+        # Lets `mempalace search --max-distance` forward instead of searching directly.
+        assert "search_cli_max_distance" in observed["during"]["capabilities"]
+        # A fresh listener key per hub run, so local clients can verify it.
+        assert len(observed["during"]["listener_key"]) >= 32
+        # The key the record names is the one this server proves with.
+        assert observed["served_key"] == observed["during"]["listener_key"]
         # After shutdown the record is gone — no stale forwarding target.
         assert server_registry.read_live_serverinfo(palace) is None
 

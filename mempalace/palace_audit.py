@@ -40,7 +40,6 @@ from .backends._inproc_sqlite import open_reader as open_palace_reader
 from .config import MempalaceConfig, normalize_wing_name
 from .hallways import (
     association_groups,
-    hallway_count,
     is_generic_entity,
     is_self_link,
     list_hallways,
@@ -468,6 +467,8 @@ def _analyze_hallways(hallways: list[dict]) -> dict:
     so a real association counted under four spellings scores three
     artifacts, and two files that merely share a basename score none.
     """
+    from .hallways import hallway_count
+
     records = [h for h in hallways if isinstance(h, dict)]
     total = len(hallways)
 
@@ -480,7 +481,7 @@ def _analyze_hallways(hallways: list[dict]) -> dict:
     # The prune's own grouping: every record past the strongest in a group
     # is a duplicate, and nothing else is.
     duplicates = 0
-    for group in association_groups([h for h in records if not is_self_link(h)]):
+    for group in association_groups([h for h in records if id(h) not in artifacts]):
         group.sort(key=strength)
         duplicates += len(group) - 1
         artifacts.update(id(h) for h in group[1:])
@@ -490,7 +491,7 @@ def _analyze_hallways(hallways: list[dict]) -> dict:
         for h in sorted(records, key=strength)
         if id(h) in artifacts
     ][:_SAMPLE_LIMIT]
-    top = sorted(records, key=strength)[:HALLWAY_TOP_N]
+    top = sorted(records, key=lambda h: -hallway_count(h))[:HALLWAY_TOP_N]
     top_artifacts = sum(1 for h in top if id(h) in artifacts)
     return {
         "total": total,

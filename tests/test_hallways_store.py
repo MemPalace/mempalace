@@ -98,9 +98,9 @@ class TestImport:
         original = json.dumps({"schema_version": 1, "hallways": RECORDS})
         json_path.write_text(original, "utf-8")
 
-        assert hallways_mod.delete_hallway("no_such_id") is False
+        assert hallways_mod.delete_hallway(RECORDS[1]["id"]) is True
 
-        assert hallways_mod.list_hallways() == RECORDS
+        assert hallways_mod.list_hallways() == [RECORDS[0]]
         assert not json_path.exists()
         kept = _kept(json_path.parent, "imported")
         assert len(kept) == 1
@@ -401,7 +401,10 @@ class TestOddRecords:
         assert not sqlite_path.exists()
 
         # The first write imports exactly those records, and reads agree after it.
-        hallways_mod.delete_hallway("no_such_id")
+        assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+        assert json_path.with_suffix(".sqlite3").exists()
+        assert not json_path.exists()
+        assert list(json_path.parent.glob("hallways.json.imported*"))
         assert hallways_mod.list_hallways() == records
         assert hallways_mod.list_hallways_page()[0] == page
 
@@ -425,7 +428,10 @@ class TestOddRecords:
         json_path, _ = store
         json_path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"hallways": RECORDS}).encode())
         assert hallways_mod.list_hallways() == RECORDS
-        hallways_mod.delete_hallway("no_such_id")
+        assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+        assert json_path.with_suffix(".sqlite3").exists()
+        assert not json_path.exists()
+        assert list(json_path.parent.glob("hallways.json.imported*"))
         assert hallways_mod.list_hallways() == RECORDS
 
     @pytest.mark.parametrize("imported", [False, True])
@@ -435,7 +441,10 @@ class TestOddRecords:
         json_path, _ = store
         self._write(json_path, self.MIXED)
         if imported:
-            hallways_mod.delete_hallway("no_such_id")
+            assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+            assert json_path.with_suffix(".sqlite3").exists()
+            assert not json_path.exists()
+            assert list(json_path.parent.glob("hallways.json.imported*"))
 
         assert hallways_mod.prune_spelling_hallways()["total"] == 3
         assert _analyze_hallways(hallways_mod.list_hallways())["total"] == 3
@@ -468,11 +477,18 @@ class TestOddRecords:
         ("", 0),
         (None, 0),
         (float("nan"), 0),
-        (float("inf"), 0),
-        ("1e999", 0),
+        (float("inf"), 9223372036854775807),
+        ("1e999", 1),
         ([1], 0),
     ],
 )
 def test_hallway_count_reads_any_stored_count(value, expected):
     assert hallways_mod.hallway_count({"co_occurrence_count": value}) == expected
     assert hallways_mod.hallway_count({}) == 0
+    if value is None or isinstance(value, (str, int, float)):
+        conn = sqlite3.connect(":memory:")
+        try:
+            sql_count = conn.execute("SELECT CAST(? AS INTEGER)", (value,)).fetchone()[0]
+        finally:
+            conn.close()
+        assert expected == (0 if sql_count is None else sql_count)
