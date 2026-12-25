@@ -60,9 +60,11 @@ mempalace mine ~/projects/myapp --include-ignored locales/en/credentials.json
 Drawers that an earlier mine filed from such a file stay in the palace. The
 summary lists them under `Still filed from an earlier mine`. To remove them, call
 [`mempalace_delete_by_source`](/reference/mcp-tools#mempalace-delete-by-source)
-with that path, or add the file to `.gitignore` and run
-`mempalace sync ~/projects/myapp`, which shows what it would remove, then again
-with `--apply`.
+with that path and `dry_run=false`; without `dry_run=false` the tool only shows
+what it would remove. Or add the file to `.gitignore` and run
+`mempalace sync ~/projects/myapp`, which also only shows what it would remove,
+then again with `--apply`. Sync keeps drawers that a `--mode convos` mine filed,
+so remove those with the MCP tool.
 
 ### Conversations Mode
 

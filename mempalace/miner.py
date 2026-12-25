@@ -2311,12 +2311,11 @@ def print_credential_files(credential_files: list, project_path: Path) -> None:
     """Name the credential files a scan left out, and how to mine one anyway."""
     if not credential_files:
         return
-    print(
-        f"  Credential files not mined: {len(credential_files)} "
-        "(to mine one: mempalace mine <dir> --include-ignored <path below>)"
-    )
+    print(f"  Credential files not mined: {len(credential_files)}")
     for path in credential_files:
         print(f"    - {path.relative_to(project_path).as_posix()}")
+    # After the list: the MCP mine tool keeps only the end of a long output.
+    print("    To mine one anyway: mempalace mine <dir> --include-ignored <path above>")
 
 
 def _still_filed(collection, paths: list) -> list:
@@ -2349,8 +2348,8 @@ def _report_credential_files(credential_files: list, project_path: Path, collect
         print(f"    - {source}")
     print(
         "    To remove those drawers, call the MCP tool mempalace_delete_by_source with that\n"
-        "    path, or add the file to .gitignore and run `mempalace sync <dir>`, then again\n"
-        "    with --apply."
+        "    path and dry_run=false (without it, the tool only previews). Or add the file to\n"
+        "    .gitignore and run `mempalace sync <dir>` to preview, then again with --apply."
     )
 
 

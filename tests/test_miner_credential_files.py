@@ -147,9 +147,10 @@ def test_mine_names_the_file_and_the_way_to_include_it(tmp_path, capsys, dry_run
     mine(str(root), str(tmp_path / "palace"), dry_run=dry_run)
 
     out = capsys.readouterr().out
-    assert "Credential files not mined: 1 " in out
-    assert "--include-ignored" in out
-    assert "    - config/credentials.json\n" in out
+    # The hint follows the list, so it survives the MCP mine tool's cut to the
+    # end of a long output.
+    assert "Credential files not mined: 1\n    - config/credentials.json\n    To mine one" in out
+    assert "--include-ignored <path above>\n" in out
     assert "Files processed: 1\n" in out
     assert "Still filed" not in out
 
@@ -175,11 +176,13 @@ def test_mine_keeps_and_names_drawers_filed_earlier(tmp_path, capsys):
     mine(str(root), palace)
 
     out = capsys.readouterr().out
-    assert "Credential files not mined: 2 " in out
+    assert "Credential files not mined: 2\n" in out
     still_filed = out.split("Still filed from an earlier mine:", 1)[1]
     assert f"    - {source}\n" in still_filed
     assert "secrets.yaml" not in still_filed
+    # The tool previews by default, so the message has to name the argument.
     assert "mempalace_delete_by_source" in still_filed
+    assert "dry_run=false" in still_filed
     assert get_collection(palace).get(where={"source_file": source})["ids"]
 
 
@@ -210,5 +213,5 @@ def test_init_names_them_before_the_prompt(tmp_path, capsys):
         _maybe_run_mine_after_init(args, cfg)
 
     assert "~1 files" in seen["out"]
-    assert "Credential files not mined: 1 " in seen["out"]
+    assert "Credential files not mined: 1\n" in seen["out"]
     assert "    - config/credentials.json\n" in seen["out"]
