@@ -2,7 +2,7 @@
 """
 MemPalace Lightweight MCP Server
 ================================
-Consolidates 47 MemPalace tools into a high-performance 3-tool interface
+Consolidates 51 MemPalace tools into a high-performance 3-tool interface
 (`palace_query`, `palace_exec`, `palace_coordinate`) powered by Palace Query
 Language (PQL) and Command DSL, while retaining 100% of underlying features,
 guarantees, and safety checks.
@@ -462,10 +462,23 @@ LIGHT_TOOLS = {
                         "'FIND auth IN backend/auth LIMIT 5' or 'STATUS' without a target."
                     ),
                 },
+                "source": {"type": "string"},
+                "record_id": {"type": "string"},
+                "records": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source": {"type": "string"},
+                            "record_id": {"type": "string"},
+                        },
+                        "required": ["source", "record_id"],
+                    },
+                },
                 "target": {
                     "type": "string",
                     "description": (
-                        "Target domain: search, taxonomy, wings, rooms, drawer, drawers, check_duplicate, "
+                        "Target domain: exact_text_get, exact_text_get_many, search, taxonomy, wings, rooms, drawer, drawers, check_duplicate, "
                         "aaak_spec, kg_query, kg_timeline, kg_stats, traverse, find_tunnels, list_tunnels, "
                         "follow_tunnels, list_hallways, graph_stats, diary_read, status, filed, settings"
                     ),
@@ -546,10 +559,11 @@ LIGHT_TOOLS = {
                     "type": "string",
                     "description": "Command DSL string (e.g. 'ADD IN backend/auth \"content\"')",
                 },
+                "record_id": {"type": "string"},
                 "action": {
                     "type": "string",
                     "description": (
-                        "Action: add_drawer, update_drawer, delete_drawer, delete_by_source, checkpoint, "
+                        "Action: exact_text_put, exact_text_delete_source, add_drawer, update_drawer, delete_drawer, delete_by_source, checkpoint, "
                         "mine, sync, kg_add, kg_invalidate, kg_supersede, create_tunnel, delete_tunnel, "
                         "delete_hallway, diary_write, reconnect, hook_settings"
                     ),
@@ -588,7 +602,10 @@ LIGHT_TOOLS = {
                     "type": "object",
                     "description": "Diary entry object for checkpoint (optional)",
                 },
-                "source": {"type": "string", "description": "Source path for mine (optional)"},
+                "source": {
+                    "type": "string",
+                    "description": "Source path for mine or exact-text source ID",
+                },
                 "subject": {
                     "type": "string",
                     "description": "Subject for KG operations (required for kg_add, kg_invalidate, kg_supersede)",
@@ -748,6 +765,8 @@ def _restore_stdout():
 
 
 _QUERY_TARGET_TO_TOOL = {
+    "exact_text_get": "mempalace_exact_text_get",
+    "exact_text_get_many": "mempalace_exact_text_get_many",
     "search": "mempalace_search",
     "find": "mempalace_search",
     "kg_query": "mempalace_kg_query",
@@ -795,6 +814,8 @@ _QUERY_TARGET_TO_TOOL = {
 # palace_exec / palace_coordinate actions the production rewrite may dispatch.
 # Anything absent is an unknown target (-32602), never ``mempalace_<action>``.
 _EXEC_ACTION_TO_TOOL = {
+    "exact_text_put": "mempalace_exact_text_put",
+    "exact_text_delete_source": "mempalace_exact_text_delete_source",
     "add_drawer": "mempalace_add_drawer",
     "update_drawer": "mempalace_update_drawer",
     "delete_drawer": "mempalace_delete_drawer",
