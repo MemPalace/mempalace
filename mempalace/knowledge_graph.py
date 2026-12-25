@@ -699,8 +699,10 @@ class KnowledgeGraph:
             add_triple("Alice", "worried_about", "Max injury", valid_from="2026-01-01")
         """
 
-        valid_from = sanitize_iso_temporal(valid_from, "valid_from")
-        valid_to = sanitize_iso_temporal(valid_to, "valid_to")
+        # "" passes the sanitizer. Stored as is, a blank valid_to is neither open
+        # nor a period, so it must mean the same as an omitted one.
+        valid_from = sanitize_iso_temporal(valid_from, "valid_from") or None
+        valid_to = sanitize_iso_temporal(valid_to, "valid_to") or None
 
         # Reject inverted intervals. Use temporal comparison keys rather than
         # raw string comparison so legacy date-only values and canonical UTC
@@ -761,7 +763,7 @@ class KnowledgeGraph:
                     if old_val is None and new_val is not None:
                         updates.append(f"{col} = ?")
                         params.append(new_val)
-                    elif new_val is not None and new_val != old_val:
+                    elif new_val and new_val != old_val:
                         not_applied.append(col)
                 if confidence > (existing["confidence"] or 0):
                     updates.append("confidence = ?")
@@ -806,9 +808,17 @@ class KnowledgeGraph:
                     # Identical closed assertion already stored
                     return (replayed["id"], []) if return_not_applied else replayed["id"]
 
-            # valid_to is hashed too: one clock tick can cover an open row and
-            # a closed period with the same start.
-            recorded_at = f"{valid_to}|{utc_now_iso()}"
+            # One clock tick can cover two rows that differ only in these fields,
+            # so the time alone does not keep their ids apart.
+            details = (
+                valid_to,
+                confidence,
+                source_closet,
+                source_file,
+                source_drawer_id,
+                adapter_name,
+            )
+            recorded_at = f"{details!r}|{utc_now_iso()}"
             triple_id = make_triple_id(sub_id, pred, obj_id, valid_from, recorded_at)
             conn.execute(
                 """INSERT INTO triples (

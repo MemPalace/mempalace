@@ -148,8 +148,12 @@ class TestTripleOperations:
         )
         assert tid1 != tid2
 
-    def test_closed_replay_with_different_provenance_stays_separate(self, kg):
-        # Independently sourced assertions of the same interval are distinct.
+    def test_closed_replay_with_different_provenance_stays_separate(self, kg, monkeypatch):
+        # Independently sourced assertions of the same interval are distinct,
+        # also when one clock tick covers both writes.
+        monkeypatch.setattr(
+            "mempalace.knowledge_graph.utc_now_iso", lambda: "2026-01-01T00:00:00.000000+00:00"
+        )
         tid1 = kg.add_triple(
             "Alice",
             "lived_in",
@@ -212,6 +216,20 @@ class TestTripleOperations:
         assert periods("Ann") == periods("Bob")
         assert len(kg.query_entity("Ann", as_of="2011-06-01")) == 1
         assert len(kg.query_entity("Ann", as_of="2015-06-01")) == 0
+
+    def test_blank_dates_mean_no_date(self, kg):
+        """A client can send "" for an optional field; that is not a closed period."""
+        open_id = kg.add_triple("Ann", "works_at", "Acme", valid_from="", valid_to="")
+        (stored,) = kg.query_entity("Ann")
+        assert (stored["valid_from"], stored["valid_to"]) == (None, None)
+        assert stored["current"] is True
+
+        again = kg.add_triple("Ann", "works_at", "Acme", valid_to="", return_not_applied=True)
+        assert again == (open_id, [])
+        dated = kg.add_triple("Ann", "works_at", "Acme", valid_from="2020-01-01", valid_to="")
+        assert dated == open_id
+        (stored,) = kg.query_entity("Ann")
+        assert (stored["valid_from"], stored["valid_to"]) == ("2020-01-01", None)
 
     def test_return_not_applied_tells_a_new_row_from_a_reused_one(self, kg):
         def add(**kwargs):

@@ -224,8 +224,8 @@ class TestKGContradictions:
 
     def test_earlier_period_of_a_current_fact_is_not_stale(self, palace_with_kg):
         palace, kg = palace_with_kg
-        kg.add_triple("Bob", "brother", "Alice", valid_from="2020-01-01")
         kg.add_triple("Bob", "brother", "Alice", valid_from="2010-01-01", valid_to="2012-12-31")
+        kg.add_triple("Bob", "brother", "Alice", valid_from="2020-01-01")
         assert len(kg.query_entity("Bob", direction="outgoing")) == 2
         assert check_text("Bob is Alice's brother", str(palace)) == []
 

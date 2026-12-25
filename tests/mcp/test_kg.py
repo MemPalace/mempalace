@@ -110,6 +110,26 @@ class TestKGTools:
             ("2010-01-01", "2012-12-31")
         ]
 
+    def test_kg_add_with_blank_optional_fields_repeats_the_open_fact(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add
+
+        fact = dict(subject="Ann", predicate="works_at", object="Acme")
+        first = tool_kg_add(**fact)
+        repeat = tool_kg_add(**fact, valid_from="", valid_to="", source_file="x.md")
+        assert repeat["triple_id"] == first["triple_id"]
+        assert repeat["reason"] == "already_exists"
+        assert "not_applied" not in repeat
+        # A blank field was not supplied, so it is not listed as dropped.
+        assert "not_applied" not in tool_kg_add(**fact, valid_to="", source_file="")
+
+        (stored,) = kg.query_entity("Ann")
+        assert stored["current"] is True
+        assert stored["valid_to"] is None
+        assert stored["source_file"] == "x.md"
+
     def test_kg_add_names_the_fields_a_reused_fact_did_not_store(
         self, monkeypatch, config, palace_path, kg, tmp_path
     ):
