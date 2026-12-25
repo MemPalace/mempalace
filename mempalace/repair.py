@@ -1882,7 +1882,7 @@ def maybe_repair_poisoned_max_seq_id_before_rebuild(
     A poisoned ``max_seq_id`` row can make Chroma believe it has already
     consumed every row in ``embeddings_queue``. Writes then report success
     because they land in the queue, but they never become visible in
-    ``embeddings``. A BLOB in that row makes every read and write fail.
+    ``embeddings``. A BLOB in that row makes every Chroma read and write fail.
 
     If this precise corruption is present, do the narrow bookmark repair and
     stop instead of continuing into the legacy rebuild path. The rebuild path
@@ -3260,6 +3260,29 @@ def _capacity_with_coverage(palace_path: str, collection_name: str) -> dict:
     return dict(capacity, searchable=searchable_coverage(palace_path, collection_name))
 
 
+def _report_bad_max_seq_ids(db_path: str) -> list[str]:
+    """Print the ``max_seq_id`` rows Chroma cannot use and return their segment ids."""
+    try:
+        bad_seq_ids = _detect_poisoned_max_seq_ids(db_path)
+    except sqlite3.Error as exc:
+        print(f"\n  Could not check the max_seq_id table: {exc}")
+        return []
+    if bad_seq_ids:
+        print(
+            f"\n  {len(bad_seq_ids)} max_seq_id row(s) hold a value ChromaDB cannot use. Reads and writes\n"
+            "  can fail with a 'mismatched types' error, or new drawers can stay queued\n"
+            "  and never show up. The stored drawers are intact:\n"
+        )
+        for seg_id, value in bad_seq_ids:
+            print(f"    {seg_id}  {_show_seq_id(value)}")
+        print(
+            "\n  Stop mines and MCP servers on this palace, then repair only these rows\n"
+            "  (chroma.sqlite3 is backed up first; --dry-run shows the new values):\n"
+            "\n      mempalace repair --mode max-seq-id"
+        )
+    return [seg_id for seg_id, _value in bad_seq_ids]
+
+
 def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     """Read-only health check: compare sqlite vs HNSW element counts.
 
@@ -3293,21 +3316,21 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     on it globally, so widening what it can say is a behaviour change for
     every consumer, not a diagnostic addition.
 
-    Returns the capacity-status dict (also printed), or a one-key dict in its
+    Returns the capacity-status dict (also printed), or a ``status`` dict in its
     place: ``status="unknown"`` when no palace directory is reachable at the
     given path or when ``chroma.sqlite3`` resolves to a named pipe,
     ``status="uninitialized"`` when the palace directory is there but nothing
     resolves under ``chroma.sqlite3``, and ``status="empty"`` when the
-    database is readable and holds no drawers.
+    database is readable and holds no drawers (``bad_max_seq_ids`` is there too).
 
     A state this gate cannot settle takes neither early return: the capacity
     report below answers for it instead, returning the ``{"drawers": …,
-    "closets": …, "bad_max_seq_ids": …}`` shape a healthy palace returns with both counts printed as
-    unreadable. That report reaches its verdict through its own probes, not by
-    opening the file: with ``sqlite3.connect`` instrumented, an unreadable
-    directory, a broken link and a symlink loop each produce zero opens of
-    ``chroma.sqlite3``, while the same instrumentation counts opens on a
-    healthy palace.
+    "closets": …, "bad_max_seq_ids": …}`` shape a healthy palace returns with
+    both counts printed as unreadable. That report reaches its verdict through
+    its own probes, not by opening the file: with ``sqlite3.connect``
+    instrumented, an unreadable directory, a broken link and a symlink loop
+    each produce zero opens of ``chroma.sqlite3``, while the same
+    instrumentation counts opens on a healthy palace.
     """
     palace_path = palace_path or _get_palace_path()
     collection_name = collection_name or _drawers_collection_name()
@@ -3351,8 +3374,16 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     # through and let hnsw_capacity_status report "unknown".
     drawer_row_count = sqlite_drawer_count(palace_path, collection_name)
     if isinstance(drawer_row_count, int) and drawer_row_count == 0:
-        print("  Palace is initialized but empty (no drawers yet).\n")
-        return {"status": "empty", "message": "palace has no drawers yet"}
+        print("  Palace is initialized but empty (no drawers yet).")
+        # A bad row blocks the first write too, so an empty palace is not
+        # proof of a healthy one.
+        bad_max_seq_ids = _report_bad_max_seq_ids(db_path)
+        print()
+        return {
+            "status": "empty",
+            "message": "palace has no drawers yet",
+            "bad_max_seq_ids": bad_max_seq_ids,
+        }
 
     drawers = _capacity_with_coverage(palace_path, collection_name)
     closets = _capacity_with_coverage(palace_path, CLOSETS_COLLECTION_NAME)
@@ -3405,25 +3436,7 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
                 "\n      mempalace repair --mode from-sqlite --archive-existing"
             )
 
-    bad_seq_ids = []
-    if drawer_row_count is not None:
-        try:
-            bad_seq_ids = _detect_poisoned_max_seq_ids(db_path)
-        except sqlite3.Error as exc:
-            print(f"\n  Could not check the max_seq_id table: {exc}")
-    if bad_seq_ids:
-        print(
-            f"\n  {len(bad_seq_ids)} max_seq_id row(s) hold a value ChromaDB cannot use. Reads and writes\n"
-            "  can fail with a 'mismatched types' error, or new drawers can stay queued\n"
-            "  and never show up. The stored drawers are intact:\n"
-        )
-        for seg_id, value in bad_seq_ids:
-            print(f"    {seg_id}  {_show_seq_id(value)}")
-        print(
-            "\n  Stop mines and MCP servers on this palace, then repair only these rows\n"
-            "  (chroma.sqlite3 is backed up first; --dry-run shows the new values):\n"
-            "\n      mempalace repair --mode max-seq-id"
-        )
+    bad_max_seq_ids = [] if drawer_row_count is None else _report_bad_max_seq_ids(db_path)
 
     if drawers["diverged"] or closets["diverged"]:
         print(
@@ -3439,7 +3452,7 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     return {
         "drawers": drawers,
         "closets": closets,
-        "bad_max_seq_ids": [seg_id for seg_id, _value in bad_seq_ids],
+        "bad_max_seq_ids": bad_max_seq_ids,
     }
 
 
@@ -3489,8 +3502,8 @@ def _detect_poisoned_max_seq_ids(
 
     Those are integers above ``threshold`` and, where Chroma expects an
     integer, any other type: chromadb 1.x reads the column as ``u64`` and
-    fails every read and write on a BLOB left by an older release. NULL is
-    fine, Chroma reads it as "nothing consumed yet".
+    fails each of its reads and writes on a BLOB left by an older release. NULL
+    is fine, Chroma reads it as "nothing consumed yet".
 
     A column still declared ``BLOB`` predates Chroma's own migration to
     integers, which runs on the next open and converts those BLOBs. It
@@ -3598,8 +3611,8 @@ def repair_max_seq_id(
 ) -> dict:
     """Restore ``max_seq_id`` rows that hold a value Chroma cannot use.
 
-    A BLOB left by an older Chroma release makes every read and write fail
-    with "Rust type `u64` ... is not compatible with SQL type `BLOB`". It
+    A BLOB left by an older Chroma release makes every Chroma read and write
+    fail with "Rust type `u64` ... is not compatible with SQL type `BLOB`". It
     still holds the right number, so it is decoded in place: that keeps each
     segment's own position, and writes queued since then are replayed.
 

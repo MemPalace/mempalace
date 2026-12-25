@@ -1814,7 +1814,7 @@ def _palace_with_blob_max_seq_ids(palace):
 
 
 def test_max_seq_id_blob_rows_are_decoded_and_writes_work_again(tmp_path, capsys):
-    """#1714: a BLOB in max_seq_id failed every read and write, and this repair too."""
+    """#1714: a BLOB in max_seq_id failed every Chroma read and write, and this repair too."""
     palace = str(tmp_path / "palace")
     clean = _palace_with_blob_max_seq_ids(palace)
     assert sorted(clean.values()) == [4, 5]
@@ -1852,6 +1852,23 @@ def test_max_seq_id_blob_rows_are_decoded_and_writes_work_again(tmp_path, capsys
     assert sorted(col.get()["ids"]) == list("abcdefg")
     assert sorted(col.query(query_embeddings=[[0, 1.0]], n_results=10)["ids"][0]) == list("abcdefg")
     client.close()
+
+
+def test_repair_status_lists_bad_max_seq_ids_on_an_empty_palace(tmp_path, capsys):
+    """No drawers left, yet every write fails: "empty" alone would hide that."""
+    palace = str(tmp_path / "palace")
+    clean = _palace_with_blob_max_seq_ids(palace)
+    with closing(sqlite3.connect(os.path.join(palace, "chroma.sqlite3"))) as conn:
+        conn.execute("DELETE FROM embeddings")
+        conn.commit()
+
+    status = repair.status(palace_path=palace)
+
+    out = capsys.readouterr().out
+    assert status["status"] == "empty"
+    assert sorted(status["bad_max_seq_ids"]) == sorted(clean)
+    assert "initialized but empty" in out
+    assert "mempalace repair --mode max-seq-id" in out
 
 
 def test_max_seq_id_dry_run_leaves_blob_rows(tmp_path):

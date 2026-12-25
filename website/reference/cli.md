@@ -190,8 +190,9 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 ### `mismatched types ... SQL type BLOB`
 
 A palace first written by an old ChromaDB release can hold a BLOB where the
-current one expects an integer. Every read and write then fails with
-``Rust type `u64` (as SQL type `INTEGER`) is not compatible with SQL type `BLOB` ``.
+current one expects an integer. Writes and searches then fail with
+``Rust type `u64` (as SQL type `INTEGER`) is not compatible with SQL type `BLOB` ``,
+while `mempalace status`, which reads SQLite directly, still works.
 `mempalace repair-status` names the affected rows. Restore just those:
 
 ```bash
