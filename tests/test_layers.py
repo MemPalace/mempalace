@@ -843,12 +843,21 @@ def test_layer2_no_palace():
     assert "No palace found" in result
 
 
-def test_layer2_retrieve_with_wing():
+def _mock_layer2_collection(docs, metas):
+    """A collection whose backend cannot order by date: a scan, then a get by id."""
+    ids = [f"d{i}" for i in range(len(docs))]
     mock_col = MagicMock()
-    mock_col.get.return_value = {
-        "documents": ["Some memory about the project"],
-        "metadatas": [{"room": "backend", "source_file": "notes.txt"}],
-    }
+    mock_col._backend.capabilities = frozenset()
+    mock_col.get_all_rows.return_value = GetResult(ids=ids, documents=[], metadatas=metas)
+    mock_col.get.return_value = GetResult(ids=ids, documents=docs, metadatas=metas)
+    return mock_col
+
+
+def test_layer2_retrieve_with_wing():
+    mock_col = _mock_layer2_collection(
+        ["Some memory about the project"],
+        [{"room": "backend", "source_file": "notes.txt"}],
+    )
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -862,11 +871,10 @@ def test_layer2_retrieve_with_wing():
 
 
 def test_layer2_retrieve_with_room():
-    mock_col = MagicMock()
-    mock_col.get.return_value = {
-        "documents": ["Backend architecture notes"],
-        "metadatas": [{"room": "architecture", "source_file": "arch.txt"}],
-    }
+    mock_col = _mock_layer2_collection(
+        ["Backend architecture notes"],
+        [{"room": "architecture", "source_file": "arch.txt"}],
+    )
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -879,11 +887,10 @@ def test_layer2_retrieve_with_room():
 
 
 def test_layer2_retrieve_wing_and_room():
-    mock_col = MagicMock()
-    mock_col.get.return_value = {
-        "documents": ["Filtered result"],
-        "metadatas": [{"room": "backend", "source_file": "x.txt"}],
-    }
+    mock_col = _mock_layer2_collection(
+        ["Filtered result"],
+        [{"room": "backend", "source_file": "x.txt"}],
+    )
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -893,13 +900,12 @@ def test_layer2_retrieve_wing_and_room():
         result = layer.retrieve(wing="proj", room="backend")
 
     assert "ON-DEMAND" in result
-    call_kwargs = mock_col.get.call_args[1]
+    call_kwargs = mock_col.get_all_rows.call_args[1]
     assert "$and" in call_kwargs.get("where", {})
 
 
 def test_layer2_retrieve_empty():
-    mock_col = MagicMock()
-    mock_col.get.return_value = {"documents": [], "metadatas": []}
+    mock_col = _mock_layer2_collection([], [])
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -912,8 +918,7 @@ def test_layer2_retrieve_empty():
 
 
 def test_layer2_retrieve_no_filter():
-    mock_col = MagicMock()
-    mock_col.get.return_value = {"documents": [], "metadatas": []}
+    mock_col = _mock_layer2_collection([], [])
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -923,13 +928,14 @@ def test_layer2_retrieve_no_filter():
         layer.retrieve()
 
     # No where filter should be passed
-    call_kwargs = mock_col.get.call_args[1]
-    assert "where" not in call_kwargs
+    call_kwargs = mock_col.get_all_rows.call_args[1]
+    assert not call_kwargs.get("where")
 
 
 def test_layer2_retrieve_error():
     mock_col = MagicMock()
-    mock_col.get.side_effect = RuntimeError("db error")
+    mock_col._backend.capabilities = frozenset()
+    mock_col.get_all_rows.side_effect = RuntimeError("db error")
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -942,11 +948,10 @@ def test_layer2_retrieve_error():
 
 
 def test_layer2_truncates_long_snippets():
-    mock_col = MagicMock()
-    mock_col.get.return_value = {
-        "documents": ["B" * 400],
-        "metadatas": [{"room": "r", "source_file": "s.txt"}],
-    }
+    mock_col = _mock_layer2_collection(
+        ["B" * 400],
+        [{"room": "r", "source_file": "s.txt"}],
+    )
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
         patch("mempalace.layers._get_collection", return_value=mock_col),
@@ -956,6 +961,127 @@ def test_layer2_truncates_long_snippets():
         result = layer.retrieve(wing="test")
 
     assert "..." in result
+
+
+# ── Layer2 — newest drawers first ───────────────────────────────────────
+
+# Filed out of order, in both timestamp forms, with a tie and undated drawers.
+# In UTC+9 the naive "legacy" value is the instant 2026-02-03T01:00Z.
+_L2_FILED_AT = {
+    "undated_a": None,
+    "oldest": "2026-01-01T00:00:00+00:00",
+    "newest": "2026-02-09T00:00:00+00:00",
+    "tie_a": "2026-02-05T00:00:00+00:00",
+    "tie_b": "2026-02-05T00:00:00+00:00",
+    "utc": "2026-02-03T09:00:00+00:00",
+    "legacy": "2026-02-03T10:00:00",
+    "undated_b": None,
+}
+_L2_NEWEST_FIRST = [
+    "newest",
+    "tie_a",
+    "tie_b",
+    "utc",
+    "legacy",
+    "oldest",
+    "undated_a",
+    "undated_b",
+]
+
+
+@pytest.fixture(params=["chroma", "sqlite_exact", "no recency order"])
+def dated_palace(request, tmp_path, monkeypatch):
+    """``(path, collection)`` holding :data:`_L2_FILED_AT` in wing ``acme``."""
+    from datetime import timedelta, timezone
+
+    from mempalace import timeutil
+    from mempalace.backends import get_backend
+    from mempalace.palace import get_collection
+
+    monkeypatch.setattr(timeutil, "_LOCAL_TZ", timezone(timedelta(hours=9)))
+    backend = "sqlite_exact" if request.param == "no recency order" else request.param
+    if request.param == "no recency order":
+        cls = type(get_backend("sqlite_exact"))
+        monkeypatch.setattr(cls, "capabilities", cls.capabilities - {"supports_recency_order"})
+    path = str(tmp_path / "palace")
+    os.makedirs(path)
+    col = get_collection(path, create=True, backend=backend)
+    metas = []
+    for i, filed_at in enumerate(_L2_FILED_AT.values()):
+        meta = {"wing": "acme", "room": "even" if i % 2 == 0 else "odd"}
+        if filed_at:
+            meta["filed_at"] = filed_at
+        metas.append(meta)
+    col.add(
+        ids=[f"d{i}" for i in range(len(metas))],
+        documents=[f"<{name}>" for name in _L2_FILED_AT],
+        metadatas=metas,
+        embeddings=[[float(i), 1.0, 0.5] for i in range(len(metas))],
+    )
+    return path, col
+
+
+def _recalled(text):
+    return re.findall(r"<(\w+)>", text)
+
+
+def test_layer2_returns_the_newest_drawers_first(dated_palace):
+    path, _ = dated_palace
+    stack = MemoryStack(palace_path=path)
+    assert _recalled(stack.recall(wing="acme", n_results=3)) == _L2_NEWEST_FIRST[:3]
+    assert _recalled(stack.recall(wing="acme", n_results=20)) == _L2_NEWEST_FIRST
+    assert _recalled(stack.recall(n_results=2)) == _L2_NEWEST_FIRST[:2]
+    assert _recalled(stack.recall(wing="acme", room="odd", n_results=3)) == [
+        "tie_a",
+        "utc",
+        "oldest",
+    ]
+
+
+@pytest.mark.parametrize("n", [30, 2100])
+def test_layer2_newest_page_is_filled_past_bookkeeping_rows(dated_palace, n):
+    """However many registry rows are newer than the drawers: re-mining a wing of
+    touched transcripts refiles every registry row and no drawer."""
+    path, col = dated_palace
+    col.add(
+        ids=[f"_reg_{i}" for i in range(n)],
+        documents=[f"<registry_{i}>" for i in range(n)],
+        metadatas=[
+            {"wing": "acme", "room": "_registry", "ingest_mode": "registry"}
+            | {"filed_at": f"2026-03-01T00:{i // 60:02d}:{i % 60:02d}+00:00"}
+            for i in range(n)
+        ],
+        embeddings=[[float(i), 0.5, 1.0] for i in range(n)],
+    )
+    stack = MemoryStack(palace_path=path)
+    assert _recalled(stack.recall(wing="acme", n_results=3)) == _L2_NEWEST_FIRST[:3]
+    assert _recalled(stack.recall(wing="acme", n_results=20)) == _L2_NEWEST_FIRST
+    registry_only = stack.recall(wing="acme", room="_registry", n_results=3)
+    assert registry_only == "No drawers found for wing=acme room=_registry."
+
+
+def test_layer2_scans_without_documents_when_storage_cannot_order():
+    """Every id and date in the scope is read, and only the drawers shown in full."""
+    docs, metas = _oversized_palace()
+
+    class Recording(_StorageOrderCollection):
+        reads = []
+
+        def get(self, *, ids=None, include=None, limit=None, offset=None, **kwargs):
+            page = super().get(limit=limit, offset=offset)
+            if ids is not None:
+                keep = [int(i) for i in ids]
+                page = GetResult(
+                    ids=ids, documents=[docs[i] for i in keep], metadatas=[metas[i] for i in keep]
+                )
+            if "documents" in include:
+                self.reads.append(len(page.ids))
+            return page
+
+    with patch("mempalace.layers._get_collection", return_value=Recording(docs, metas)):
+        result = Layer2(palace_path="/fake").retrieve(n_results=2)
+    assert "The newest session" in result.splitlines()[1]
+    assert Recording.reads == [2]
 
 
 # ── Layer3 — mocked chromadb ────────────────────────────────────────────
@@ -1321,11 +1447,10 @@ def test_layer1_handles_none_document():
 
 def test_layer2_handles_none_metadata():
     """Layer2.retrieve tolerates None entries in the metadatas list."""
-    mock_col = MagicMock()
-    mock_col.get.return_value = {
-        "documents": ["first doc", "second doc"],
-        "metadatas": [{"room": "r", "source_file": "a.txt"}, None],
-    }
+    mock_col = _mock_layer2_collection(
+        ["first doc", "second doc"],
+        [{"room": "r", "source_file": "a.txt"}, None],
+    )
 
     with (
         patch("mempalace.layers.MempalaceConfig") as mock_cfg,
