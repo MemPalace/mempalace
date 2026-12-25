@@ -15,7 +15,7 @@ import re
 import shlex
 import stat
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -28,7 +28,13 @@ from .entity_detector import (
     _get_coca_filter,
     _use_english_filters,
 )
-from .fsio import atomic_write_json, encoding_metadata, move_aside, read_source_text
+from .fsio import (
+    atomic_write_json,
+    encoding_metadata,
+    is_regular_or_absent,
+    move_aside,
+    read_source_text,
+)
 
 # Module-level import so tests can patch it as
 # ``mempalace.miner.compute_hallways_for_wing``. The integration call
@@ -175,11 +181,29 @@ READABLE_EXTENSIONS = {
 
 SKIP_FILENAMES = {
     *MEMPALACE_PROJECT_FILES,
+    ".DS_Store",
     ".gitignore",
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
 }
+
+# Well-known file types with no text a mine could file: media, fonts, archives,
+# compiled code, databases, model weights, lockfiles. The scan leaves them out
+# of the "Not mined by file type" count, which is for content a user could
+# expect to find. A type missing here is only over-reported, never hidden.
+_NON_TEXT_EXTENSIONS = frozenset(
+    (
+        ".png .jpg .jpeg .gif .bmp .ico .icns .webp .avif .heic .tif .tiff .svg .psd "
+        ".mp3 .wav .ogg .flac .m4a .aac .mp4 .m4v .mov .avi .mkv .webm "
+        ".woff .woff2 .ttf .otf .eot "
+        ".zip .tar .gz .tgz .bz2 .xz .zst .7z .rar .iso .dmg "
+        ".exe .dll .so .dylib .lib .a .o .obj .pdb .class .jar .war .pyc .pyo .pyd .whl .wasm .bin "
+        ".db .sqlite .sqlite3 .db-wal .db-shm .sqlite3-wal .sqlite3-shm .parquet "
+        ".npy .npz .pkl .pickle .pt .pth .onnx .safetensors .gguf .h5 "
+        ".lock"
+    ).split()
+)
 
 # Re-export the shared defaults from ``config`` so legacy callers that
 # import ``CHUNK_SIZE`` / ``CHUNK_OVERLAP`` / ``MIN_CHUNK_SIZE`` from
@@ -2070,6 +2094,7 @@ def scan_project(
     respect_gitignore: bool = True,
     include_ignored: list = None,
     exclude_patterns: list = None,
+    skipped_types: Optional[Counter] = None,
 ) -> list:
     """Return list of all readable file paths under ``project_dir``.
 
@@ -2086,6 +2111,11 @@ def scan_project(
     In addition to gitignore, known build/cache directories and Claude Code
     worktree locations (``.worktrees/``, ``.claude/worktrees/``) are always
     pruned via :func:`should_skip_dir`, independent of ``respect_gitignore``.
+
+    Pass a ``Counter`` as ``skipped_types`` to learn what the file-type filter
+    dropped: it gains one count per lowercase suffix (``""`` for a file without
+    one). Not counted: ignored and excluded paths, symlinks and other files that
+    are not regular, ``SKIP_FILENAMES`` and ``_NON_TEXT_EXTENSIONS``.
     """
     project_path = Path(project_dir).expanduser().resolve()
     files = []
@@ -2145,7 +2175,9 @@ def scan_project(
 
             if not force_include and filename in SKIP_FILENAMES:
                 continue
-            if filepath.suffix.lower() not in READABLE_EXTENSIONS and not exact_force_include:
+            suffix = filepath.suffix.lower()
+            wrong_type = suffix not in READABLE_EXTENSIONS and not exact_force_include
+            if wrong_type and (skipped_types is None or suffix in _NON_TEXT_EXTENSIONS):
                 continue
             if respect_gitignore and active_matchers and not force_include:
                 if is_gitignored(filepath, active_matchers, is_dir=False):
@@ -2158,6 +2190,11 @@ def scan_project(
                 and exclude_matcher
                 and exclude_matcher.matches(filepath, is_dir=False)
             ):
+                continue
+            # Counted only here, so ignored and excluded files are left out.
+            if wrong_type:
+                if is_regular_or_absent(filepath):
+                    skipped_types[suffix] += 1
                 continue
             # Skip symlinks — prevents following links to /dev/urandom, etc.
             if filepath.is_symlink():
@@ -2247,6 +2284,30 @@ def _print_skip_summary(dry_run: bool, skipped: int, too_short: list, min_chars:
         print(f"    - {name}")
     if len(too_short) > _TOO_SHORT_NAMES_SHOWN:
         print(f"    ... and {len(too_short) - _TOO_SHORT_NAMES_SHOWN} more")
+
+
+_SKIPPED_TYPES_SHOWN = 5
+# A suffix is whatever follows the last dot of a file name, so it can hold
+# spaces, control characters or half a sentence. Only plain ones are printed.
+_PRINTABLE_SUFFIX_RE = re.compile(r"\.[a-z0-9_+-]{1,15}")
+
+
+def format_skipped_types(skipped_types: Counter) -> str:
+    """One line on the files :func:`scan_project` dropped by type.
+
+    ``Not mined by file type: 12 (.vue 7, .mdx 3, no extension 1, other 1)``:
+    most frequent first, with the rest summed as ``other``.
+    """
+    total = sum(skipped_types.values())
+    named = [
+        (suffix or "no extension", count)
+        for suffix, count in sorted(skipped_types.items(), key=lambda item: (-item[1], item[0]))
+        if not suffix or _PRINTABLE_SUFFIX_RE.fullmatch(suffix)
+    ][:_SKIPPED_TYPES_SHOWN]
+    other = total - sum(count for _, count in named)
+    if other:
+        named.append(("other", other))
+    return f"Not mined by file type: {total} ({', '.join(f'{n} {c}' for n, c in named)})"
 
 
 def mine(
@@ -2392,12 +2453,15 @@ def _mine_impl(
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
     exclude_patterns = config.get("exclude_patterns", [])
 
+    # Stays empty for a pre-scanned list: the caller that scanned reports it.
+    skipped_types: Counter = Counter()
     if files is None:
         files = scan_project(
             project_dir,
             respect_gitignore=respect_gitignore,
             include_ignored=include_ignored,
             exclude_patterns=exclude_patterns,
+            skipped_types=skipped_types,
         )
     elif exclude_patterns:
         files = _apply_exclude_patterns_to_prescanned_files(
@@ -2562,6 +2626,8 @@ def _mine_impl(
                 f"(raise via --max-chunks-per-file or MEMPALACE_MAX_CHUNKS_PER_FILE; "
                 f"set 0 to disable)"
             )
+        if skipped_types:
+            print(f"  {format_skipped_types(skipped_types)}")
         print(f"  Drawers filed: {total_drawers}")
         _print_room_counts(room_counts)
         print('\n  Next: mempalace search "what you\'re looking for"')
