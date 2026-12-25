@@ -52,7 +52,9 @@ The main `$mempalace:mempalace` skill can be invoked with six different subcomma
 
 ## Hooks
 
-The plugin includes auto-save hooks that run on session stop (every 15 messages) and before context compaction, automatically preserving conversation context into your palace.
+The plugin includes auto-save hooks that run on session stop (every 15 messages), before context compaction and when a session ends, automatically preserving conversation context into your palace. `SessionEnd` needs Codex 0.145 or newer.
+
+A session that was killed, or that ended in an older Codex, is saved when a later session starts: the `SessionStart` hook mines, in the background, up to 5 transcripts of the last 7 days that changed since they were last mined this way. Sessions from before the hook first ran are not touched, and neither are sessions started with auto-save turned off.
 
 Set the `MEMPAL_DIR` environment variable to a directory path to automatically run `mempalace mine` on that directory during each save trigger.
 

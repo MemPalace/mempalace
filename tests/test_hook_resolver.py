@@ -9,6 +9,7 @@ Codex wrapper and the resolver's failure modes.
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -92,6 +93,39 @@ def test_codex_hook_forwards_through_the_resolver(tmp_path, runner):
     assert result.returncode == 0, result.stderr
     assert result.stdout == "{}\n"
     assert args_file.read_text(encoding="utf-8") == "hook run --hook stop --harness codex"
+    assert stdin_file.read_text(encoding="utf-8") == payload
+
+
+@needs_bash
+def test_codex_session_end_returns_before_the_save_finishes(tmp_path):
+    """Codex stops a SessionEnd hook after 3 seconds, so the save must not hold it."""
+    cat = shutil.which("cat")
+    if cat is None:
+        pytest.skip("cat required")
+    args_file = tmp_path / "args.txt"
+    stdin_file = tmp_path / "stdin.json"
+    release = tmp_path / "release"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    recorder = _recorder(args_file, stdin_file, python=False)
+    wait = f'while [ ! -e "{release.as_posix()}" ]; do sleep 0.1; done\n'
+    _write_executable(bin_dir / "mempalace", recorder.replace("payload=", wait + "payload=", 1))
+
+    payload = '{"session_id":"codex-1"}'
+    path = os.pathsep.join([str(bin_dir), str(Path(cat).parent)])
+    try:
+        result = _run(CODEX_HOOK, ["session-end"], payload, path)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "{}"
+        assert not stdin_file.exists()
+    finally:
+        release.touch()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not (
+        stdin_file.exists() and stdin_file.read_text(encoding="utf-8")
+    ):
+        time.sleep(0.05)
+    assert args_file.read_text(encoding="utf-8") == "hook run --hook session-end --harness codex"
     assert stdin_file.read_text(encoding="utf-8") == payload
 
 
