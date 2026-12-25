@@ -175,6 +175,12 @@ changes.
 
 ### Added
 
+- Entity tunnels can now be switched off: set `entity_tunnels: false` in
+  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
+  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
+  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
+  (#2950)
+
 - **MCP tools state `openWorldHint: false`, and additive writers state `destructiveHint: false`.**
   - **Defaults:** MCP defaults both hints to `true`, so every tool used to look
     open-world and every writer destructive. The spec names a memory store as
