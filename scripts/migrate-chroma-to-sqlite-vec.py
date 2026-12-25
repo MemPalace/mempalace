@@ -1,11 +1,27 @@
 #!/usr/bin/env python3
 """Migrate drawers from a ChromaDB palace to a sqlite_vec palace.
 
-Reads every drawer from an existing ChromaDB palace, then writes them through
-the SQLiteVecBackend API. The script never touches the sqlite_vec schema
-directly — the backend owns table layout, vec0 indexes, FTS and embedder
-identity — so a migrated palace is byte-for-byte what the backend itself
-would have written.
+Reads every collection from an existing ChromaDB palace, then writes them
+through the SQLiteVecBackend API. The script never touches the sqlite_vec
+schema directly (its one index statement goes through the backend's own
+repair helper) — the backend owns table layout, vec0 indexes, FTS rowid
+aliases and embedder identity — so a migrated palace is byte-for-byte what
+the backend itself would have written.
+
+Two safety contracts (review round 3, 2026-12-25):
+
+* The destination is BUILT UNDER A STAGING PATH and swapped only after every
+  copied collection has verified. An existing destination is never deleted;
+  it is preserved beside the new one as ``sqlite_vec.sqlite3.bak-<UTC>``.
+  A rerun therefore converges: the source is always the truth and the
+  previous state stays recoverable (item 2).
+* Embedder identity is copied PER COLLECTION from the source palace's own
+  sidecar. A source without a recorded identity records NOTHING — a migrated
+  palace must report "unknown", never a fake model name that the dimension
+  check would then bless (item 1).
+* Every collection in the source is migrated unless --collection restricts
+  the run, and a restricted run reports exactly which collections were NOT
+  copied instead of claiming completion (item 3).
 
 Usage:
     python scripts/migrate-chroma-to-sqlite-vec.py
@@ -19,17 +35,34 @@ Requires the sqlite_vec extra: pip install mempalace[sqlite_vec]
 
 import argparse
 import os
+import shutil
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import chromadb
 
+_DB_FILENAME = "sqlite_vec.sqlite3"
 
-def read_chroma(chroma_path: str, collection_name: str):
-    """Page all documents + embeddings out of the ChromaDB palace."""
-    client = chromadb.PersistentClient(path=chroma_path)
-    col = client.get_collection(collection_name)
+
+def _collection_names(client) -> list[str]:
+    """All collection names of a chroma client, version-robust.
+
+    chromadb >=1.0 ``list_collections()`` returns Collection objects; older
+    builds returned plain strings. Accept both shapes.
+    """
+    names = []
+    for item in client.list_collections():
+        name = item if isinstance(item, str) else getattr(item, "name", None)
+        if name:
+            names.append(str(name))
+    return sorted(names)
+
+
+def read_chroma(col, collection_name: str):
+    """Page all documents + embeddings of one collection out of ChromaDB."""
     total = col.count()
-    print(f"   Total: {total} drawers")
+    print(f"   {collection_name}: {total} drawers")
 
     all_ids, all_docs, all_metas, all_embs = [], [], [], []
     page, page_size = 0, 500
@@ -49,53 +82,45 @@ def read_chroma(chroma_path: str, collection_name: str):
     return all_ids, all_docs, all_metas, all_embs
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="ChromaDB -> sqlite_vec migration")
-    parser.add_argument("--chroma-path", default=str(Path.home() / ".mempalace" / "palace"))
-    parser.add_argument("--vec-path", default=str(Path.home() / ".mempalace" / "palace_vec"))
-    parser.add_argument("--collection", default="mempalace_drawers")
-    args = parser.parse_args()
+def _source_identity(chroma_path: str, collection_name: str):
+    """The source collection's real embedder identity, or None.
 
+    Reads the same sidecar the chroma backend itself records and verifies
+    (see ChromaBackend.get_stored_embedder_identity). The old script stamped
+    every migrated palace with the invented name ``chromadb-migration``,
+    which _normalize_stored_model_name() reads back as the MiniLM family —
+    and because EmbeddingGemma is 384-wide like MiniLM, the dimension check
+    stayed silent while the model identity lied (review item 1).
+    """
+    from mempalace.backends._sidecar import EMBEDDER_SIDECAR_FILENAME, read_embedder_sidecar
+
+    return read_embedder_sidecar(
+        os.path.join(chroma_path, EMBEDDER_SIDECAR_FILENAME), collection_name
+    )
+
+
+def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, col) -> dict:
+    """Migrate one collection into the staging palace through the backend API."""
     from mempalace.backends.base import EmbedderIdentity
-    from mempalace.backends.sqlite_vec import SQLiteVecBackend
 
-    print("=" * 60)
-    print("ChromaDB -> sqlite_vec Migration")
-    print("=" * 60)
-
-    # 1. Read from ChromaDB
-    print(f"1. Reading from ChromaDB at {args.chroma_path}...")
-    all_ids, all_docs, all_metas, all_embs = read_chroma(args.chroma_path, args.collection)
-    print(f"   Read: {len(all_ids)} documents with embeddings")
-
-    # 2. Fresh destination palace
-    print(f"2. Creating sqlite_vec palace at {args.vec_path}...")
-    Path(args.vec_path).mkdir(parents=True, exist_ok=True)
-    vec_db_path = os.path.join(args.vec_path, "sqlite_vec.sqlite3")
-    if os.path.exists(vec_db_path):
-        print(f"   Removing existing {vec_db_path} (migration is not incremental)")
-        for stale in (vec_db_path, vec_db_path + "-wal", vec_db_path + "-shm"):
-            if os.path.exists(stale):
-                os.unlink(stale)
-
-    backend = SQLiteVecBackend()
-    dst = backend.create_collection(args.vec_path, args.collection)
-    dimension = len(all_embs[0]) if all_embs else 384
-    try:
-        dst.set_embedder_identity(
-            EmbedderIdentity(model_name="chromadb-migration", dimension=dimension)
-        )
-    except Exception as exc:  # identity is advisory for a migrated palace
-        print(f"   NOTE: could not set embedder identity: {exc}")
-
-    # 3. Import in batches through the backend API
-    print(f"3. Importing {len(all_ids)} drawers...")
-    page_size = 500
+    all_ids, all_docs, all_metas, all_embs = read_chroma(col, name)
     source_total = len(all_ids)
-    imported = 0
-    skipped_empty = 0
-    failed = 0
-    for start in range(0, len(all_ids), page_size):
+    dst = backend.create_collection(staging_path, name)
+
+    identity = _source_identity(chroma_path, name)
+    if identity is not None and identity.model_name:
+        dim = int(identity.dimension or 0) or (len(all_embs[0]) if all_embs else 0)
+        dst.set_embedder_identity(EmbedderIdentity(model_name=identity.model_name, dimension=dim))
+        print(f"   embedder identity copied: {identity.model_name} (dim {dim})")
+    else:
+        print(
+            f"   NOTE: source has no recorded embedder identity for {name!r}; "
+            "recording nothing (reads report 'unknown', not a wrong model)"
+        )
+
+    page_size = 500
+    imported = skipped_empty = failed = 0
+    for start in range(0, source_total, page_size):
         batch_ids = [str(i) for i in all_ids[start : start + page_size]]
         batch_docs = [str(d or "") for d in all_docs[start : start + page_size]]
         batch_metas = [m or {} for m in all_metas[start : start + page_size]]
@@ -125,29 +150,207 @@ def main() -> None:
             print(f"   ERROR batch at offset {start}: {exc}")
             continue
         imported += len(kept)
-        print(f"   {imported}/{source_total}...")
+        print(f"   {name}: {imported}/{source_total}...")
 
     count = dst.count()
-    size_mb = os.path.getsize(vec_db_path) / 1024 / 1024
-    backend.close()
-
-    print(
-        f"\nMigration report: source={source_total} imported={imported} "
-        f"skipped_no_embedding={skipped_empty} failed={failed} backend_count={count}"
-    )
-    print(f"   Palace: {args.vec_path} ({size_mb:.1f} MB)")
     # Every source row must land in exactly one of the three counters and the
     # backend must agree: the old count!=imported check passed silently on
     # failed batches because BOTH sides excluded them.
-    if (
-        failed
-        or skipped_empty
-        or count != imported
-        or imported + failed + skipped_empty != source_total
-    ):
-        print("MIGRATION INCOMPLETE - data would be silently lost; fix the cause and rerun")
+    verified = (
+        not failed
+        and not skipped_empty
+        and count == imported
+        and imported + failed + skipped_empty == source_total
+    )
+    return {
+        "name": name,
+        "source": source_total,
+        "imported": imported,
+        "skipped_no_embedding": skipped_empty,
+        "failed": failed,
+        "backend_count": count,
+        "verified": verified,
+    }
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="ChromaDB -> sqlite_vec migration")
+    parser.add_argument("--chroma-path", default=str(Path.home() / ".mempalace" / "palace"))
+    parser.add_argument("--vec-path", default=str(Path.home() / ".mempalace" / "palace_vec"))
+    parser.add_argument(
+        "--collection",
+        default=None,
+        help="copy ONLY this collection (default: every collection in the source)",
+    )
+    args = parser.parse_args(argv)
+
+    from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+    print("=" * 60)
+    print("ChromaDB -> sqlite_vec Migration")
+    print("=" * 60)
+
+    if not os.path.isdir(args.chroma_path):
+        print(f"ERROR: chroma palace not found: {args.chroma_path}")
         raise SystemExit(1)
-    print("Done! Migration verified complete.")
+
+    print(f"1. Reading source palace {args.chroma_path}...")
+    client = chromadb.PersistentClient(path=args.chroma_path)
+    names = _collection_names(client)
+    if not names:
+        print("   Source palace has no collections; nothing to migrate.")
+        return
+    print(f"   Collections: {', '.join(names)}")
+
+    if args.collection:
+        if args.collection not in names:
+            print(
+                f"ERROR: collection {args.collection!r} not in source; "
+                f"available: {', '.join(names)}"
+            )
+            raise SystemExit(1)
+        to_copy = [args.collection]
+        not_copied = [n for n in names if n != args.collection]
+    else:
+        to_copy = list(names)
+        not_copied = []
+
+    # 2. Build in a staging palace beside the destination (same filesystem,
+    # so the final swap is an atomic rename). Never delete the destination
+    # first: a rerun keeps it, preserved with a timestamp, until the new
+    # build has verified (review item 2).
+    # Strip both separators so a trailing-slash argument ("D:/palace_vec/")
+    # still puts staging BESIDE the destination, not inside it as .tmp.
+    staging_path = args.vec_path.rstrip("/\\") + ".tmp"
+    print(f"2. Building staging palace at {staging_path}...")
+    if os.path.exists(staging_path):
+        shutil.rmtree(staging_path)  # our own scratch directory only
+    os.makedirs(staging_path)
+    try:
+        os.chmod(staging_path, 0o700)
+    except (OSError, NotImplementedError):
+        pass
+
+    backend = SQLiteVecBackend()
+    rows = []
+    for i, name in enumerate(to_copy, start=3):
+        print(f"{i}. Migrating collection {name!r}...")
+        try:
+            col = client.get_collection(name)
+            rows.append(_copy_collection(backend, args.chroma_path, staging_path, name, col))
+        except Exception as exc:
+            # A per-collection failure (unreadable source, or a name outside
+            # the vec charset that create_collection rejects) marks THIS row
+            # INCOMPLETE and names it; the other collections still get their
+            # attempt, and the run exits 1 without claiming anything.
+            print(f"   ERROR: collection {name!r} failed: {exc}")
+            rows.append(
+                {
+                    "name": name,
+                    "source": -1,
+                    "imported": 0,
+                    "skipped_no_embedding": 0,
+                    "failed": 0,
+                    "backend_count": 0,
+                    "verified": False,
+                }
+            )
+
+    # Rebuild the staged FTS index from documents after the bulk import rather
+    # than trusting per-row writes (IRIS n4829 Q1(e)) — the backend's own
+    # repair statement, under the staging palace's write lease, with the
+    # transaction FINISHED inside the lease, so the swapped destination starts
+    # provably consistent and a failed repair can never dangle or half-commit.
+    try:
+        handle = backend._clients.get(staging_path)
+        if handle is not None:
+            with handle.lock:
+                fts_row = handle.conn.execute(
+                    "SELECT value FROM meta WHERE key = 'fts5_available'"
+                ).fetchone()
+            if fts_row is not None and fts_row[0] == "1":
+                from mempalace.palace import mine_palace_lock
+
+                with handle.lock, mine_palace_lock(staging_path):
+                    SQLiteVecBackend._rebuild_fts_rows(handle.conn)
+                    handle.conn.commit()
+    except Exception as exc:
+        backend.close()
+        print(
+            f"ERROR: staged fts rebuild failed ({exc}); destination untouched, "
+            f"staging kept at {staging_path}"
+        )
+        raise SystemExit(1) from exc
+    else:
+        backend.close()
+
+    print("\nPer-collection report:")
+    for row in rows:
+        status = "OK" if row["verified"] else "INCOMPLETE"
+        print(
+            f"   [{status}] {row['name']}: source={row['source']} imported={row['imported']} "
+            f"skipped_no_embedding={row['skipped_no_embedding']} failed={row['failed']} "
+            f"backend_count={row['backend_count']}"
+        )
+
+    bad = [row for row in rows if not row["verified"]]
+    staging_db = os.path.join(staging_path, _DB_FILENAME)
+    if bad:
+        print(
+            "MIGRATION INCOMPLETE - data would be silently lost; the destination "
+            f"was left untouched and the staging build is kept at {staging_path} "
+            "for inspection. Fix the cause and rerun."
+        )
+        raise SystemExit(1)
+
+    # 3. Verified: swap. Fold any surviving WAL into the main file first, then
+    # move the OLD destination aside (never delete) and rename the staged
+    # database in. Same-directory rename is atomic on POSIX and Windows.
+    final_db = os.path.join(args.vec_path, _DB_FILENAME)
+    wal = staging_db + "-wal"
+    if os.path.exists(wal) and os.path.getsize(wal) > 0:
+        conn = sqlite3.connect(staging_db)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+    os.makedirs(args.vec_path, exist_ok=True)
+    try:
+        os.chmod(args.vec_path, 0o700)
+    except (OSError, NotImplementedError):
+        pass
+    # Microseconds: two runs in the same second cannot silently overwrite the
+    # previous .bak set.
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    preserved = []
+    for suffix in ("", "-wal", "-shm"):
+        old = final_db + suffix
+        if os.path.exists(old):
+            # Keep the sqlite sidecar trio naming (…sqlite3.bak-<ts>, plus the
+            # literal -wal/-shm suffixes) so the preserved database sits with
+            # ITS OWN wal/shm files and is readable as a set with no manual
+            # rename; "…sqlite3-wal.bak-<ts>" stranded uncheckpointed
+            # committed transactions.
+            target = final_db + ".bak-" + stamp + suffix
+            os.replace(old, target)
+            preserved.append(os.path.basename(target))
+    if preserved:
+        print(f"   Previous destination preserved: {', '.join(preserved)}")
+    os.replace(staging_db, final_db)
+    shutil.rmtree(staging_path, ignore_errors=True)
+
+    size_mb = os.path.getsize(final_db) / 1024 / 1024
+    total_rows = sum(row["imported"] for row in rows)
+    print(f"\nMigrated {len(rows)} collection(s), {total_rows} drawers total.")
+    print(f"   Palace: {args.vec_path} ({size_mb:.1f} MB)")
+    if not_copied:
+        print(
+            f"   PARTIAL: collections NOT copied (still only in the source): "
+            f"{', '.join(not_copied)}"
+        )
+        print("Done! Migrated collections verified complete; palace NOT fully migrated.")
+    else:
+        print("Done! Migration verified complete.")
 
 
 if __name__ == "__main__":

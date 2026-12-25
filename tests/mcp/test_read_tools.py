@@ -143,7 +143,7 @@ class TestReadTools:
         assert db_path.read_bytes() == before_bytes
         assert db_path.stat().st_mtime_ns == before_mtime_ns
 
-    @pytest.mark.parametrize("backend_name", ["sqlite_exact", "rust_exact"])
+    @pytest.mark.parametrize("backend_name", ["sqlite_exact", "rust_exact", "sqlite_vec"])
     def test_stdio_sqlite_exact_reads_with_peer_writer_then_reopens_on_promotion(
         self, monkeypatch, config, palace_path, kg, backend_name
     ):
@@ -205,7 +205,13 @@ with mine_palace_lock(sys.argv[1]):
 
             assert result["count"] == 1
             assert result["drawers"][0]["drawer_id"] == "drawer_peer_writer"
-            read_only_handle = backend._read_only_clients[palace_path]
+            # sqlite_exact caches readers by palace path; sqlite_vec caches
+            # them by database path (_ro_clients). Resolve the warm read-only
+            # handle through whichever registry this backend owns.
+            if hasattr(backend, "_read_only_clients"):
+                read_only_handle = backend._read_only_clients[palace_path]
+            else:
+                read_only_handle = backend._ro_clients[backend._db_path(palace_path)]
             assert read_only_handle.read_only is True
             assert read_only_handle.conn.execute("PRAGMA query_only").fetchone()[0] == 1
 
@@ -215,9 +221,18 @@ with mine_palace_lock(sys.argv[1]):
             assert holder.returncode == 0
 
             # Complete a writer/checkpoint cycle while MCP retains its wrapper.
+            # rust_exact shares sqlite_exact.sqlite3 so the exact backend is
+            # its peer writer; sqlite_vec keeps its own file and needs its own
+            # backend class as the peer.
             from mempalace.backends.sqlite_exact import SQLiteExactBackend
 
-            peer = SQLiteExactBackend()
+            if backend_name == "sqlite_vec":
+                from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+                PeerBackend = SQLiteVecBackend
+            else:
+                PeerBackend = SQLiteExactBackend
+            peer = PeerBackend()
             try:
                 peer_col = peer.get_collection(
                     palace=palace_ref, collection_name=config.collection_name

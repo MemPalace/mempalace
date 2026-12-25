@@ -552,7 +552,13 @@ def test_range_pushdown_matches_python_filter_semantics(tmp_path):
 def test_retired_read_only_handle_raises_backend_closed(tmp_path):
     """Retirement closed the connection but left handle.closed False, so a
     bound collection passed _ensure_open and died mid-query on a raw
-    ProgrammingError. The sibling marks retirement on the handle first."""
+    ProgrammingError. The sibling marks retirement on the handle first.
+
+    With the sqlite_exact-mirrored refresh (read-only collections reopen a
+    stale immutable snapshot at cursor entry), the surviving contract is:
+    while the palace lifetime is open the collection follows the fresh file
+    instead of crashing, and after close_palace - the one act that ends the
+    lifetime - the old binding fails cleanly with BackendClosedError."""
     backend, col = _collection(tmp_path)
     col.add(documents=["x"], ids=["x1"], embeddings=[_vec(0.5)])
     backend.close()
@@ -573,8 +579,10 @@ def test_retired_read_only_handle_raises_backend_closed(tmp_path):
         str(tmp_path), "mempalace_drawers", options={"read_only": True}
     )
     assert "y2" in fresh.get()["ids"]  # backend-level reopen is fresh
+    assert "y2" in ro.get()["ids"]  # the bound collection follows the palace
+    ro_backend.close_palace(str(tmp_path))
     with pytest.raises(BackendClosedError):
-        ro.get()  # the old binding fails cleanly, not mid-cursor
+        ro.get()  # the ended lifetime fails cleanly, not mid-cursor
     ro_backend.close()
 
 
@@ -644,3 +652,442 @@ def test_adopted_table_dimension_conflict_raises(tmp_path):
     with pytest.raises(DimensionMismatchError):
         col2.add(documents=["small"], ids=["d4"], embeddings=[[0.1, 0.2, 0.3, 0.4]])
     backend2.close()
+
+
+# ── Third review round (domiscd 2026-12-25; IRIS plan n4829) ───────────────
+# Each test pins one required finding: hyphenated names (item 5), palace write
+# lease (item 6), the fts rowid-alias contract (item 7), None-operand filter
+# parity (item 8), close_palace eviction (item 4), the base single-pass
+# contract, and the vec0 k=4096 ceiling.
+
+
+def test_hyphenated_collection_names_survive_every_sql_site(tmp_path):
+    """Item 5: '-' is legal in the name charset but the interpolated
+    doc_vec_team-notes parsed as an expression, so the FIRST write failed.
+    Quoting must hold across DDL, DML, ANN read, lexical read and the drop."""
+    backend, col = _collection(tmp_path, name="team-42-notes")
+    col.add(documents=["alpha"], ids=["h1"], embeddings=[_vec(0.2)])
+    col.upsert(documents=["beta"], ids=["h2"], embeddings=[_vec(0.7)])
+    assert col.query(query_embeddings=[_vec(0.7)], n_results=2)["ids"][0][0] == "h2"
+    assert col.count() == 2
+    assert [hit.id for hit in col.lexical_search(query="beta", n_results=3).hits] == ["h2"]
+    backend.delete_collection(str(tmp_path), "team-42-notes")
+    assert backend.list_collection_names(str(tmp_path)) == []
+
+
+def test_null_operand_filters_match_python_filter(tmp_path):
+    """Item 8: json_extract cannot separate 'key missing' from 'stored null'
+    and every SQL comparison against NULL is NULL, so a None operand in the
+    operator dict pushed down to the INVERTED row set. With the guard the
+    clause falls back to _matches_where and query() must agree with get()."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["p1", "p2", "p3", "p4"],
+        ids=["p1", "p2", "p3", "p4"],
+        metadatas=[{"tag": "kept"}, {"tag": None}, {"other": 1}, {}],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3), _vec(0.4)],
+    )
+    expected = {
+        # $ne None: only the row whose tag exists AND is not null (p2 stores
+        # null - the value equals None, so negation fails; missing keys read
+        # as None and fail the same way).
+        frozenset(("tag", "$ne", None)): {"p1"},
+        frozenset(("tag", "$nin", None, "zz")): {"p1"},
+        frozenset(("tag", "$eq", None)): {"p2"},
+        frozenset(("tag", "$in", None, "kept")): {"p1", "p2"},
+    }
+    for where, want in (
+        ({"tag": {"$ne": None}}, expected[frozenset(("tag", "$ne", None))]),
+        ({"tag": {"$nin": [None, "zz"]}}, expected[frozenset(("tag", "$nin", None, "zz"))]),
+        ({"tag": {"$eq": None}}, expected[frozenset(("tag", "$eq", None))]),
+        ({"tag": {"$in": [None, "kept"]}}, expected[frozenset(("tag", "$in", None, "kept"))]),
+    ):
+        got = set(col.get(where=where)["ids"])
+        assert got == want, where
+        assert (
+            set(col.query(query_embeddings=[_vec(0.1)], n_results=10, where=where)["ids"][0])
+            == want
+        )
+
+
+def test_palace_write_lease_blocks_backend_writes(tmp_path):
+    """Item 6: with another PROCESS holding mine_palace_lock for the palace,
+    a backend mutation must be refused like `mempalace mine` refuses it - the
+    in-process RLock alone never notices the second writer."""
+    import os
+    import subprocess
+    import sys
+
+    from mempalace.palace import MineAlreadyRunning
+
+    backend, col = _collection(tmp_path)
+    col.add(documents=["pre"], ids=["pre"], embeddings=[_vec(0.1)])
+
+    holder_code = (
+        "import sys\n"
+        "from mempalace.palace import mine_palace_lock\n"
+        "with mine_palace_lock(sys.argv[1]):\n"
+        "    print('ready', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(tmp_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=os.environ.copy(),
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "ready"
+        with pytest.raises(MineAlreadyRunning):
+            col.add(documents=["during"], ids=["during"], embeddings=[_vec(0.5)])
+        assert col.get(ids=["during"])["ids"] == []
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.wait(timeout=30)
+        backend.close()
+
+
+def test_fts_rowid_alias_survives_compact(tmp_path):
+    """Item 7: docs_fts.rowid aliases documents.seq, an explicit INTEGER
+    PRIMARY KEY, so VACUUM (which renumbered the old TEXT-composite-PK table
+    and silently orphaned every fts row) keeps the mapping and the lexical
+    path correct."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=[f"needle word{i}" for i in range(30)],
+        ids=[f"c{i}" for i in range(30)],
+        embeddings=[_vec(0.1 + (i % 5) * 0.1) for i in range(30)],
+    )
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    conn = sqlite3.connect(db)
+    pairs = conn.execute("SELECT seq, id FROM documents ORDER BY seq").fetchall()
+    joined = conn.execute(
+        "SELECT COUNT(*) FROM documents d JOIN docs_fts f ON f.rowid = d.seq"
+    ).fetchone()[0]
+    conn.close()
+    assert joined == 30
+
+    col.run_maintenance("compact")
+
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT seq, id FROM documents ORDER BY seq").fetchall() == pairs
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM documents d JOIN docs_fts f ON f.rowid = d.seq"
+        ).fetchone()[0]
+        == 30
+    )
+    assert conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0] == 30
+    conn.close()
+    hits = col.lexical_search(query="needle word7", n_results=5).hits
+    assert hits and hits[0].id == "c7"
+
+
+def test_legacy_documents_table_upgrades_rowids(tmp_path):
+    """A database written before the seq contract: reopening must rebuild
+    documents with seq == the old implicit rowid and re-derive every
+    docs_fts rowid, so no document or lexical hit is lost in the upgrade."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["old apple"], ids=["a1"], metadatas=[{"m": 1}], embeddings=[_vec(0.1)])
+    col.add(documents=["old bridge"], ids=["a2"], metadatas=[{"m": 2}], embeddings=[_vec(0.9)])
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE documents_old_shape ("
+        "collection_id INTEGER NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,"
+        "metadata_json TEXT NOT NULL, embedding BLOB NOT NULL, dim INTEGER NOT NULL,"
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        "PRIMARY KEY (collection_id, id))"
+    )
+    conn.execute(
+        "INSERT INTO documents_old_shape SELECT collection_id, id, document, metadata_json, "
+        "embedding, dim, created_at, updated_at FROM documents"
+    )
+    conn.execute("DROP TABLE documents")
+    conn.execute("ALTER TABLE documents_old_shape RENAME TO documents")
+    conn.execute("DELETE FROM docs_fts")
+    conn.execute(
+        "INSERT INTO docs_fts(rowid, collection_id, doc_id, document) "
+        "VALUES (9991, 1, 'a1', 'old apple'), (9992, 1, 'a2', 'old bridge')"
+    )
+    conn.commit()
+    conn.close()
+    backend.close()
+
+    backend2, col2 = _collection(tmp_path)
+    conn = sqlite3.connect(db)
+    try:
+        assert "seq" in [r[1] for r in conn.execute("PRAGMA table_info(documents)")]
+        assert conn.execute("SELECT seq, id FROM documents ORDER BY seq").fetchall() == [
+            (1, "a1"),
+            (2, "a2"),
+        ]
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM documents d JOIN docs_fts f ON f.rowid = d.seq"
+            ).fetchone()[0]
+            == 2
+        )
+        assert conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0] == 2
+    finally:
+        conn.close()
+    assert col2.get(ids=["a1"])["documents"] == ["old apple"]
+    hits = col2.lexical_search(query="bridge", n_results=2).hits
+    assert hits and hits[0].id == "a2"
+    col2.upsert(documents=["old bridge two"], ids=["a2"], embeddings=[_vec(0.9)])
+    assert col2.count() == 2
+    backend2.close()
+
+
+def test_failed_legacy_rebuild_preserves_old_shape(tmp_path):
+    """Third-round review finding: the rename/copy/drop steps autocommitted
+    one by one, so a copy that FAILED left an empty new-shape documents table
+    beside the untouched legacy rows - every later open saw seq, skipped the
+    rebuild, and the collection read as silently empty forever. The rebuild is
+    one transaction now: the failure must restore the old shape byte-for-byte,
+    and fixing the cause must let the upgrade proceed."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["alpha one"], ids=["a1"], metadatas=[{"m": 1}], embeddings=[_vec(0.1)])
+    col.add(documents=["alpha two"], ids=["a2"], metadatas=[{"m": 2}], embeddings=[_vec(0.9)])
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    backend.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE pre_seq_documents ("
+        "collection_id INTEGER NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,"
+        "metadata_json TEXT NOT NULL, embedding BLOB NOT NULL,"
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        "PRIMARY KEY (collection_id, id))"
+    )
+    # Old-old shape without the dim column: the copy SELECT is guaranteed to
+    # fail AFTER rename and recreate, exactly the window that used to orphan
+    # every row.
+    conn.execute(
+        "INSERT INTO pre_seq_documents (collection_id, id, document, metadata_json, "
+        "embedding, created_at, updated_at) SELECT collection_id, id, document, "
+        "metadata_json, embedding, created_at, updated_at FROM documents"
+    )
+    conn.execute("DROP TABLE documents")
+    conn.execute("ALTER TABLE pre_seq_documents RENAME TO documents")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.OperationalError):
+        _collection(tmp_path)
+
+    conn = sqlite3.connect(db)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(documents)")]
+        assert "seq" not in cols, "failed rebuild must not leave the new-shape table"
+        assert conn.execute("SELECT id FROM documents ORDER BY rowid").fetchall() == [
+            ("a1",),
+            ("a2",),
+        ], "failed rebuild must keep every legacy row reachable"
+        left = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%pre_seq%'")
+        }
+        assert left == set(), f"failed rebuild left residue: {left}"
+    finally:
+        conn.close()
+
+    # Fix the cause and the same palace upgrades cleanly, no silent loss.
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE documents ADD COLUMN dim INTEGER NOT NULL DEFAULT 8")
+    conn.commit()
+    conn.close()
+    backend2, col2 = _collection(tmp_path)
+    assert col2.count() == 2
+    assert col2.get(ids=["a1"])["documents"] == ["alpha one"]
+    backend2.close()
+
+
+def test_cached_open_fts_repair_is_durable_under_lease(tmp_path):
+    """Third-round review finding: the parity repair on the cached-writable-
+    handle path left its DELETE+INSERT transaction open after releasing the
+    lease - invisible to every other connection until some unrelated cursor
+    happened to commit it (and a half-failed repair could then commit the
+    emptied index through a plain read). The repair must be finished inside
+    the lease."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["durable one"], ids=["s1"], metadatas=[{"m": 1}], embeddings=[_vec(0.1)])
+    col.add(documents=["durable two"], ids=["s2"], metadatas=[{"m": 2}], embeddings=[_vec(0.9)])
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM docs_fts WHERE doc_id = 's2'")
+    conn.commit()
+    conn.close()
+
+    # Writable reopen on the SAME backend takes the cached-handle path and
+    # fires the drift probe.
+    backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=False)
+
+    check = sqlite3.connect(db)
+    try:
+        assert check.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0] == 2
+        assert (
+            check.execute(
+                "SELECT COUNT(*) FROM documents d JOIN docs_fts f ON f.rowid = d.seq"
+            ).fetchone()[0]
+            == 2
+        )
+    finally:
+        check.close()
+    hits = col.lexical_search(query="durable", n_results=5).hits
+    assert {h.id for h in hits} == {"s1", "s2"}
+    backend.close()
+
+
+def test_close_palace_evicts_writer_and_reader_handles(tmp_path):
+    """Item 4: close_palace was not overridden, and the base default is a
+    silent no-op, so a per-palace close left both caches (keyed palace_path
+    for writers, db_path for readers) holding open connections forever."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["cp"], ids=["cp"], embeddings=[_vec(0.3)])
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    ro = backend.get_collection(
+        palace=palace,
+        collection_name="mempalace_drawers",
+        create=False,
+        options={"read_only": True},
+    )
+    assert backend._clients and backend._ro_clients
+
+    backend.close_palace(palace)
+    assert str(tmp_path) not in backend._clients
+    assert backend._db_path(str(tmp_path)) not in backend._ro_clients
+    with pytest.raises(BackendClosedError):
+        col.get(ids=["cp"])
+    with pytest.raises(BackendClosedError):
+        ro.get(ids=["cp"])
+
+    # A fresh backend reopens the same palace without residue, and closing an
+    # unknown palace is a no-op.
+    backend.close_palace(str(tmp_path / "never-opened"))
+    backend2, col2 = _collection(tmp_path)
+    assert col2.get(ids=["cp"])["ids"] == ["cp"]
+    backend2.close()
+
+
+def test_get_all_metadata_and_rows_are_single_pass(tmp_path):
+    """base.py contract: get() answers a filtered limit/offset by slicing a
+    FULLY MATERIALIZED row list, so the default page loop is O(n^2) here and
+    the docstring says such backends MUST override. Pin correctness AND that
+    the documents table is walked exactly once per call."""
+
+    class _RecordingCursor:
+        def __init__(self, real, sqls):
+            self._real = real
+            self._sqls = sqls
+
+        def execute(self, sql, *args, **kwargs):
+            self._sqls.append(sql)
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._real.__exit__(*exc)
+
+    class _RecordingConn:
+        def __init__(self, real):
+            self._real = real
+            self.sqls: list[str] = []
+
+        def cursor(self):
+            return _RecordingCursor(self._real.cursor(), self.sqls)
+
+        def execute(self, sql, *args, **kwargs):
+            self.sqls.append(sql)
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    backend, col = _collection(tmp_path)
+    # 1200 matching rows, deliberately over the base default page_size=1000:
+    # the inherited page loop would then take at least two FULL scans, so a
+    # one-scan assertion actually distinguishes the override from the default
+    # (20 rows could never fail against the un-overridden base).
+    col.add(
+        documents=[f"doc {i}" for i in range(1200)],
+        ids=[f"g{i}" for i in range(1200)],
+        metadatas=[{"n": 1} for _ in range(1200)],
+        embeddings=[_vec(0.1) for _ in range(1200)],
+    )
+    want_ids = [f"g{i}" for i in range(1200)]
+
+    handle = col._handle
+    real = handle.conn
+    rec = _RecordingConn(real)
+    handle.conn = rec
+    try:
+        metas = col.get_all_metadata(where={"n": 1})
+        doc_reads = [s for s in rec.sqls if "FROM documents" in s]
+        assert len(doc_reads) == 1
+        mark = len(rec.sqls)
+        rows = col.get_all_rows(where={"n": 1}, include=["metadatas", "documents"])
+        doc_reads2 = [s for s in rec.sqls[mark:] if "FROM documents" in s]
+        assert len(doc_reads2) == 1
+    finally:
+        handle.conn = real
+
+    assert metas == [{"n": 1} for _ in want_ids]
+    assert rows["ids"] == want_ids
+    assert rows["documents"] == [f"doc {i}" for i in range(1200)]
+    assert col.get_all_metadata() == [{"n": 1} for _ in range(1200)]
+
+
+def test_deep_query_above_vec_k_cap_falls_back(tmp_path):
+    """vec0 refuses k above 4096 outright (measured on sqlite-vec 0.1.9), and
+    the unfiltered path asks for max(n*3, 10): n_results=2000 used to raise
+    OperationalError from the library. It must instead take the exact-scan
+    path and still return the full distance-ordered ranking."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=[f"q{i}" for i in range(50)],
+        ids=[f"q{i}" for i in range(50)],
+        embeddings=[_unit_angle(i * 0.03) for i in range(50)],
+    )
+    res = col.query(query_embeddings=[_unit_angle(0.0)], n_results=2000)
+    ids = res["ids"][0]
+    assert len(ids) == 50
+    assert ids[0] == "q0"
+    dists = res["distances"][0]
+    assert dists == sorted(dists)
+
+
+def test_fts_write_shares_the_document_transaction(tmp_path):
+    """IRIS n4829 condition: the fts row must not be writeable on its own.
+    When the fts replace explodes mid-write, the documents row added in the
+    same call must roll back with it - no searchable phantom, no unsearchable
+    row."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["first"], ids=["r1"], embeddings=[_vec(0.1)])
+    real_replace = col._replace_fts
+    calls: list[str] = []
+
+    def boom(cur, collection_id, doc_id, document):
+        calls.append(doc_id)
+        if doc_id == "r2":
+            raise RuntimeError("fts write exploded")
+        return real_replace(cur, collection_id, doc_id, document)
+
+    col._replace_fts = boom
+    try:
+        with pytest.raises(RuntimeError):
+            col.add(documents=["second"], ids=["r2"], embeddings=[_vec(0.2)])
+    finally:
+        col._replace_fts = real_replace
+    assert col.get(ids=["r2"])["ids"] == []
+    assert col.count() == 1
+    backend.close()
