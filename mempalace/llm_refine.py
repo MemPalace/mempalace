@@ -20,13 +20,11 @@ Public:
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from dataclasses import dataclass
 
-from mempalace.llm_client import LLMError, LLMProvider
-
+from mempalace.llm_client import LLMError, LLMProvider, parse_json_reply
 
 BATCH_SIZE = 25  # candidates per LLM call; tuned for 4B local models
 CONTEXT_LINES_PER_CANDIDATE = 3
@@ -106,64 +104,15 @@ def _build_user_prompt(candidates_with_contexts: list[tuple[str, str, list[str]]
     return "\n".join(parts)
 
 
-def _extract_json_candidates(text: str) -> list[str]:
-    """Return plausible JSON payloads extracted from an LLM response."""
-    text = text.strip()
-    if not text:
-        return []
-
-    candidates: list[str] = [text]
-
-    for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE):
-        candidate = match.group(1).strip()
-        if candidate and candidate not in candidates:
-            candidates.append(candidate)
-
-    for start, opener in ((i, ch) for i, ch in enumerate(text) if ch in "{["):
-        closer = "}" if opener == "{" else "]"
-        depth = 0
-        in_string = False
-        escaped = False
-        for i in range(start, len(text)):
-            ch = text[i]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_string = False
-                continue
-
-            if ch == '"':
-                in_string = True
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    candidate = text[start : i + 1].strip()
-                    if candidate and candidate not in candidates:
-                        candidates.append(candidate)
-                    break
-
-    return candidates
-
-
 def _parse_response(text: str, expected_names: list[str]) -> dict[str, tuple[str, str]]:
     """Parse the LLM's JSON response into {name: (label, reason)}.
 
     Robust to the model occasionally wrapping JSON in text or returning
     slight schema variations. Falls back to matching by candidate name.
     """
-    data = None
-    for candidate in _extract_json_candidates(text):
-        try:
-            data = json.loads(candidate)
-            break
-        except json.JSONDecodeError:
-            continue
-    if data is None:
+    try:
+        data = parse_json_reply(text, expect=(dict, list))
+    except ValueError:
         return {}
 
     entries = data.get("classifications") if isinstance(data, dict) else data
@@ -197,12 +146,22 @@ def _apply_classifications(
     """Merge LLM decisions back into the detected dict.
 
     Returns (new_detected, reclassified_count, dropped_count).
+
+    Topics get their own bucket so the caller can persist them as
+    cross-wing tunnel signal. ``AMBIGUOUS`` still falls back to
+    ``uncertain`` for human review.
     """
     label_to_bucket = {
         "PERSON": "people",
         "PROJECT": "projects",
-        "TOPIC": "uncertain",
+        "TOPIC": "topics",
         "AMBIGUOUS": "uncertain",
+    }
+    bucket_to_type = {
+        "people": "person",
+        "projects": "project",
+        "topics": "topic",
+        "uncertain": "uncertain",
     }
 
     # Index every entity by name for in-place update
@@ -216,6 +175,7 @@ def _apply_classifications(
     new_detected: dict[str, list[dict]] = {
         "people": [],
         "projects": [],
+        "topics": [],
         "uncertain": [],
     }
 
@@ -223,7 +183,7 @@ def _apply_classifications(
         decision = decisions.get(entry["name"])
         if decision is None:
             # No LLM opinion — keep as-is
-            new_detected[old_bucket].append(entry)
+            new_detected.setdefault(old_bucket, []).append(entry)
             continue
 
         label, reason = decision
@@ -245,16 +205,56 @@ def _apply_classifications(
         updated["signals"] = signals
         if target_bucket != old_bucket:
             reclassified += 1
-            updated["type"] = (
-                "person"
-                if target_bucket == "people"
-                else "project"
-                if target_bucket == "projects"
-                else "uncertain"
-            )
+            updated["type"] = bucket_to_type.get(target_bucket, "uncertain")
         new_detected[target_bucket].append(updated)
 
     return new_detected, reclassified, dropped
+
+
+def _build_corpus_origin_preamble(corpus_origin: dict | None) -> str:
+    """Build a system-prompt preamble carrying corpus-origin context.
+
+    When the corpus has been identified as AI-dialogue with known persona
+    names, this preamble lets the LLM disambiguate ambiguous candidates
+    with knowledge that this is AI-dialogue. It does NOT add a new label
+    or change the classification schema — the post-refine sweep in
+    project_scanner.discover_entities still moves persona names into
+    ``agent_personas``. The preamble is purely classification context for
+    the OTHER candidates (ambiguous, common-word) that benefit from
+    knowing the corpus shape.
+
+    Returns ``""`` when no usable origin context is available, so callers
+    can concatenate unconditionally without changing the v3.3.3 prompt
+    shape for opt-out paths.
+    """
+    if not corpus_origin:
+        return ""
+    result = corpus_origin.get("result") or {}
+    if not result.get("likely_ai_dialogue"):
+        return ""
+
+    lines = ["\n\nCORPUS CONTEXT (corpus-origin detection):"]
+    platform = result.get("primary_platform")
+    if platform:
+        lines.append(f"- This corpus is AI-dialogue from {platform}.")
+    user_name = result.get("user_name")
+    if user_name:
+        lines.append(
+            f"- The corpus author (the human user) is named '{user_name}'. "
+            f"Treat this name as PERSON."
+        )
+    personas = result.get("agent_persona_names") or []
+    if personas:
+        lines.append(
+            "- The user has assigned these persona names to AI agents in "
+            f"this corpus: {', '.join(personas)}."
+        )
+        lines.append(
+            "- Persona names refer to AI agents, not biological people. "
+            "Classify them as PERSON (a downstream step tags them as "
+            "agent personas)."
+        )
+    return "\n".join(lines)
 
 
 def _is_authoritative_person(entry: dict) -> bool:
@@ -287,6 +287,7 @@ def refine_entities(
     batch_size: int = BATCH_SIZE,
     show_progress: bool = True,
     allow_project_promotions: bool = True,
+    corpus_origin: dict | None = None,
 ) -> RefineResult:
     """Reclassify detected entities using the LLM provider.
 
@@ -349,12 +350,14 @@ def refine_entities(
     completed = 0
     cancelled = False
 
+    system_prompt = SYSTEM_PROMPT + _build_corpus_origin_preamble(corpus_origin)
+
     for idx, batch in enumerate(batches, 1):
         if show_progress and batch:
             _print_progress(idx - 1, len(batches), batch[0][0])
         user_prompt = _build_user_prompt(batch)
         try:
-            resp = provider.classify(SYSTEM_PROMPT, user_prompt, json_mode=True)
+            resp = provider.classify(system_prompt, user_prompt, json_mode=True)
         except KeyboardInterrupt:
             cancelled = True
             break
@@ -410,7 +413,7 @@ def collect_corpus_text(
     if not root.is_dir():
         return ""
     candidates: list[tuple[float, Path]] = []
-    for dirpath, dirs, files in _walk_prose(root, SKIP_DIRS):
+    for dirpath, _dirs, files in _walk_prose(root, SKIP_DIRS):
         for fname in files:
             p = dirpath / fname
             if p.suffix.lower() not in PROSE_EXTENSIONS:
@@ -425,6 +428,13 @@ def collect_corpus_text(
     chunks: list[str] = []
     for p in selected:
         try:
+            # ``_walk_prose`` selects by suffix and the stat above reads only
+            # st_mtime, so a FIFO named ``notes.md`` reaches this loop and a
+            # blocking open of one waits for a writer that may never come.
+            # Inside the try: is_file() raises on an unreadable directory,
+            # which the open below already absorbed.
+            if not p.is_file():
+                continue
             with open(p, encoding="utf-8", errors="replace") as f:
                 chunks.append(f.read(max_bytes_per_file))
         except OSError:
