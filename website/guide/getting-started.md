@@ -57,8 +57,8 @@ This scans your project directory and:
 - Ensures the `~/.mempalace/` config directory exists
 
 The default embedding model is English-only. If your notes are in other languages,
-choose the multilingual model before the first mine, because changing it later means
-re-embedding the whole palace:
+choose the multilingual model before the first mine. The model applies to every palace,
+and changing it later means re-embedding the ones you already have:
 
 ```bash
 mempalace init ~/projects/myapp --embedding-model embeddinggemma   # local, ~300 MB download
