@@ -84,7 +84,13 @@ Same room. Three wings. The graph can use that shared room name as a bridge.
 
 ### Closets
 
-Closets are the summary layer in the broader MemPalace vocabulary: compact notes that point back to the original content. In the current implementation, the main persisted storage path is still the underlying drawer text plus metadata.
+Closets are the index layer. `mempalace mine` writes them next to the drawers of a project file, and the diary importer does the same. Conversation mines do not write them. Each line holds a topic, the names in the file, usually the date and the line range, and the drawers it points to:
+
+```
+auth migration|Priya;Clerk|2026-12-25:L1-L21|→drawer_proj_general_17cded7d...
+```
+
+A closet never replaces the text it points to. Search always reads the drawers, and a closet that matches only moves its file's drawers up in the results.
 
 ### Drawers
 

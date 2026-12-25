@@ -123,7 +123,7 @@ mempalace mine ~/.claude/projects/ --mode convos
 Then search across people and projects:
 ```bash
 mempalace search "Soren sprint" --wing driftwood
-# → 14 closets: OAuth refactor, dark mode, component library migration
+# → the original messages, from every export mined into that wing
 ```
 
 ## Agent Tag

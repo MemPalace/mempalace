@@ -120,7 +120,7 @@ Hooks read JSON from stdin and output JSON to stdout. They can be invoked via:
 
     Wings (projects/people)
       +-- Rooms (topics)
-            +-- Closets (summaries)
+            +-- Closets (index lines that point to drawers)
                   +-- Drawers (verbatim memories)
 
     Halls connect rooms within a wing.
