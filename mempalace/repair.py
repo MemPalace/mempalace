@@ -1810,6 +1810,31 @@ def _rebuild_fts5_index_under_lease(palace_path: str, *, progress) -> dict:
     return {"status": "failed", **result}
 
 
+def preflight_legacy_index_open(
+    palace_path: str,
+    collection_name: str,
+    *,
+    progress: Callable[[str], None] = print,
+) -> None:
+    """CLI guard: exit 2 for a known-diverged index before a native open.
+
+    Call under the writer lease immediately before constructing the backend,
+    including after an interactive confirmation. This reuses the existing
+    capacity policy; an unknown verdict is not a health certification, but
+    does not introduce a new refusal policy for unflushed/legacy indexes.
+    """
+    info = hnsw_capacity_status(palace_path, collection_name)
+    if not info.get("diverged"):
+        return
+    progress(f"\n  HNSW index is diverged: {info.get('message', '')}")
+    progress(
+        "  Legacy repair stopped before opening the native index. "
+        "Divergence alone does not prove that the index is corrupt."
+    )
+    progress(index_read_recovery_guidance())
+    raise SystemExit(2)
+
+
 def index_read_recovery_guidance() -> str:
     """Recovery guidance for a failed drawer-index read in the legacy paths.
 

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   same precedence as `mempalace.config._default_config_dir()` —
   `$MEMPALACE_CONFIG_DIR`, a real legacy `~/.mempalace`, `$XDG_CONFIG_HOME`,
   `~/.config/mempalace` — and honours a configured `palace_path` (#2520).
+  Explicit --db and the three palace environment aliases take priority; only absolute XDG_CONFIG_HOME values are used. Unsupported named-user tilde paths are refused instead of becoming relative paths.
 
 ## [3.13.0] — 2026-12-19
 

@@ -888,7 +888,7 @@ def tool_graph_stats():
     col = _get_collection()
     if not col:
         return _collection_error_or_no_palace()
-    return graph_stats(col=col)
+    return graph_stats(col=col, config=_config)
 
 
 def tool_mesh_peers():
@@ -932,6 +932,7 @@ def tool_create_tunnel(
             label=label,
             source_drawer_id=source_drawer_id,
             target_drawer_id=target_drawer_id,
+            config=_config,
         )
     except (ValueError, GraphUnavailable) as e:
         return {"error": str(e)}
@@ -943,14 +944,14 @@ def tool_list_tunnels(wing: str = None):
         wing = _sanitize_optional_name(wing, "wing")
     except ValueError as e:
         return {"error": str(e)}
-    return list_tunnels(wing)
+    return list_tunnels(wing, config=_config)
 
 
 def tool_delete_tunnel(tunnel_id: str):
     """Delete an explicit tunnel by its ID."""
     if not tunnel_id or not isinstance(tunnel_id, str):
         return {"error": "tunnel_id is required"}
-    return delete_tunnel(tunnel_id)
+    return delete_tunnel(tunnel_id, config=_config)
 
 
 def tool_list_hallways(wing: str = None, limit: int = 100, offset: int = 0):
@@ -965,7 +966,7 @@ def tool_list_hallways(wing: str = None, limit: int = 100, offset: int = 0):
         wing = _sanitize_optional_name(wing, "wing")
     except ValueError as e:
         return {"error": str(e)}
-    page, total = list_hallways_page(wing, limit=limit, offset=offset)
+    page, total = list_hallways_page(wing, limit=limit, offset=offset, config=_config)
     return {
         "hallways": page,
         "total": total,
@@ -979,7 +980,7 @@ def tool_delete_hallway(hallway_id: str):
     """Delete a hallway record by its ID."""
     if not hallway_id or not isinstance(hallway_id, str):
         return {"error": "hallway_id is required"}
-    return {"deleted": delete_hallway(hallway_id)}
+    return {"deleted": delete_hallway(hallway_id, config=_config)}
 
 
 def _tunnel_room_name(value: str) -> str:
@@ -1020,4 +1021,6 @@ def tool_follow_tunnels(wing: str, room: str, record: bool = True):
     col = _get_collection()
     if not col:
         return _collection_error_or_no_palace()
-    return follow_tunnels(wing, room, col=col, record=bool(record) and not _READ_ONLY)
+    return follow_tunnels(
+        wing, room, col=col, config=_config, record=bool(record) and not _READ_ONLY
+    )
