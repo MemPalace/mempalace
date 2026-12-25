@@ -88,8 +88,10 @@ class MinedSetUnavailable(RuntimeError):
 
 
 # A file that fails is recorded and the mine moves on; these mean the palace
-# or the run is unusable, so every miner aborts on them instead.
-MINE_ABORTS = (BackendError, CollisionError, MineAlreadyRunning, MinedSetUnavailable)
+# or the run is unusable, so every miner aborts on them instead. A
+# CollisionError is not one: it refuses one file's drawers before they
+# overwrite another source's, and says nothing about the next file.
+MINE_ABORTS = (BackendError, MineAlreadyRunning, MinedSetUnavailable)
 
 
 def _fast_collection_metadata(collection, keys, require_key=None, equals=None):
@@ -288,6 +290,46 @@ def file_already_mined(
     return any(untracked or seen >= largest for seen, largest, untracked in groups.values())
 
 
+class _FiledWings:
+    """Works out which wing each conversation source is filed in, from its rows.
+
+    A copy mined on purpose into a second wing never takes the registry row, so
+    that row names the wing the source was first filed in. It decides while its
+    wing still holds drawers; otherwise the wing holding most of them does.
+    Sources filed before conversation files had a registry row have no such row.
+    """
+
+    def __init__(self):
+        from ..retention import owns
+
+        self._owns = owns
+        self._drawers: dict[str, dict] = {}
+        self._registered: dict[str, set] = {}
+
+    def clear(self) -> None:
+        self._drawers.clear()
+        self._registered.clear()
+
+    def absorb(self, src: str, meta: dict) -> None:
+        wing = meta.get("wing")
+        if not wing or not self._owns("convo", meta):
+            return
+        drawers = self._drawers.setdefault(src, {})
+        drawers.setdefault(wing, 0)
+        if meta.get("ingest_mode") == "registry":
+            self._registered.setdefault(src, set()).add(wing)
+        else:
+            drawers[wing] += 1
+
+    def wings(self) -> dict[str, str]:
+        found = {}
+        for src, drawers in self._drawers.items():
+            holding = {wing for wing in drawers if drawers[wing]} or set(drawers)
+            choices = holding & self._registered.get(src, set()) or holding
+            found[src] = min(choices, key=lambda wing: (-drawers[wing], wing))
+        return found
+
+
 # Above this many candidate files, one filtered get costs more round trips
 # than a full paginated scan, so the scoped path below stops paying off.
 _PREFETCH_SCOPE_THRESHOLD = 50
@@ -300,6 +342,7 @@ def prefetch_mined_set(
     *,
     source_fingerprints: bool = False,
     wing: Optional[str] = None,
+    filed_wings: Optional[dict] = None,
 ) -> dict[str, Optional[Union[float, str]]]:
     """Pre-fetch source_file -> stored source state for files already mined
     at the current NORMALIZE_VERSION, in one bulk pass instead of one
@@ -317,6 +360,11 @@ def prefetch_mined_set(
     so conversation mines skip per extraction mode rather than per source file.
     ``wing`` additionally limits freshness and completion to that wing, like
     the lock-held check, so preserved copies in other wings stay independent.
+
+    ``filed_wings``, given instead of ``wing``, is a dict this fills with the
+    wing each conversation source is already filed in (see :class:`_FiledWings`).
+    Freshness and completion of a source are then judged in that wing alone, so
+    a bulk mine that names no wing finds what the hooks filed per project.
 
     Completeness mirrors :func:`file_already_mined`'s ``chunk_total`` rule:
     a source that only has a mid-file partial (surviving drawers
@@ -343,9 +391,12 @@ def prefetch_mined_set(
     # Per source_file: per source-state group -> [count, largest chunk_total,
     # whether some drawer has no chunk_total]. A source is only "mined" once
     # some group is complete, and never while any of its rows is unprovable.
-    groups: dict[str, dict] = {}
+    # Keyed by (source_file, wing) with ``filed_wings``, where a source can have
+    # copies in several wings, and by (source_file, None) otherwise.
+    groups: dict[tuple, dict] = {}
     unprovable: set = set()
-    # Per source_file: the state its registry row names. A re-file that left
+    tally = _FiledWings()
+    # Per source: the state its registry row names. A re-file that left
     # an appended transcript's settled drawers alone (see write_file_drawers)
     # can leave an older state complete too; the registry row, written last,
     # names the one the file was last filed at.
@@ -355,6 +406,7 @@ def prefetch_mined_set(
         groups.clear()
         unprovable.clear()
         marked.clear()
+        tally.clear()
 
     def _absorb(meta):
         meta = coerce_metadata_types(meta or {})
@@ -365,8 +417,12 @@ def prefetch_mined_set(
             return
         if not _metadata_matches_extract_mode(meta, extract_mode):
             return
+        key = (src, None)
+        if filed_wings is not None:
+            key = (src, meta.get("wing"))
+            tally.absorb(src, meta)
         if not _is_comparable(meta, extract_mode):
-            unprovable.add(src)
+            unprovable.add(key)
             return
         if not _meta_is_current(meta, extract_mode):
             return
@@ -375,7 +431,7 @@ def prefetch_mined_set(
         else:
             stored_mtime = meta.get("source_mtime")
             state_key = float(stored_mtime) if stored_mtime is not None else None
-        entry = groups.setdefault(src, {}).setdefault(state_key, [0, 0, False])
+        entry = groups.setdefault(key, {}).setdefault(state_key, [0, 0, False])
         entry[0] += 1
         chunk_total = meta.get("chunk_total")
         if chunk_total is None:
@@ -383,7 +439,7 @@ def prefetch_mined_set(
         else:
             entry[1] = max(entry[1], chunk_total)
         if meta.get("ingest_mode") == "registry":
-            marked[src] = state_key
+            marked[key] = state_key
 
     def _scan_all():
         _scan_collection_metadata(collection, _MINED_SCAN_KEYS, _absorb, _reset)
@@ -412,13 +468,18 @@ def prefetch_mined_set(
     else:
         _scan_all()
 
+    if filed_wings is not None:
+        filed_wings.update(tally.wings())
+
     mined: dict[str, Optional[Union[float, str]]] = {}
-    for src, by_state in groups.items():
-        if src in unprovable:
+    for key, by_state in groups.items():
+        src, row_wing = key
+        elsewhere = filed_wings is not None and filed_wings.get(src) != row_wing
+        if elsewhere or key in unprovable:
             continue
-        if src in marked:
+        if key in marked:
             # A registry row makes its own state complete: it carries no chunk_total.
-            mined[src] = marked[src]
+            mined[src] = marked[key]
             continue
         for state_key, (count, largest, untracked) in by_state.items():
             # Legacy / registry rows carry no completion marker: trusted.

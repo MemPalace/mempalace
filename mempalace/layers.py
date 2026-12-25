@@ -25,6 +25,7 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 from . import paths
 from .config import MAX_NAME_LENGTH, MempalaceConfig
@@ -88,11 +89,19 @@ def _read_open_failure(exc: Exception) -> str:
     """Explain a failed read-open honestly instead of blaming a missing palace.
 
     A genuinely absent palace keeps the historical wording — callers and tests
-    match on it. Only a lock conflict, which the old wording misreported as a
-    missing palace (inviting a pointless re-mine), gets its own message.
+    match on it. A lock conflict and a refused vector index, which the old
+    wording misreported as a missing palace (inviting a pointless re-mine), get
+    their own messages.
     """
+    from .backends.chroma import REBUILD_FROM_SQLITE_COMMAND, HNSWReplayIncompleteError
     from .palace import MineAlreadyRunning
 
+    if isinstance(exc, HNSWReplayIncompleteError):
+        return (
+            "## Palace vector index is damaged — the drawers are intact in SQLite.\n"
+            f"{exc}\n"
+            f"To rebuild it in place, keeping the original palace: {REBUILD_FROM_SQLITE_COMMAND}"
+        )
     if isinstance(exc, MineAlreadyRunning):
         return (
             "## Palace is busy — another MemPalace process holds the write lock.\n"
@@ -303,6 +312,34 @@ def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
         if len(kept) >= n or len(rows) < pool or pool >= _MAX_QUERY_POOL:
             return kept[:n]
         pool = min(pool * 4, _MAX_QUERY_POOL)
+
+
+def _keyword_hits(
+    exc: Exception, palace_path: str, query: str, wing: str, room: str, n_results: int
+) -> Optional[list]:
+    """Keyword hits to return when the vector index failed with ``exc``.
+
+    ``None`` when keywords cannot answer either, or when the failure is about
+    the embedding model, whose message names the fix.
+    """
+    from .embedding import _model_error_class
+    from .searcher import search_memories
+
+    if _model_error_class(exc) is not None:
+        return None
+    result = search_memories(
+        query, palace_path, wing=wing, room=room, n_results=n_results, vector_disabled=True
+    )
+    return None if result.get("error") else result["results"]
+
+
+def _keyword_notice() -> str:
+    from .backends.chroma import REBUILD_FROM_SQLITE_COMMAND
+
+    return (
+        "Keyword matches only: the vector index could not answer. Check it with "
+        f"`mempalace repair-status`; rebuild it with `{REBUILD_FROM_SQLITE_COMMAND}`."
+    )
 
 
 def recent_read_failure(exc: Exception) -> str:
@@ -657,11 +694,16 @@ class Layer3:
         self.palace_path = palace_path or cfg.palace_path
 
     def search(self, query: str, wing: str = None, room: str = None, n_results: int = 5) -> str:
-        """Semantic search, returns compact result text."""
+        """Semantic search, returns compact result text.
+
+        Falls back to keyword matches, and says so, when the vector index cannot
+        be opened or fails the query.
+        """
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
-            return _read_open_failure(exc)
+            hits = self._refused_open_hits(exc, query, wing, room, n_results)
+            return _read_open_failure(exc) if hits is None else self._keyword_text(query, hits)
 
         where = build_where_filter(wing, room, col=col)
 
@@ -672,7 +714,8 @@ class Layer3:
         try:
             rows = _query_drawer_rows(col, kwargs, n_results)
         except Exception as e:
-            return f"Search error: {e}"
+            hits = _keyword_hits(e, self.palace_path, query, wing, room, n_results)
+            return f"Search error: {e}" if hits is None else self._keyword_text(query, hits)
 
         if not rows:
             return "No results found."
@@ -701,13 +744,62 @@ class Layer3:
 
         return "\n".join(lines)
 
+    def _refused_open_hits(self, exc, query, wing, room, n_results) -> Optional[list]:
+        """Keyword hits when the open failed on a damaged index alone, else ``None``."""
+        from .backends.chroma import HNSWReplayIncompleteError
+
+        if not isinstance(exc, HNSWReplayIncompleteError):
+            return None
+        return _keyword_hits(exc, self.palace_path, query, wing, room, n_results)
+
+    @staticmethod
+    def _keyword_text(query: str, hits: list) -> str:
+        lines = [f'## L3 — SEARCH RESULTS for "{query}"', f"  {_keyword_notice()}"]
+        if not hits:
+            lines.append("  No results found.")
+        for i, hit in enumerate(hits, 1):
+            snippet = hit["text"].strip().replace("\n", " ")
+            if len(snippet) > 300:
+                snippet = snippet[:297] + "..."
+            lines.append(f"  [{i}] {hit['wing']}/{hit['room']} (keyword match)")
+            lines.append(f"      {snippet}")
+            if hit["source_path"]:
+                lines.append(f"      src: {hit['source_file']}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _keyword_raw(hits: list) -> list:
+        print(_keyword_notice(), file=sys.stderr)
+        return [
+            {
+                "text": hit["text"],
+                "wing": hit["wing"],
+                "room": hit["room"],
+                "source_file": hit["source_file"],
+                "similarity": None,
+                "metadata": {
+                    "wing": hit["wing"],
+                    "room": hit["room"],
+                    "source_file": hit["source_path"],
+                },
+            }
+            for hit in hits
+        ]
+
     def search_raw(
         self, query: str, wing: str = None, room: str = None, n_results: int = 5
     ) -> list:
-        """Return raw dicts instead of formatted text."""
+        """Return raw dicts instead of formatted text.
+
+        Keyword fallback hits (see :meth:`search`) have ``similarity`` ``None`` and
+        only wing, room and source_file in ``metadata``; stderr says why.
+        """
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
+            hits = self._refused_open_hits(exc, query, wing, room, n_results)
+            if hits is not None:
+                return self._keyword_raw(hits)
             # The contract here is a list, so the reason goes to stderr rather
             # than into a return value a caller would parse as a result row.
             print(_read_open_failure(exc), file=sys.stderr)
@@ -721,7 +813,11 @@ class Layer3:
 
         try:
             rows = _query_drawer_rows(col, kwargs, n_results)
-        except Exception:
+        except Exception as exc:
+            hits = _keyword_hits(exc, self.palace_path, query, wing, room, n_results)
+            if hits is not None:
+                return self._keyword_raw(hits)
+            print(f"Search error: {exc}", file=sys.stderr)
             return []
 
         metric = _metric_for_collection(col)
