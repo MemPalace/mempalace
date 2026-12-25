@@ -135,7 +135,8 @@ def test_hub_checkpoint_preserves_save_markers_on_unproved_success(
         {"entry": "entry", "session_id": "session", "messages_folded": 2, "exchange_count": 9}
     )
     good = isinstance(result, dict) and result.get("success") is True
-    assert out is good
+    # None: the hub gave no answer, so the entry must not be sent again.
+    assert out is (None if result is None else good)
     if good:
         assert json.loads(ack.read_text())["msgs"] == 2
         assert saved.read_text() == "9"

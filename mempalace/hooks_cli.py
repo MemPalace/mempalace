@@ -1605,7 +1605,8 @@ def _apply_diary_checkpoint(payload: dict) -> Optional[bool]:
         arguments["idempotency_key"] = str(payload["id"])
     palace_path = MempalaceConfig().palace_path
     handled, result = forward_tool_call(palace_path, "mempalace_diary_write", arguments)
-    if handled and "Unknown parameter 'idempotency_key'" in str((result or {}).get("error")):
+    error = result.get("error") if isinstance(result, dict) else None
+    if handled and "Unknown parameter 'idempotency_key'" in str(error):
         # A hub still running an older version refuses the key before it writes.
         plain = {k: v for k, v in arguments.items() if k != "idempotency_key"}
         handled, result = forward_tool_call(palace_path, "mempalace_diary_write", plain)
