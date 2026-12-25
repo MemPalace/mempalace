@@ -299,7 +299,7 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     """
     from collections import Counter
 
-    from ..miner import format_skipped_types, mine, scan_project
+    from ..miner import format_skipped_types, load_config, mine, scan_project
 
     project_dir = args.dir
     auto_mine = bool(getattr(args, "auto_mine", False))
@@ -310,8 +310,17 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     # doesn't re-walk the tree. What the scan drops by file type is reported
     # here because mine() cannot know it from a file list.
     skipped_types: Counter = Counter()
+    # Re-running init keeps the project's exclude_patterns, and mine() applies
+    # them, so the estimate and the count have to leave those files out too.
     try:
-        scanned_files = scan_project(project_dir, skipped_types=skipped_types)
+        exclude_patterns = load_config(project_dir).get("exclude_patterns")
+    except Exception:
+        # The estimate goes on without them; mine() raises on this config.
+        exclude_patterns = None
+    try:
+        scanned_files = scan_project(
+            project_dir, exclude_patterns=exclude_patterns, skipped_types=skipped_types
+        )
         file_count = len(scanned_files)
         total_bytes = 0
         for fp in scanned_files:

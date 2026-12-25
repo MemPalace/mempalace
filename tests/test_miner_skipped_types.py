@@ -6,6 +6,7 @@ missing from the palace still ended with "Files skipped: 0".
 """
 
 import argparse
+import os
 from collections import Counter
 from unittest.mock import patch
 
@@ -90,6 +91,22 @@ def test_scan_does_not_count_a_force_included_file(tmp_path):
     assert counts == {".vue": 1}
 
 
+def test_scan_does_not_count_a_symlink(tmp_path):
+    _write(tmp_path, "a.vue")
+    try:
+        (tmp_path / "link.vue").symlink_to(tmp_path / "a.vue")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    assert _scan(tmp_path) == ([], {".vue": 1})
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_scan_does_not_count_a_fifo(tmp_path):
+    _write(tmp_path, "a.vue")
+    os.mkfifo(tmp_path / "pipe.vue")
+    assert _scan(tmp_path) == ([], {".vue": 1})
+
+
 def test_format_orders_by_count_then_name():
     line = format_skipped_types(Counter({".rst": 2, ".vue": 7, "": 2, ".mdx": 3}))
     assert line == "Not mined by file type: 14 (.vue 7, .mdx 3, no extension 2, .rst 2)"
@@ -142,3 +159,46 @@ def test_init_reports_dropped_types_before_the_prompt(tmp_path, capsys):
 
     assert "~1 files" in seen["out"]
     assert "  Not mined by file type: 4 (.vue 2, no extension 1, .mdx 1)\n" in seen["out"]
+
+
+def _init_mine(root, tmp_path):
+    """Run init's mine step without a prompt; return the file names it hands to mine()."""
+    from mempalace.cli import _maybe_run_mine_after_init
+
+    args = argparse.Namespace(dir=str(root), yes=True, auto_mine=True)
+    cfg = argparse.Namespace(palace_path=str(tmp_path / "palace"))
+    with (
+        patch(
+            "mempalace.cli._resolve_cli_write_routing_or_exit",
+            return_value=argparse.Namespace(use_daemon=False),
+        ),
+        patch("mempalace.miner.mine") as mined,
+    ):
+        _maybe_run_mine_after_init(args, cfg)
+    return [path.name for path in mined.call_args.kwargs["files"]]
+
+
+def test_init_leaves_out_files_the_project_config_excludes(tmp_path, capsys):
+    """Re-running init keeps exclude_patterns, so its estimate and count honour them."""
+    root = _project(tmp_path)
+    _write(root, "drafts/x.vue", "drafts/plan.md")
+    with open(root / "mempalace.yaml", "a", encoding="utf-8") as config:
+        config.write("exclude_patterns:\n  - drafts/\n")
+
+    files = _init_mine(root, tmp_path)
+
+    out = capsys.readouterr().out
+    assert files == ["notes.md"]
+    assert "~1 files" in out
+    assert "  Not mined by file type: 4 (.vue 2, no extension 1, .mdx 1)\n" in out
+
+
+@pytest.mark.parametrize("config", ["wing: [unclosed\n", ""])
+def test_init_still_estimates_when_the_project_config_is_unusable(tmp_path, capsys, config):
+    root = _project(tmp_path)
+    (root / "mempalace.yaml").write_text(config, encoding="utf-8")
+
+    files = _init_mine(root, tmp_path)
+
+    assert files == ["notes.md"]
+    assert "Not mined by file type: 4 " in capsys.readouterr().out

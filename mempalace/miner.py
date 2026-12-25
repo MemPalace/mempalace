@@ -28,7 +28,13 @@ from .entity_detector import (
     _get_coca_filter,
     _use_english_filters,
 )
-from .fsio import atomic_write_json, encoding_metadata, move_aside, read_source_text
+from .fsio import (
+    atomic_write_json,
+    encoding_metadata,
+    is_regular_or_absent,
+    move_aside,
+    read_source_text,
+)
 
 # Module-level import so tests can patch it as
 # ``mempalace.miner.compute_hallways_for_wing``. The integration call
@@ -2108,8 +2114,8 @@ def scan_project(
 
     Pass a ``Counter`` as ``skipped_types`` to learn what the file-type filter
     dropped: it gains one count per lowercase suffix (``""`` for a file without
-    one). Files that would not be mined whatever their type are not counted:
-    ignored and excluded paths, ``SKIP_FILENAMES`` and ``_NON_TEXT_EXTENSIONS``.
+    one). Not counted: ignored and excluded paths, symlinks and other files that
+    are not regular, ``SKIP_FILENAMES`` and ``_NON_TEXT_EXTENSIONS``.
     """
     project_path = Path(project_dir).expanduser().resolve()
     files = []
@@ -2187,7 +2193,8 @@ def scan_project(
                 continue
             # Counted only here, so ignored and excluded files are left out.
             if wrong_type:
-                skipped_types[suffix] += 1
+                if is_regular_or_absent(filepath):
+                    skipped_types[suffix] += 1
                 continue
             # Skip symlinks — prevents following links to /dev/urandom, etc.
             if filepath.is_symlink():
