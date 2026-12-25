@@ -471,8 +471,12 @@ class TestWALMode:
         assert stats["entities"] == 0
         assert stats["triples"] == 0
 
-        triple_id = kg.add_triple("Alice", "knows", "Bob")
+        # The provenance columns are part of the schema the new file needs.
+        triple_id = kg.add_triple(
+            "Alice", "knows", "Bob", source_drawer_id="drawer_1", adapter_name="convos"
+        )
         assert triple_id.startswith("t_alice_knows_bob_")
+        assert [fact["object"] for fact in kg.query_entity("Alice")] == ["Bob"]
 
     def test_busy_timeout_survives_a_peer_checkpoint(self, kg):
         """10s (sqlite3's ``timeout=10``) is not enough to sit out a
