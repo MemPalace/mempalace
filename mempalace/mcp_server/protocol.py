@@ -737,7 +737,9 @@ def _tool_catalog_entry(name: str, tool: dict) -> dict:
     """
     annotations = {"openWorldHint": False}
     if _tool_capabilities.classify_tool(name) == "read":
-        annotations["readOnlyHint"] = True
+        # A read-only server never records use, so there the hint holds.
+        if _READ_ONLY or name not in _tool_capabilities.USE_RECORDING_TOOLS:
+            annotations["readOnlyHint"] = True
     elif name in _tool_capabilities.ADDITIVE_TOOLS:
         annotations["destructiveHint"] = False
     return {

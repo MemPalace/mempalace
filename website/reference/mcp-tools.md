@@ -502,6 +502,8 @@ Follow tunnels from a room to see what it connects to in other wings. Returns co
 
 **Returns:** `[{ wing, room, label, previews }]`
 
+Each call also counts the crossing in the tunnel file (`access_count`, `strength`), which `mempalace audit` reports, so the tool advertises MCP's `readOnlyHint` only on a `--read-only` server, where nothing is recorded.
+
 ---
 
 ## Agent Diary Tools
