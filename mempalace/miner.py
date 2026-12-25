@@ -874,8 +874,14 @@ def chunk_text(
     Tries to split on paragraph/line boundaries.
     Returns list of {"content": str, "chunk_index": int, "line_start": int, "line_end": int}
 
-    ``line_start`` / ``line_end`` are 1-indexed line numbers in the stripped
-    source, giving an approximate locator for where the chunk came from.
+    Each chunk is a verbatim slice of ``content`` without the blank lines before
+    it or the whitespace after it. The first line keeps its indentation unless
+    the slice begins inside that line, or the indentation would take the chunk
+    past ``chunk_size``.
+
+    ``line_start`` / ``line_end`` are the 1-indexed lines of ``content`` that
+    hold the chunk's first and last characters, so pass the text as read:
+    stripping it first shifts every number by the blank lines removed.
     Closet pointers use this to emit ``YYYY-MM-DD:L42-L78`` segments
     so retrieval can jump straight to the right span without opening the
     whole drawer.
@@ -916,13 +922,16 @@ def chunk_text(
     if not isinstance(min_chunk_size, int) or min_chunk_size < 0:
         raise ValueError(f"min_chunk_size must be a non-negative int, got {min_chunk_size!r}")
 
-    # Clean up
-    content = content.strip()
+    # Whitespace around the text is not filed. It is skipped, not cut off, so
+    # newline counts stay those of the real source. The first window begins at
+    # the text, not at its indentation, which could fill the window and leave
+    # too little text in it to file.
+    content = content.rstrip()
     if not content:
         return []
 
     chunks = []
-    start = 0
+    start = len(content) - len(content.lstrip())
     chunk_index = 0
 
     # Running newline tallies for the 1-indexed (line_start, line_end)
@@ -930,18 +939,14 @@ def chunk_text(
     # ``content.count("\n", 0, pos)`` full-prefix rescans, which were O(pos)
     # each and O(N*K) over K chunks: a 287 MB / ~433k-chunk file scanned
     # ~1.2e14 bytes and ran for days, indistinguishable from a hang.
-    # ``start`` and ``end`` each advance monotonically for any
+    # The first and last characters of the chunks each advance for any
     # ``chunk_overlap < chunk_size // 2`` (the default 800/100 config and
     # every sane override), so counting only the newly-scanned span is O(N)
     # total. Each position sequence keeps its own anchor; a backward step
-    # (a paragraph-boundary pull under a pathological near-``chunk_size``
-    # overlap, or a negative index) falls back to the exact full-prefix
-    # count. That fallback is defensive and does not fire on a terminating
-    # mine: the current windowing cannot send a filed chunk's ``start``
-    # backward without also entering a pre-existing infinite loop (overlap
-    # >= chunk_size // 2), so the else-branches read as uncovered. They keep
-    # every value byte-identical to the old form if the windowing ever gains
-    # a loop guard that admits backward steps.
+    # falls back to the exact full-prefix count. That fallback is defensive and
+    # does not fire on a terminating mine, so the else-branches read as
+    # uncovered: a backward step needs the windows to stop advancing
+    # (overlap > chunk_size // 2, rejected above).
     _nl_before_start = 0
     _start_anchor = 0
     _nl_before_end = 0
@@ -962,27 +967,35 @@ def chunk_text(
 
         chunk = content[start:end].strip()
         if len(chunk) >= min_chunk_size:
-            # 1-indexed line range in the stripped source.
-            # Approximate locator (±1 at boundaries is fine for "jump to
-            # roughly here"); exact-quote positioning is a future tier.
-            # ``str.count`` with bounds (not slicing) still avoids allocating
-            # a substring per chunk. The incremental anchors
-            # additionally avoid rescanning the whole prefix each time, the
-            # actual O(N*K) cost. Two anchors because ``start`` and
-            # ``end`` are distinct monotonic sequences; a backward step
-            # re-derives the value exactly from position 0.
-            if start >= _start_anchor:
-                _nl_before_start += content.count("\n", _start_anchor, start)
-                _start_anchor = start
+            # Where the text sits in the source. The windows overlap, so many
+            # begin inside a line's indentation: go back to the start of that
+            # line when only whitespace lies between and the chunk stays
+            # within ``chunk_size``.
+            text_start = content.find(chunk, start)
+            text_end = text_start + len(chunk)
+            line_pos = content.rfind("\n", max(end - chunk_size - 1, 0), text_start) + 1
+            if line_pos >= end - chunk_size and not content[line_pos:text_start].strip():
+                text_start = line_pos
+                chunk = content[text_start:text_end]
+
+            # ``str.count`` with bounds (not slicing) avoids allocating a
+            # substring per chunk. The incremental anchors additionally avoid
+            # rescanning the whole prefix each time, the actual O(N*K) cost.
+            # Two anchors because the first and last characters are distinct
+            # sequences; a backward step re-derives the value exactly from
+            # position 0.
+            if text_start >= _start_anchor:
+                _nl_before_start += content.count("\n", _start_anchor, text_start)
+                _start_anchor = text_start
                 line_start = _nl_before_start + 1
             else:
-                line_start = content.count("\n", 0, start) + 1
-            if end >= _end_anchor:
-                _nl_before_end += content.count("\n", _end_anchor, end)
-                _end_anchor = end
+                line_start = content.count("\n", 0, text_start) + 1
+            if text_end >= _end_anchor:
+                _nl_before_end += content.count("\n", _end_anchor, text_end)
+                _end_anchor = text_end
                 line_end = _nl_before_end + 1
             else:
-                line_end = content.count("\n", 0, end) + 1
+                line_end = content.count("\n", 0, text_end) + 1
             chunks.append(
                 {
                     "content": chunk,
@@ -1913,15 +1926,16 @@ def process_file(
     read_result = _read_text_no_follow(filepath, project_path)
     if read_result is None:
         return 0, "general", None
-    content, read_mtime, source_encoding = read_result
+    source_text, read_mtime, source_encoding = read_result
 
-    content = content.strip()
+    content = source_text.strip()
     if len(content) < effective_min:
         return 0, "general", "too_short"
 
     room = detect_room(filepath, content, rooms, project_path)
+    # The chunker gets the text as read: line numbers count from the real file.
     chunks = chunk_text(
-        content,
+        source_text,
         source_file,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
