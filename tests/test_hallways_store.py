@@ -98,9 +98,9 @@ class TestImport:
         original = json.dumps({"schema_version": 1, "hallways": RECORDS})
         json_path.write_text(original, "utf-8")
 
-        assert hallways_mod.delete_hallway("no_such_id") is False
+        assert hallways_mod.delete_hallway(RECORDS[1]["id"]) is True
 
-        assert hallways_mod.list_hallways() == RECORDS
+        assert hallways_mod.list_hallways() == [RECORDS[0]]
         assert not json_path.exists()
         kept = _kept(json_path.parent, "imported")
         assert len(kept) == 1
@@ -288,7 +288,14 @@ _record = st.fixed_dictionaries(
         "entity_a": st.sampled_from(_ENTITIES),
         "entity_b": st.sampled_from(_ENTITIES),
     },
-    optional={"co_occurrence_count": st.integers(min_value=0, max_value=9)},
+    # Records are stored verbatim, so a hand-edited count can be text, null
+    # or a float: both readings must agree on those too.
+    optional={
+        "co_occurrence_count": st.one_of(
+            st.integers(min_value=0, max_value=9),
+            st.sampled_from(["7", " 3", "2.5", "many", "", None, 4.5]),
+        )
+    },
 )
 
 
@@ -356,3 +363,132 @@ class TestEntityStrengthRecords:
         json_path.write_text(json.dumps({"hallways": RECORDS}), "utf-8")
         assert hallways_mod.entity_strength_records() == RECORDS
         assert not sqlite_path.exists()
+
+
+class TestOddRecords:
+    """``hallways.json`` is hand-editable and the store keeps records verbatim.
+
+    A read must not fail on what the first write would import or leave behind.
+    """
+
+    MIXED = [
+        None,
+        "junk",
+        7,
+        ["A", "B"],
+        dict(RECORDS[0]),
+        dict(RECORDS[1], co_occurrence_count="many"),
+        {"id": "h_str", "wing": "w", "entity_a": "C", "entity_b": "D", "co_occurrence_count": "9"},
+    ]
+
+    def _write(self, json_path, records):
+        json_path.write_text(json.dumps({"schema_version": 1, "hallways": records}), "utf-8")
+
+    def test_reads_before_the_import_skip_what_the_import_skips(self, store, caplog):
+        json_path, sqlite_path = store
+        self._write(json_path, self.MIXED)
+        records = [h for h in self.MIXED if isinstance(h, dict)]
+
+        with caplog.at_level("WARNING", logger="mempalace.hallways"):
+            assert hallways_mod.list_hallways() == records
+            assert hallways_mod.list_hallways("w") == [records[0], records[2]]
+        assert "skipped 4 non-record entries" in caplog.text
+        assert "junk" not in caplog.text
+        page, total = hallways_mod.list_hallways_page()
+        assert total == 3
+        assert [h["id"] for h in page] == ["h_str", RECORDS[0]["id"], RECORDS[1]["id"]]
+        assert hallways_mod.entity_strength_records() == records
+        assert not sqlite_path.exists()
+
+        # The first write imports exactly those records, and reads agree after it.
+        assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+        assert json_path.with_suffix(".sqlite3").exists()
+        assert not json_path.exists()
+        assert list(json_path.parent.glob("hallways.json.imported*"))
+        assert hallways_mod.list_hallways() == records
+        assert hallways_mod.list_hallways_page()[0] == page
+
+    @pytest.mark.parametrize(
+        "document",
+        [{"hallways": {"secret_key": 1}}, {"hallways": "abc"}, {"hallways": None}, "abc", 3],
+    )
+    def test_a_document_that_is_not_a_hallway_list_reads_as_empty(self, store, document):
+        json_path, _ = store
+        json_path.write_text(json.dumps(document), "utf-8")
+        assert hallways_mod.list_hallways() == []
+        assert hallways_mod.list_hallways("w") == []
+        assert hallways_mod.list_hallways_page("w") == ([], 0)
+
+    def test_undecodable_bytes_read_as_empty(self, store):
+        json_path, _ = store
+        json_path.write_bytes(b'{"hallways": [{"id": "h"}, \xff]}')
+        assert hallways_mod.list_hallways("w") == []
+
+    def test_a_byte_order_mark_reads_as_the_import_reads_it(self, store):
+        json_path, _ = store
+        json_path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"hallways": RECORDS}).encode())
+        assert hallways_mod.list_hallways() == RECORDS
+        assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+        assert json_path.with_suffix(".sqlite3").exists()
+        assert not json_path.exists()
+        assert list(json_path.parent.glob("hallways.json.imported*"))
+        assert hallways_mod.list_hallways() == RECORDS
+
+    @pytest.mark.parametrize("imported", [False, True])
+    def test_text_counts_do_not_break_prune_audit_or_tunnels(self, store, imported):
+        from mempalace.palace_audit import _analyze_hallways
+
+        json_path, _ = store
+        self._write(json_path, self.MIXED)
+        if imported:
+            assert hallways_mod.drop_wing_hallways("absent-test-wing") == 0
+            assert json_path.with_suffix(".sqlite3").exists()
+            assert not json_path.exists()
+            assert list(json_path.parent.glob("hallways.json.imported*"))
+
+        assert hallways_mod.prune_spelling_hallways()["total"] == 3
+        assert _analyze_hallways(hallways_mod.list_hallways())["total"] == 3
+        full = entity_tunnel_candidates(hallways_mod.list_hallways(), min_count=0)
+        assert full == entity_tunnel_candidates(hallways_mod.entity_strength_records(), min_count=0)
+
+    def test_a_wing_rename_merges_text_counts(self, store):
+        pair = {"entity_a": "A", "entity_b": "B"}
+        hallways_mod._save_hallways(
+            [
+                {"id": "a", "wing": "old", **pair, "co_occurrence_count": "3"},
+                {"id": "b", "wing": "new", **pair, "co_occurrence_count": 2},
+            ]
+        )
+        assert hallways_mod.rekey_hallway_wings({"old": "new"}) == 1
+        [merged] = hallways_mod.list_hallways("new")
+        assert merged["co_occurrence_count"] == 5
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (4, 4),
+        (2.9, 2),
+        (True, 1),
+        ("7", 7),
+        (" 3 ", 3),
+        ("2.5", 2),
+        ("many", 0),
+        ("", 0),
+        (None, 0),
+        (float("nan"), 0),
+        (float("inf"), 9223372036854775807),
+        ("1e999", 1),
+        ([1], 0),
+    ],
+)
+def test_hallway_count_reads_any_stored_count(value, expected):
+    assert hallways_mod.hallway_count({"co_occurrence_count": value}) == expected
+    assert hallways_mod.hallway_count({}) == 0
+    if value is None or isinstance(value, (str, int, float)):
+        conn = sqlite3.connect(":memory:")
+        try:
+            sql_count = conn.execute("SELECT CAST(? AS INTEGER)", (value,)).fetchone()[0]
+        finally:
+            conn.close()
+        assert expected == (0 if sql_count is None else sql_count)
