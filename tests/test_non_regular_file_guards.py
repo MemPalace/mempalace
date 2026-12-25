@@ -335,7 +335,7 @@ def test_repair_status_survives_a_fifo_that_becomes_reachable_mid_call(tmp_path)
     answer = json.loads(proc.stderr.split(_ANSWER_MARKER, 1)[1])
     # It got past the top gate, as the state requires, and still answered --
     # with the capacity report, not with the gate's own named-pipe verdict.
-    assert answer["keys"] == ["closets", "drawers"]
+    assert answer["keys"] == ["bad_max_seq_ids", "closets", "drawers"]
     assert "sqlite count:   (unreadable)" in answer["printed"]
     assert "named pipe" not in answer["printed"]
 

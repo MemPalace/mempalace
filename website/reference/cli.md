@@ -187,6 +187,24 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | `--from-sidecar` | Pre-corruption `chroma.sqlite3` to copy clean `max_seq_id` values from |
 | `--confirm-truncation-ok` | Override the truncation safety guard. Disables the abort that protects you when the collection layer returns fewer drawers than SQLite holds |
 
+### `mismatched types ... SQL type BLOB`
+
+A palace first written by an old ChromaDB release can hold a BLOB where the
+current one expects an integer. Writes and searches then fail with
+``Rust type `u64` (as SQL type `INTEGER`) is not compatible with SQL type `BLOB` ``,
+while `mempalace status`, which reads SQLite directly, still works.
+`mempalace repair-status` names the affected rows. Restore just those:
+
+```bash
+mempalace repair --mode max-seq-id --dry-run   # show the new values, write nothing
+mempalace repair --mode max-seq-id
+```
+
+This backs up `chroma.sqlite3` inside the palace, then rewrites only the bad
+`max_seq_id` rows. Drawers and embeddings are not touched, and writes that failed
+with this error but were queued are applied on the next open. Plain
+`mempalace repair` makes the same check first and stops after this repair.
+
 ### Rebuilding only the full-text index
 
 When search or `repair` reports a malformed FTS5 index (`malformed inverted
