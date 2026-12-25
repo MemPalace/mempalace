@@ -175,6 +175,16 @@ changes.
 
 ### Added
 
+- **`mine --mode convos` can leave Claude Code tool output out**
+  ([#3189](https://github.com/MemPalace/mempalace/issues/3189)). Set
+  `convo.tool_output` (or `MEMPALACE_CONVO_TOOL_OUTPUT`, or `--tool-output`
+  per run) to `omit` to file only the conversation: user and assistant text,
+  `AskUserQuestion` answers, and `ExitPlanMode` plans and approvals. Other tool
+  calls and results, and compaction summaries, are dropped. The default,
+  `capped`, files exactly what it did before. Drawers filed under `omit` carry
+  `convo_tool_output: "omit"`, and a transcript filed under the other setting
+  is re-mined instead of skipped. Other transcript formats are unaffected.
+
 - **MCP tools state `openWorldHint: false`, and additive writers state `destructiveHint: false`.**
   - **Defaults:** MCP defaults both hints to `true`, so every tool used to look
     open-world and every writer destructive. The spec names a memory store as

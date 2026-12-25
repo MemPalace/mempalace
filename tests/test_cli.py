@@ -885,6 +885,7 @@ def test_cmd_mine_convos_mode(mock_config_cls):
             dry_run=True,
             extract_mode="general",
             include_subagents=False,
+            tool_output=None,
         )
 
 
@@ -964,6 +965,28 @@ def test_cmd_mine_convos_mode_threads_include_subagents_flag(mock_config_cls):
         cmd_mine(args)
         kwargs = mock_mine.call_args.kwargs
         assert kwargs["include_subagents"] is True
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_mine_convos_mode_threads_tool_output_flag(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        dir="/chats",
+        palace=None,
+        mode="convos",
+        wing="mywing",
+        agent="me",
+        limit=10,
+        dry_run=True,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+        include_subagents=False,
+        tool_output="omit",
+    )
+    with patch("mempalace.convo_miner.mine_convos") as mock_mine:
+        cmd_mine(args)
+    assert mock_mine.call_args.kwargs["tool_output"] == "omit"
 
 
 @patch("mempalace.cli.MempalaceConfig")

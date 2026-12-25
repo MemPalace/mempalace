@@ -235,6 +235,7 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 dry_run=dry_run,
                 extract_mode=payload.get("extract") or "exchange",
                 include_subagents=bool(payload.get("include_subagents")),
+                tool_output=payload.get("tool_output"),
             )
         elif mode == "extract":
             from .format_miner import mine_formats

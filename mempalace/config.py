@@ -1001,6 +1001,39 @@ class MempalaceConfig:
         return parse_bool(value) is True
 
     @property
+    def convo_tool_output(self) -> str:
+        """How the conversation miner files Claude Code tool calls and results.
+
+        ``capped`` (default) keeps a one-line summary of each call and a
+        size-capped copy of each result. ``omit`` keeps only the conversation:
+        user and assistant text, AskUserQuestion answers and ExitPlanMode plans
+        and approvals. Set with ``convo.tool_output`` or
+        ``MEMPALACE_CONVO_TOOL_OUTPUT``; ``mine --tool-output`` overrides both.
+        An unrecognised value keeps the default, with a warning.
+        """
+        from .normalize import DEFAULT_TOOL_OUTPUT, TOOL_OUTPUT_MODES
+
+        source = "MEMPALACE_CONVO_TOOL_OUTPUT"
+        value = env_str(source)
+        if value is None:
+            source = "convo.tool_output"
+            convo = self._file_config.get("convo")
+            value = convo.get("tool_output") if isinstance(convo, dict) else None
+        if value is None:
+            return DEFAULT_TOOL_OUTPUT
+        if isinstance(value, str) and value.strip().lower() in TOOL_OUTPUT_MODES:
+            return value.strip().lower()
+        if first_time("config", "tool-output", source, repr(value)):
+            logger.warning(
+                "%s=%r is not one of %s; using %r",
+                source,
+                value,
+                ", ".join(TOOL_OUTPUT_MODES),
+                DEFAULT_TOOL_OUTPUT,
+            )
+        return DEFAULT_TOOL_OUTPUT
+
+    @property
     def hall_keywords(self):
         """Mapping of hall names to keyword lists."""
         return self._file_config.get("hall_keywords", DEFAULT_HALL_KEYWORDS)

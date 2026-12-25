@@ -216,7 +216,7 @@ def _mine_args_forwardable(args, include_ignored) -> bool:
     """Only forward mines the ``mempalace_mine`` MCP tool can express.
 
     Flags the tool has no parameters for (kg-extract, disabling gitignore,
-    chunking overrides, origin redetection, explicit backend) keep the
+    chunking overrides, origin redetection, tool-output, explicit backend) keep the
     direct path — where a held writer lease still surfaces as the existing
     MineAlreadyRunning error rather than being silently dropped.
     """
@@ -227,6 +227,8 @@ def _mine_args_forwardable(args, include_ignored) -> bool:
     if include_ignored and (getattr(args, "mode", None) or "projects") != "projects":
         return False
     if getattr(args, "max_chunks_per_file", None) is not None:
+        return False
+    if getattr(args, "tool_output", None) is not None:
         return False
     if _backend_arg(args):
         return False

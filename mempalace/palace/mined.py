@@ -26,14 +26,24 @@ def _metadata_matches_extract_mode(meta: dict, extract_mode: Optional[str]) -> b
     return extract_mode == "exchange" and meta.get("ingest_mode") in (None, "convos")
 
 
-def _meta_is_current(meta: dict, extract_mode: Optional[str]) -> bool:
+def _meta_is_current(
+    meta: dict, extract_mode: Optional[str], tool_output: Optional[str] = None
+) -> bool:
     """True when a drawer was filed by the current pipeline for its scope.
 
     Pre-v2 drawers have no ``normalize_version`` and count as stale. In a
     convo scope with a ``CHUNKER_VERSIONS`` entry a missing or older stamp
     is stale too, so a chunker fix re-mines conversation files without
     touching project files.
+
+    With ``tool_output`` set (the convo miner's setting), a drawer filed
+    under a different setting is stale too: a missing stamp reads as the
+    default.
     """
+    if tool_output is not None and (
+        meta.get(CONVO_TOOL_OUTPUT_KEY, DEFAULT_TOOL_OUTPUT) != tool_output
+    ):
+        return False
     # An explicit null (or any non-number) is stale, never a TypeError that
     # aborts the whole prefetch: file_already_mined treats it as stale too.
     version = meta.get("normalize_version", 1)
@@ -63,6 +73,23 @@ def _is_comparable(meta: dict, extract_mode: Optional[str] = None) -> bool:
     return all(meta.get(key) is None or _is_plain_number(meta[key]) for key in keys)
 
 
+def _tool_output_conflicts(meta: dict, tool_output: Optional[str]) -> bool:
+    """True for a convo drawer filed under a ``tool_output`` other than ``tool_output``.
+
+    A completed re-file rewrites every drawer whose stamp changed (the stamp
+    is not one of ``write_file_drawers``' re-file state keys), so once the
+    registry row is written the file's drawers all carry its setting. A
+    drawer that disagrees is left by a switch cut off before that row: the
+    row still names the old setting and would otherwise vouch for drawers it
+    no longer describes, so the source counts as not mined.
+    """
+    return (
+        tool_output is not None
+        and meta.get("ingest_mode") == "convos"
+        and meta.get(CONVO_TOOL_OUTPUT_KEY, DEFAULT_TOOL_OUTPUT) != tool_output
+    )
+
+
 # Every metadata key the mined-set checks below read.
 _MINED_SCAN_KEYS = (
     "source_file",
@@ -74,6 +101,7 @@ _MINED_SCAN_KEYS = (
     "normalize_version",
     "convo_chunker_version",
     "general_extractor_version",
+    CONVO_TOOL_OUTPUT_KEY,
     "wing",
 )
 
@@ -168,6 +196,7 @@ def file_already_mined(
     check_source_fingerprint: bool = False,
     *,
     wing: Optional[str] = None,
+    tool_output: Optional[str] = None,
 ) -> bool:
     """Check if a file has already been filed in the palace.
 
@@ -201,6 +230,9 @@ def file_already_mined(
     When ``wing`` is supplied, only that wing's drawers establish freshness
     and completion. Copies retained in other wings cannot complete a partial
     destination generation or prevent its legacy upgrade.
+
+    When ``tool_output`` is supplied (convo miner), only drawers filed under
+    that setting count, so changing it re-mines the source.
 
     A drawer whose metadata carries ``chunk_total`` is only
     counted toward a match once its stored_mtime group has accumulated at
@@ -258,10 +290,10 @@ def file_already_mined(
                 continue
             if owner is not None and not owns(owner, meta):
                 continue
-            if not _is_comparable(meta, extract_mode):
+            if not _is_comparable(meta, extract_mode) or _tool_output_conflicts(meta, tool_output):
                 unprovable = True
                 continue
-            if not _meta_is_current(meta, extract_mode):
+            if not _meta_is_current(meta, extract_mode, tool_output):
                 continue
             stored_mtime = meta.get("source_mtime")
             if check_source_fingerprint:
@@ -300,6 +332,7 @@ def prefetch_mined_set(
     *,
     source_fingerprints: bool = False,
     wing: Optional[str] = None,
+    tool_output: Optional[str] = None,
 ) -> dict[str, Optional[Union[float, str]]]:
     """Pre-fetch source_file -> stored source state for files already mined
     at the current NORMALIZE_VERSION, in one bulk pass instead of one
@@ -317,6 +350,7 @@ def prefetch_mined_set(
     so conversation mines skip per extraction mode rather than per source file.
     ``wing`` additionally limits freshness and completion to that wing, like
     the lock-held check, so preserved copies in other wings stay independent.
+    ``tool_output`` likewise mirrors the lock-held check.
 
     Completeness mirrors :func:`file_already_mined`'s ``chunk_total`` rule:
     a source that only has a mid-file partial (surviving drawers
@@ -365,10 +399,10 @@ def prefetch_mined_set(
             return
         if not _metadata_matches_extract_mode(meta, extract_mode):
             return
-        if not _is_comparable(meta, extract_mode):
+        if not _is_comparable(meta, extract_mode) or _tool_output_conflicts(meta, tool_output):
             unprovable.add(src)
             return
-        if not _meta_is_current(meta, extract_mode):
+        if not _meta_is_current(meta, extract_mode, tool_output):
             return
         if source_fingerprints:
             state_key = meta.get("source_fingerprint")
