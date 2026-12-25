@@ -774,6 +774,47 @@ class TestForwardSearchToHub:
         assert cli._forward_search_to_hub(_search_args(), palace) is True
         assert len(fake_hub.requests) == 1
 
+    @pytest.mark.parametrize("legacy_hub", [True, False], ids=["legacy-hub", "pinned-hub"])
+    def test_cmd_search_checks_e5_vector_space(
+        self, isolated_home, fake_hub, monkeypatch, legacy_hub
+    ):
+        from mempalace import searcher
+        from mempalace.generic_onnx_embedding import GenericONNXEmbedding
+
+        palace = str(isolated_home / "palace")
+        config_dir = isolated_home / ".mempalace"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.json").write_text(
+            json.dumps(
+                {"embedding_model": "e5-small", "embedding_device": "cpu", "embedding_threads": 2}
+            )
+        )
+
+        def unexpected_model_load(_self):
+            pytest.fail("Checking the E5 fingerprint loaded the model")
+
+        monkeypatch.setattr(GenericONNXEmbedding, "_lazy_load", unexpected_model_load)
+        # Captured from the pre-pin Hub with the same file configuration.
+        legacy_fingerprint = "1199f1b7ac5fc158c1bc5843c3e3e2bf5d8a1b717c69ccd82412a0b160468b05"
+        _register_hub(
+            palace, fake_hub, search_config_fingerprint=legacy_fingerprint if legacy_hub else None
+        )
+        direct_calls = []
+        monkeypatch.setattr(searcher, "search", lambda **kwargs: direct_calls.append(kwargs))
+        args = _search_args(palace=palace)
+        assert cli._search_args_forwardable(args)
+
+        cli.cmd_search(args)
+
+        if legacy_hub:
+            assert fake_hub.requests == []
+            (call,) = direct_calls
+            assert call["palace_path"] == palace
+        else:
+            assert direct_calls == []
+            (request,) = fake_hub.requests
+            assert request["params"]["name"] == "mempalace_search"
+
     def test_hub_start_environment_drift_keeps_direct_path(
         self, isolated_home, fake_hub, monkeypatch
     ):

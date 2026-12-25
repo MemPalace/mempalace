@@ -665,6 +665,13 @@ class MempalaceConfig:
         from .hub_client import SEARCH_SETTINGS, search_setting_in_scope
 
         effective = {"backend": backend, "embedding_model": embedding_model}
+        if embedding_model == "e5-small":
+            from .generic_onnx_embedding import e5_small_ef
+
+            # A pre-pin Hub uses the same config name but can open legacy E5
+            # collections that the current embedder must reject. The preset's
+            # identity is available before its tokenizer and weights are loaded.
+            effective["embedding_identity"] = e5_small_ef().identity
         if backend_resolution_error is not None:
             effective["backend_resolution_error"] = backend_resolution_error
         if embedding_model_error is not None:
