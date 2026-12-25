@@ -598,6 +598,30 @@ def _claim_mine_slot(cmd: list[str]) -> Optional[Path]:
         return None
 
 
+def _open_child_log(path: Path):
+    """Open ``path`` for a child's output so that each write lands at its end.
+
+    On Windows append mode belongs to the process that opened the file. A child
+    that inherits such a handle writes at a fixed offset, over any line logged
+    since. A handle with append access only has no such offset.
+    """
+    if os.name != "nt":
+        return open(path, "a")
+    import _winapi
+    import msvcrt
+
+    handle = _winapi.CreateFile(
+        str(path),
+        0x4 | 0x80 | 0x100000,  # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        0x7,  # shared for reading, writing and deleting
+        0,
+        4,  # OPEN_ALWAYS
+        0x80,  # FILE_ATTRIBUTE_NORMAL
+        0,
+    )
+    return os.fdopen(msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_APPEND), "a")
+
+
 def _spawn_mine(cmd: list, prepare: Optional[Callable[[], None]] = None) -> bool:
     """Spawn a mine subprocess if no live mine is already targeting it.
 
@@ -619,7 +643,7 @@ def _spawn_mine(cmd: list, prepare: Optional[Callable[[], None]] = None) -> bool
         return False
     child_env = os.environ.copy()
     child_env[_MINE_PID_FILE_ENV] = str(pid_file)
-    with open(log_path, "a") as log_f:
+    with _open_child_log(log_path) as log_f:
         popen_kwargs = _detached_popen_kwargs()
         try:
             if prepare is not None:
@@ -1233,7 +1257,7 @@ def _mine_sync():
                     # Daemon accepted context — don't fall back (would double-mine).
                     _log(f"Daemon sync mine submission failed: {exc}")
                 continue
-            with open(log_path, "a") as log_f:
+            with _open_child_log(log_path) as log_f:
                 subprocess.run(
                     _mempalace_command("mine", mine_dir, "--mode", mode),
                     stdout=log_f,
@@ -1575,9 +1599,16 @@ def _apply_diary_checkpoint(payload: dict) -> Optional[bool]:
         "topic": str(payload.get("topic") or "checkpoint"),
         "wing": str(payload.get("wing") or ""),
     }
-    handled, result = forward_tool_call(
-        MempalaceConfig().palace_path, "mempalace_diary_write", arguments
-    )
+    if payload.get("id"):
+        # Lets a retry recognise an entry filed by a child that died before it
+        # could remove its payload, whichever process filed it.
+        arguments["idempotency_key"] = str(payload["id"])
+    palace_path = MempalaceConfig().palace_path
+    handled, result = forward_tool_call(palace_path, "mempalace_diary_write", arguments)
+    if handled and "Unknown parameter 'idempotency_key'" in str((result or {}).get("error")):
+        # A hub still running an older version refuses the key before it writes.
+        plain = {k: v for k, v in arguments.items() if k != "idempotency_key"}
+        handled, result = forward_tool_call(palace_path, "mempalace_diary_write", plain)
     if handled and result is None:
         # The hub took the request but gave no readable answer. The entry may
         # already be filed, so it is not written again; the save marker stays
@@ -1587,11 +1618,7 @@ def _apply_diary_checkpoint(payload: dict) -> Optional[bool]:
     if handled:
         _log("Diary checkpoint forwarded to the palace hub")
     else:
-        # The key lets a retry recognise an entry filed by a child that died
-        # before it could remove its payload.
-        result = _diary_write_in_process(
-            {**arguments, "idempotency_key": str(payload.get("id") or "")}
-        )
+        result = _diary_write_in_process(arguments)
     if not isinstance(result, dict) or result.get("success") is not True:
         # The save marker stays put, so the next Stop files a fresh checkpoint.
         error = result.get("error", "unknown") if isinstance(result, dict) else "invalid result"

@@ -290,6 +290,58 @@ def test_a_retry_reuses_the_key_of_the_first_attempt(tmp_path, monkeypatch, spaw
     assert len(keys) == 2 and keys[0] and keys[0] == keys[1]
 
 
+@pytest.mark.parametrize("routes", [("hub", "hub"), ("here", "hub"), ("hub", "here")])
+def test_a_retry_through_the_other_writer_files_nothing_new(
+    tmp_path, monkeypatch, spawned, collection, routes
+):
+    """The same crash, with a hub serving the palace for one attempt or both."""
+    served = iter(routes)
+
+    def forward(_palace_path, name, arguments, **_kwargs):
+        if next(served) == "here":
+            return False, None
+        refusal, result = mcp_server.call_tool(1, {"name": name, "arguments": arguments})
+        assert refusal is None, refusal
+        return True, result
+
+    monkeypatch.setattr(hub_client, "forward_tool_call", forward)
+    monkeypatch.setattr(mcp_server, "_get_collection", lambda **_kw: collection)
+    monkeypatch.setattr(mcp_server, "_mcp_tool_preflight_refusal", lambda *_a: None)
+    monkeypatch.setattr(mcp_server, "_acquire_mcp_writer_lock", lambda: (True, ""))
+    monkeypatch.setattr(mcp_server, "_release_mcp_writer_lock", lambda: None)
+    _end_session(monkeypatch, _transcript(tmp_path, "s"))
+    [payload] = _payloads()
+    before = payload.read_text(encoding="utf-8")
+    _run_checkpoint(monkeypatch, spawned[0])
+    filed = collection.get()
+    assert filed["ids"]
+    payload.write_text(before, encoding="utf-8")
+
+    _run_checkpoint(monkeypatch, spawned[0])
+    assert next(served, None) is None, "both attempts ran"
+    assert collection.get() == filed
+    assert _payloads() == []
+
+
+def test_a_hub_that_does_not_know_the_key_still_files_the_checkpoint(
+    tmp_path, monkeypatch, spawned, diary
+):
+    calls = []
+
+    def older_hub(_palace_path, name, arguments, **_kwargs):
+        calls.append(arguments)
+        if "idempotency_key" in arguments:
+            error = f"Unknown parameter 'idempotency_key' for tool {name}"
+            return True, {"success": False, "error": error}
+        return True, {"success": True, "entry_id": "e1"}
+
+    monkeypatch.setattr(hub_client, "forward_tool_call", older_hub)
+    _end_session(monkeypatch, _transcript(tmp_path, "s"))
+    _run_checkpoint(monkeypatch, spawned[0])
+    assert len(calls) == 2 and calls[1]["entry"] == calls[0]["entry"]
+    assert _payloads() == []
+
+
 def test_a_checkpoint_the_hub_never_answered_is_not_sent_twice(
     tmp_path, monkeypatch, spawned, diary
 ):
