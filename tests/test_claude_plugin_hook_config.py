@@ -1,6 +1,10 @@
 """Schema tests for Claude plugin hook config: timeout must be bounded."""
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -120,13 +124,112 @@ def test_session_end_hook_uses_background_wrapper(hook_config: dict) -> None:
 
 
 @pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
-def test_plugin_hooks_normalize_wrapper_paths_for_bash(
+def test_plugin_hooks_call_wrapper_with_plain_bash(
     hook_config: dict, event: str, wrapper: str
 ) -> None:
-    """Plugin hooks must preserve wrappers without passing Windows paths as bash source."""
+    """Each hook runs its wrapper as ``bash "<path>"``, with no nested quoting.
+
+    Claude Code runs a hook command through Git Bash on Windows when it finds
+    it, and through PowerShell when it does not. A ``bash -c '...'`` wrapper
+    survives the first and not the second: PowerShell splits the nested quotes
+    and the path reaches bash with every separator stripped (#3167).
+    """
     command = hook_config["hooks"][event][0]["hooks"][0]["command"]
 
-    assert command == (
-        "bash -c 'script=${1//\\\\//}; exec bash \"$script\"' -- "
-        f'"${{CLAUDE_PLUGIN_ROOT}}/hooks/{wrapper}"'
+    assert command == f'bash "${{CLAUDE_PLUGIN_ROOT}}/hooks/{wrapper}"'
+
+
+def _windows_bash() -> str | None:
+    """A bash that runs Windows scripts (Git Bash), never the WSL launcher."""
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+        return found
+    git = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git"
+    for candidate in (git / "bin" / "bash.exe", git / "usr" / "bin" / "bash.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _fake_plugin_root(tmp_path: Path) -> Path:
+    """A plugin root with a space in its path whose wrappers leave a marker."""
+    root = tmp_path / "plugin cache" / "mempalace" / "9.9.9"
+    hooks = root / "hooks"
+    hooks.mkdir(parents=True)
+    for wrapper in WRAPPER_SCRIPTS.values():
+        (hooks / wrapper).write_text(
+            '#!/bin/bash\nhere="${BASH_SOURCE[0]%/*}"\nprintf ran > "$here/' + wrapper + '.ran"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+    return root
+
+
+def _host_command(hook_config: dict, event: str, plugin_root: str) -> str:
+    # Claude Code substitutes ${CLAUDE_PLUGIN_ROOT} into the text before the
+    # shell parses it.
+    command = hook_config["hooks"][event][0]["hooks"][0]["command"]
+    return command.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
+
+
+@pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
+def test_plugin_hook_command_runs_under_bash_host(
+    hook_config: dict, event: str, wrapper: str, tmp_path: Path
+) -> None:
+    """The command reaches the wrapper when the host shell is bash.
+
+    Under Git Bash Claude Code substitutes forward-slash paths, so the root is
+    passed in POSIX form, as it is on macOS and Linux.
+    """
+    bash = _windows_bash() if sys.platform == "win32" else shutil.which("bash")
+    if bash is None:
+        pytest.skip("no bash available")
+    root = _fake_plugin_root(tmp_path)
+
+    result = subprocess.run(
+        [bash, "-c", _host_command(hook_config, event, root.as_posix())],
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
+
+    assert result.returncode == 0, result.stderr
+    assert (root / "hooks" / f"{wrapper}.ran").read_text() == "ran"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell host is the Windows fallback")
+@pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
+def test_plugin_hook_command_runs_under_powershell_host(
+    hook_config: dict, event: str, wrapper: str, tmp_path: Path
+) -> None:
+    """The command reaches the wrapper when the host shell is PowerShell (#3167).
+
+    Claude Code falls back to PowerShell when it does not find Git Bash, and
+    substitutes the root with native backslashes there. ``bash`` must still
+    resolve to a Windows bash for any bash wrapper to work, so the test puts
+    one first on PATH, as on the machine in the report.
+    """
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    bash = _windows_bash()
+    if powershell is None or bash is None:
+        pytest.skip("needs PowerShell and a Windows bash")
+    root = _fake_plugin_root(tmp_path)
+    env = dict(os.environ)
+    env["PATH"] = str(Path(bash).parent) + os.pathsep + env.get("PATH", "")
+
+    result = subprocess.run(
+        [
+            powershell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _host_command(hook_config, event, str(root)),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / "hooks" / f"{wrapper}.ran").read_text() == "ran"

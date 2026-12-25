@@ -1,11 +1,11 @@
-"""Fast semantic index powered by local `embeddinggemma-2` (`http://127.0.0.1:8011/v1`).
+"""Fast semantic index powered by a local embedding server.
 
 Embeds all MemPalace production functions, files, open PRs, open issues, and recent
-develop commits in ~1.5 seconds (~900 docs/sec) to provide:
+develop commits in one batched pass to provide:
 1. Semantic PR<->Issue & duplicate PR candidate retrieval (replaces crude lexical pre-filter)
 2. Semantic Issue->File retrieval across all repository modules
 3. Existing-helper & sibling-handler lookup for PR diffs (surfaces duplicated helpers
-   like `fsio.atomic_write_json` or adjacent sibling handlers for Neon wave audits)
+   like `fsio.atomic_write_json` or adjacent sibling handlers for review wave audits)
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class HelperMatch:
 
 
 class SemanticBacklogIndex:
-    """In-memory 768-dim cosine index backed by local `embeddinggemma-2`."""
+    """In-memory cosine index backed by a local embedding server."""
 
     def __init__(
         self,
@@ -64,12 +64,12 @@ class SemanticBacklogIndex:
         self.commit_vecs: list[list[float]] = []
 
     def ensure_repo_indexed(self) -> bool:
-        """Probe embeddinggemma-2 and embed repo files + production symbols once."""
+        """Probe the embedding server and embed repo files + production symbols once."""
         if self.available and self.file_vecs:
             return True
         probe = self.embed_client.probe()
         if not probe.ok:
-            logger.info("embeddinggemma-2 unavailable (%s); semantic index disabled", probe.error)
+            logger.info("Embedding server unavailable (%s); semantic index disabled", probe.error)
             self.available = False
             return False
 
