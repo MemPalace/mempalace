@@ -141,7 +141,7 @@ mempal_expand_home() {
 # mempalace.paths.config_dir uses: $MEMPALACE_CONFIG_DIR, a ~/.mempalace
 # that holds settings, $XDG_CONFIG_HOME/mempalace (absolute values only),
 # ~/.config/mempalace. A palace in ~/.mempalace without settings has no
-# auto_save to offer, so it does not hide the XDG file here (#3227).
+# auto_save to offer, so it does not hide the XDG file here.
 mempal_config_file() {
     case "${MEMPALACE_CONFIG_DIR:-}" in
         *[![:space:]]*)
