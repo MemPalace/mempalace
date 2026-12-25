@@ -32,7 +32,7 @@ mempalace mine ~/projects/myapp --limit 100
 mempalace mine ~/projects/myapp --dry-run
 ```
 
-A file can be mined into more than one wing. With `--wing`, that wing gets its own copy, and the copies in other wings stay as they are until you mine them again. Without `--wing`, a file that is already filed stays, and is updated, in the wing that holds it; only new files go to the project's own wing. The summary names the other wings.
+A file can be mined into more than one wing. With `--wing`, that wing gets its own copy, and the copies in other wings stay as they are until you mine them again. Without `--wing`, a file that is already filed stays, and is updated, in the wing that holds it; only new files go to the project's own wing. The summary names the wings where files stayed or, with `--wing`, the wings that also hold the files it just filed.
 
 ### Conversations Mode
 

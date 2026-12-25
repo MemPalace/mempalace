@@ -233,6 +233,52 @@ def test_an_interrupted_second_copy_is_finished_by_the_next_mine(tree, monkeypat
         assert tree.closet_wings(path) == {"parent", "sub"}
 
 
+@pytest.mark.parametrize("wing", ["sub", None])
+def test_llm_closets_are_rebuilt_per_copy(tree, monkeypatch, wing):
+    from mempalace import closet_llm
+
+    tree.mine(tree.root, "parent")
+    tree.mine(tree.sub, "sub")
+    # The same wing in another spelling is still the same copy.
+    respelled = next(iter(tree.rows(tree.a, "sub")))
+    get_collection(tree.palace).update(ids=[respelled], metadatas=[{"wing": "Sub"}])
+    requests = []
+
+    def call_llm(_cfg, source, name, _room, content):
+        requests.append((os.path.basename(source), name.lower(), content))
+        return {"topics": ["rebuilt"], "quotes": [], "summary": ""}, None
+
+    monkeypatch.setattr(closet_llm, "_call_llm", call_llm)
+    cfg = closet_llm.LLMConfig(endpoint="http://127.0.0.1:11434/v1", model="m")
+    closet_llm.regenerate_closets(tree.palace, wing=wing, cfg=cfg)
+
+    wings = [wing] if wing else ["parent", "sub"]
+    assert sorted(request[:2] for request in requests) == [
+        (path.name, name) for path in (tree.a, tree.b) for name in wings
+    ]
+    for path in (tree.a, tree.b):
+        got = get_closets_collection(tree.palace).get(
+            where={"source_file": str(path.resolve())}, include=["documents", "metadatas"]
+        )
+        rebuilt = {
+            meta["wing"].lower(): ("generated_by" in meta, doc)
+            for meta, doc in zip(got["metadatas"], got["documents"])
+        }
+        assert {name: llm for name, (llm, _) in rebuilt.items()} == {
+            "parent": wing is None,
+            "sub": True,
+        }
+        for name in wings:
+            # One copy's text in the request, and that copy's drawers in the closet.
+            rows = {i: row for i, row in tree.rows(path).items() if row[1]["wing"].lower() == name}
+            (content,) = [r[2] for r in requests if r[:2] == (path.name, name)]
+            assert sorted(content.split("\n\n")) == sorted(
+                "\n\n".join(doc for doc, _ in rows.values()).split("\n\n")
+            )
+            pointed = rebuilt[name][1].splitlines()[0].rsplit("→", 1)[1].split(",")
+            assert set(pointed) <= set(rows)
+
+
 def test_neighbor_context_comes_from_the_copy_of_the_hit():
     from mempalace.searcher import _enrich_closet_hits
 

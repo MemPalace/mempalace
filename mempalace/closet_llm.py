@@ -46,6 +46,7 @@ import urllib.parse
 from typing import Optional
 
 from . import paths
+from .config import normalize_wing_name
 from .llm_client import (
     endpoint_is_local,
     external_use_accepted_by_env,
@@ -314,7 +315,10 @@ def _regenerate_closets_owned(
     # Paginate the fetch — a single get(limit=total, ...) blows through
     # SQLite's SQLITE_MAX_VARIABLE_NUMBER (32766) on large palaces and
     # crashes inside chromadb.
+    # A file mined into two wings has a copy in each: one request and one set of
+    # closets per copy. Two spellings of a wing are one wing.
     by_source: dict = {}
+    source_wings: dict = {}  # source file -> every wing that holds it, by slug
     # A wing reads every spelling its project was filed under.
     wings = set(palace_wing_aliases(wing, drawers_col)) if wing else None
     batch_size = 5000
@@ -327,16 +331,19 @@ def _regenerate_closets_owned(
         for doc_id, doc, meta in zip(ids, batch["documents"], batch["metadatas"]):
             meta = meta or {}
             source = meta.get("source_file", "unknown")
-            w = meta.get("wing", "")
+            w = meta.get("wing") or ""
+            slug = normalize_wing_name(w) or w
+            source_wings.setdefault(source, {}).setdefault(slug, w)
             if wings is not None and w not in wings:
                 continue
-            if source not in by_source:
-                by_source[source] = {"drawer_ids": [], "content": [], "meta": meta}
-            by_source[source]["drawer_ids"].append(doc_id)
-            by_source[source]["content"].append(doc)
+            data = by_source.setdefault(
+                (source, slug), {"drawer_ids": [], "content": [], "meta": meta}
+            )
+            data["drawer_ids"].append(doc_id)
+            data["content"].append(doc)
         offset += len(ids)
 
-    sources = list(by_source.keys())
+    sources = list(by_source)
     if sample > 0:
         sources = sources[:sample]
 
@@ -351,8 +358,8 @@ def _regenerate_closets_owned(
     total_input = 0
     total_output = 0
 
-    for i, source in enumerate(sources, 1):
-        data = by_source[source]
+    for i, (source, slug) in enumerate(sources, 1):
+        data = by_source[source, slug]
         content = "\n\n".join(data["content"])
         meta = data["meta"]
         w = meta.get("wing", "")
@@ -384,7 +391,8 @@ def _regenerate_closets_owned(
         # purge+upsert cycle and leaves mixed regex/LLM lines.
         with mine_lock(source):
             assert closets_col is not None
-            purge_file_closets(closets_col, source)
+            other_wings = [name for key, name in source_wings[source].items() if key != slug]
+            purge_file_closets(closets_col, source, *other_wings)
             upsert_closet_lines(
                 closets_col,
                 closet_id_base,
@@ -430,7 +438,12 @@ if __name__ == "__main__":
         help="Path to the palace",
     )
     parser.add_argument("--wing", default=None, help="Limit to one wing")
-    parser.add_argument("--sample", type=int, default=0, help="Only process first N source files")
+    parser.add_argument(
+        "--sample",
+        type=int,
+        default=0,
+        help="Only process first N source files (a file counts once per wing that holds it)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="List work without calling the LLM")
     parser.add_argument(
         "--endpoint",
