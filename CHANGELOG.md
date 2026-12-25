@@ -35,6 +35,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   text "3" plus 2 becomes 5); an unparseable count such as "many"
   still stops the merge and rolls back. ([#2270](https://github.com/MemPalace/mempalace/issues/2270))
 
+- **A mined project file that shrinks below `min_chunk_size` no longer keeps
+  its old drawers searchable.** The project miner returned early for content
+  that short, before the lock and the stale-drawer prune, so the next mine
+  left the old drawers and closets in place, and `sync --apply` kept them
+  because the file still exists. A short file with drawers filed under its
+  path now goes through the normal re-mine prune with zero new drawers: its
+  drawers, closets and AAAK summaries are removed the same way, and other
+  producers' drawers under the path are kept. A short file with nothing filed
+  is still skipped before the lock. Conversation mining was not affected: its
+  chunker keeps short text, so a shrunk transcript is re-filed and its old
+  text journaled. Based on
+  [#2609](https://github.com/MemPalace/mempalace/pull/2609) by
+  [fkaethner-lang](https://github.com/fkaethner-lang).
+  ([#2608](https://github.com/MemPalace/mempalace/issues/2608))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
