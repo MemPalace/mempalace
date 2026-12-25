@@ -355,6 +355,8 @@ def _print_hub_sync_report(report: dict, dry_run: bool) -> None:
     print(f"  Scanned:        {report['scanned']}")
     print(f"  Kept:           {report['kept']}")
     print(f"  Gitignored:     {report['gitignored']}  {removed_suffix}")
+    if report.get("excluded"):
+        print(f"  Excluded:       {report['excluded']}  {removed_suffix[:-1]}: exclude_patterns)")
     print(f"  Missing:        {report['missing']}  {removed_suffix}")
     print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
@@ -368,9 +370,10 @@ def _print_hub_sync_report(report: dict, dry_run: bool) -> None:
     if by_source:
         top = sorted(by_source.items(), key=lambda kv: -kv[1])[:5]
         label = "Top sources to remove" if dry_run else "Top sources removed"
+        reasons = report.get("reason_by_source") or {}
         print(f"\n  {label}:")
         for src, n in top:
-            print(f"    {src}  ({n})")
+            print(f"    {src}  ({n})  {reasons.get(src, '')}".rstrip())
 
     if report["unresolved"]:
         print("\n  Unresolved drawers are kept: nothing here could show their source file is gone.")
@@ -383,8 +386,11 @@ def _print_hub_sync_report(report: dict, dry_run: bool) -> None:
             if rest:
                 print(f"    and {rest} more source file(s)")
 
+    for note in report.get("notes") or []:
+        print(f"\n  Note: {note}")
+
     if dry_run:
-        if report["gitignored"] + report["missing"] > 0:
+        if report["gitignored"] + report.get("excluded", 0) + report["missing"] > 0:
             print("\n  Re-run with --apply to commit these deletions.")
     else:
         print(

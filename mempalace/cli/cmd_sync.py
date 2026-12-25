@@ -4,7 +4,7 @@ if __name__ != "mempalace.cli":
 
 
 def cmd_sync(args):
-    """Prune drawers whose source files are gitignored, deleted, or moved."""
+    """Prune drawers whose source files are gitignored, excluded, deleted, or moved."""
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
 
     routing = _resolve_cli_write_routing_or_exit(
@@ -100,6 +100,8 @@ def cmd_sync(args):
     print(f"  Scanned:        {report['scanned']}")
     print(f"  Kept:           {report['kept']}")
     print(f"  Gitignored:     {report['gitignored']}  {removed_suffix}")
+    if report.get("excluded"):
+        print(f"  Excluded:       {report['excluded']}  {removed_suffix[:-1]}: exclude_patterns)")
     print(f"  Missing:        {report['missing']}  {removed_suffix}")
     print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
@@ -113,9 +115,10 @@ def cmd_sync(args):
     if by_source:
         top = sorted(by_source.items(), key=lambda kv: -kv[1])[:5]
         label = "Top sources to remove" if args.dry_run else "Top sources removed"
+        reasons = report.get("reason_by_source") or {}
         print(f"\n  {label}:")
         for src, n in top:
-            print(f"    {src}  ({n})")
+            print(f"    {src}  ({n})  {reasons.get(src, '')}".rstrip())
 
     if report["unresolved"]:
         print("\n  Unresolved drawers are kept: nothing here could show their source file is gone.")
@@ -128,8 +131,11 @@ def cmd_sync(args):
             if rest:
                 print(f"    and {rest} more source file(s)")
 
+    for note in report.get("notes") or []:
+        print(f"\n  Note: {note}")
+
     if args.dry_run:
-        if report["gitignored"] + report["missing"] > 0:
+        if report["gitignored"] + report.get("excluded", 0) + report["missing"] > 0:
             print("\n  Re-run with --apply to commit these deletions.")
     else:
         print(
