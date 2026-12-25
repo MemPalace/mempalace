@@ -852,6 +852,14 @@ def test_scan_project_skips_dot_worktrees_without_gitignore():
         shutil.rmtree(tmpdir)
 
 
+def test_scan_project_skips_pnpm_store(tmp_path):
+    project = tmp_path.resolve()
+    write_file(project / "main.js", "console.log(1)\n" * 20)
+    write_file(project / ".pnpm-store" / "v3" / "files" / "00" / "ab-index.json", "{}\n" * 50)
+
+    assert scanned_files(project, respect_gitignore=False) == ["main.js"]
+
+
 def test_scan_project_skips_claude_worktrees_layout():
     # #2599: the Claude Code worktree layout <project>/.claude/worktrees/<wt>
     # must not be mined. A bare name-based skip (e.g. "skip any dir named
