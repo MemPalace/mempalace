@@ -1,9 +1,7 @@
-"""Global ``--palace`` must survive subcommand parsing.
+"""The global ``--palace`` must survive subcommand parsing.
 
-``init`` already uses ``argparse.SUPPRESS`` so a parent ``--palace`` is not
-replaced by the subcommand default. ``serve`` had ``default=None``, which
-argparse writes onto the shared dest even when the flag is only given
-globally (``mempalace --palace X serve`` served the default palace).
+Subcommands that also accept the flag must use ``argparse.SUPPRESS`` so
+their default does not overwrite an explicitly supplied global value.
 """
 
 from __future__ import annotations
@@ -31,48 +29,62 @@ def _palace_actions(parser: argparse.ArgumentParser):
             yield action
 
 
-def _capture_parser(monkeypatch) -> dict:
-    captured: dict = {}
-    original = argparse.ArgumentParser.parse_args
+@pytest.fixture
+def cli_parser(monkeypatch):
+    captured = []
 
     def grab(self, args=None, namespace=None):
-        captured["parser"] = self
-        captured["serve_global"] = original(self, ["--palace", "/tmp/palace-global", "serve"])
-        captured["serve_local"] = original(self, ["serve", "--palace", "/tmp/palace-local"])
-        captured["serve_both"] = original(
-            self, ["--palace", "/tmp/palace-global", "serve", "--palace", "/tmp/palace-local"]
-        )
-        captured["search_global"] = original(
-            self, ["--palace", "/tmp/palace-global", "search", "q"]
-        )
+        captured.append(self)
         raise SystemExit(0)
 
-    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", grab)
-    saved_pythonpath = os.environ.get("PYTHONPATH")
-    try:
+    # Capture the real parser without dispatching a command. Restore
+    # parse_args before exercising the parser in the tests below.
+    with monkeypatch.context() as patch:
+        patch.setattr(argparse.ArgumentParser, "parse_args", grab)
+        if "PYTHONPATH" in os.environ:
+            patch.setenv("PYTHONPATH", os.environ["PYTHONPATH"])
         with pytest.raises(SystemExit) as exc:
             main()
-        assert exc.value.code in (0, None)
-    finally:
-        if saved_pythonpath is None:
-            os.environ.pop("PYTHONPATH", None)
-        else:
-            os.environ["PYTHONPATH"] = saved_pythonpath
-    return captured
+        assert exc.value.code == 0
+
+    return captured[0]
 
 
-def test_serve_keeps_global_palace_and_still_accepts_local(monkeypatch):
-    captured = _capture_parser(monkeypatch)
-    assert captured["serve_global"].palace == "/tmp/palace-global"
-    assert captured["serve_local"].palace == "/tmp/palace-local"
-    assert captured["serve_both"].palace == "/tmp/palace-local"
-    assert captured["search_global"].palace == "/tmp/palace-global"
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["init", "project"], id="init"),
+        pytest.param(["mine", "project"], id="mine"),
+        pytest.param(["sweep", "transcript.jsonl"], id="sweep"),
+        pytest.param(["sync", "project"], id="sync"),
+        pytest.param(["search", "query"], id="search"),
+        pytest.param(["compress"], id="compress"),
+        pytest.param(["wake-up"], id="wake-up"),
+        pytest.param(["mcp"], id="mcp"),
+        pytest.param(["status"], id="status"),
+        pytest.param(["migrate"], id="migrate"),
+        pytest.param(["repair"], id="repair"),
+        pytest.param(["serve"], id="serve"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (["--palace", "global palace"], [], "global palace"),
+        ([], ["--palace", "local palace"], "local palace"),
+        (["--palace", "global palace"], ["--palace", "local palace"], "local palace"),
+        ([], [], None),
+    ],
+    ids=["before", "after", "both", "omitted"],
+)
+def test_palace_flag_positions(cli_parser, command, before, after, expected):
+    args = cli_parser.parse_args([*before, *command, *after])
+    assert args.palace == expected
 
 
-def test_no_subcommand_palace_default_clobbers_global(monkeypatch):
-    captured = _capture_parser(monkeypatch)
+def test_no_subcommand_palace_default_clobbers_global(cli_parser):
     offenders = []
-    for path, sub in _iter_subparsers(captured["parser"]):
+    for path, sub in _iter_subparsers(cli_parser):
         for action in _palace_actions(sub):
             if action.default is None:
                 offenders.append(path)

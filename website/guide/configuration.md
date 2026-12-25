@@ -317,7 +317,14 @@ Write your identity file in first person from the AI's perspective. This becomes
 
 ## Palace Path Override
 
-All commands accept `--palace <path>` to override the default location:
+Use `mempalace --palace <path> <command>` to override the default palace
+location for commands that use a palace. For `init`, `mine`, `sweep`, `sync`,
+`search`, `compress`, `wake-up`, `mcp`, `status`, `migrate`, `repair`, and
+`serve`, the flag may also follow the subcommand. If both positions are used,
+the value after the subcommand takes precedence. For other commands, pass
+`--palace` before the subcommand.
+
+For example:
 
 ```bash
 mempalace search "query" --palace /tmp/test-palace
