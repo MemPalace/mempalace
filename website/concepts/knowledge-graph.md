@@ -98,7 +98,7 @@ The knowledge graph uses SQLite with two tables:
 **`triples`** — relationships between entities:
 - `subject` → `predicate` → `object`
 - `valid_from` — when this became true
-- `valid_to` — when it stopped being true (NULL = still current)
+- `valid_to` — when it stops being true (NULL = no known end)
 - `confidence` — 0.0 to 1.0
 - `source_closet` — link back to the verbatim memory
 

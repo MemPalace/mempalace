@@ -316,6 +316,8 @@ Query entity relationships with time filtering.
 
 **Returns:** `{ entity, as_of, facts: [{ direction, subject, predicate, object, valid_from, valid_to, current }], count }`
 
+Without `as_of`, the same facts are also grouped into `active_facts`, `historical_facts` and `future_facts`. `current` is true for the active ones: the fact has started and has not ended yet, so a fact with a known future end is still current. A fact ends at the instant in `valid_to`; a date without a time covers that whole UTC day.
+
 ---
 
 ### `mempalace_kg_add`
@@ -336,7 +338,7 @@ Add a fact to the knowledge graph.
 
 ### `mempalace_kg_invalidate`
 
-Mark a fact as no longer true.
+Mark a fact as no longer true. A fact with a known future end can be ended earlier; an end that has passed is not changed.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -383,7 +385,7 @@ Knowledge graph overview.
 
 **Parameters:** None
 
-**Returns:** `{ entities, triples, current_facts, expired_facts, relationship_types }`
+**Returns:** `{ entities, triples, current_facts, expired_facts, future_facts, relationship_types }`
 
 ---
 
