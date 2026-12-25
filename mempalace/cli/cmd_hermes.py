@@ -32,6 +32,25 @@ def _mempalace_requirement() -> str:
     return f"mempalace>={__version__}"
 
 
+def _hermes_root(hermes_home: Path) -> Path:
+    """The Hermes root that holds ``hermes_home``'s dependency state.
+
+    A profile (``--profile``) is a home under ``<root>/profiles/<name>``, but
+    Hermes keeps ``installs/`` and the ``hermes-agent`` checkout at the root:
+    ``~/.hermes`` for any home under it, otherwise the root a
+    ``profiles/<name>`` suffix sits in. Mirrors Hermes' ``_hermes_root_of``.
+    """
+    native = Path("~/.hermes").expanduser()
+    try:
+        hermes_home.resolve().relative_to(native.resolve())
+        return native
+    except ValueError:
+        pass
+    if hermes_home.parent.name == "profiles":
+        return hermes_home.parent.parent
+    return hermes_home
+
+
 def _hermes_dependency_layout(hermes_home: Path) -> tuple:
     """How this Hermes install keeps its Python dependencies.
 
@@ -45,7 +64,8 @@ def _hermes_dependency_layout(hermes_home: Path) -> tuple:
     """
     import json
 
-    for facts in sorted((hermes_home / "installs").glob("*/facts.json")):
+    root = _hermes_root(hermes_home)
+    for facts in sorted((root / "installs").glob("*/facts.json")):
         try:
             data = json.loads(facts.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -53,7 +73,7 @@ def _hermes_dependency_layout(hermes_home: Path) -> tuple:
         venv = ((data or {}).get("packages") or {}).get("venv") or {}
         if isinstance(venv, dict) and venv.get("environment"):
             return "managed", None
-    venv_base = hermes_home / "hermes-agent" / "venv"
+    venv_base = root / "hermes-agent" / "venv"
     for candidate in (
         venv_base / "bin" / "python3",  # POSIX
         venv_base / "bin" / "python",

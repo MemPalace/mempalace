@@ -236,6 +236,13 @@ def test_layout_is_managed_even_with_a_leftover_legacy_venv(tmp_path):
     assert _hermes_dependency_layout(tmp_path) == ("managed", None)
 
 
+def test_layout_of_a_profile_home_is_read_at_its_root(tmp_path):
+    _managed(tmp_path)
+    profile = tmp_path / "profiles" / "work"
+    profile.mkdir(parents=True)
+    assert _hermes_dependency_layout(profile) == ("managed", None)
+
+
 def test_layout_is_legacy_with_only_the_old_venv(tmp_path):
     python = _legacy(tmp_path)
     assert _hermes_dependency_layout(tmp_path) == ("legacy", str(python))
