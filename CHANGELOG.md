@@ -83,6 +83,14 @@ changes.
   text is preserved by the re-mine journal; unchanged chunks reuse stored
   vectors. Once a transcript has a verified fingerprint, subsequent unchanged
   passes skip it normally.
+  The pass can be interrupted: the next mine continues with the transcripts
+  that are left.
+- **That first mine also refiles older conversation drawers.** Rooms are now
+  chosen for each exchange instead of once per transcript, so many
+  conversation drawers get a new room and a new drawer ID. Look up saved
+  conversation drawer IDs again after the upgrade. A conversation drawer whose
+  text was corrected by hand gets the transcript's wording back; the corrected
+  text stays in `drawer_revisions.jsonl` in the palace folder.
 - **Timestamp-preserving, same-size in-place rewrite detection is POSIX-only.**
   It relies on POSIX ctime. On Windows the fingerprint tracks file identity,
   size and mtime, but cannot detect an in-place rewrite that preserves size
