@@ -338,6 +338,16 @@ def main():
         ),
     )
     p_search.add_argument(
+        "--strategy",
+        choices=SEARCH_CANDIDATE_STRATEGIES,
+        default=None,
+        help=(
+            "Where the ranked drawers come from. vector: the nearest drawers by meaning; "
+            "union: those plus the best keyword matches; lexical: keyword matches only. "
+            "Default: search_candidate_strategy from the config (vector unless set)"
+        ),
+    )
+    p_search.add_argument(
         "--include-media",
         action="store_true",
         help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",

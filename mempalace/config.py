@@ -331,6 +331,10 @@ DEFAULT_HYBRID_BM25_WEIGHT = 0.4
 DEFAULT_HYBRID_RANK_FUSION = "weighted_linear"
 _HYBRID_RANK_FUSIONS = frozenset({"weighted_linear", "rrf"})
 
+# Where search takes the drawers it ranks from (see ``search_memories``).
+SEARCH_CANDIDATE_STRATEGIES = ("vector", "union", "lexical")
+DEFAULT_SEARCH_CANDIDATE_STRATEGY = "vector"
+
 
 class InvalidHybridRankFusionError(ValueError):
     """``hybrid_rank_fusion`` / ``MEMPALACE_HYBRID_FUSION`` names no strategy.
@@ -338,6 +342,10 @@ class InvalidHybridRankFusionError(ValueError):
     Raised rather than falling back: someone who set ``rrf`` and misspelled it
     would otherwise get the default ranking with nothing telling them so.
     """
+
+
+class InvalidSearchCandidateStrategyError(ValueError):
+    """``search_candidate_strategy`` / ``MEMPALACE_SEARCH_CANDIDATE_STRATEGY`` names no strategy."""
 
 
 def normalize_milvus_consistency_level(value) -> str:
@@ -1445,6 +1453,31 @@ class MempalaceConfig:
         allowed = ", ".join(sorted(_HYBRID_RANK_FUSIONS))
         raise InvalidHybridRankFusionError(
             f"{source}={raw!r} is not a hybrid-rank fusion strategy; use one of: {allowed}"
+        )
+
+    @property
+    def search_candidate_strategy(self) -> str:
+        """Candidate strategy for a search that does not name one itself.
+
+        Read from env ``MEMPALACE_SEARCH_CANDIDATE_STRATEGY`` first (a blank
+        value counts as unset), then ``search_candidate_strategy`` in
+        ``config.json``, then ``"vector"``. Values are stripped and
+        lower-cased.
+
+        Raises :class:`InvalidSearchCandidateStrategyError` for any other
+        value, which search reports, as :attr:`hybrid_rank_fusion` does.
+        """
+        source = "MEMPALACE_SEARCH_CANDIDATE_STRATEGY"
+        raw = env_str(source)
+        if raw is None:
+            source = "search_candidate_strategy"
+            raw = self._file_config.get(source, DEFAULT_SEARCH_CANDIDATE_STRATEGY)
+        value = raw.strip().lower() if isinstance(raw, str) else None
+        if value in SEARCH_CANDIDATE_STRATEGIES:
+            return value
+        allowed = ", ".join(SEARCH_CANDIDATE_STRATEGIES)
+        raise InvalidSearchCandidateStrategyError(
+            f"{source}={raw!r} is not a search candidate strategy; use one of: {allowed}"
         )
 
     def set_embedding_model(self, model: str) -> None:

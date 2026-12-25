@@ -285,7 +285,7 @@ def search_memories(
     n_results: int = 5,
     max_distance: Optional[float] = None,
     vector_disabled: bool = False,
-    candidate_strategy: str = "vector",
+    candidate_strategy: Optional[str] = None,
     collection_name: str = None,
     lang: Optional[str] = None,
     _pool_scale: int = 1,
@@ -331,22 +331,25 @@ def search_memories(
             detects a divergence that would segfault chromadb on segment
             load.
         candidate_strategy: How candidates for the hybrid re-rank are gathered.
+            When omitted, ``MempalaceConfig().search_candidate_strategy``
+            decides (``"vector"`` unless configured).
 
-            * ``"vector"`` (default) — preserves historical behavior: top
-              ``n_results * 4`` rows from the vector index are the rerank pool.
+            * ``"vector"`` — top ``n_results * 4`` rows from the vector index
+              are the rerank pool.
               Cheap; works well when query and target docs agree in the
               embedding space.
             * ``"union"`` — also pull top ``n_results * 3`` lexical candidates
               through the backend's ``lexical_search`` capability and merge
               them into the rerank pool (deduped by source_file). Catches docs
               with strong BM25 signal that are vector-distant from the query.
-              Perf depends on the selected backend; opt in until the cost is
-              characterized.
+              Perf depends on the selected backend.
 
               When ``max_distance`` is also set, a BM25-only candidate whose
               computed vector distance is past it is dropped; one whose
               distance cannot be computed is kept with ``distance=None`` and
               ``fallback_reason="distance_unavailable"``.
+            * ``"lexical"`` — keyword search only; no embedding is computed and
+              hits carry no vector similarity.
         lang: Locale code for BM25 stop-word filtering (opt-in). When
             omitted, reads ``MempalaceConfig().lang_explicit`` — returns an
             empty set unless the user has set ``MEMPALACE_LANG`` /
@@ -384,6 +387,10 @@ def search_memories(
             max_distance=max_distance,
             collection_name=collection_name,
         )
+
+    candidate_strategy, setting_error = _resolve_candidate_strategy(candidate_strategy)
+    if setting_error:
+        return setting_error
 
     # Resolve stop words once up-front so every BM25 site (the vector path's
     # `_hybrid_rank`, the `vector_disabled` fallback, and the union-merge

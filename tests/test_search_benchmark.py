@@ -453,6 +453,7 @@ def test_hub_search_client_reuses_authenticated_transport_and_parses_tool_result
             "query": "private query",
             "limit": 5,
             "max_distance": 1.5,
+            "candidate_strategy": "vector",
             "wing": "project",
         },
     }

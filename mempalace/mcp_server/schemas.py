@@ -350,7 +350,9 @@ TOOLS = {
                     "type": "string",
                     "enum": ["vector", "union", "lexical"],
                     "description": (
-                        "Candidate source strategy. 'vector' preserves default semantic search; "
+                        "Candidate source strategy. Omit it to use the configured "
+                        "search_candidate_strategy ('vector' unless changed). "
+                        "'vector' takes the nearest drawers by meaning; "
                         "'union' also merges backend BM25 lexical candidates before reranking; "
                         "'lexical' runs FTS5/BM25 lexical search only without loading embeddings."
                     ),

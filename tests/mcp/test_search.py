@@ -247,6 +247,27 @@ class TestSearchTool:
         assert "error" not in result
         assert seen["max_distance"] == 0.4
 
+    @pytest.mark.parametrize("arguments", [{}, {"candidate_strategy": "union"}])
+    def test_search_cli_compatible_passes_the_strategy_to_cli(
+        self, monkeypatch, config, kg, arguments
+    ):
+        # ``mempalace search --strategy`` forwarded to a hub. Without one the
+        # CLI search the hub runs applies the configured default itself.
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        seen = {}
+        monkeypatch.setattr(mcp_server, "_refresh_vector_disabled_flag", lambda: None)
+        monkeypatch.setattr(mcp_server, "_vector_disabled", False)
+        monkeypatch.setattr(mcp_server, "_get_collection", lambda: object())
+        monkeypatch.setattr(mcp_server, "cli_search", lambda **kwargs: seen.update(kwargs))
+        monkeypatch.setattr(mcp_server, "_capture_fd_stdout", lambda fn: (fn(), "CLI\n"))
+
+        result = mcp_server.tool_search(query="needle", cli_compatible=True, **arguments)
+
+        assert "error" not in result
+        assert seen["candidate_strategy"] == arguments.get("candidate_strategy")
+
     def test_search_cli_compatible_rejects_embedder_identity_mismatch(
         self, monkeypatch, config, kg
     ):
@@ -360,7 +381,6 @@ class TestSearchTool:
     @pytest.mark.parametrize(
         ("arguments", "control"),
         [
-            ({"candidate_strategy": "union"}, "candidate_strategy"),
             ({"min_similarity": 0.5}, "min_similarity"),
             ({"context": "background"}, "context"),
         ],

@@ -28,6 +28,24 @@ mempalace search "deploy process" --results 10
 3. Optional wing/room filters narrow the search scope — standard metadata filtering in the underlying vector store.
 4. Results are returned with similarity scores and source metadata.
 
+### Candidate Strategies
+
+A search first picks candidate drawers, then ranks them by meaning and keywords together. By default only the nearest drawers by meaning are candidates, so a drawer that holds the exact name or identifier you typed can be missing when its text is about something else.
+
+| Strategy | Candidates |
+|----------|------------|
+| `vector` (default) | The nearest drawers by meaning |
+| `union` | The nearest drawers by meaning plus the best keyword matches |
+| `lexical` | Keyword matches only; no embedding is computed and no similarity is reported |
+
+```bash
+mempalace search "MEMPALACE_HNSW_MAX_LINK_RATIO" --strategy union
+```
+
+`union` is best when the query is the name or identifier itself. In a longer question the ranking still weighs meaning more than keywords, so an exact match can stay below nearer drawers. `union` also takes fewer drawers by meaning than `vector`, so a relevant drawer can drop out of the results, and it is slower, most of all for a longer question limited to one wing of a large palace.
+
+To change the default for the CLI, the `mempalace_search` MCP tool and `search_memories()`, set `search_candidate_strategy` in `config.json` or `MEMPALACE_SEARCH_CANDIDATE_STRATEGY`. A strategy named in the call wins. Media and code-task searches always use vectors, and a damaged vector index always falls back to keywords.
+
 ### Why Scoping Matters
 
 Wing/room filtering is useful when a single palace contains many unrelated projects or people. Narrowing the search to a specific wing (or wing + room) means the vector store only scores candidates inside that scope, which keeps retrieval predictable as the palace grows.

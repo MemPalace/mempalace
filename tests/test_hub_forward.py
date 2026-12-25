@@ -841,6 +841,23 @@ class TestForwardSearchToHub:
         assert cli._forward_search_to_hub(_search_args(max_distance=0.5), palace) is False
         assert fake_hub.requests == []
 
+    def test_strategy_is_forwarded_only_to_a_hub_that_supports_it(self, isolated_home, fake_hub):
+        # An older hub refuses a strategy in cli-compatible mode, so the
+        # search runs directly instead of losing it.
+        palace = str(isolated_home / "palace")
+        _register_hub(palace, fake_hub)
+        args = _search_args(strategy="union")
+        assert cli._forward_search_to_hub(args, palace) is False
+        assert fake_hub.requests == []
+
+        capabilities = ["search_cli_compatible", "search_cli_candidate_strategy"]
+        _register_hub(palace, fake_hub, capabilities=capabilities)
+        assert cli._forward_search_to_hub(args, palace) is True
+        assert cli._forward_search_to_hub(_search_args(), palace) is True
+        with_strategy, without = (r["params"]["arguments"] for r in fake_hub.requests)
+        assert with_strategy["candidate_strategy"] == "union"
+        assert "candidate_strategy" not in without
+
     def test_search_without_max_distance_does_not_send_one(self, isolated_home, fake_hub):
         palace = str(isolated_home / "palace")
         _register_hub(
@@ -1590,6 +1607,7 @@ class TestServeHttpRegistersServerinfo:
         assert "mine_include_subagents" in observed["during"]["capabilities"]
         # Lets `mempalace search --max-distance` forward instead of searching directly.
         assert "search_cli_max_distance" in observed["during"]["capabilities"]
+        assert "search_cli_candidate_strategy" in observed["during"]["capabilities"]
         # A fresh listener key per hub run, so local clients can verify it.
         assert len(observed["during"]["listener_key"]) >= 32
         # The key the record names is the one this server proves with.

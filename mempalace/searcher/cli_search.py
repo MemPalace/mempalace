@@ -207,6 +207,62 @@ def _print_no_cli_results(query, max_distance, dropped) -> None:
         print(f'\n  No results found for: "{query}"')
 
 
+def _raise_cli_search_error(result: dict) -> None:
+    """Print a ``search_memories`` error the way the CLI does, then raise."""
+    if result.get("error_class"):
+        # A model error: the details carry the explanation and the fix.
+        import sys
+
+        print(f"mempalace: {result['details']}", file=sys.stderr)
+    else:
+        print(result["error"])
+        if result.get("hint"):
+            print(f"  {result['hint']}")
+    raise SearchError(result["error"])
+
+
+def _cli_strategy_hits(strategy, query, palace_path, *, max_distance, **scope):
+    """``(hits, dropped)`` for a ``union`` or ``lexical`` CLI search.
+
+    Both run through ``search_memories``, so the CLI returns what the MCP tool
+    returns for the same strategy; only the hit shape changes for printing.
+    """
+    result = search_memories(
+        query,
+        palace_path,
+        max_distance=max_distance,
+        candidate_strategy=strategy,
+        **scope,
+    )
+    if result.get("error"):
+        _raise_cli_search_error(result)
+    if result.get("candidate_strategy_fallback"):
+        print("\n  NOTICE: the keyword lookup failed; these are vector results only.")
+    if strategy == "lexical" and _has_distance_cutoff(max_distance):
+        print("\n  NOTICE: --max-distance is ignored: keyword results have no vector distance.")
+    short = len(result["results"]) < scope["n_results"]
+    if short and result.get("date_filter_pool_truncated"):
+        print(
+            "\n  NOTICE: only the best matches were checked against the dates, so more drawers"
+            "\n  in this period may match. A higher --results may find them."
+        )
+    hits = [
+        {
+            "text": hit["text"],
+            "distance": hit.get("distance"),
+            "bm25_score": hit.get("bm25_score", 0.0),
+            "metadata": {
+                "source_file": hit.get("source_path") or "?",
+                "wing": hit["wing"],
+                "room": hit["room"],
+            },
+            "also_in": hit.get("also_in"),
+        }
+        for hit in result["results"]
+    ]
+    return hits, result.get("filtered_by_max_distance", 0)
+
+
 def search(
     query: str,
     palace_path: str,
@@ -219,6 +275,7 @@ def search(
     include_media: bool = False,
     query_task: str = "search",
     max_distance: float = None,
+    candidate_strategy: str = None,
 ):
     """
     Search the palace. Returns verbatim drawer content.
@@ -230,8 +287,17 @@ def search(
     same cutoff ``search_memories`` applies; ``None``, ``0`` or a negative
     value applies none. The BM25-only fallback has no vector distance, so
     it ignores the cutoff and says so.
+
+    ``candidate_strategy`` is ``"vector"``, ``"union"`` or ``"lexical"``, as in
+    ``search_memories``; when omitted, the configured
+    ``search_candidate_strategy`` decides.
     """
+    _validate_candidate_strategy(candidate_strategy)
     if include_media or query_task != "search":
+        if candidate_strategy not in (None, "vector"):
+            message = "--strategy cannot be combined with --include-media or --query-task"
+            print(message)
+            raise SearchError(message)
         result = search_memories(
             query,
             palace_path,
@@ -245,14 +311,7 @@ def search(
             max_distance=max_distance,
         )
         if result.get("error"):
-            if result.get("error_class"):
-                # A model error: the details carry the explanation and the fix.
-                import sys
-
-                print(f"mempalace: {result['details']}", file=sys.stderr)
-            else:
-                print(result["error"])
-            raise SearchError(result["error"])
+            _raise_cli_search_error(result)
         for index, hit in enumerate(result["results"], 1):
             kind = hit.get("media_type") or "text/code"
             print(f"{index}. [{kind}] {hit['source_file']}  similarity={hit['similarity']:.3f}")
@@ -267,6 +326,12 @@ def search(
         if not result["results"]:
             print("No results found.")
         return None
+    candidate_strategy, setting_error = _resolve_candidate_strategy(candidate_strategy)
+    if setting_error:
+        import sys
+
+        print(f"mempalace: {setting_error['error']}", file=sys.stderr)
+        raise SearchError(setting_error["error"])
     # Resolved before the fence below: both exits from this function rank by
     # BM25, so the filter has to be in hand on either branch.
     stop_words = _resolve_stop_words(None)
@@ -310,7 +375,11 @@ def search(
                 max_distance=max_distance,
             )
 
-        col = _open_collection_or_explain(palace_path, opener=get_collection, read_only=True)
+        opener = get_collection
+        if candidate_strategy == "lexical":
+            # Keyword search uses no vectors, so the embedder does not matter.
+            opener = functools.partial(get_collection, _skip_identity_check=True)
+        col = _open_collection_or_explain(palace_path, opener=opener, read_only=True)
         if col is None:
             if not os.path.isdir(palace_path):
                 raise SearchError(f"No palace found at {palace_path}")
@@ -318,7 +387,23 @@ def search(
 
     # Alert the user if this palace predates hnsw:space=cosine being set on
     # creation — their similarity scores will be junk until they run repair.
-    _warn_if_legacy_metric(col)
+    if candidate_strategy != "lexical":
+        _warn_if_legacy_metric(col)
+
+    header = {
+        "wing": wing,
+        "room": room,
+        "since": since,
+        "before": before,
+        "max_distance": max_distance,
+    }
+    if candidate_strategy != "vector":
+        hits, dropped = _cli_strategy_hits(
+            candidate_strategy, query, palace_path, n_results=n_results, **header
+        )
+        return _print_cli_results(
+            query, hits, dropped=dropped, metric=_metric_for_collection(col), **header
+        )
 
     where = build_where_filter(wing, room, col=col)
 
@@ -351,7 +436,12 @@ def search(
     # Cut before the display limit so a weak match never takes a slot. The
     # pool is nearest-first, so widening it could only add hits past the cutoff.
     hits, dropped = _cli_distance_cutoff(hits, max_distance, metric)
-    hits = hits[:n_results]
+    return _print_cli_results(query, hits[:n_results], dropped=dropped, metric=metric, **header)
+
+
+def _print_cli_results(
+    query, hits, *, dropped, metric, wing, room, since, before, max_distance
+) -> None:
     if not hits:
         _print_no_cli_results(query, max_distance, dropped)
         return None
@@ -371,8 +461,10 @@ def search(
     print(f"{'=' * 60}\n")
 
     for i, hit in enumerate(hits, 1):
-        vec_sim = round(_distance_to_similarity(hit["distance"], metric), 3)
-        bm25 = hit.get("bm25_score", 0.0)
+        match = f"bm25={hit.get('bm25_score', 0.0)}"
+        if hit["distance"] is not None:
+            vec_sim = round(_distance_to_similarity(hit["distance"], metric), 3)
+            match = f"{metric}_sim={vec_sim}  {match}"
         meta = hit["metadata"]
         source = Path(meta.get("source_file", "?")).name
         wing_name = meta.get("wing", "?")
@@ -381,7 +473,7 @@ def search(
         print(f"  [{i}] {wing_name} / {room_name}")
         print(f"      Source: {source}")
         _print_also_in(hit)
-        print(f"      Match:  {metric}_sim={vec_sim}  bm25={bm25}")
+        print(f"      Match:  {match}")
         print()
         # Print the verbatim text, indented
         for line in hit["text"].strip().split("\n"):
