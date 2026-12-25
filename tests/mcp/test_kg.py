@@ -86,6 +86,61 @@ class TestKGTools:
         # An already-ended fact must not be reported as still current.
         assert facts[0]["current"] is False
 
+    def test_kg_add_stores_a_closed_period_while_the_fact_is_open(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add, tool_kg_query
+
+        fact = dict(subject="Ann", predicate="works_at", object="Acme")
+        current = tool_kg_add(**fact, valid_from="2020-01-01")
+        earlier = tool_kg_add(**fact, valid_from="2010-01-01", valid_to="2012-12-31")
+        assert earlier["success"] is True
+        assert earlier["triple_id"] != current["triple_id"]
+        assert "reason" not in current and "reason" not in earlier
+
+        replay = tool_kg_add(**fact, valid_from="2010-01-01", valid_to="2012-12-31")
+        assert replay["triple_id"] == earlier["triple_id"]
+        assert replay["reason"] == "already_exists"
+        assert "not_applied" not in replay
+
+        reply = tool_kg_query(entity="Ann")
+        assert [f["valid_from"] for f in reply["active_facts"]] == ["2020-01-01"]
+        assert [(f["valid_from"], f["valid_to"]) for f in reply["historical_facts"]] == [
+            ("2010-01-01", "2012-12-31")
+        ]
+
+    def test_kg_add_names_the_fields_a_reused_fact_did_not_store(
+        self, monkeypatch, config, palace_path, kg, tmp_path
+    ):
+        """#2268: a repeat must not look like a fresh insert, in the reply or the log."""
+        import json
+
+        from mempalace import wal
+
+        wal_file = tmp_path / "write_log.jsonl"
+        monkeypatch.setattr(wal, "_WAL_FILE", wal_file)
+        monkeypatch.setattr(wal, "_WAL_INITIALIZED_DIR", None)
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add
+
+        fact = dict(subject="dax", predicate="likes", object="tea")
+        first = tool_kg_add(**fact, source_closet="cap_1")
+        assert set(first) == {"success", "triple_id", "fact"}
+
+        second = tool_kg_add(**fact, source_closet="cap_2", source_file="notes.md")
+        assert second["success"] is True
+        assert second["triple_id"] == first["triple_id"]
+        assert second["reason"] == "already_exists"
+        # source_file was blank, so it is filled in; the closet was not.
+        assert second["not_applied"] == ["source_closet"]
+        (stored,) = kg.query_entity("dax")
+        assert stored["source_closet"] == "cap_1"
+        assert stored["source_file"] == "notes.md"
+
+        logged = json.loads(wal_file.read_text(encoding="utf-8").splitlines()[-1])
+        assert logged["result"]["not_applied"] == ["source_closet"]
+
     def test_kg_add_forwards_source_provenance(self, monkeypatch, config, palace_path, kg):
         """Regression #1314 case 3: source_file / source_drawer_id reach storage."""
         _patch_mcp_server(monkeypatch, config, kg)
