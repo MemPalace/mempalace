@@ -1287,9 +1287,12 @@ _WRITE_STALL_EXIT_DEFAULT = 0.0
 _WRITE_STALL_EXIT_CODE = 75
 
 _write_stall_lock = threading.Lock()
-# None, or the write in flight: its tool name, its monotonic start time
-# ("since") and whether a stall warning was already logged ("warned").
-_write_stall_inflight: Optional[dict] = None
+# Every write in flight, oldest first, keyed by a token of its own: its tool
+# name, its monotonic start time ("since") and whether a stall warning was
+# already logged ("warned"). There can be several: over HTTP a mine hands the
+# request lock to other calls between files, and some writes let go of it while
+# they embed.
+_write_stall_inflight: dict[object, dict] = {}
 
 
 def _write_stall_secs(env_name: str, default: float) -> float:
@@ -1312,14 +1315,13 @@ def _write_stall_action(elapsed: float, warn_secs: float, exit_secs: float, warn
 @contextlib.contextmanager
 def _write_stall_watch(tool_name: str):
     """Register a vector write as in flight for the stall watchdog."""
-    global _write_stall_inflight
-
     if tool_name not in _VECTOR_WRITE_TOOLS:
         yield
         return
 
+    token = object()
     with _write_stall_lock:
-        _write_stall_inflight = {
+        _write_stall_inflight[token] = {
             "tool": tool_name,
             "since": time.monotonic(),
             "warned": False,
@@ -1328,7 +1330,7 @@ def _write_stall_watch(tool_name: str):
         yield
     finally:
         with _write_stall_lock:
-            _write_stall_inflight = None
+            _write_stall_inflight.pop(token, None)
 
 
 def _start_write_stall_watchdog() -> None:
@@ -1360,15 +1362,23 @@ def _start_write_stall_watchdog() -> None:
     def _watchdog() -> None:
         while True:
             time.sleep(interval)
+            action = None
             with _write_stall_lock:
-                inflight = _write_stall_inflight
-                if inflight is None:
-                    continue
-                elapsed = time.monotonic() - inflight["since"]
-                action = _write_stall_action(elapsed, warn_secs, exit_secs, inflight["warned"])
-                tool = inflight["tool"]
-                if action == "warn":
-                    inflight["warned"] = True
+                # Oldest first, so an exit is decided by the longest-running write.
+                # One report per tick: a second overdue write gets the next tick.
+                for inflight in _write_stall_inflight.values():
+                    elapsed = time.monotonic() - inflight["since"]
+                    action = _write_stall_action(elapsed, warn_secs, exit_secs, inflight["warned"])
+                    if action is not None:
+                        tool = inflight["tool"]
+                        inflight["warned"] = True
+                        break
+                if action == "exit" and len(_write_stall_inflight) > 1:
+                    # The oldest may only be waiting for the one that hangs.
+                    others = [
+                        w["tool"] for w in _write_stall_inflight.values() if w is not inflight
+                    ]
+                    tool = f"{tool} (also in flight: {', '.join(others)})"
             if action == "warn":
                 logger.warning(
                     "%s has been inside the palace write path for %.0fs and has not "
