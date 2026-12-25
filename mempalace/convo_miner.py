@@ -777,6 +777,58 @@ def _extract_authored_at(filepath):
     return latest
 
 
+def _drawer_ids(collection, source_file: str, wing: str, extract_mode: str, chunks: list) -> list:
+    """The drawer id for each ``(room, chunk_index)`` of a file filed in ``wing``.
+
+    An id spells the wing the drawer was first filed in, and ``wings split``
+    moves a drawer by changing its metadata alone. A drawer ``wing`` already
+    holds for the same room and position therefore keeps its stored id:
+    recomputing it would embed and file every moved drawer again.
+    """
+    kept: dict = {}
+    offset = 0
+    try:
+        while True:
+            batch = collection.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["metadatas"],
+            )
+            ids = batch.get("ids") or []
+            for drawer_id, meta in zip(ids, batch.get("metadatas") or []):
+                meta = meta or {}
+                if (
+                    meta.get("wing") == wing
+                    and meta.get("ingest_mode") == "convos"
+                    and meta.get("extract_mode") == extract_mode
+                    and meta.get("id_recipe") == ID_RECIPE
+                ):
+                    key = (meta.get("room"), meta.get("chunk_index"))
+                    kept.setdefault(key, set()).add(drawer_id)
+            if not ids:
+                break
+            offset += len(ids)
+    except MINE_ABORTS:
+        raise
+    except Exception:
+        # Keeping ids is only a saving; the re-file prunes what it replaces.
+        logger.warning(
+            "could not read the drawer ids of %r; filing it under new ones",
+            source_file,
+            exc_info=True,
+        )
+        kept.clear()
+    result = []
+    for room, chunk_index in chunks:
+        drawer_id = make_convo_drawer_id(wing, room, source_file, extract_mode, chunk_index)
+        stored = kept.get((room, chunk_index))
+        if stored and drawer_id not in stored:
+            drawer_id = min(stored)
+        result.append(drawer_id)
+    return result
+
+
 def _file_chunks_locked(
     collection,
     source_file,
@@ -874,10 +926,15 @@ def _file_chunks_locked(
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
             meta.update(file_stamps)
-            drawer_id = make_convo_drawer_id(
-                wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
-            )
-            drawers.append((drawer_id, chunk["content"], meta))
+            drawers.append((chunk["content"], meta))
+        drawer_ids = _drawer_ids(
+            collection,
+            source_file,
+            wing,
+            extract_mode,
+            [(meta["room"], meta["chunk_index"]) for _, meta in drawers],
+        )
+        drawers = [(drawer_id, *drawer) for drawer_id, drawer in zip(drawer_ids, drawers)]
         drawers_added = write_file_drawers(
             collection,
             source_file,
@@ -938,8 +995,39 @@ def _is_unchanged_since_last_mine(source_file: str, mined_fingerprints: dict) ->
         return False
 
 
+def _target_wing(
+    collection,
+    source_file: str,
+    wing: str,
+    extract_mode: str,
+    filed_wings: Optional[dict],
+    reread: bool,
+) -> str:
+    """The wing to file one transcript into: the one it is already filed in, else ``wing``.
+
+    ``filed_wings`` is what :func:`prefetch_mined_set` found before the first
+    file, or None when the caller asked for ``wing`` itself. ``reread`` says
+    other requests ran since then, and one of them may have filed this file.
+    """
+    if filed_wings is None:
+        return wing
+    if reread:
+        filed_wings.pop(source_file, None)
+        prefetch_mined_set(
+            collection,
+            extract_mode=extract_mode,
+            source_files=[source_file],
+            source_fingerprints=True,
+            filed_wings=filed_wings,
+        )
+    return filed_wings.get(source_file, wing)
+
+
 def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
-    """Determine the destination wing for ``mine_convos``.
+    """Determine the default destination wing for ``mine_convos``.
+
+    Without an explicit ``wing`` (or with ``keep_wing``) a transcript already
+    filed in another wing stays there; see :func:`_target_wing`.
 
     Precedence (first match wins):
 
@@ -972,9 +1060,19 @@ def mine_convos(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     """Mine a directory of conversation files into the palace.
 
+    wing:
+        None — a transcript already filed in some wing (by a save hook, an
+               earlier mine or ``wings split``) is skipped or updated there;
+               only new ones go to the default wing (see :func:`_resolve_wing`).
+        name — file every transcript into that wing, as a second copy when
+               another wing already holds it. That wing's copy is not touched.
+    keep_wing:
+        True — ``wing`` only places transcripts not filed yet, like the default
+               wing. For callers that derive a wing instead of being given one.
     extract_mode:
         "exchange" — default exchange-pair chunking (Q+A = one unit)
         "general"  — general extractor: decisions, preferences, milestones, problems, emotions
@@ -1011,6 +1109,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
 
         with mine_palace_lock(palace_path):
@@ -1023,6 +1122,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
     finally:
         _cleanup_mine_pid_file()
@@ -1115,16 +1215,18 @@ def _print_room_counts(room_counts) -> None:
             print(f"    {room:20} {count} drawers")
 
 
-def _yield_and_reopen(palace_path: str, collection, dry_run: bool):
+def _yield_and_reopen(palace_path: str, collection, dry_run: bool) -> tuple:
     """Pass a file boundary, reopening the collection if requests ran in it.
+
+    Returns ``(collection, reopened)``.
 
     A request in the hub's handoff may close the backend under this handle (a
     search resets the Chroma caches after a transient index error). Reopening
     returns the cached collection when nothing closed it.
     """
     if not mine_yield_point() or dry_run:
-        return collection
-    return _open_convo_collection(palace_path, dry_run=False)
+        return collection, False
+    return _open_convo_collection(palace_path, dry_run=False), True
 
 
 def _open_convo_collection(
@@ -1157,6 +1259,7 @@ def _mine_convos_impl(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     from .config import MempalaceConfig
 
@@ -1176,6 +1279,8 @@ def _mine_convos_impl(
     cfg_min_chunk_size = explicit_min if explicit_min is not None else MIN_CHUNK_SIZE
 
     convo_path = Path(convo_dir).expanduser().resolve()
+    # Filled by the prefetch below with the wing each transcript is filed in.
+    filed_wings: Optional[dict] = {} if keep_wing or not wing else None
     wing = _resolve_wing(convo_path, wing)
 
     files = scan_convos(convo_dir, include_subagents=include_subagents)
@@ -1183,7 +1288,8 @@ def _mine_convos_impl(
     print(f"\n{'=' * 55}")
     print("  MemPalace Mine -- Conversations")
     print(f"{'=' * 55}")
-    print(f"  Wing:    {wing}")
+    kept_note = "" if filed_wings is None else " (transcripts already filed keep their wing)"
+    print(f"  Wing:    {wing}{kept_note}")
     print(f"  Source:  {convo_path}")
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
@@ -1211,7 +1317,7 @@ def _mine_convos_impl(
             extract_mode=extract_mode,
             source_files=candidate_source_files,
             source_fingerprints=True,
-            wing=wing,
+            **({"wing": wing} if filed_wings is None else {"filed_wings": filed_wings}),
         )
         if collection is not None
         else {}
@@ -1223,9 +1329,12 @@ def _mine_convos_impl(
     files_failed: list = []
     files_processed = 0
     room_counts = defaultdict(int)
+    wing_drawers: Counter = Counter()
+    requests_ran = False
 
     for i, filepath in enumerate(files, 1):
-        collection = _yield_and_reopen(palace_path, collection, dry_run)
+        collection, reopened = _yield_and_reopen(palace_path, collection, dry_run)
+        requests_ran = requests_ran or reopened
         files_processed = i
         source_file = str(filepath)
 
@@ -1252,13 +1361,17 @@ def _mine_convos_impl(
                 logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
+            file_wing = _target_wing(
+                collection, source_file, wing, extract_mode, filed_wings, requests_ran
+            )
+            wing_note = f" -> {file_wing}" if file_wing != wing else ""
             source_metadata: dict = {}
             with recording_transforms(spellcheck=spellcheck) as normalize_run:
                 normalized = _normalize_convo_conversations(
                     filepath,
                     source_file,
                     collection,
-                    wing,
+                    file_wing,
                     agent,
                     extract_mode,
                     dry_run,
@@ -1291,7 +1404,7 @@ def _mine_convos_impl(
                     _register_file(
                         collection,
                         source_file,
-                        wing,
+                        file_wing,
                         agent,
                         extract_mode,
                         source_mtime=source_mtime,
@@ -1311,7 +1424,9 @@ def _mine_convos_impl(
                 label = "memories" if extract_mode == "general" else "drawers"
                 type_counts = Counter(c.get(room_key, "general") for c in chunks)
                 types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
-                print(f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str})")
+                print(
+                    f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str}){wing_note}"
+                )
                 for t, n in type_counts.items():
                     room_counts[t] += n
                 total_drawers += len(chunks)
@@ -1327,7 +1442,7 @@ def _mine_convos_impl(
                 collection,
                 source_file,
                 chunks,
-                wing,
+                file_wing,
                 room,
                 agent,
                 extract_mode,
@@ -1347,8 +1462,9 @@ def _mine_convos_impl(
                 room_counts[r] += n
 
             total_drawers += drawers_added
+            wing_drawers[file_wing] += drawers_added
             files_mined += 1
-            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}")
+            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}{wing_note}")
             if limit > 0 and files_mined >= limit:
                 break
         except MINE_ABORTS:
@@ -1362,7 +1478,8 @@ def _mine_convos_impl(
         # Compute hallways before the FTS5 validation: the latter opens a direct sqlite
         # connection to the Chroma DB, which can invalidate the live collection handle on
         # some Chroma builds and make the hallway fetch fail.
-        _compute_hallways_for_wing_safe(wing, collection, total_drawers, config=palace_config)
+        for filed_wing, filed in wing_drawers.items():
+            _compute_hallways_for_wing_safe(filed_wing, collection, filed, config=palace_config)
         _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
     print(f"\n{'=' * 55}")

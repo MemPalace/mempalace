@@ -1556,6 +1556,9 @@ def _ingest_transcript(transcript_path: str):
         _log_hook_write_blocked(routing, "transcript ingest")
         return
 
+    # Derived from the project, not chosen by a person: ``keep_wing`` makes it
+    # the wing for a new session only. One a backfill or ``wings split`` already
+    # filed elsewhere grows there instead of getting a second copy here.
     wing = _project_wing(str(path))
     try:
         if routing.use_daemon:
@@ -1566,6 +1569,7 @@ def _ingest_transcript(transcript_path: str):
                         "source": str(path),
                         "mode": "convos",
                         "wing": wing,
+                        "keep_wing": True,
                         "agent": "mempalace",
                     },
                     dedupe_key=_daemon_mine_dedupe_key(str(path), "convos"),
@@ -1582,7 +1586,10 @@ def _ingest_transcript(transcript_path: str):
         # transcript should not stack up parallel ingest mines.
         # ``_spawn_mine`` logs its own line when it skips a target that is
         # already being mined, so "started" is only claimed for a real spawn.
-        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+        cmd = _mempalace_command(
+            "mine", str(path), "--mode", "convos", "--keep-wing", "--wing", wing
+        )
+        if _spawn_mine(cmd):
             _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
