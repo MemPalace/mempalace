@@ -509,6 +509,17 @@ class TestForwardSearchToHub:
         finally:
             hub.stop()
 
+    def test_keyword_fallback_names_the_repair_that_works(self, isolated_home, capsys):
+        palace = str(isolated_home / "palace")
+        hub = _FakeHub(search_result={"query": "needle", "results": [], "vector_disabled": True})
+        try:
+            _register_hub(palace, hub)
+            assert cli._forward_search_to_hub(_search_args(), palace) is True
+            out = capsys.readouterr().out
+            assert "`mempalace repair --mode from-sqlite --archive-existing`" in out
+        finally:
+            hub.stop()
+
     def test_prints_cli_compatible_hub_output_verbatim(self, isolated_home, capsys):
         palace = str(isolated_home / "palace")
         hub = _FakeHub(search_result={"query": "needle", "cli_output": "exact CLI output\n"})

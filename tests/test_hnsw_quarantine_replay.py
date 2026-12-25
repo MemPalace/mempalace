@@ -231,7 +231,7 @@ def test_quarantine_with_purged_queue_reports_index_diverged(tmp_path):
     assert status["diverged"] is True
     assert status["status"] == "diverged"
     assert status["divergence"] == 40
-    assert "mempalace repair" in status["message"]
+    assert "`mempalace repair --mode from-sqlite --archive-existing`" in status["message"]
     assert os.path.basename(moved[0]) in status["message"]
 
 

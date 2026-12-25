@@ -1725,6 +1725,21 @@ def test_max_seq_id_from_sidecar_exact_restore(tmp_path):
         assert rows[sid] == val
 
 
+def test_max_seq_id_sidecar_without_the_segments_is_not_a_success(tmp_path):
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    sidecar_path = str(tmp_path / "chroma.sqlite3.sidecar")
+    with closing(sqlite3.connect(sidecar_path)) as conn:
+        conn.execute("CREATE TABLE max_seq_id(segment_id TEXT PRIMARY KEY, seq_id INTEGER)")
+        conn.commit()
+
+    result = repair.repair_max_seq_id(palace, from_sidecar=sidecar_path, assume_yes=True)
+
+    assert result["segment_repaired"] == []
+    assert result["aborted"] is True
+    assert result["reason"] == "no-clean-value"
+
+
 def test_max_seq_id_dry_run_no_mutation(tmp_path):
     palace = str(tmp_path / "palace")
     seg = _seed_poisoned_max_seq_id(palace)

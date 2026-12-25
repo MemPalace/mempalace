@@ -181,7 +181,7 @@ def test_open_collection_or_explain_state_e_unexpected_error(tmp_path, monkeypat
 
     assert result is None
     assert any("Error opening palace" in line for line in lines)
-    assert any("repair-status" in line for line in lines)
+    assert any("mempalace --palace <path> repair-status" in line for line in lines)
 
 
 @pytest.mark.parametrize(

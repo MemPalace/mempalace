@@ -173,6 +173,10 @@ mempalace repair
 
 Creates a backup at `<palace_path>.backup` before rebuilding, replacing any backup already there.
 
+Exits 0 when the repair finished, had nothing to do, or you declined it; 1 when it
+could not read the palace or stopped before finishing; 2 when another writer holds
+the palace or the index needs `--mode from-sqlite --archive-existing`.
+
 | Flag | Description |
 |------|-------------|
 | `rebuild-index` | Positional alias for `--mode from-sqlite --archive-existing` |

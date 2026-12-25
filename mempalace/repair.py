@@ -25,8 +25,7 @@ Usage (standalone):
 
 Usage (from CLI):
     mempalace repair
-    mempalace repair-scan [--wing X]
-    mempalace repair-prune --confirm
+    mempalace repair-status
 """
 
 import argparse
@@ -3020,6 +3019,15 @@ def _preview_legacy_repair(
         print(f"{'=' * 55}\n")
         return {collection_name: 0}
 
+    capacity_info = hnsw_capacity_status(palace_path, collection_name)
+    if capacity_info.get("diverged"):
+        # preflight_legacy_index_open stops the real run here.
+        print(f"  HNSW index is diverged: {capacity_info.get('message', '')}")
+        print("  A real run would stop before opening the index and change nothing.")
+        print(index_read_recovery_guidance())
+        print(f"{'=' * 55}\n")
+        return {collection_name: n}
+
     backup_path = os.path.normpath(palace_path) + ".backup"
     if confirm_truncation_ok:
         print(
@@ -3621,6 +3629,8 @@ def repair_max_seq_id(
     if not plan:
         progress("  No actionable repairs.")
         progress(f"\n{'=' * 55}\n")
+        result["aborted"] = True
+        result["reason"] = "no-clean-value"
         return result
 
     if not confirm_destructive_action("Repair max_seq_id", palace_path, assume_yes=assume_yes):

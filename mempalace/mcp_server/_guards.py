@@ -1256,8 +1256,8 @@ def _refresh_vector_disabled_flag() -> None:
         if not _vector_disabled:
             logger.warning(
                 "HNSW capacity divergence detected (%s) — routing search to "
-                "BM25-only sqlite fallback. Run `mempalace repair` to restore "
-                "vector search.",
+                "BM25-only sqlite fallback. Run `mempalace repair --mode from-sqlite --archive-existing` "
+                "to restore vector search.",
                 info.get("message", "unknown"),
             )
         _vector_disabled = True
