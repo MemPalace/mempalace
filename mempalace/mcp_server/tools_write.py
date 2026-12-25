@@ -1225,7 +1225,7 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
 
 
 def tool_sync(project_dir: str = None, wing: str = None, apply: bool = False):
-    """Prune drawers whose source files are gitignored, missing, or moved."""
+    """Prune drawers whose source files are gitignored, excluded, missing, or moved."""
     global _metadata_cache
     from ..daemon import LOCK_REFUSAL_ERROR_CLASS
     from ..palace import MineAlreadyRunning

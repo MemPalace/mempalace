@@ -612,7 +612,7 @@ TOOLS = {
         "handler": tool_delete_by_source,
     },
     "mempalace_sync": {
-        "description": "Prune drawers whose source files are gitignored, deleted, or moved. Returns dry-run report by default; pass apply=true to commit deletions.",
+        "description": "Prune drawers whose source files are gitignored, matched by the project's exclude_patterns, deleted, or moved. Returns dry-run report by default; pass apply=true to commit deletions.",
         "input_schema": {
             "type": "object",
             "properties": {

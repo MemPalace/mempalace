@@ -698,6 +698,7 @@ class TestSyncPalace:
             "scanned",
             "kept",
             "gitignored",
+            "excluded",
             "missing",
             "unresolved",
             "no_source",
@@ -709,6 +710,8 @@ class TestSyncPalace:
             "unresolved_by_source",
             "preserved",
             "preserved_by_source",
+            "reason_by_source",
+            "notes",
         }
         assert set(report.keys()) == expected
 

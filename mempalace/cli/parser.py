@@ -286,7 +286,7 @@ def main():
     add_cli_write_routing_flags(p_sweep)
     p_sync = sub.add_parser(
         "sync",
-        help="Prune drawers whose source files are gitignored, deleted, or moved",
+        help="Prune drawers whose source files are gitignored, excluded, deleted, or moved",
     )
     p_sync.add_argument(
         "dir",

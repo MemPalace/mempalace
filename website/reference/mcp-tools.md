@@ -225,7 +225,7 @@ Bulk-delete every drawer mined from one `source_file` (exact match). Use this to
 
 ### `mempalace_sync`
 
-Prune drawers whose source files are gitignored, deleted, or moved. Returns a dry-run report by default; pass `apply=true` to commit deletions.
+Prune drawers whose source files are gitignored, matched by the project's `exclude_patterns`, deleted, or moved. Returns a dry-run report by default; pass `apply=true` to commit deletions.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -233,9 +233,13 @@ Prune drawers whose source files are gitignored, deleted, or moved. Returns a dr
 | `wing` | string | No | Limit to one wing |
 | `apply` | boolean | No | Actually delete drawers; default is dry-run preview |
 
-**Returns:** `{ scanned, kept, gitignored, missing, unresolved, no_source, out_of_scope, removed_drawers, removed_closets, dry_run, by_source, unresolved_by_source }`
+**Returns:** `{ scanned, kept, gitignored, excluded, missing, unresolved, no_source, out_of_scope, preserved, removed_drawers, removed_closets, dry_run, by_source, reason_by_source, unresolved_by_source, preserved_by_source, notes }`
 
-Only `gitignored` and `missing` are removed. A source file that is not at its path counts as `missing` only while the palace can still see a source file of its own in the same directory, and only while that directory is still the one the missing file was mined from: a deletion leaves its neighbours behind, an unmounted volume takes all of them at once, and a volume or bind mount put in place of that directory has neighbours that never knew the file. Everything else counts as `unresolved`, which is kept and named in `unresolved_by_source` the way removals are named in `by_source`.
+Only `gitignored`, `excluded` and `missing` are removed; `reason_by_source` says which of the three applies to each file in `by_source`.
+
+`excluded` counts drawers whose source file now matches `exclude_patterns` in the project's `mempalace.yaml`, read from the project root and from any folder between it and the file. It covers only drawers the project mine filed, and only those in the wing that config names, so a repository that excludes a subproject because it is mined on its own does not lose that subproject's wing. Drawers that match a pattern but were kept for this reason, and a config that could not be read (it removes nothing), are described in `notes`.
+
+A source file that is not at its path counts as `missing` only while the palace can still see a source file of its own in the same directory, and only while that directory is still the one the missing file was mined from: a deletion leaves its neighbours behind, an unmounted volume takes all of them at once, and a volume or bind mount put in place of that directory has neighbours that never knew the file. Everything else counts as `unresolved`, which is kept and named in `unresolved_by_source` the way removals are named in `by_source`.
 
 Mining records which directory that was by storing its inode on each drawer. A path is only a name: mount something at it and the name resolves to the root of what was mounted, which is a different inode, and unmounting brings the original back. Nothing is written to the source tree for this, so a read-only mount records an identity like any other. Drawers filed before this existed carry none, and are decided by the neighbour rule alone. One volume swapped for another at the same path is not separated, since the root of a filesystem carries a fixed inode for its type. A directory deleted and recreated may come back with a different inode, which keeps the drawers of files that really went. There is no bulk way out of that on purpose, since a drawer stranded that way and a drawer a volume is holding are the same reading: `unresolved_by_source` names the sources, and `mempalace_delete_by_source` removes them one at a time. That tool is blunter than this pass, matching `source_file` exactly and consulting neither the neighbours nor the identity, so read its dry run before applying it.
 
