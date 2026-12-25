@@ -106,6 +106,8 @@ def test_a_failing_mine_is_tried_three_times(codex):
     codex.transcript("one")
     codex.exit_code = 1
     assert [codex.start(f"s{i}") for i in range(4)] == [["one"], ["one"], ["one"], []]
+    log = (hooks_cli.STATE_DIR / "hook.log").read_text(encoding="utf-8")
+    assert log.count("giving up until it changes") == 1
     codex.transcript("one", prompts=4)
     codex.exit_code = 0
     assert codex.start("last") == ["one"]
@@ -157,12 +159,26 @@ def test_a_session_started_with_auto_save_off_stays_unsaved(codex, monkeypatch):
     assert codex.start("three") == ["private"]
 
 
+def test_a_reverted_session_is_recognised_by_its_thread_id(codex, monkeypatch):
+    """After an edit of an earlier prompt Codex goes on in ``<thread id>_<rollout id>``."""
+    codex.start("one")
+    monkeypatch.setenv("MEMPALACE_HOOKS_AUTO_SAVE", "0")
+    codex.start("private")
+    codex.transcript("private_r1")
+    monkeypatch.delenv("MEMPALACE_HOOKS_AUTO_SAVE")
+    assert codex.start("two") == []
+    # The session that is starting, resumed after the edit, is skipped as well.
+    assert codex.start("private") == []
+    assert codex.start("three") == ["private_r1"]
+
+
 def test_a_transcript_already_being_mined_is_left_for_later(codex, monkeypatch):
     codex.start("one")
     codex.transcript("one")
     with monkeypatch.context() as m:
         m.setattr(hooks_cli, "_claim_mine_slot", lambda cmd: None)
-        assert codex.start("two") == []
+        # More often than a failing mine is tried: waiting is not a failure.
+        assert [codex.start(f"s{i}") for i in range(4)] == [[]] * 4
     assert codex.start("three") == ["one"]
 
 

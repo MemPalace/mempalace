@@ -1554,13 +1554,13 @@ def _save_diary_direct(
 
 
 def _ingest_transcript(
-    transcript_path: str, run_mine: Optional[Callable[[list[str]], bool]] = None
-) -> bool:
+    transcript_path: str, run_mine: Optional[Callable[[list[str]], Optional[bool]]] = None
+) -> Optional[bool]:
     """Mine a session transcript into the palace as a conversation.
 
     Returns whether a mine was started or handed to the daemon. ``run_mine``
     replaces the detached spawn, for a caller that has to know how the mine
-    ended.
+    ended; its result is returned as is.
     """
     path = _validate_transcript_path(transcript_path)
     if path is None:
@@ -1727,7 +1727,9 @@ def _catch_up_transcripts(harness: str) -> None:
             stat = path.stat()
         except OSError:
             continue
-        if stat.st_mtime >= since and not path.stem.endswith(skipped):
+        # Codex names a rollout ``rollout-<time>-<thread id>``, and adds
+        # ``_<rollout id>`` once an earlier prompt was edited. Hooks get the thread id.
+        if stat.st_mtime >= since and not path.stem.partition("_")[0].endswith(skipped):
             recent.append((stat.st_mtime_ns, stat.st_size, path))
 
     ledger, known = _catch_up_state(harness, "files")
@@ -1746,9 +1748,15 @@ def _catch_up_transcripts(harness: str) -> None:
         if _is_codex_subagent(path):
             continue
         _log(f"Session catch-up: {path.name}")
-        if not _ingest_transcript(str(path), _run_mine_and_wait):
-            _log(f"Session catch-up could not save {path.name} (try {tries + 1})")
-            files[str(path)][2] = tries + 1
+        saved = _ingest_transcript(str(path), _run_mine_and_wait)
+        if saved is None:
+            _log(f"Session catch-up: {path.name} is already being mined, left for later")
+            files[str(path)][2] = tries
+        elif not saved:
+            tries += 1
+            end = ", giving up until it changes" if tries == _CATCH_UP_MAX_TRIES else ""
+            _log(f"Session catch-up could not save {path.name} (try {tries}{end})")
+            files[str(path)][2] = tries
         atomic_write_json(ledger, files)
         mined += 1
         if mined == _CATCH_UP_PER_START:
@@ -1769,11 +1777,14 @@ def _is_codex_subagent(path: Path) -> bool:
     return isinstance(source, dict) and not source.keys().isdisjoint({"subagent", "internal"})
 
 
-def _run_mine_and_wait(cmd: list[str]) -> bool:
-    """Run a mine to its end in this (detached) process. True when it succeeded."""
+def _run_mine_and_wait(cmd: list[str]) -> Optional[bool]:
+    """Run a mine to its end in this (detached) process.
+
+    True when it succeeded, None when another process is mining the same target.
+    """
     slot = _claim_mine_slot(cmd)
     if slot is None:
-        return False
+        return None
     try:
         with open(STATE_DIR / "hook.log", "a") as log_f:
             return (
