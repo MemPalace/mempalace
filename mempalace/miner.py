@@ -181,6 +181,47 @@ SKIP_FILENAMES = {
     "yarn.lock",
 }
 
+# Files whose only purpose is to hold credentials, compared in lowercase. A
+# mine leaves them out and names them, unless --include-ignored names the file
+# itself. Kept short and exact: a name also used for ordinary files (auth.json,
+# token.json, config.json) does not belong here. Private keys (id_rsa, *.pem,
+# *.key), .env and .netrc need no entry, since READABLE_EXTENSIONS already
+# keeps them out.
+CREDENTIAL_FILENAMES = frozenset(
+    {
+        # Google OAuth clients, AWS and Cargo keys, Claude Code's login
+        "credentials.json",
+        ".credentials.json",
+        "credentials.toml",
+        "credentials.yaml",
+        "credentials.yml",
+        "credentials.csv",
+        "application_default_credentials.json",
+        "client_secret.json",
+        "client_secrets.json",
+        "oauth_creds.json",
+        # Google Cloud and Firebase service-account keys
+        "service-account.json",
+        "service_account.json",
+        "service-account-key.json",
+        "service_account_key.json",
+        "serviceaccountkey.json",
+        # .NET, Rails, Streamlit, Home Assistant, Kubernetes
+        "secrets.json",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
+        # The AWS root key download
+        "rootkey.csv",
+    }
+)
+# Names a provider generates for a downloaded key, with an id inside.
+_CREDENTIAL_NAME_RE = re.compile(
+    r"client_secret_.+\.apps\.googleusercontent\.com\.json"
+    r"|.+-firebase-adminsdk-.+\.json"
+    r"|.+_accesskeys\.csv"
+)
+
 # Re-export the shared defaults from ``config`` so legacy callers that
 # import ``CHUNK_SIZE`` / ``CHUNK_OVERLAP`` / ``MIN_CHUNK_SIZE`` from
 # ``mempalace.miner`` keep working unchanged. Single source of truth
@@ -665,6 +706,12 @@ def is_force_included(path: Path, project_path: Path, include_paths: set) -> boo
             return True
 
     return False
+
+
+def is_credential_file(filename: str) -> bool:
+    """True for a file name whose only purpose is to hold credentials."""
+    name = filename.lower()
+    return name in CREDENTIAL_FILENAMES or _CREDENTIAL_NAME_RE.fullmatch(name) is not None
 
 
 def _apply_exclude_patterns_to_prescanned_files(
@@ -2070,6 +2117,7 @@ def scan_project(
     respect_gitignore: bool = True,
     include_ignored: list = None,
     exclude_patterns: list = None,
+    credential_files: Optional[list] = None,
 ) -> list:
     """Return list of all readable file paths under ``project_dir``.
 
@@ -2086,6 +2134,11 @@ def scan_project(
     In addition to gitignore, known build/cache directories and Claude Code
     worktree locations (``.worktrees/``, ``.claude/worktrees/``) are always
     pruned via :func:`should_skip_dir`, independent of ``respect_gitignore``.
+
+    Credential files (:func:`is_credential_file`) are left out unless
+    ``include_ignored`` names the file itself; including a folder is not enough.
+    Pass a list as ``credential_files`` to collect the paths left out this way,
+    so the caller can report them.
     """
     project_path = Path(project_dir).expanduser().resolve()
     files = []
@@ -2204,6 +2257,11 @@ def scan_project(
                     file=sys.stderr,
                 )
                 continue
+            # Last, so only files a mine would otherwise take are reported.
+            if is_credential_file(filename) and not exact_force_include:
+                if credential_files is not None:
+                    credential_files.append(filepath)
+                continue
             files.append(filepath)
     return files
 
@@ -2247,6 +2305,53 @@ def _print_skip_summary(dry_run: bool, skipped: int, too_short: list, min_chars:
         print(f"    - {name}")
     if len(too_short) > _TOO_SHORT_NAMES_SHOWN:
         print(f"    ... and {len(too_short) - _TOO_SHORT_NAMES_SHOWN} more")
+
+
+def print_credential_files(credential_files: list, project_path: Path) -> None:
+    """Name the credential files a scan left out, and how to mine one anyway."""
+    if not credential_files:
+        return
+    print(
+        f"  Credential files not mined: {len(credential_files)} "
+        "(to mine one: mempalace mine <dir> --include-ignored <path below>)"
+    )
+    for path in credential_files:
+        print(f"    - {path.relative_to(project_path).as_posix()}")
+
+
+def _still_filed(collection, paths: list) -> list:
+    """Those of ``paths`` that have drawers in the palace, sorted."""
+    found = collection.get(
+        where={"source_file": {"$in": [str(path) for path in paths]}}, include=["metadatas"]
+    )
+    return sorted({meta["source_file"] for meta in found["metadatas"]})
+
+
+def _report_credential_files(credential_files: list, project_path: Path, collection) -> None:
+    """Mine-summary lines for credential files, and for drawers filed from them.
+
+    An earlier mine, before these files were left out or with
+    ``--include-ignored``, may have filed one. Its drawers stay, so say so:
+    "not mined" alone would read as "not in the palace".
+    """
+    print_credential_files(credential_files, project_path)
+    if not credential_files or collection is None:
+        return
+    try:
+        filed = _still_filed(collection, credential_files)
+    except Exception as e:
+        print(f"  WARNING: could not check for drawers of these files: {e}", file=sys.stderr)
+        return
+    if not filed:
+        return
+    print(f"  Still filed from an earlier mine: {len(filed)}")
+    for source in filed:
+        print(f"    - {source}")
+    print(
+        "    To remove those drawers, call the MCP tool mempalace_delete_by_source with that\n"
+        "    path, or add the file to .gitignore and run `mempalace sync <dir>`, then again\n"
+        "    with --apply."
+    )
 
 
 def mine(
@@ -2392,12 +2497,15 @@ def _mine_impl(
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
     exclude_patterns = config.get("exclude_patterns", [])
 
+    # Stays empty for a pre-scanned list: the caller that scanned reports it.
+    credential_files: list = []
     if files is None:
         files = scan_project(
             project_dir,
             respect_gitignore=respect_gitignore,
             include_ignored=include_ignored,
             exclude_patterns=exclude_patterns,
+            credential_files=credential_files,
         )
     elif exclude_patterns:
         files = _apply_exclude_patterns_to_prescanned_files(
@@ -2562,6 +2670,7 @@ def _mine_impl(
                 f"(raise via --max-chunks-per-file or MEMPALACE_MAX_CHUNKS_PER_FILE; "
                 f"set 0 to disable)"
             )
+        _report_credential_files(credential_files, project_path, collection)
         print(f"  Drawers filed: {total_drawers}")
         _print_room_counts(room_counts)
         print('\n  Next: mempalace search "what you\'re looking for"')
