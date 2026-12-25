@@ -313,6 +313,22 @@ def main():
     )
     p_sync.add_argument("--wing", default=None, help="Limit to one wing")
     p_sync.add_argument(
+        "--manifest",
+        default=None,
+        help="JSON changed-set with project-relative changed/deleted arrays; requires dir",
+    )
+    p_sync.add_argument(
+        "--agent",
+        default="mempalace",
+        help="Agent recorded on reindexed drawers (used with --manifest)",
+    )
+    p_sync.add_argument(
+        "--include-ignored",
+        action="append",
+        default=[],
+        help="Project-relative path to force-include even if ignored/excluded (repeatable; used with --manifest)",
+    )
+    p_sync.add_argument(
         "--root",
         action="append",
         default=[],

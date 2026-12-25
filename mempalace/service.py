@@ -405,7 +405,12 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
 
     from .backends import detect_backend_for_path
     from .daemon import LOCK_REFUSAL_ERROR_CLASS
-    from .palace import MineAlreadyRunning, _backend_artifact_label, resolve_backend_name
+    from .palace import (
+        MineAlreadyRunning,
+        MineFileErrors,
+        _backend_artifact_label,
+        resolve_backend_name,
+    )
 
     if not os.path.isdir(palace_path):
         print(f"\n  No palace found at {palace_path}")
@@ -453,6 +458,32 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
         from .sync import sync_palace
         from .wal import _wal_log
 
+        changed_set = payload.get("changed_set")
+        if changed_set is not None:
+            from .changed_set import (
+                format_changed_set_summary,
+                sync_changed_sources,
+                validate_changed_set_payload,
+            )
+
+            if not project_dirs or len(project_dirs) != 1:
+                raise ValueError("changed-set sync requires a single project root")
+            validated = validate_changed_set_payload(changed_set)
+            report = sync_changed_sources(
+                palace_path=palace_path,
+                project_root=project_dirs[0],
+                changed=validated["changed"],
+                deleted=validated["deleted"],
+                wing=payload.get("wing"),
+                agent=payload.get("agent") or "mempalace",
+                dry_run=dry_run,
+                include_ignored=payload.get("include_ignored") or None,
+                wal_log=_wal_log,
+            )
+            print(format_changed_set_summary(report))
+            print(f"\n{'=' * 55}\n")
+            return {"success": True, "report": report, "exit_code": 0}
+
         report = sync_palace(
             palace_path=palace_path,
             project_dirs=project_dirs,
@@ -465,6 +496,14 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
             "success": False,
             "error": str(exc),
             "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            "exit_code": 1,
+        }
+    except MineFileErrors as exc:
+        return {
+            "success": False,
+            "error": str(exc),
+            "error_class": "MineFileErrors",
+            "files_failed": len(exc.failed_files),
             "exit_code": 1,
         }
     except ValueError as exc:
