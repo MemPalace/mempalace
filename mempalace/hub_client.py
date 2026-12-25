@@ -127,6 +127,14 @@ SEARCH_OVERRIDE_ENV_VARS = SEARCH_SELECTOR_ENV_VARS + tuple(
 SEARCH_TOOL_NAMES = frozenset({"mempalace_search", "mempalace_check_duplicate"})
 
 
+def is_search_request(request) -> bool:
+    if not isinstance(request, dict) or request.get("method") != "tools/call":
+        return False
+    params = request.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    return isinstance(name, str) and name in SEARCH_TOOL_NAMES
+
+
 def search_settings_overridden(backend: str | None = None) -> bool:
     """Whether this process asks for search settings a hub may not be using.
 
@@ -156,16 +164,19 @@ def search_settings_overridden(backend: str | None = None) -> bool:
     return False
 
 
-def search_fingerprint_matches(info: Mapping, palace_path: str) -> bool:
-    """Whether a hub's registered search fingerprint equals this process's.
+def search_fingerprint_matches(info: Mapping, palace_path: str, *, e5_only: bool = False) -> bool:
+    """Compare the Hub record with the current configuration without loading a model.
 
-    Resolving the fingerprint opens the palace package, so the light stdio
-    proxy leaves this check to processes that load storage anyway.
+    MCP keeps its existing forwarding policy for other models. E5 must have
+    a matching fingerprint because older Hubs may accept legacy E5 vectors.
     """
     from .config import MempalaceConfig
 
-    current = MempalaceConfig(palace_path=palace_path).search_config_fingerprint
-    return info.get("search_config_fingerprint") == current
+    config = MempalaceConfig(palace_path=palace_path)
+    if e5_only and config._configured_embedding_model() != "e5-small":
+        return True
+    registered = info.get("search_config_fingerprint")
+    return bool(registered) and registered == config.search_config_fingerprint
 
 
 def search_setting_in_scope(scope, backend: str, embedding_model: str) -> bool:

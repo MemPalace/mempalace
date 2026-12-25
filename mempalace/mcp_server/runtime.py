@@ -83,10 +83,19 @@ def _dispatch_stdio_request(request: dict):
     """
     import urllib.error
 
-    from ..hub_client import FORWARD_ERRORS, proxy_error_response, sent_nothing
+    from ..hub_client import (
+        FORWARD_ERRORS,
+        is_search_request,
+        proxy_error_response,
+        search_fingerprint_matches,
+        sent_nothing,
+    )
 
     hub = _hub_proxy_target()
-    if hub is None:
+    if hub is None or (
+        is_search_request(request)
+        and not search_fingerprint_matches(hub.info, _config.palace_path, e5_only=True)
+    ):
         return handle_request(request)
     try:
         from ..mcp_proxy import _annotate_forwarded_update_status

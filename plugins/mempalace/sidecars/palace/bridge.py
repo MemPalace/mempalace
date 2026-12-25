@@ -632,9 +632,12 @@ def _search_via_hub(
             return None
         hub_strategy = strategy
     else:
-        # Older hubs without search_lexical run union (vectors are already warm on the hub)
-        # so the sidecar never opens a second local process or embedder next to the hub.
+        # Older hubs without search_lexical run union, which needs compatible vectors.
         hub_strategy = "lexical" if "search_lexical" in hub.capabilities else "union"
+        if hub_strategy == "union" and not search_fingerprint_matches(
+            hub.info, palace, e5_only=True
+        ):
+            return None
 
     args: dict[str, Any] = {
         "query": query,

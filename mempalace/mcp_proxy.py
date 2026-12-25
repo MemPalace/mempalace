@@ -31,9 +31,10 @@ import urllib.error
 from ._blas_threads import cap_server_blas_threads
 from .hub_client import (
     FORWARD_ERRORS,
-    SEARCH_TOOL_NAMES,
     HubClient,
+    is_search_request,
     proxy_error_response,
+    search_fingerprint_matches,
     search_settings_overridden,
     sent_nothing,
 )
@@ -295,12 +296,7 @@ def _local_server_error(request: dict, exc: Exception):
 
 def _search_stays_local(request: dict, backend) -> bool:
     """A search whose settings this session chose itself, which the hub may not share."""
-    if request.get("method") != "tools/call":
-        return False
-    params = request.get("params")
-    if not isinstance(params, dict) or params.get("name") not in SEARCH_TOOL_NAMES:
-        return False
-    return search_settings_overridden(backend)
+    return is_search_request(request) and search_settings_overridden(backend)
 
 
 def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
@@ -308,7 +304,13 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
     if not isinstance(request, dict):
         # What the full server answers it with.
         return _json_rpc_error(None, -32600, "Invalid Request")
-    if _search_stays_local(request, backend):
+    force_local = _search_stays_local(request, backend)
+    hub = None if force_local else HubClient.discover(palace_path)
+    if force_local or (
+        hub is not None
+        and is_search_request(request)
+        and not search_fingerprint_matches(hub.info, palace_path, e5_only=True)
+    ):
         # The hub is fine; this one search just runs with this session's settings.
         try:
             module = local.load()
@@ -316,7 +318,6 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
             logger.error("Local server could not start: %s", exc)
             return _local_server_error(request, exc)
         return module.handle_request(request)
-    hub = HubClient.discover(palace_path)
     if hub is not None:
         local.note_forwarded_request()
         base_url = hub.base_url

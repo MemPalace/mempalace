@@ -227,6 +227,7 @@ def test_file_config_onnx_overrides_route_cli_and_proxies(
     from unittest.mock import Mock
 
     from mempalace import cli, mcp_light_server, mcp_proxy
+    from mempalace.config import MempalaceConfig
     from mempalace.hub_client import SEARCH_OVERRIDE_ENV_VARS, search_settings_overridden
 
     for name in SEARCH_OVERRIDE_ENV_VARS:
@@ -252,7 +253,10 @@ def test_file_config_onnx_overrides_route_cli_and_proxies(
     assert mcp_proxy._search_stays_local(request, None) is local
 
     # Exercise the light proxy's actual decision before either backend runs.
-    proxy = mcp_light_server._LightHubProxy(Mock(base_url="http://127.0.0.1:9"), "/offline")
+    palace = str(tmp_path / "palace")
+    fingerprint = MempalaceConfig(palace_path=palace).search_config_fingerprint
+    hub = Mock(base_url="http://127.0.0.1:9", info={"search_config_fingerprint": fingerprint})
+    proxy = mcp_light_server._LightHubProxy(hub, palace)
     fallback = Mock(return_value={"local": True})
     monkeypatch.setattr(proxy, "_fallback_local", fallback)
 
