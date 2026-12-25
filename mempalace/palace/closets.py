@@ -231,17 +231,44 @@ def _build_date_line_segment(drawer_metas):
     return f"{date_part}:L{line_start}-L{line_end}"
 
 
-def purge_file_closets(closets_col, source_file: str) -> None:
-    """Delete every closet associated with ``source_file``.
+def purge_file_closets(
+    closets_col, source_file: str, *, wing: Optional[str] = None
+) -> Optional[int]:
+    """Delete closets associated with ``source_file`` (optionally scoped to ``wing``).
 
     Call this before ``upsert_closet_lines`` on a re-mine so stale topics
     from a prior schema/version don't survive in the closet collection.
-    Mirrors the drawer-purge step in process_file().
+    Mirrors the drawer-purge step in process_file(). When ``wing`` is given,
+    returns the number of deleted closet rows; when ``wing`` is ``None``,
+    deletes by ``where`` filter and returns ``None``.
     """
     try:
-        closets_col.delete(where={"source_file": source_file})
+        if wing is None:
+            closets_col.delete(where={"source_file": source_file})
+            return None
+        ids: list = []
+        offset = 0
+        while True:
+            batch = closets_col.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["metadatas"],
+            )
+            batch_ids = batch.get("ids") or []
+            metadatas = batch.get("metadatas") or []
+            for closet_id, meta in zip(batch_ids, metadatas):
+                if (meta or {}).get("wing") == wing:
+                    ids.append(closet_id)
+            if len(batch_ids) < 1000:
+                break
+            offset += len(batch_ids)
+        if ids:
+            closets_col.delete(ids=ids)
+        return len(ids)
     except Exception:
         logger.debug("Closet purge failed for %s", source_file, exc_info=True)
+        return 0 if wing is not None else None
 
 
 def open_aaak_collection(palace_path: str):

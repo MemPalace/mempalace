@@ -1884,20 +1884,25 @@ def process_file(
     mined_mtimes: Optional[dict] = None,
     aaak_col=None,
     palace_path: Optional[str] = None,
+    force_reindex: bool = False,
+    prune_wing: Optional[str] = None,
 ) -> tuple:
     """Read, chunk, route, and file one file.
 
     Returns ``(drawer_count, room_name, skip_reason)``. ``skip_reason`` is
-    ``None`` on success and on every non-chunk-cap skip path: already
-    filed (pre- or post-lock re-check) or unreadable (``OSError``). It is
-    ``"too_short"`` when the stripped content is below ``min_chunk_size``,
-    so the mine summary can name those files. It is ``"chunk_cap"``
-    when the per-file chunk cap aborted the file. Callers use the tag to
-    surface a separate counter in the mine summary. It is
-    ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
-    stay marked unfinished, and the mine counts it as an error rather than a
-    skip. A file whose drawer ids belong to another source is refused and
-    counted the same way.
+    ``None`` on success and when already filed (pre- or post-lock re-check).
+    It is ``"read_failed"`` when the file could not be safely read (``OSError``,
+    symlink, or outside ``project_path``). It is ``"too_short"`` when the
+    stripped content is below ``min_chunk_size``, so the mine summary can name
+    those files. It is ``"chunk_cap"`` when the per-file chunk cap aborted the
+    file. It is ``"purge_failed"`` when the stale-drawer purge raised: the new
+    drawers stay marked unfinished, and the mine counts it as an error rather
+    than a skip. A file whose drawer ids belong to another source is refused
+    and counted the same way.
+
+    ``force_reindex`` bypasses the mtime-based already-mined checks (used by
+    changed-set sync). ``prune_wing`` scopes stale-drawer and closet pruning
+    to that wing when supplied.
 
     ``mined_mtimes`` is :func:`prefetch_complete_mtimes`'s map for this
     mine. A file it proves already filed is skipped without querying the
@@ -1907,15 +1912,21 @@ def process_file(
 
     # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and (
-        _prefetched_as_mined(source_file, mined_mtimes)
-        or file_already_mined(collection, source_file, check_mtime=True, owner="project")
+    if (
+        not dry_run
+        and not force_reindex
+        and (
+            _prefetched_as_mined(source_file, mined_mtimes)
+            or file_already_mined(
+                collection, source_file, check_mtime=True, owner="project", wing=prune_wing
+            )
+        )
     ):
         return 0, "general", None
 
     read_result = _read_text_no_follow(filepath, project_path)
     if read_result is None:
-        return 0, "general", None
+        return 0, "general", "read_failed"
     content, read_mtime, source_encoding = read_result
 
     content = content.strip()
@@ -1955,7 +1966,9 @@ def process_file(
     # and both file the file — creating duplicates or losing data.
     with mine_lock(source_file):
         # Re-check after acquiring lock — another agent may have just finished
-        if file_already_mined(collection, source_file, check_mtime=True, owner="project"):
+        if not force_reindex and file_already_mined(
+            collection, source_file, check_mtime=True, owner="project", wing=prune_wing
+        ):
             return 0, room, None
 
         # source_mtime is the mtime paired with the content actually read
@@ -2014,7 +2027,10 @@ def process_file(
             # there being new drawers to point at. A re-file that changed nothing
             # keeps the closets it has, including LLM-generated ones.
             if closets_col:
-                purge_file_closets(closets_col, source_file)
+                if prune_wing is not None:
+                    purge_file_closets(closets_col, source_file, wing=prune_wing)
+                else:
+                    purge_file_closets(closets_col, source_file)
             if closets_col and drawers_added > 0:
                 # Pass drawer_metas so build_closet_lines can emit the
                 # 4-segment pointer (``topic|entities|YYYY-MM-DD:Lstart-Lend|→ids``)
@@ -2056,6 +2072,7 @@ def process_file(
                 aaak_col=aaak_col,
                 owner="project",
                 palace_path=palace_path,
+                prune_wing=prune_wing,
                 before_complete=rebuild_closets,
             )
         except (StaleDrawerPurgeFailed, CollisionError) as exc:
@@ -2068,6 +2085,164 @@ def process_file(
 # =============================================================================
 # SCAN PROJECT
 # =============================================================================
+
+
+_UNSET = object()
+
+
+def _log_skip(message: str, *, log_skips: bool) -> None:
+    if not log_skips:
+        return
+    try:
+        print(message, file=sys.stderr)
+    except OSError:
+        logger.debug("Could not write skip message to stderr", exc_info=True)
+
+
+def _stat_file_skip_reason(filepath: Path, project_path: Path, *, log_skips: bool) -> Optional[str]:
+    """Check symlink, regular-file, and size limits for one candidate file."""
+    if filepath.is_symlink():
+        rel = filepath.relative_to(project_path).as_posix()
+        _log_skip(f"  SKIP: {rel} (symlink)", log_skips=log_skips)
+        return "symlink"
+    try:
+        file_stat = filepath.stat()
+    except OSError as exc:
+        _log_skip(
+            f"  SKIP: {filepath.name} (stat error: {exc.strerror or exc})",
+            log_skips=log_skips,
+        )
+        return "stat_error"
+    if not stat.S_ISREG(file_stat.st_mode):
+        _log_skip(f"  SKIP: {filepath.name} (not a regular file)", log_skips=log_skips)
+        return "not_regular"
+    if file_stat.st_size > MAX_FILE_SIZE:
+        size_mb = file_stat.st_size / (1024 * 1024)
+        _log_skip(
+            f"  SKIP: {filepath.name} ({size_mb:.1f} MB) exceeds {MAX_FILE_SIZE // (1024 * 1024)} MB limit",
+            log_skips=log_skips,
+        )
+        return "too_large"
+    return None
+
+
+def _file_skip_reason(
+    filepath: Path,
+    project_path: Path,
+    *,
+    active_matchers: list,
+    exclude_matcher,
+    respect_gitignore: bool = True,
+    include_paths: Optional[set] = None,
+    log_skips: bool = False,
+) -> Optional[str]:
+    """Return a skip reason if ``filepath`` should not be mined, else ``None``.
+
+    Shared by :func:`scan_project` and changed-set sync so both apply the same
+    filename, extension, gitignore, ``exclude_patterns``, symlink, regular-file,
+    and max-size checks.
+    """
+    include_paths = include_paths or set()
+    force_include = is_force_included(filepath, project_path, include_paths)
+    exact_force_include = is_exact_force_include(filepath, project_path, include_paths)
+
+    if not force_include and filepath.name in SKIP_FILENAMES:
+        return "skip_filename"
+    if filepath.suffix.lower() not in READABLE_EXTENSIONS and not exact_force_include:
+        return "extension"
+    if not force_include and respect_gitignore and active_matchers:
+        if is_gitignored(filepath, active_matchers, is_dir=False):
+            return "gitignored"
+    if not force_include and exclude_matcher and exclude_matcher.matches(filepath, is_dir=False):
+        return "excluded"
+    return _stat_file_skip_reason(filepath, project_path, log_skips=log_skips)
+
+
+def _dir_skip_reason(
+    dir_path: Path,
+    project_path: Path,
+    *,
+    active_matchers: list,
+    exclude_matcher,
+    respect_gitignore: bool,
+    include_paths: set,
+) -> Optional[str]:
+    """Return a skip reason for one ancestor directory, or ``None`` if traversable."""
+    if dir_path.is_symlink():
+        return "symlink"
+    if is_force_included(dir_path, project_path, include_paths):
+        return None
+    if should_skip_dir(dir_path):
+        return "skip_dir"
+    if (
+        respect_gitignore
+        and active_matchers
+        and is_gitignored(dir_path, active_matchers, is_dir=True)
+    ):
+        return "gitignored"
+    if exclude_matcher and exclude_matcher.matches(dir_path, is_dir=True) is True:
+        return "excluded"
+    return None
+
+
+def classify_project_file(
+    filepath: Path,
+    project_path: Path,
+    *,
+    respect_gitignore: bool = True,
+    include_ignored: list = None,
+    exclude_patterns: list = None,
+    matcher_cache: Optional[dict] = None,
+    exclude_matcher=_UNSET,
+    repo_exclude_matcher=_UNSET,
+) -> Optional[str]:
+    """Apply :func:`scan_project`'s directory and file filters to one path.
+
+    Walks only the ancestor directories between ``project_path`` and
+    ``filepath`` (no full-tree walk). Returns ``None`` when ``filepath`` passes
+    every filter, or a skip reason string otherwise.
+    """
+    project_path = project_path.expanduser().resolve()
+    cache = matcher_cache if matcher_cache is not None else {}
+    include_paths = normalize_include_paths(include_ignored)
+    if exclude_matcher is _UNSET:
+        exclude_matcher = GitignoreMatcher.from_patterns(project_path, exclude_patterns or [])
+
+    active_matchers = []
+    if respect_gitignore:
+        if repo_exclude_matcher is _UNSET:
+            repo_exclude_matcher = load_repo_exclude_matcher(project_path, cache)
+        for matcher in (repo_exclude_matcher, load_gitignore_matcher(project_path, cache)):
+            if matcher is not None:
+                active_matchers.append(matcher)
+
+    current = project_path
+    for part in filepath.relative_to(project_path).parts[:-1]:
+        current = current / part
+        dir_reason = _dir_skip_reason(
+            current,
+            project_path,
+            active_matchers=active_matchers,
+            exclude_matcher=exclude_matcher,
+            respect_gitignore=respect_gitignore,
+            include_paths=include_paths,
+        )
+        if dir_reason is not None:
+            return dir_reason
+        if respect_gitignore:
+            dir_matcher = load_gitignore_matcher(current, cache)
+            if dir_matcher is not None:
+                active_matchers.append(dir_matcher)
+
+    return _file_skip_reason(
+        filepath,
+        project_path,
+        active_matchers=active_matchers,
+        exclude_matcher=exclude_matcher,
+        respect_gitignore=respect_gitignore,
+        include_paths=include_paths,
+        log_skips=False,
+    )
 
 
 def scan_project(
@@ -2125,89 +2300,31 @@ def scan_project(
         dirs[:] = [
             d
             for d in dirs
-            if is_force_included(root_path / d, project_path, include_paths)
-            or not should_skip_dir(root_path / d)
+            if _dir_skip_reason(
+                root_path / d,
+                project_path,
+                active_matchers=active_matchers,
+                exclude_matcher=exclude_matcher,
+                respect_gitignore=respect_gitignore,
+                include_paths=include_paths,
+            )
+            is None
         ]
-        if respect_gitignore and active_matchers:
-            dirs[:] = [
-                d
-                for d in dirs
-                if is_force_included(root_path / d, project_path, include_paths)
-                or not is_gitignored(root_path / d, active_matchers, is_dir=True)
-            ]
-        if exclude_matcher:
-            dirs[:] = [
-                d
-                for d in dirs
-                if is_force_included(root_path / d, project_path, include_paths)
-                or exclude_matcher.matches(root_path / d, is_dir=True) is not True
-            ]
 
         for filename in filenames:
             filepath = root_path / filename
-            force_include = is_force_included(filepath, project_path, include_paths)
-            exact_force_include = is_exact_force_include(filepath, project_path, include_paths)
-
-            if not force_include and filename in SKIP_FILENAMES:
-                continue
-            if filepath.suffix.lower() not in READABLE_EXTENSIONS and not exact_force_include:
-                continue
-            if respect_gitignore and active_matchers and not force_include:
-                if is_gitignored(filepath, active_matchers, is_dir=False):
-                    continue
-            # Skip files matching project-level exclude_patterns (mempalace.yaml).
-            # force_include paths bypass this check so callers can selectively
-            # re-include files that would otherwise be excluded.
             if (
-                not force_include
-                and exclude_matcher
-                and exclude_matcher.matches(filepath, is_dir=False)
-            ):
-                continue
-            # Skip symlinks — prevents following links to /dev/urandom, etc.
-            if filepath.is_symlink():
-                rel = filepath.relative_to(project_path).as_posix()
-                try:
-                    print(f"  SKIP: {rel} (symlink)", file=sys.stderr)
-                except OSError:
-                    pass
-                continue
-            # Skip files exceeding size limit, or those whose stat() raises
-            # (permission denied, racing delete, broken symlink that survived
-            # the earlier is_symlink check). Both branches log to stderr to
-            # match the SKIP: (symlink) line above, so no file is dropped
-            # here without a word.
-            try:
-                file_stat = filepath.stat()
-                # Reject anything that is not a regular file before it can
-                # reach a reader. os.walk lists FIFOs, sockets and device
-                # nodes as plain filenames and the extension filter above
-                # decides by name, so ``notes.md`` can be a named pipe.
-                # stat() itself never blocks on one; opening it can.
-                if not stat.S_ISREG(file_stat.st_mode):
-                    print(
-                        f"  SKIP: {filepath.name} (not a regular file)",
-                        file=sys.stderr,
-                    )
-                    continue
-                file_size = file_stat.st_size
-                if file_size > MAX_FILE_SIZE:
-                    print(
-                        f"  SKIP: {filepath.name} ({file_size / (1024 * 1024):.1f} MB)"
-                        f" exceeds {MAX_FILE_SIZE // (1024 * 1024)} MB limit",
-                        file=sys.stderr,
-                    )
-                    continue
-            except OSError as exc:
-                # Prefer ``exc.strerror`` so the path isn't duplicated in the
-                # output (PermissionError stringifies to
-                # ``[Errno 13] Permission denied: '<path>'`` and the path is
-                # already in the SKIP prefix). Falls back to the default repr
-                # when strerror is unset.
-                print(
-                    f"  SKIP: {filepath.name} (stat error: {exc.strerror or exc})",
-                    file=sys.stderr,
+                _file_skip_reason(
+                    filepath,
+                    project_path,
+                    active_matchers=active_matchers,
+                    exclude_matcher=exclude_matcher,
+                    respect_gitignore=respect_gitignore,
+                    include_paths=include_paths,
+                    log_skips=True,
                 )
+                is not None
+            ):
                 continue
             files.append(filepath)
     return files

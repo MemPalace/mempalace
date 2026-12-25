@@ -353,6 +353,8 @@ def _sync_args_forwardable(args) -> bool:
     """
     if _backend_arg(args):
         return False
+    if getattr(args, "manifest", None) is not None:
+        return False
     roots = []
     if getattr(args, "dir", None):
         roots.append(args.dir)
