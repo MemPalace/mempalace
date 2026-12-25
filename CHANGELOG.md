@@ -533,7 +533,11 @@ changes.
   `hnsw_capacity_status` reports the index as diverged, which routes reads
   to the SQLite fallback and points at `mempalace repair`. A rebuild gives
   the collection a new segment and the record stops applying. Drawers and
-  the quarantined index directory are untouched. ([#3109](https://github.com/MemPalace/mempalace/pull/3109), [#2510](https://github.com/MemPalace/mempalace/issues/2510))
+  the quarantined index directory are untouched. When the queue cannot
+  replay every vector, opening a palace no longer makes that rename: it
+  refuses the index instead, see the upgrade note for
+  [#3241](https://github.com/MemPalace/mempalace/pull/3241).
+  ([#3109](https://github.com/MemPalace/mempalace/pull/3109), [#2510](https://github.com/MemPalace/mempalace/issues/2510))
 - **A runaway HNSW index can no longer fill the disk unchecked.** Every
   ChromaDB add, upsert and update (mining, repair rebuilds, migrate, MCP
   writes) now runs a cheap guard first and refuses the write with an
@@ -923,6 +927,14 @@ changes.
   deduplicated queued transcript ingests by file and mode only, so the job for
   the second wing was folded into the first.
   ([#3248](https://github.com/MemPalace/mempalace/pull/3248))
+- **The Cursor and Antigravity hooks follow the hook write-routing policy.**
+  Their mines followed the policy for CLI commands, so they could write
+  directly while `write_routing.hooks` was `require` and no daemon was
+  running. They now follow the hooks policy: such a mine writes nothing, and
+  one handed to the daemon is not run again directly if it fails. The Cursor
+  hooks also mine with only `MEMPAL_PYTHON` set and no `mempalace` on `PATH`,
+  and the `preCompact` message no longer says the transcript was captured.
+  ([#2636](https://github.com/MemPalace/mempalace/pull/2636), refs [#2326](https://github.com/MemPalace/mempalace/issues/2326))
 
 ### Security
 
@@ -1018,6 +1030,7 @@ changes.
 - [#2606](https://github.com/MemPalace/mempalace/pull/2606) fix(embedding): co-locate ONNX external data when the HF cache shards blobs
 - [#2624](https://github.com/MemPalace/mempalace/pull/2624) fix(init): keep a detached venv's own directory when stripping leaked PYTHONPATH
 - [#2628](https://github.com/MemPalace/mempalace/pull/2628) fix(repair): retry a readonly quick_check refusal on a writable connection
+- [#2636](https://github.com/MemPalace/mempalace/pull/2636) fix: pass --daemon to hook mines when daemon is available
 - [#2695](https://github.com/MemPalace/mempalace/pull/2695) fix(chroma): hide reserved chroma metadata in lexical search
 - [#2712](https://github.com/MemPalace/mempalace/pull/2712) fix(hooks): skip subagent hand-backs and the resume notice in the checkpoint
 - [#2716](https://github.com/MemPalace/mempalace/pull/2716) fix(convo_miner): skip Claude Code workflow state and classifier dumps
