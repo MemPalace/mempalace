@@ -148,6 +148,7 @@ def _wal_result(operation: str, result: dict):
     }
     try:
         _ensure_wal()
+        _harden_existing_wal_file()
         fd = os.open(str(_WAL_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, default=str) + "\n")
