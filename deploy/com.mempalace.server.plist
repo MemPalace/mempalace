@@ -27,10 +27,11 @@
      mempalace executable. `which mempalace` in a normal terminal prints it
      (pipx installs to ~/.local/bin, Homebrew to /opt/homebrew/bin).
 
-  Defaults to loopback, which needs no token. To serve other machines, change
-  the host value in ProgramArguments from 127.0.0.1 to 0.0.0.0 and set
-  MEMPALACE_MCP_HTTP_TOKEN below; serve refuses a non-loopback bind with no
-  token. See deploy/server.env.example for the full set of environment
+  Defaults to loopback. Every bind requires a token: serve reuses or creates
+  the palace's stored one, which local clients read. To serve other machines,
+  change the host value in ProgramArguments from 127.0.0.1 to 0.0.0.0, and
+  list the directories the hub may mine in MEMPALACE_MINE_ALLOWED_ROOTS or
+  config.json mine_allowed_roots. See deploy/server.env.example for the full set of environment
   variables.
 -->
 <plist version="1.0">
@@ -64,7 +65,7 @@
          restart it anyway, so leaving the watchdog on just churns the process. -->
     <key>MEMPALACE_MCP_IDLE_HOURS</key>
     <string>0</string>
-    <!-- Required only for a non-loopback bind. Generate: openssl rand -hex 32
+    <!-- Optional: a specific token instead of the stored one. Generate: openssl rand -hex 32
     <key>MEMPALACE_MCP_HTTP_TOKEN</key>
     <string></string>
     -->

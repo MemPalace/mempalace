@@ -46,6 +46,7 @@ from typing import Any, Optional
 from urllib import parse as urlparse
 
 from ..lexical import bm25_scores
+from ..secret_env import read_secret_env
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
@@ -412,7 +413,7 @@ class _PgVectorConfig:
         dsn = (
             options.get("dsn")
             or options.get("url")
-            or os.environ.get("MEMPALACE_PGVECTOR_DSN")
+            or read_secret_env("MEMPALACE_PGVECTOR_DSN")
             or getattr(cfg, "pgvector_dsn", None)
             or _DEFAULT_DSN
         )
