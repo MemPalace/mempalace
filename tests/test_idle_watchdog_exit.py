@@ -14,10 +14,13 @@ returned out of its own `while True` — never fires again, trading a stale
 """
 
 import atexit
+import io
 import os
 import sys
 import threading
 import time
+
+import pytest
 
 import mempalace.mcp_server as mcp
 
@@ -143,3 +146,41 @@ def test_stdio_servers_leave_the_idle_watchdog_off_unless_configured(monkeypatch
     assert mcp._mcp_idle_timeout_secs(default_hours=0.0) == 2.0 * 3600
     mcp._start_idle_exit_watchdog(default_hours=0.0)
     assert started == [True], "an explicit MEMPALACE_MCP_IDLE_HOURS must still opt in"
+
+
+@pytest.mark.parametrize("entry", ["proxy", "light-proxy"])
+@pytest.mark.parametrize(("env_hours", "expected_hours"), [(None, 0.0), ("2", 2.0)])
+def test_a_proxied_session_that_falls_back_locally_uses_the_stdio_default(
+    monkeypatch, tmp_path, entry, env_hours, expected_hours
+):
+    """A hub proxy is a stdio server too: serving one request itself while the hub
+    is away must not start an 8-hour idle exit its host never recovers from."""
+    from _mcp_server_helpers import _keep_server_command_line_state
+
+    from mempalace import mcp_light_server, mcp_proxy
+    from mempalace.hub_client import HubClient
+
+    _keep_server_command_line_state(monkeypatch)
+    if env_hours is None:
+        monkeypatch.delenv("MEMPALACE_MCP_IDLE_HOURS", raising=False)
+    else:
+        monkeypatch.setenv("MEMPALACE_MCP_IDLE_HOURS", env_hours)
+    limits: list[float] = []
+    monkeypatch.setattr(
+        mcp,
+        "_start_idle_exit_watchdog",
+        lambda *args, **kwargs: limits.append(mcp._mcp_idle_timeout_secs(*args, **kwargs)),
+    )
+    monkeypatch.setattr(mcp, "_start_write_stall_watchdog", lambda: None)
+
+    if entry == "proxy":
+        monkeypatch.setattr(mcp, "_restore_stdout", lambda: None)
+        monkeypatch.setattr(sys, "stdout", io.StringIO())
+        monkeypatch.setattr(sys, "argv", ["mempalace-mcp", "--palace", str(tmp_path)])
+        mcp_proxy._LocalServer().load()
+    else:
+        hub = HubClient(str(tmp_path), {"host": "127.0.0.1", "port": 1, "pid": 9999})
+        proxy = mcp_light_server._LightHubProxy(hub, str(tmp_path))
+        proxy._fallback_local({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+    assert limits == [expected_hours * 3600]

@@ -542,7 +542,7 @@ def test_local_fallback_serves_the_palace_the_proxy_was_started_for(monkeypatch,
 
     _keep_server_command_line_state(monkeypatch)
     monkeypatch.setattr(mcp_server, "_restore_stdout", lambda: None)
-    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda **_kwargs: None)
     monkeypatch.setattr(mcp_server, "_start_write_stall_watchdog", lambda: None)
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     palace = tmp_path / "palace"
@@ -586,7 +586,7 @@ def test_forwarding_after_local_fallback_refreshes_the_idle_watchdog(
 
     _keep_server_command_line_state(monkeypatch)
     monkeypatch.setattr(mcp_server, "_restore_stdout", lambda: None)
-    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda **_kwargs: None)
     monkeypatch.setattr(mcp_server, "_start_write_stall_watchdog", lambda: None)
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     monkeypatch.setattr(sys, "argv", ["mempalace-mcp", "--palace", str(tmp_path)])
