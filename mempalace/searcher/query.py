@@ -6,6 +6,11 @@ if __name__ != "mempalace.searcher":
 def _open_search_collection(
     palace_path: str, collection_name: str, *, skip_identity_check: bool = False
 ):
+    """Return ``(collection, None)``, or ``(None, error result)`` when it will not open.
+
+    :class:`HNSWReplayIncompleteError` propagates: the drawers are readable then,
+    only the vector index is not, so the caller answers from keywords instead.
+    """
     try:
         kwargs = {
             "collection_name": collection_name,
@@ -43,11 +48,14 @@ def _open_search_collection(
             details=str(e),
             hint="Check the selected backend configuration and availability.",
         )
+    except HNSWReplayIncompleteError:
+        raise
     except Exception as e:
-        logger.error("No palace found at %s: %s", palace_path, e)
+        logger.error("Could not open palace at %s: %s", palace_path, e)
         return None, _search_error_result(
-            "No palace found",
-            hint="Run: mempalace init <dir> && mempalace mine <dir>",
+            "Could not open the palace",
+            details=str(e) or type(e).__name__,
+            hint="Run: mempalace repair-status",
         )
 
 
@@ -414,11 +422,32 @@ def search_memories(
     if short_circuit is not None:
         return short_circuit
 
-    drawers_col, open_error = _open_search_collection(
-        palace_path,
-        collection_name,
-        skip_identity_check=(candidate_strategy == "lexical"),
-    )
+    try:
+        drawers_col, open_error = _open_search_collection(
+            palace_path,
+            collection_name,
+            skip_identity_check=(candidate_strategy == "lexical"),
+        )
+    except HNSWReplayIncompleteError as e:
+        logger.warning("Vector index refused at %s; answering from keywords: %s", palace_path, e)
+        result = _vector_disabled_with_window(
+            query=query,
+            palace_path=palace_path,
+            wing=wing,
+            room=room,
+            n_results=n_results,
+            collection_name=collection_name,
+            source_file=source_file,
+            since=since,
+            before=before,
+            since_dt=since_dt,
+            before_dt=before_dt,
+            stop_words=stop_words,
+        )
+        result["vector_disabled"] = True
+        result["vector_disabled_reason"] = str(e)
+        result.setdefault("hint", f"Rebuild the vector index: {REBUILD_FROM_SQLITE_COMMAND}")
+        return result
     if open_error:
         return open_error
 
