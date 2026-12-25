@@ -12,9 +12,23 @@ pip install mempalace
 mempalace hermes install
 ```
 
-This installs the plugin into `~/.hermes/plugins/mempalace/`, points
-`memory.provider: mempalace` in `~/.hermes/config.yaml`, and (optionally)
-backfills your existing Hermes sessions.
+This installs the plugin into `~/.hermes/plugins/mempalace/`, sets
+`memory.provider: mempalace` in `~/.hermes/config.yaml`, gets mempalace into
+the environment Hermes runs, and (optionally) backfills your existing Hermes
+conversations.
+
+- **Dependencies.** Current Hermes manages its own Python environments, and
+  its provider guide asks plugins not to pip-install into them. The plugin's
+  `plugin.yaml` declares `mempalace>=<this version>`, and the installer runs
+  `hermes pm repair`, which adds the active memory provider's dependencies
+  to Hermes' environment. On an older Hermes that still runs
+  `hermes-agent/venv`, the installer pip-installs into that venv instead. If
+  it finds neither, it installs nothing and tells you what to run.
+- **`config.yaml`.** The file is rewritten with a YAML serializer, which
+  drops comments and formatting. The previous file is saved beside it as
+  `config.yaml.bak-<timestamp>`, and the installer prints the path.
+- **Exit code.** The installer exits non-zero when any step failed,
+  including a backfill exchange it could not file.
 
 After the next Hermes restart, the AI uses MemPalace for memory.
 
@@ -22,13 +36,13 @@ After the next Hermes restart, the AI uses MemPalace for memory.
 
 | Hook | Behavior |
 |------|----------|
-| `initialize()` | Loads wing config + identity from `~/.mempalace/`, opens the ChromaDB collection through `mempalace.backends.chroma.ChromaBackend` (so the canonical embedding function is bound), starts the background filing worker, warms the AAAK wake-up cache. |
+| `initialize()` | Resolves the palace, collection and wing routing (`resolve_palace_target`), opens the collection with `mempalace.palace.get_collection` through the configured backend, starts the background filing worker, warms the AAAK wake-up cache. |
 | `system_prompt_block()` | Injects identity (L0) + AAAK wake-up at session start, when available. |
 | `prefetch()` | Semantic search before each turn; top-N drawer snippets injected as context. |
 | `sync_turn()` | Files the (user, assistant) pair via a bounded background queue — the agent loop never blocks. |
-| `on_session_end()` | Mines the full session and regenerates the AAAK critical-facts layer for the next session. |
+| `on_session_end()` | Scans the session's stored drawers and files only the turns `sync_turn` missed (for example an interrupted turn), then refreshes the wake-up layer for the next session. |
 | `on_session_switch()` | Repoints subsequent writes at the new `session_id` on `/resume`, `/branch`, `/reset`, `/new`, and after context compression. |
-| `on_pre_compress()` | Files messages about to be compressed and tells the summarizer the verbatim copy stays searchable via `mempalace_search`. |
+| `on_pre_compress()` | Queues the same scan for the window about to be compressed. It returns no hint to the summarizer, because nothing is filed yet when it returns. |
 | `on_memory_write()` | Mirrors explicit `add user` writes into the knowledge graph as `user asserted <content>`. |
 | `on_delegation()` | Records subagent (task, result) pairs as synthetic turns so parent-session recall surfaces delegated work. |
 
@@ -83,14 +97,15 @@ If you'd rather not run `mempalace hermes install`:
 
 1. Copy `mempalace/integrations/hermes/__init__.py` → `~/.hermes/plugins/mempalace/__init__.py`
 2. Copy `mempalace/integrations/hermes/backfill.py` → `~/.hermes/plugins/mempalace/backfill.py`
-3. Write `~/.hermes/plugins/mempalace/plugin.yaml`:
+3. Write `~/.hermes/plugins/mempalace/plugin.yaml`, with your installed
+   mempalace version in both places:
 
    ```yaml
    name: mempalace
-   version: 1.0.0
+   version: <mempalace version>
    description: "MemPalace memory provider — verbatim, local, semantic recall across sessions."
    pip_dependencies:
-     - mempalace>=3.0.0
+     - "mempalace>=<mempalace version>"
    hooks:
      - on_session_end
      - on_session_switch
@@ -100,18 +115,47 @@ If you'd rather not run `mempalace hermes install`:
    ```
 
 4. In `~/.hermes/config.yaml`, set `memory.provider: mempalace`
-5. Restart Hermes.
+5. Run `hermes pm repair` (or, on an older Hermes with `hermes-agent/venv`,
+   pip-install mempalace into that venv).
+6. Restart Hermes.
 
 ## Backfill existing sessions
 
-`mempalace hermes install` offers backfill interactively. To run it standalone
-later:
+Current Hermes keeps every conversation in `~/.hermes/state.db`; the old
+per-session files in `~/.hermes/sessions/` are no longer written. When you
+accept the backfill, `mempalace hermes install` runs
+`hermes sessions export` and files what it exports, plus any older files in
+`~/.hermes/sessions/`. If it finds nothing it says why (for example, no
+`hermes` command on `PATH`).
+
+To run it yourself later:
 
 ```bash
-python ~/.hermes/plugins/mempalace/backfill.py \
-    --sessions-dir ~/.hermes/sessions \
-    --palace-path ~/.mempalace/palace
+hermes sessions export ~/hermes-sessions.jsonl
+python -m mempalace.integrations.hermes.backfill --export ~/hermes-sessions.jsonl
+# older per-session files:
+python -m mempalace.integrations.hermes.backfill --sessions-dir ~/.hermes/sessions
 ```
+
+How it files:
+
+- **Same place as live turns.** The palace, collection and wing come from
+  the same resolution the provider uses (`$HERMES_HOME/mempalace.json`, the
+  env vars, then mempalace's own config), and a session files under the
+  provider's `hermes-session:<id>` source.
+- **Only what is missing.** Each session's stored drawers are scanned first,
+  with the same matching the live safety net uses. A re-run, an export that
+  grew, and a session the live provider already filed add only the missing
+  exchanges. A failed write (say, a mine holding the palace lock past about
+  30 seconds) is reported, makes the command exit non-zero, and is filed on
+  the next run.
+- **What it skips.** Rows Hermes marks as removed by a rewind or undo
+  (`active: 0, compacted: 0`) and the compaction summaries Hermes generates.
+  Rows archived by compaction are real history and are filed. Older session
+  directories can hold `<id>.jsonl` and `session_<id>.json` for one session;
+  one is read per session.
+- **Not covered.** Markdown session files carry no session id, so they file
+  under their own path and are not matched against live drawers.
 
 ## Configuration
 
@@ -124,7 +168,7 @@ Supported config keys (also exposed via `MempalaceProvider.get_config_schema()`)
 
 | Key | Env var | Default |
 |---|---|---|
-| `palace_path` | `MEMPALACE_PALACE_PATH` | `~/.mempalace/palace` |
+| `palace_path` | `MEMPALACE_PALACE_PATH` | mempalace's own config (`MempalaceConfig().palace_path`) |
 | `identity_path` | `MEMPALACE_IDENTITY_PATH` | `~/.mempalace/identity.txt` |
 | `wing` | `MEMPALACE_WING` | auto-classify via `wing_config.json` |
 | `n_prefetch` | — | `3` (clamped to 1-20) |
@@ -164,7 +208,7 @@ embedding function to the collection. Users with existing palaces built on
 `bge-m3` (1024-dim) or `embeddinggemma-300m` would hit a hard dimension
 mismatch on the next write.
 
-This plugin instead goes through `mempalace.backends.chroma.ChromaBackend`,
-which delegates to `mempalace.embedding.get_embedding_function()` and binds
-the *same* embedding function the rest of mempalace uses. Existing palaces
-import without rebuild.
+This plugin instead opens its collection with `mempalace.palace.get_collection`,
+the same call the rest of mempalace uses. It goes through the configured
+backend and binds the palace's own embedding function, so existing palaces
+work without a rebuild.
