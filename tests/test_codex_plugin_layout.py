@@ -33,8 +33,10 @@ def test_default_codex_hook_configuration() -> None:
     path = REPO_ROOT / HOOKS
     assert path.is_file(), f"missing default Codex hook definition: {HOOKS}"
     entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]
-    assert set(entries) == set(HOOK_ACTIONS)
-    for event, action in HOOK_ACTIONS.items():
+    assert set(entries) == {*HOOK_ACTIONS, "SessionEnd"}
+    # Codex gives SessionEnd 1 second by default and 3 at most.
+    assert entries["SessionEnd"][0]["hooks"][0]["timeout"] == 3
+    for event, action in {**HOOK_ACTIONS, "SessionEnd": "session-end"}.items():
         [entry] = entries[event]
         assert entry.get("matcher", "") in {"", "*"}
         [handler] = entry["hooks"]

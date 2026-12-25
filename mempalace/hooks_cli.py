@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from mempalace import paths, transcript_cursor
 from mempalace._env import env_float, env_str, parse_bool
@@ -1553,26 +1553,33 @@ def _save_diary_direct(
     return {"drawers_filed": 0, "messages_folded": 0}
 
 
-def _ingest_transcript(transcript_path: str):
-    """Mine a Claude Code session transcript into the palace as a conversation."""
+def _ingest_transcript(
+    transcript_path: str, run_mine: Optional[Callable[[list[str]], bool]] = None
+) -> bool:
+    """Mine a session transcript into the palace as a conversation.
+
+    Returns whether a mine was started or handed to the daemon. ``run_mine``
+    replaces the detached spawn, for a caller that has to know how the mine
+    ended.
+    """
     path = _validate_transcript_path(transcript_path)
     if path is None:
-        return
+        return False
     try:
         if not path.is_file() or path.stat().st_size < 100:
-            return
+            return False
     except OSError:
-        return
+        return False
 
     try:
         MempalaceConfig()  # validate config loads
     except Exception:
-        return
+        return False
 
     routing = _current_hook_write_routing()
     if routing.blocked:
         _log_hook_write_blocked(routing, "transcript ingest")
-        return
+        return False
 
     wing = _project_wing(str(path))
     try:
@@ -1590,18 +1597,23 @@ def _ingest_transcript(transcript_path: str):
                     wait=False,
                 )
                 _log(f"Transcript ingest submitted to daemon: {path.name}")
+                return True
             except Exception as exc:
                 # Daemon accepted context — don't fall back (would double-mine).
                 _log(f"Daemon transcript ingest failed: {exc}")
-            return
+            return False
 
         # Route through ``_spawn_mine`` so the per-target PID guard kicks
         # in here too — repeated Stop/PreCompact fires for the same
         # transcript should not stack up parallel ingest mines.
         # ``_spawn_mine`` logs its own line when it skips a target that is
         # already being mined, so "started" is only claimed for a real spawn.
-        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+        cmd = _mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)
+        if run_mine is not None:
+            return run_mine(cmd)
+        if _spawn_mine(cmd):
             _log(f"Transcript ingest started: {path.name} -> {wing}")
+            return True
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
     except Exception as exc:
@@ -1609,6 +1621,180 @@ def _ingest_transcript(transcript_path: str):
         # user's shell — log and continue (not a daemon failure; the daemon
         # block above handles its own errors).
         _log(f"transcript ingest hook failed: {exc}")
+    return False
+
+
+# Session catch-up.
+#
+# Stop saves every ``SAVE_INTERVAL`` prompts and SessionEnd saves the rest, but
+# a killed session, or one in a client without SessionEnd, leaves its last part
+# unsaved. A later session start therefore mines the recent transcripts that
+# changed since they were last caught up. The hook only notes the session and
+# starts one detached child; the child does the scan and the mines, one by one.
+#
+# Two files per harness under ``STATE_DIR``:
+# - ``catch_up_<harness>_sessions.json``, written by the hook: ``since`` (when
+#   catch-up was first active: nothing older is mined unasked), ``starting``
+#   (the session that is starting) and ``opted_out`` (sessions started with
+#   auto-save off, which stay unsaved after it is turned on again).
+# - ``catch_up_<harness>_files.json``, written by the child: per transcript
+#   ``[size, mtime_ns, tries]``. ``_CATCH_UP_MAX_TRIES`` means done with this
+#   size and mtime: mined, not wanted, or failed that many times.
+#
+# Only Codex uses it so far. For another harness, add its transcript folder.
+_CATCH_UP_ROOTS: dict[str, Callable[[], Path]] = {
+    "codex": lambda: Path(env_str("CODEX_HOME") or "~/.codex").expanduser() / "sessions",
+}
+_CATCH_UP_MAX_AGE_SECONDS = 7 * 24 * 3600
+_CATCH_UP_PER_START = 5
+_CATCH_UP_MAX_TRIES = 3
+_CATCH_UP_MAX_OPTED_OUT = 500
+
+
+def _catch_up_state(harness: str, name: str) -> tuple[Path, dict]:
+    """A catch-up state file and what it holds ({} when missing or unreadable)."""
+    path = STATE_DIR / f"catch_up_{harness}_{name}.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    return path, state if isinstance(state, dict) else {}
+
+
+def _start_catch_up(harness: str, session_id: str) -> None:
+    """Session start: note the session, then start the catch-up child. Never raises."""
+    if harness not in _CATCH_UP_ROOTS:
+        return
+    from .fsio import atomic_write_json
+
+    try:
+        auto_save = MempalaceConfig().hooks_auto_save
+        path, state = _catch_up_state(harness, "sessions")
+        since = state.get("since")
+        if not isinstance(since, (int, float)):
+            since = time.time()
+            _log(f"Session catch-up for {harness} covers sessions from now on")
+        opted_out = [s for s in state.get("opted_out") or [] if s != session_id]
+        if not auto_save:
+            opted_out.append(session_id)
+        atomic_write_json(
+            path,
+            {
+                "since": since,
+                "starting": session_id,
+                "opted_out": opted_out[-_CATCH_UP_MAX_OPTED_OUT:],
+            },
+        )
+        if auto_save and not _current_hook_write_routing().blocked:
+            _spawn_mine(
+                [
+                    _mempalace_python(),
+                    "-c",
+                    "import sys\n"
+                    "if sys.path and sys.path[0] == '': del sys.path[0]\n"
+                    "from mempalace.hooks_cli import run_catch_up; run_catch_up(sys.argv[1])",
+                    harness,
+                ]
+            )
+    except Exception as exc:
+        _log(f"Session catch-up not started: {type(exc).__name__}: {exc}")
+
+
+def run_catch_up(harness: str) -> None:
+    """Child entry: mine the transcripts whose last part was never saved."""
+    from .miner import _cleanup_mine_pid_file
+
+    try:
+        with _hook_write_routing_context() as routing:
+            if not routing.blocked:
+                _catch_up_transcripts(harness)
+    except Exception as exc:
+        _log(f"Session catch-up failed: {type(exc).__name__}: {exc}")
+    finally:
+        _cleanup_mine_pid_file()
+
+
+def _catch_up_transcripts(harness: str) -> None:
+    from .fsio import atomic_write_json
+
+    _, sessions = _catch_up_state(harness, "sessions")
+    since = max(sessions["since"], time.time() - _CATCH_UP_MAX_AGE_SECONDS)
+    skipped = tuple(s for s in [sessions["starting"], *sessions["opted_out"]] if s)
+
+    recent = []
+    for path in _CATCH_UP_ROOTS[harness]().rglob("*.jsonl"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_mtime >= since and not path.stem.endswith(skipped):
+            recent.append((stat.st_mtime_ns, stat.st_size, path))
+
+    ledger, known = _catch_up_state(harness, "files")
+    files = {str(path): known[str(path)] for _, _, path in recent if str(path) in known}
+    mined = 0
+    # Oldest first, so that no transcript ages out behind newer ones.
+    for mtime_ns, size, path in sorted(recent):
+        last_size, last_mtime_ns, tries = files.get(str(path), (None, None, 0))
+        if (last_size, last_mtime_ns) != (size, mtime_ns):
+            tries = 0
+        if tries >= _CATCH_UP_MAX_TRIES:
+            continue
+        # The size and mtime from before the mine: turns added meanwhile count
+        # as a new state at the next session start.
+        files[str(path)] = [size, mtime_ns, _CATCH_UP_MAX_TRIES]
+        if _is_codex_subagent(path):
+            continue
+        _log(f"Session catch-up: {path.name}")
+        if not _ingest_transcript(str(path), _run_mine_and_wait):
+            _log(f"Session catch-up could not save {path.name} (try {tries + 1})")
+            files[str(path)][2] = tries + 1
+        atomic_write_json(ledger, files)
+        mined += 1
+        if mined == _CATCH_UP_PER_START:
+            return
+    atomic_write_json(ledger, files)
+
+
+def _is_codex_subagent(path: Path) -> bool:
+    """Whether Codex wrote this rollout for a sub-agent or an internal task.
+
+    Codex runs neither Stop nor SessionEnd for those, so the hooks never save them.
+    """
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            source = json.loads(f.readline())["payload"]["source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return isinstance(source, dict) and not source.keys().isdisjoint({"subagent", "internal"})
+
+
+def _run_mine_and_wait(cmd: list[str]) -> bool:
+    """Run a mine to its end in this (detached) process. True when it succeeded."""
+    slot = _claim_mine_slot(cmd)
+    if slot is None:
+        return False
+    try:
+        with open(STATE_DIR / "hook.log", "a") as log_f:
+            return (
+                subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=log_f,
+                    env={**os.environ, _MINE_PID_FILE_ENV: str(slot)},
+                    timeout=_mine_slot_timeout_secs() or None,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).returncode
+                == 0
+            )
+    except subprocess.TimeoutExpired:
+        return False
+    finally:
+        try:
+            slot.unlink()
+        except OSError:
+            pass
 
 
 SUPPORTED_HARNESSES = {"claude-code", "codex", "dsh"}
@@ -2044,7 +2230,7 @@ def hook_stop(data: dict, harness: str):
 
 
 def hook_session_start(data: dict, harness: str):
-    """Session start hook: initialize session tracking state."""
+    """Session start hook: set up session state, catch up on unsaved sessions."""
     if not _palace_root_exists():
         _output({})
         return
@@ -2059,6 +2245,7 @@ def hook_session_start(data: dict, harness: str):
     # Surface a required-daemon problem at session start instead of waiting
     # until the first save is due. Hooks still never cold-start the daemon.
     with _hook_write_routing_context() as routing:
+        _start_catch_up(harness, session_id)
         if routing.blocked:
             _log_hook_write_blocked(routing, "session-start readiness check")
             _output(_blocked_hook_output(routing))
