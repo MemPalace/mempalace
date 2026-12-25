@@ -198,7 +198,9 @@ def main():
         metavar="ADAPTER",
         help=(
             "Use a registered source adapter. Cannot be combined with --mode; "
-            "no --source preserves legacy projects-mode mining."
+            "no --source preserves legacy projects-mode mining. The adapter "
+            "decides what to read and gets --wing as a request; drawers it "
+            "files elsewhere are reported."
         ),
     )
     p_mine.add_argument("--wing", default=None, help="Wing name (default: directory name)")

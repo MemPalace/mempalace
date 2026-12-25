@@ -222,6 +222,8 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 project=wing,
                 related_drawer_id=payload.get("related_drawer_id"),
                 explicit_palace=bool(payload.get("explicit_palace")),
+                agent=agent,
+                limit=limit,
             )
         elif mode == "convos":
             from .convo_miner import mine_convos

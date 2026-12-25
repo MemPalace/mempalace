@@ -60,6 +60,7 @@ mempalace mine <dir> --wing myapp
 |--------|---------|-------------|
 | `<dir>` | — | Directory to mine |
 | `--mode` | `projects` | `projects` for code/docs, `convos` for chat exports |
+| `--source` | — | Mine through a registered source adapter instead of `--mode`. `--wing`, `--agent`, `--limit` and `--dry-run` apply; other options are named as having no effect. The adapter may file drawers in a wing of its own, which is reported, and `--wing` never moves drawers that are already filed |
 | `--wing` | directory name | Wing name override |
 | `--agent` | `mempalace` | Agent name tag |
 | `--limit` | `0` (all) | Max files to process |
