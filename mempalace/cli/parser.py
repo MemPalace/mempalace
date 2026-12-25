@@ -780,7 +780,8 @@ def main():
         default=None,
         metavar="ROOMS",
         help="Comma-separated rooms whose drawers may move (default: the miner's generic rooms "
-        "general,technical,architecture,planning,problems); 'all' reclassifies every drawer",
+        "general,technical,architecture,planning,problems); 'all' reclassifies every drawer "
+        "except agent diary entries, which move only when 'diary' is named",
     )
     p_rooms_apply.add_argument(
         "--show",
