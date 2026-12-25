@@ -31,6 +31,8 @@ Usage:
 """
 
 import json
+import logging
+import os
 import random
 import re
 import secrets
@@ -42,7 +44,13 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Optional
 
+from . import paths
 from .config import sanitize_iso_temporal, strip_lone_surrogates
+from .fsio import atomic_publish, read_published_bytes
+from .hlc import parse as parse_hlc
+from .timeutil import filename_stamp, utc_now_z
+
+logger = logging.getLogger(__name__)
 
 LOGSTREAM_DB_FILENAME = "logstream.sqlite3"
 
@@ -82,7 +90,7 @@ def _utc_now_iso() -> str:
     compare like against like. Ordering ties within one second are
     resolved by the SQLite rowid (``seq``), not the timestamp.
     """
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_z()
 
 
 def _new_id(prefix: str) -> str:
@@ -92,7 +100,7 @@ def _new_id(prefix: str) -> str:
     from the rowid, so clock skew between writers cannot reorder or
     collide events.
     """
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    stamp = filename_stamp("T", utc=True)
     return f"{prefix}_{stamp}_{secrets.token_hex(6)}"
 
 
@@ -153,6 +161,31 @@ def _sanitize_body(value, max_bytes: int, field_name: str = "body") -> str:
     return value
 
 
+# origin_seq values are read back from JSON by every peer; 2**53-1 is the
+# largest integer each of them represents exactly.
+MAX_ORIGIN_SEQ = 2**53 - 1
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sanitize_origin_seq(value) -> int:
+    """A remote op's per-origin sequence number: a positive JSON-safe integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_ORIGIN_SEQ:
+        raise ValueError(f"origin_seq={value!r} is not an integer between 1 and {MAX_ORIGIN_SEQ}")
+    return value
+
+
+def _sanitize_hlc(value) -> str:
+    """A remote op's HLC stamp, in the fixed-width form ``hlc.render`` produces.
+
+    The clock is seeded from the newest stamp in the log on every open, so a
+    stamp ``hlc.parse`` rejects must never reach the table: it would sort
+    above every well-formed one and fail the next ``Logstream()``.
+    """
+    text = _sanitize_routing(value, "hlc")
+    parse_hlc(text)
+    return text
+
+
 def _sanitize_metadata(value) -> str:
     """Validate optional metadata dict and return its canonical JSON text."""
     if value is None:
@@ -166,6 +199,269 @@ def _sanitize_metadata(value) -> str:
     if len(encoded.encode("utf-8")) > MAX_METADATA_BYTES:
         raise ValueError(f"metadata exceeds maximum size of {MAX_METADATA_BYTES} bytes")
     return encoded
+
+
+# ── Watch filters (RFC 003 follow-up: background watchers) ──────────────
+#
+# ``list_events`` filters are single-valued and positive-only, because they
+# map straight onto indexed SQL equality. A watcher needs two things that
+# shape cannot express:
+#
+#   * "wake me for task.request OR patch.ready" — several values per field
+#   * "everything addressed to me EXCEPT my own broadcasts" — a negation
+#
+# The second is not a nicety. ``to_agent=<me>`` deliberately also matches
+# broadcast events (``to_agent='*'``), and an agent's own broadcasts are
+# broadcasts — so a naive watcher wakes itself every time it posts a status.
+#
+# Watch therefore pushes down whatever single-valued filters it can (keeping
+# the SQL selective) and applies the multi-valued and negative parts here.
+
+
+def normalize_watch_values(value) -> Optional[set]:
+    """Coerce a watch filter argument to a set of strings, or ``None``.
+
+    ``None`` means "any" — an absent filter, not an empty one. An argument
+    holding only blanks collapses to ``None`` for the same reason, so a
+    stray ``--type ""`` cannot silently match nothing forever.
+    """
+    if value is None:
+        return None
+    values = [value] if isinstance(value, str) else list(value)
+    out = {str(v) for v in values if v not in (None, "")}
+    return out or None
+
+
+def event_matches_watch(
+    event: dict,
+    *,
+    streams=None,
+    rooms=None,
+    topics=None,
+    types=None,
+    statuses=None,
+    to_agents=None,
+    from_agents=None,
+    exclude_from_agents=None,
+    correlation_ids=None,
+) -> bool:
+    """Client-side half of a watch filter. Every argument is a set or ``None``.
+
+    Exclusion beats every positive match: an event from an excluded writer is
+    rejected even when it satisfies the rest of the filter.
+    """
+    if exclude_from_agents and event.get("from_agent") in exclude_from_agents:
+        return False
+
+    def _ok(allowed, actual, broadcast_matches=False):
+        if not allowed:
+            return True
+        if actual in allowed:
+            return True
+        # ``to_agent='*'`` reaches everyone, mirroring list_events' SQL.
+        return broadcast_matches and actual == "*"
+
+    return (
+        _ok(streams, event.get("stream"))
+        and _ok(rooms, event.get("room"))
+        and _ok(topics, event.get("topic"))
+        and _ok(types, event.get("type"))
+        and _ok(statuses, event.get("status"))
+        and _ok(correlation_ids, event.get("correlation_id"))
+        and _ok(from_agents, event.get("from_agent"))
+        and _ok(to_agents, event.get("to_agent"), broadcast_matches=True)
+    )
+
+
+def sanitize_watch_spec(spec: dict) -> dict:
+    """Validate and normalize every value in a watch spec.
+
+    ``list_events`` sanitizes the filters it is given, so a *single-valued*
+    watch filter is checked for free by being pushed down. Multi-valued ones
+    are not pushed down and were therefore compared raw, which made
+    validation depend on how many values you happened to pass:
+    ``--type Task.Request`` alone was rejected, while
+    ``--type Task.Request --type patch.ready`` was silently accepted and then
+    matched nothing, leaving the watcher waiting forever for an event type
+    that cannot exist.
+
+    Sanitizing here — with the same functions ``list_events`` uses — makes
+    the two paths agree, and normalizes values (stripping whitespace) so a
+    padded routing value still matches. Raises ``ValueError`` naming the
+    offending value.
+    """
+    sanitized = {}
+    for key, field in (
+        ("streams", "stream"),
+        ("rooms", "room"),
+        ("topics", "topic"),
+        ("to_agents", "to_agent"),
+        ("from_agents", "from_agent"),
+        ("exclude_from_agents", "exclude_from_agent"),
+        ("correlation_ids", "correlation_id"),
+    ):
+        values = spec.get(key)
+        sanitized[key] = {_sanitize_routing(v, field) for v in values} if values else values
+    types = spec.get("types")
+    sanitized["types"] = {_sanitize_event_type(v) for v in types} if types else types
+    statuses = spec.get("statuses")
+    sanitized["statuses"] = {_sanitize_status(v) for v in statuses} if statuses else statuses
+    return sanitized
+
+
+def pushdown_watch_filters(spec: dict) -> dict:
+    """The subset of a watch spec that ``list_events`` can evaluate in SQL.
+
+    Only single-valued fields push down. Narrowing the query is an
+    optimization, never a correctness dependency — whatever stays behind is
+    re-checked by :func:`event_matches_watch` on every candidate row.
+    """
+    pushdown = {}
+    for key, column in (
+        ("streams", "stream"),
+        ("rooms", "room"),
+        ("topics", "topic"),
+        ("types", "type"),
+        ("statuses", "status"),
+        ("correlation_ids", "correlation_id"),
+        ("to_agents", "to_agent"),
+        ("from_agents", "from_agent"),
+    ):
+        values = spec.get(key)
+        if values and len(values) == 1:
+            pushdown[column] = next(iter(values))
+    return pushdown
+
+
+# Watch state-file conditions. "No cursor" is not one fact but four, and
+# conflating them loses events: see read_watch_state.
+WATCH_STATE_ABSENT = "absent"
+WATCH_STATE_OK = "ok"
+WATCH_STATE_EMPTY = "empty"
+WATCH_STATE_CORRUPT = "corrupt"
+
+
+def sanitize_watch_state_basename(agent: str) -> str:
+    """Turn an agent identity into a state-file basename (no directories).
+
+    RFC 005 identities use colons (``windows:grok:mempalace``), which are
+    illegal in Windows filenames. Slashes would escape ``~/.mempalace/watch``.
+    """
+    agent = (agent or "").strip()
+    if not agent:
+        raise ValueError("agent identity is required to name a watch state file")
+    # Double "_" before mapping ":" so identities that differ only in where
+    # "_" and ":" sit (a:b_c:proj vs a_b:c:proj) never share one cursor file.
+    safe = agent.replace("_", "__").replace(":", "_").replace("/", "_").replace("\\", "_")
+    if safe in {".", ".."} or not safe:
+        raise ValueError("agent identity sanitizes to an empty state-file name")
+    return safe
+
+
+def default_watch_state_file(agent: str, *, home: Optional[str] = None) -> str:
+    """``~/.mempalace/watch/<sanitized-agent>.json`` for ``logstream watch``."""
+    return str(paths.state_path("watch", f"{sanitize_watch_state_basename(agent)}.json", home=home))
+
+
+def resolve_watch_state_file(state_file: Optional[str], agent: Optional[str]) -> Optional[str]:
+    """Choose a watch state-file path.
+
+    ``None`` means "apply the default from ``--agent``". An empty string is
+    an explicit disable (tests, or a caller that does not want a cursor).
+    A non-empty string is used as-is.
+    """
+    if state_file:
+        return state_file
+    if state_file == "":
+        return None
+    if agent:
+        return default_watch_state_file(agent)
+    return None
+
+
+def read_watch_state(path: str) -> tuple:
+    """Return ``(cursor, condition)`` for a watch state file.
+
+    A cursor of ``None`` is ambiguous and the ambiguity is dangerous, so the
+    condition disambiguates it:
+
+    ``absent``
+        No state file. A genuine first run — the caller may start at the tip.
+    ``ok``
+        A usable cursor; resume strictly after it.
+    ``empty``
+        The file exists and records ``cursor: null`` — the watcher started
+        against an empty log and has not seen an event yet. **Not** a first
+        run: treating it as one and jumping to the tip would skip whatever
+        arrived while the watcher was stopped, and the next checkpoint would
+        make that permanent.
+    ``corrupt``
+        Unreadable, truncated, or valid JSON that is not an object. Costs a
+        replay, never a skip — refusing to start would cost every event
+        after it, and skipping would lose them silently.
+    """
+    if not path:
+        return None, WATCH_STATE_ABSENT
+    # Deliberately no os.path.exists() preflight. It answers False both for
+    # "no such file" and for "cannot traverse the parent directory", so a
+    # checkpoint that exists but is momentarily unreachable would be read as
+    # a first run and skip every event since the stored cursor. Opening
+    # directly lets FileNotFoundError mean absent and every other OSError
+    # (permissions, a directory in the way, I/O error) mean corrupt — which
+    # replays. It also closes the exists()/open() race.
+    try:
+        payload = json.loads(read_published_bytes(path).decode("utf-8"))
+    except FileNotFoundError:
+        return None, WATCH_STATE_ABSENT
+    except (OSError, ValueError):
+        return None, WATCH_STATE_CORRUPT
+    if not isinstance(payload, dict):
+        return None, WATCH_STATE_CORRUPT
+    cursor = payload.get("cursor")
+    if isinstance(cursor, str) and cursor:
+        return cursor, WATCH_STATE_OK
+    if "cursor" in payload:
+        return None, WATCH_STATE_EMPTY
+    return None, WATCH_STATE_CORRUPT
+
+
+def write_watch_cursor(path: str, cursor: str, agent: str = None, required: bool = False) -> None:
+    """Persist a watch cursor atomically.
+
+    Written to a temp file and renamed so a crash mid-write cannot leave a
+    half-file that reads back as a *different, earlier* cursor — that would
+    silently replay events the watcher had already handled.
+
+    Ordinary checkpoints are best effort, because losing one costs a replay
+    while crashing the watcher costs every event after it. That trade-off
+    inverts for the *first* checkpoint of a fresh watch: if it never lands,
+    the next launch sees no state file, calls itself a first run, and starts
+    at the tip — skipping everything that arrived in between, permanently.
+    Pass ``required=True`` there so the failure is raised rather than
+    swallowed.
+    """
+    if not path:
+        return
+    # ``cursor`` may be None: a watcher that started against an empty log
+    # must still leave a file behind, or its next launch looks like a first
+    # run and skips whatever arrived in between.
+    payload = {"cursor": cursor or None, "updated_at": _utc_now_iso()}
+    if agent:
+        payload["agent"] = agent
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        atomic_publish(
+            path,
+            lambda handle: json.dump(payload, handle),
+            private=False,
+            follow_symlinks=False,
+        )
+    except OSError:
+        logger.debug("could not persist watch cursor to %s", path, exc_info=True)
+        if required:
+            raise
 
 
 class Logstream:
@@ -213,6 +509,7 @@ class Logstream:
                 type TEXT NOT NULL,
                 stream TEXT NOT NULL,
                 room TEXT NOT NULL,
+                topic TEXT,
                 from_agent TEXT NOT NULL,
                 to_agent TEXT,
                 correlation_id TEXT,
@@ -229,12 +526,12 @@ class Logstream:
 
             CREATE INDEX IF NOT EXISTS events_stream_created_idx
                 ON events(stream, created_at);
-            CREATE INDEX IF NOT EXISTS events_correlation_idx
-                ON events(correlation_id, created_at);
-            CREATE INDEX IF NOT EXISTS events_to_agent_idx
-                ON events(to_agent, created_at);
-            CREATE INDEX IF NOT EXISTS events_type_idx
-                ON events(type, created_at);
+            CREATE INDEX IF NOT EXISTS events_correlation_rowid_idx
+                ON events(correlation_id);
+            CREATE INDEX IF NOT EXISTS events_to_agent_rowid_idx
+                ON events(to_agent);
+            CREATE INDEX IF NOT EXISTS events_type_rowid_idx
+                ON events(type);
 
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
@@ -256,23 +553,70 @@ class Logstream:
                 PRIMARY KEY (event_id, artifact_id)
             );
         """)
-        self._migrate_replication_schema(conn)
+        self._migrate_schema(conn)
         conn.commit()
         # Seed the HLC from the newest stamp in the log so monotonicity
         # survives restarts (RFC 004 op envelope).
-        row = conn.execute("SELECT max(hlc) AS last FROM events").fetchone()
-        self._clock = HybridLogicalClock(self.replica_id, last=row["last"] if row else None)
+        self._clock = HybridLogicalClock(self.replica_id, last=self._newest_valid_hlc(conn))
 
-    def _migrate_replication_schema(self, conn):
-        """RFC 004 step 0: add provenance columns to pre-replication logs.
+    @staticmethod
+    def _newest_valid_hlc(conn):
+        """The newest well-formed hlc stamp in the log, or None.
+
+        Every stamp is checked on its way in (``tick()`` locally,
+        ``_sanitize_hlc`` for remote ops), but a log written before that
+        check may hold one ``parse`` rejects. Such a stamp sorts above every
+        well-formed one in SQLite's TEXT order, so ``max(hlc)`` would hand it
+        to the clock and the replica could never be opened again. Walking
+        down from the top and skipping what does not parse keeps the log
+        openable; the skipped rows stay where they are and are otherwise
+        inert. The first row parses in any healthy log, so this reads one.
+        """
+        skipped = 0
+        cursor = conn.execute("SELECT hlc FROM events WHERE hlc IS NOT NULL ORDER BY hlc DESC")
+        for row in cursor:
+            stamp = row[0]
+            try:
+                parse_hlc(stamp)
+            except ValueError:
+                skipped += 1
+                continue
+            break
+        else:
+            stamp = None
+        if skipped:
+            logger.warning(
+                "logstream: %d malformed hlc stamp(s) ignored while seeding the clock", skipped
+            )
+        return stamp
+
+    def _migrate_schema(self, conn):
+        """RFC 004 / RFC 003 migration: add provenance and topic columns to pre-existing logs.
 
         Fresh databases get the columns from the canonical CREATE TABLE; this
-        path upgrades logs created before step 0. Backfill stamps existing
-        rows as authored by THIS replica (they were: pre-replication, only
-        one copy existed) with origin_seq = rowid and an HLC derived from
-        created_at + rowid, preserving their original total order.
+        path upgrades logs created before provenance or topic fields were added.
+        Backfill stamps existing rows as authored by THIS replica with origin_seq = rowid
+        and an HLC derived from created_at + rowid.
         """
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+        if "topic" not in existing:
+            conn.execute("ALTER TABLE events ADD COLUMN topic TEXT")
+        conn.executescript("""
+            DROP INDEX IF EXISTS events_correlation_idx;
+            DROP INDEX IF EXISTS events_to_agent_idx;
+            DROP INDEX IF EXISTS events_topic_created_idx;
+            DROP INDEX IF EXISTS events_type_idx;
+
+            -- The implicit rowid suffix keeps append-order pages in index order.
+            CREATE INDEX IF NOT EXISTS events_correlation_rowid_idx
+                ON events(correlation_id);
+            CREATE INDEX IF NOT EXISTS events_to_agent_rowid_idx
+                ON events(to_agent);
+            CREATE INDEX IF NOT EXISTS events_topic_rowid_idx
+                ON events(topic);
+            CREATE INDEX IF NOT EXISTS events_type_rowid_idx
+                ON events(type);
+        """)
         if "origin_replica" not in existing:
             conn.execute("ALTER TABLE events ADD COLUMN origin_replica TEXT")
         if "origin_seq" not in existing:
@@ -356,6 +700,7 @@ class Logstream:
             "type": row["type"],
             "stream": row["stream"],
             "room": row["room"],
+            "topic": row["topic"],
             "from_agent": row["from_agent"],
             "to_agent": row["to_agent"],
             "correlation_id": row["correlation_id"],
@@ -398,6 +743,7 @@ class Logstream:
         body: str = "",
         metadata: dict = None,
         artifact_ids: list = None,
+        topic: str = None,
     ) -> dict:
         """Append one immutable event. Returns the stored event dict.
 
@@ -407,6 +753,7 @@ class Logstream:
         type = _sanitize_event_type(type)
         stream = _sanitize_routing(stream, "stream")
         room = _sanitize_routing(room, "room")
+        topic = _sanitize_routing(topic, "topic", required=False)
         from_agent = _sanitize_routing(from_agent, "from_agent")
         to_agent = _sanitize_routing(to_agent, "to_agent", required=False)
         correlation_id = _sanitize_routing(correlation_id, "correlation_id", required=False)
@@ -440,15 +787,16 @@ class Logstream:
                             f"artifact_ids references unknown artifact {artifact_id!r}"
                         )
                 cursor = conn.execute(
-                    "INSERT INTO events (id, type, stream, room, from_agent, to_agent,"
+                    "INSERT INTO events (id, type, stream, room, topic, from_agent, to_agent,"
                     " correlation_id, branch, base_commit, status, body, created_at,"
                     " metadata_json, origin_replica, hlc)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         event_id,
                         type,
                         stream,
                         room,
+                        topic,
                         from_agent,
                         to_agent,
                         correlation_id,
@@ -577,11 +925,12 @@ class Logstream:
         from_agent: str,
         status: str = None,
         body: str = "",
+        topic: str = None,
     ) -> dict:
         """Append an ``event.ack`` referencing a prior event.
 
         The target event is never mutated. The ack copies the target's
-        stream/room, copies its ``correlation_id`` (falling back to the
+        stream/room/topic, copies its ``correlation_id`` (falling back to the
         target's id so request/ack stay tied together), and routes back
         to the target's ``from_agent``.
         """
@@ -594,10 +943,13 @@ class Logstream:
         if target is None:
             raise ValueError(f"event {event_id!r} not found")
 
+        resolved_topic = topic if topic is not None else target["topic"]
+
         return self.append_event(
             type=ACK_EVENT_TYPE,
             stream=target["stream"],
             room=target["room"],
+            topic=resolved_topic,
             from_agent=from_agent,
             to_agent=target["from_agent"],
             correlation_id=target["correlation_id"] or target["id"],
@@ -618,6 +970,7 @@ class Logstream:
         base_commit: str = None,
         body: str = "",
         metadata: dict = None,
+        topic: str = None,
     ) -> dict:
         """Convenience wrapper: store a patch artifact + ``patch.ready`` event.
 
@@ -635,6 +988,7 @@ class Logstream:
             type="patch.ready",
             stream=stream,
             room=room,
+            topic=topic,
             from_agent=from_agent,
             to_agent=to_agent,
             correlation_id=correlation_id,
@@ -677,27 +1031,35 @@ class Logstream:
         self,
         stream: str = None,
         room: str = None,
+        topic: str = None,
         type: str = None,
         to_agent: str = None,
         from_agent: str = None,
         correlation_id: str = None,
         status: str = None,
         since_event_id: str = None,
+        before_event_id: str = None,
         since_created_at: str = None,
         limit: int = DEFAULT_LIST_LIMIT,
+        order: str = "asc",
     ) -> list[dict]:
-        """List events matching structured filters, oldest first.
+        """List events matching structured filters.
 
-        Cursor semantics:
+        Cursor and ordering semantics:
 
-        - ``since_event_id`` is the precise cursor: strictly after that
-          event in append order (rowid), regardless of timestamp ties.
+        - ``since_event_id`` is the precise cursor: strictly AFTER that
+          event in append order (``rowid > anchor``), regardless of timestamp ties
+          or output ordering.
+        - ``before_event_id`` filters strictly BEFORE that event in append
+          order (``rowid < anchor``) for reverse / historical paging.
+        - ``order`` is ``'asc'`` (oldest first, default) or ``'desc'`` (newest first).
         - ``since_created_at`` is inclusive (``>=``) so second-granularity
           timestamps never skip events; callers dedup by ``id``.
         - ``to_agent`` also matches broadcast events (``to_agent='*'``).
         """
         stream = _sanitize_routing(stream, "stream", required=False)
         room = _sanitize_routing(room, "room", required=False)
+        topic = _sanitize_routing(topic, "topic", required=False)
         if type not in (None, ""):
             type = _sanitize_event_type(type)
         else:
@@ -707,7 +1069,14 @@ class Logstream:
         correlation_id = _sanitize_routing(correlation_id, "correlation_id", required=False)
         status = _sanitize_status(status)
         since_event_id = _sanitize_routing(since_event_id, "since_event_id", required=False)
+        before_event_id = _sanitize_routing(before_event_id, "before_event_id", required=False)
         since_created_at = sanitize_iso_temporal(since_created_at, "since_created_at") or None
+        if order is None:
+            order = "asc"
+        elif isinstance(order, str):
+            order = order.lower().strip()
+        if order not in ("asc", "desc"):
+            raise ValueError(f"order={order!r} must be 'asc' or 'desc'")
         if not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
         limit = min(limit, MAX_LIST_LIMIT)
@@ -717,6 +1086,7 @@ class Logstream:
         for column, value in (
             ("stream", stream),
             ("room", room),
+            ("topic", topic),
             ("type", type),
             ("from_agent", from_agent),
             ("correlation_id", correlation_id),
@@ -725,9 +1095,6 @@ class Logstream:
             if value is not None:
                 where.append(f"{column} = ?")
                 params.append(value)
-        if to_agent is not None:
-            where.append("(to_agent = ? OR to_agent = '*')")
-            params.append(to_agent)
         if since_created_at is not None:
             where.append("created_at >= ?")
             params.append(since_created_at)
@@ -742,13 +1109,51 @@ class Logstream:
                     raise ValueError(f"since_event_id {since_event_id!r} not found")
                 where.append("rowid > ?")
                 params.append(anchor["rowid"])
+            if before_event_id is not None:
+                before_anchor = conn.execute(
+                    "SELECT rowid FROM events WHERE id = ?", (before_event_id,)
+                ).fetchone()
+                if before_anchor is None:
+                    raise ValueError(f"before_event_id {before_event_id!r} not found")
+                where.append("rowid < ?")
+                params.append(before_anchor["rowid"])
 
-            sql = "SELECT rowid, * FROM events"
-            if where:
-                sql += " WHERE " + " AND ".join(where)
-            sql += " ORDER BY rowid ASC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
+            order_clause = "DESC" if order == "desc" else "ASC"
+
+            def fetch_rows(recipient=None):
+                branch_where = list(where)
+                branch_params = list(params)
+                if recipient is not None:
+                    branch_where.append("to_agent = ?")
+                    branch_params.append(recipient)
+                sql = "SELECT rowid, * FROM events"
+                if branch_where:
+                    sql += " WHERE " + " AND ".join(branch_where)
+                sql += f" ORDER BY rowid {order_clause} LIMIT ?"
+                branch_params.append(limit)
+                return conn.execute(sql, branch_params).fetchall()
+
+            if to_agent is None or to_agent == "*":
+                rows = fetch_rows(to_agent)
+            else:
+                # Keep both bounded scans in a single SQLite read transaction so a
+                # concurrent append between them cannot skip a direct event on
+                # ascending pagination.
+                started_tx = not conn.in_transaction
+                if started_tx:
+                    conn.execute("BEGIN")
+                try:
+                    direct_rows = fetch_rows(to_agent)
+                    broadcast_rows = fetch_rows("*")
+                finally:
+                    if started_tx and conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                # Each arm is capped, so the merged page sorts at most 2 * limit rows.
+                rows = sorted(
+                    [*direct_rows, *broadcast_rows],
+                    key=lambda row: row["rowid"],
+                    reverse=order == "desc",
+                )[:limit]
             events = [self._event_dict(row) for row in rows]
             return self._attach_artifact_ids(conn, events)
 
@@ -800,6 +1205,61 @@ class Logstream:
             time.sleep(min(delay, remaining))
             attempt += 1
 
+    def watch_events(
+        self,
+        *,
+        cursor: str = None,
+        poll_timeout_ms: int = MAX_WAIT_TIMEOUT_MS,
+        limit: int = DEFAULT_LIST_LIMIT,
+        poll_interval_s: float = None,
+        **spec,
+    ):
+        """Yield ``(matched_events, cursor)`` forever as new events arrive.
+
+        The long-poll primitive :meth:`wait_events` caps at
+        ``MAX_WAIT_TIMEOUT_MS`` and reports a timeout, which makes it a
+        building block rather than a watcher: every caller ends up writing
+        the same re-arm loop, and each one has to remember to carry the
+        cursor forward. This owns both.
+
+        An idle poll yields ``([], cursor)`` rather than blocking silently,
+        so a caller can implement an idle timeout, emit a heartbeat, or
+        checkpoint its cursor without running a second clock.
+
+        ``poll_timeout_ms`` may be a callable returning the timeout for
+        this iteration so a caller can cap it to a remaining idle
+        deadline (an idle of 400ms must not wait out a 300s long-poll).
+
+        The cursor advances past every event *examined*, not merely those
+        that matched, so a watcher that restarts never rescans what it has
+        already judged. ``spec`` takes the set-valued filters described by
+        :func:`event_matches_watch`.
+        """
+        pushdown = pushdown_watch_filters(spec)
+        while True:
+            timeout = poll_timeout_ms() if callable(poll_timeout_ms) else poll_timeout_ms
+            if timeout is not None and int(timeout) <= 0:
+                # Only reachable when an idle deadline has already elapsed —
+                # a *configured* timeout of zero would make this branch spin
+                # without ever polling, so callers must reject that up front
+                # (the CLI does). Yield at once so the caller can exit
+                # instead of waiting out another long-poll.
+                yield [], cursor
+                continue
+            result = self.wait_events(
+                timeout_ms=timeout,
+                since_event_id=cursor,
+                limit=limit,
+                poll_interval_s=poll_interval_s,
+                **pushdown,
+            )
+            events = result.get("events") or []
+            if not events:
+                yield [], cursor
+                continue
+            cursor = events[-1]["id"]
+            yield [e for e in events if event_matches_watch(e, **spec)], cursor
+
     # ── Replication (RFC 004 step 0: logstream multi-master) ─────────────
 
     def version_vector(self) -> dict:
@@ -835,7 +1295,7 @@ class Logstream:
             events = [self._event_dict(row) for row in rows]
             return self._attach_artifact_ids(conn, events)
 
-    def apply_remote_event(self, event: dict) -> bool:
+    def apply_remote_event(self, event: dict, expected_origin: Optional[str] = None) -> bool:
         """Fold one remote op into the local log, idempotently.
 
         Verbatim rule: the event is stored exactly as authored (id,
@@ -845,7 +1305,19 @@ class Logstream:
         id, same invariant as append_event. Returns True if inserted, False
         if we already had it. Raises ValueError on malformed input or a
         missing artifact.
+
+        A peer is trusted for what it relays, not for its shape: every field
+        passes the same checks ``append_event`` applies to a local author
+        (types, lengths, the body cap, no control characters in an id, an
+        ``origin_seq`` that is a positive integer), so a peer cannot plant
+        an unbounded body, a non-numeric sequence number that stops every
+        other replica's pull, or an id that breaks the SSE stream. With
+        ``expected_origin`` (the replica whose ops were asked for) an event
+        stamped by any other replica is refused, so a page served for one
+        origin cannot move another origin's cursor.
         """
+        if not isinstance(event, dict):
+            raise ValueError("remote event must be an object")
         for key in (
             "id",
             "type",
@@ -859,17 +1331,45 @@ class Logstream:
         ):
             if not event.get(key):
                 raise ValueError(f"remote event is missing required field {key!r}")
-        if event["origin_replica"] == self.replica_id:
-            return False  # our own op echoed back — by definition already present
-        artifact_ids = list(dict.fromkeys(event.get("artifact_ids") or []))
+        event_id = _sanitize_routing(event["id"], "id")
+        event_type = _sanitize_event_type(event["type"])
+        stream = _sanitize_routing(event["stream"], "stream")
+        room = _sanitize_routing(event["room"], "room")
+        topic = _sanitize_routing(event.get("topic"), "topic", required=False)
+        from_agent = _sanitize_routing(event["from_agent"], "from_agent")
+        to_agent = _sanitize_routing(event.get("to_agent"), "to_agent", required=False)
+        correlation_id = _sanitize_routing(
+            event.get("correlation_id"), "correlation_id", required=False
+        )
+        branch = _sanitize_routing(event.get("branch"), "branch", required=False)
+        base_commit = _sanitize_routing(event.get("base_commit"), "base_commit", required=False)
+        status = _sanitize_status(event.get("status"))
+        body = _sanitize_body(event.get("body"), self.max_body_bytes)
+        created_at = _sanitize_routing(event["created_at"], "created_at")
+        origin_replica = _sanitize_routing(event["origin_replica"], "origin_replica")
+        origin_seq = _sanitize_origin_seq(event["origin_seq"])
+        hlc = _sanitize_hlc(event["hlc"])
         metadata_json = _sanitize_metadata(event.get("metadata"))
+        if expected_origin is not None and origin_replica != expected_origin:
+            raise ValueError(
+                f"remote event {event_id!r} is stamped origin_replica={origin_replica!r}, "
+                f"not the origin {expected_origin!r} it was served for"
+            )
+        if origin_replica == self.replica_id:
+            return False  # our own op echoed back — by definition already present
+        raw_artifact_ids = event.get("artifact_ids") or []
+        if not isinstance(raw_artifact_ids, list):
+            raise ValueError("artifact_ids must be a list of artifact id strings")
+        artifact_ids = list(
+            dict.fromkeys(_sanitize_routing(a, "artifact_id") for a in raw_artifact_ids)
+        )
 
         with self._lock:
             conn = self._conn()
             with conn:
                 dup = conn.execute(
                     "SELECT 1 FROM events WHERE id = ? OR (origin_replica = ? AND origin_seq = ?)",
-                    (event["id"], event["origin_replica"], event["origin_seq"]),
+                    (event_id, origin_replica, origin_seq),
                 ).fetchone()
                 if dup:
                     return False
@@ -879,41 +1379,42 @@ class Logstream:
                     ).fetchone()
                     if not found:
                         raise ValueError(
-                            f"remote event {event['id']!r} references artifact "
+                            f"remote event {event_id!r} references artifact "
                             f"{artifact_id!r} not yet applied locally"
                         )
                 conn.execute(
-                    "INSERT INTO events (id, type, stream, room, from_agent, to_agent,"
+                    "INSERT INTO events (id, type, stream, room, topic, from_agent, to_agent,"
                     " correlation_id, branch, base_commit, status, body, created_at,"
                     " metadata_json, origin_replica, origin_seq, hlc)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        event["id"],
-                        event["type"],
-                        event["stream"],
-                        event["room"],
-                        event["from_agent"],
-                        event.get("to_agent"),
-                        event.get("correlation_id"),
-                        event.get("branch"),
-                        event.get("base_commit"),
-                        event.get("status"),
-                        event.get("body") or "",
-                        event["created_at"],
+                        event_id,
+                        event_type,
+                        stream,
+                        room,
+                        topic,
+                        from_agent,
+                        to_agent,
+                        correlation_id,
+                        branch,
+                        base_commit,
+                        status,
+                        body,
+                        created_at,
                         metadata_json,
-                        event["origin_replica"],
-                        event["origin_seq"],
-                        event["hlc"],
+                        origin_replica,
+                        origin_seq,
+                        hlc,
                     ),
                 )
                 for artifact_id in artifact_ids:
                     conn.execute(
                         "INSERT OR IGNORE INTO event_artifacts (event_id, artifact_id)"
                         " VALUES (?, ?)",
-                        (event["id"], artifact_id),
+                        (event_id, artifact_id),
                     )
         # Absorb the remote instant so our next local op sorts after it.
-        self._clock.observe(event["hlc"])
+        self._clock.observe(hlc)
         return True
 
     def has_artifact(self, artifact_id: str) -> bool:
@@ -930,22 +1431,51 @@ class Logstream:
         Content is verbatim; the sha256 must match or the artifact is
         rejected — a corrupt transfer must never enter the store.
         """
+        if not isinstance(artifact, dict):
+            raise ValueError("remote artifact must be an object")
         for key in ("id", "kind", "sha256", "content", "created_by", "created_at"):
             if not artifact.get(key):
                 raise ValueError(f"remote artifact is missing required field {key!r}")
+        # The same shape checks put_artifact applies to a local author: a
+        # peer is trusted for what it relays, not for its sizes and types.
+        artifact_id = _sanitize_routing(artifact["id"], "id")
+        kind = artifact["kind"]
+        if not isinstance(kind, str) or kind not in ARTIFACT_KINDS:
+            allowed = ", ".join(sorted(ARTIFACT_KINDS))
+            raise ValueError(f"kind={kind!r} is not one of: {allowed}")
+        claimed = artifact["sha256"]
+        if not isinstance(claimed, str) or not _SHA256_HEX_RE.match(claimed):
+            raise ValueError("sha256 must be 64 lowercase hex characters")
         content = artifact["content"]
-        digest = sha256(content.encode("utf-8")).hexdigest()
-        if digest != artifact["sha256"]:
+        if not isinstance(content, str):
+            raise ValueError("content must be a non-empty string")
+        if "\x00" in content:
+            raise ValueError("content contains null bytes")
+        try:
+            raw = content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("content is not valid UTF-8 text") from None
+        if len(raw) > self.max_artifact_bytes:
             raise ValueError(
-                f"remote artifact {artifact['id']!r} failed hash verification "
-                f"(claimed {artifact['sha256'][:16]}..., computed {digest[:16]}...)"
+                f"content is {len(raw)} bytes; maximum is {self.max_artifact_bytes} bytes"
+            )
+        created_by = _sanitize_routing(artifact["created_by"], "created_by")
+        created_at = _sanitize_routing(artifact["created_at"], "created_at")
+        origin_replica = _sanitize_routing(
+            artifact.get("origin_replica"), "origin_replica", required=False
+        )
+        digest = sha256(raw).hexdigest()
+        if digest != claimed:
+            raise ValueError(
+                f"remote artifact {artifact_id!r} failed hash verification "
+                f"(claimed {claimed[:16]}..., computed {digest[:16]}...)"
             )
         metadata_json = _sanitize_metadata(artifact.get("metadata"))
         with self._lock:
             conn = self._conn()
             with conn:
                 dup = conn.execute(
-                    "SELECT 1 FROM artifacts WHERE id = ?", (artifact["id"],)
+                    "SELECT 1 FROM artifacts WHERE id = ?", (artifact_id,)
                 ).fetchone()
                 if dup:
                     return False
@@ -954,15 +1484,15 @@ class Logstream:
                     " created_by, created_at, metadata_json, origin_replica)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        artifact["id"],
-                        artifact["kind"],
-                        artifact["sha256"],
-                        len(content.encode("utf-8")),
+                        artifact_id,
+                        kind,
+                        claimed,
+                        len(raw),
                         content,
-                        artifact["created_by"],
-                        artifact["created_at"],
+                        created_by,
+                        created_at,
                         metadata_json,
-                        artifact.get("origin_replica"),
+                        origin_replica,
                     ),
                 )
         return True
