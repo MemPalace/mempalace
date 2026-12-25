@@ -88,7 +88,8 @@ changes.
 - **That first mine also refiles older conversation drawers.** Rooms are now
   chosen for each exchange instead of once per transcript, so many
   conversation drawers get a new room and a new drawer ID. Look up saved
-  conversation drawer IDs again after the upgrade. A conversation drawer whose
+  conversation drawer IDs again after the upgrade. Drawers you moved to
+  another wing or room stay there. A conversation drawer whose
   text was corrected by hand gets the transcript's wording back; the corrected
   text stays in `drawer_revisions.jsonl` in the palace folder.
 - **Timestamp-preserving, same-size in-place rewrite detection is POSIX-only.**
@@ -158,13 +159,14 @@ changes.
   MemPalace renames a stale or unreadable HNSW segment so that ChromaDB can
   rebuild it. It now does so only when the queue in `chroma.sqlite3` can
   replay every vector in the segment, which is not the case once queue entries
-  have been purged. Otherwise the open fails with an error, the segment files
-  stay where they are, and the legacy SQLite upgrade writes are not run. Close
-  the other palace clients and rebuild into a new directory:
+  have been purged. Otherwise the segment files stay where they are and the
+  legacy SQLite upgrade writes are not run. Until you repair the palace,
+  search answers from keywords and says so, and mines and MCP writes stop with
+  the reason. Close the other palace clients and rebuild into a new directory:
   `mempalace --palace <new-palace> repair --mode from-sqlite --source <original-palace>`.
   This embeds the documents again, so keep the original embedding model
   configured, then point MemPalace at the new directory.
-  ([#3241](https://github.com/MemPalace/mempalace/pull/3241))
+  ([#3241](https://github.com/MemPalace/mempalace/pull/3241), [#3256](https://github.com/MemPalace/mempalace/pull/3256))
 
 ### Added
 
@@ -255,8 +257,10 @@ changes.
   convos` reads `.aider.chat.history.md` files: each `#### ` prompt is a user
   turn and the text up to the next prompt is the reply. Aider writes every
   line of a multi-line prompt with its own `#### `, so consecutive prompt
-  lines form one turn. Only files with that name are read this way; other
-  Markdown files mine as before. ([#172](https://github.com/MemPalace/mempalace/pull/172), part of [#59](https://github.com/MemPalace/mempalace/issues/59))
+  lines form one turn. Aider's own output, which it logs as `> ` lines, is
+  kept and marked `→ `, so it does not read as a prompt, and text before the
+  first prompt is kept too. Only files with that name are read this way; other
+  Markdown files mine as before. ([#172](https://github.com/MemPalace/mempalace/pull/172), [#3226](https://github.com/MemPalace/mempalace/pull/3226), part of [#59](https://github.com/MemPalace/mempalace/issues/59))
 - **A Devin hook that checks MCP tool arguments before the call.**
   `hooks/devin/mcp_validate.py` is a `PreToolUse` hook that validates
   `mcp_call_tool` arguments against the target server's declared JSON
@@ -842,12 +846,13 @@ changes.
   ([#3237](https://github.com/MemPalace/mempalace/pull/3237), refs [#2263](https://github.com/MemPalace/mempalace/issues/2263))
 - **Malformed records in `tunnels.json` no longer break the tunnel tools or
   get written over.** Reads skip a record without a usable `id`, `source` and
-  `target`, log how many were skipped, and accept a byte-order mark. While
-  such a record is in the file, creating or deleting a tunnel is refused and
-  the file is left as it is; deleting an ID that is not there writes nothing.
+  `target`, log how many were skipped, and accept a byte-order mark.
+  Creating, deleting and pruning tunnels save such a record back with the same
+  content. A file that is not a JSON list is never overwritten, and the refusal
+  names the file; deleting an ID that is not there writes nothing.
   `mempalace migrate-wings` re-keys no tunnel when a record is ambiguous: it
   warns and keeps the rename map for a rerun.
-  ([#3238](https://github.com/MemPalace/mempalace/pull/3238), refs [#2266](https://github.com/MemPalace/mempalace/issues/2266))
+  ([#3238](https://github.com/MemPalace/mempalace/pull/3238), [#3311](https://github.com/MemPalace/mempalace/pull/3311), refs [#2266](https://github.com/MemPalace/mempalace/issues/2266))
 - **A hand-edited `hallways.json` no longer breaks hallway reads.** Until a
   palace's first hallway write imports the file, reads parse it directly,
   and a `null` or other non-object entry made `list_hallways(wing=...)`,
@@ -940,9 +945,35 @@ changes.
   directly while `write_routing.hooks` was `require` and no daemon was
   running. They now follow the hooks policy: such a mine writes nothing, and
   one handed to the daemon is not run again directly if it fails. The Cursor
-  hooks also mine with only `MEMPAL_PYTHON` set and no `mempalace` on `PATH`,
-  and the `preCompact` message no longer says the transcript was captured.
-  ([#2636](https://github.com/MemPalace/mempalace/pull/2636), refs [#2326](https://github.com/MemPalace/mempalace/issues/2326))
+  hooks also mine with only `MEMPAL_PYTHON` set and no `mempalace` on `PATH`;
+  if that Python has no MemPalace, they use the installed command. The
+  `preCompact` message no longer says the transcript was captured.
+  ([#2636](https://github.com/MemPalace/mempalace/pull/2636), [#3261](https://github.com/MemPalace/mempalace/pull/3261), refs [#2326](https://github.com/MemPalace/mempalace/issues/2326))
+- **A mine no longer stops at a drawer that was moved to another wing.** After
+  `mempalace_update_drawer`, `wings split` or `migrate-wings`, the next mine of
+  a changed source stopped with `CollisionError` and skipped every file after
+  it. A moved drawer now stays in its wing and room and follows edits in its
+  source. A drawer moved and rewritten in one `mempalace_update_drawer` call
+  keeps your text. An ID that belongs to a different source still fails, but
+  only that file. ([#3262](https://github.com/MemPalace/mempalace/pull/3262), refs [#2119](https://github.com/MemPalace/mempalace/issues/2119), [#1873](https://github.com/MemPalace/mempalace/issues/1873))
+- **A conversation backfill keeps each transcript in the wing it is filed in.**
+  `mine --mode convos` without `--wing` sends only new transcripts to the
+  default wing, so sessions that a save hook already filed are not filed
+  again. An explicit `--wing` still files its own copy.
+  ([#3257](https://github.com/MemPalace/mempalace/pull/3257), refs [#318](https://github.com/MemPalace/mempalace/issues/318), [#2939](https://github.com/MemPalace/mempalace/issues/2939))
+- **Code in short conversations keeps its indentation.** In a conversation
+  with one or two prompts, every paragraph lost the indentation of its first
+  line. The first conversation mine after the upgrade corrects transcripts
+  that are still on disk. ([#3275](https://github.com/MemPalace/mempalace/pull/3275), refs [#1449](https://github.com/MemPalace/mempalace/pull/1449))
+- **Each exchange of a conversation gets its own `authored_at`.** Every drawer
+  of a transcript used to carry the newest timestamp in the file, so an old
+  decision and the one that replaced it had the same date. Claude Code, Codex,
+  Gemini CLI and Pi transcripts are covered, and the first conversation mine
+  after the upgrade corrects stored dates. `--since` and `--before` still
+  filter on `filed_at`. ([#3291](https://github.com/MemPalace/mempalace/pull/3291), refs [#2468](https://github.com/MemPalace/mempalace/issues/2468))
+- **A closed period of a fact is stored next to the current fact.** Adding a
+  fact with a `valid_to` while the same fact was current reused the current
+  row, so the past period was not recorded. ([#3249](https://github.com/MemPalace/mempalace/pull/3249))
 
 ### Security
 
@@ -1156,6 +1187,7 @@ changes.
 - [#3210](https://github.com/MemPalace/mempalace/pull/3210) fix(migrate): remove the staging folder even when a file is held a moment longer
 - [#3211](https://github.com/MemPalace/mempalace/pull/3211) feat(rules): add --coordination skill to keep only memory rules in the prompt
 - [#3216](https://github.com/MemPalace/mempalace/pull/3216) docs(changelog): fold the PRs merged after the 3.13.0 prep into 3.13.0
+- [#3226](https://github.com/MemPalace/mempalace/pull/3226) fix(normalize): run the Aider parser on real history files
 - [#3237](https://github.com/MemPalace/mempalace/pull/3237) fix(graph): honor the selected Palace for tunnel and hallway operations
 - [#3238](https://github.com/MemPalace/mempalace/pull/3238) fix(graph): preserve opaque tunnel storage during updates
 - [#3239](https://github.com/MemPalace/mempalace/pull/3239) fix(writes): repair uncomparable transcript metadata stamps without re-embedding
@@ -1166,7 +1198,17 @@ changes.
 - [#3246](https://github.com/MemPalace/mempalace/pull/3246) test(locking): verify exclusive succession after writer death
 - [#3247](https://github.com/MemPalace/mempalace/pull/3247) docs: explain SQLite exact search costs before large imports
 - [#3248](https://github.com/MemPalace/mempalace/pull/3248) fix(hooks): require proven completion and scope transcript dedupe by wing
+- [#3249](https://github.com/MemPalace/mempalace/pull/3249) fix(kg): keep historical triples separate from the current fact
+- [#3252](https://github.com/MemPalace/mempalace/pull/3252) chore: merge main (3.12.1) back into develop
 - [#3253](https://github.com/MemPalace/mempalace/pull/3253) fix: observe Windows file release after final Chroma close
+- [#3256](https://github.com/MemPalace/mempalace/pull/3256) fix(search): answer from keywords when a damaged index is refused
+- [#3257](https://github.com/MemPalace/mempalace/pull/3257) fix(convos): keep a filed transcript in its wing on backfill
+- [#3261](https://github.com/MemPalace/mempalace/pull/3261) fix(hooks): keep Cursor mines running when MEMPAL_PYTHON lacks mempalace
+- [#3262](https://github.com/MemPalace/mempalace/pull/3262) fix(mine): keep mining after a drawer was moved to another wing
+- [#3275](https://github.com/MemPalace/mempalace/pull/3275) fix(convo-miner): keep code indentation in short conversations
+- [#3288](https://github.com/MemPalace/mempalace/pull/3288) docs(changelog): record the changes missing from 3.13.0
+- [#3291](https://github.com/MemPalace/mempalace/pull/3291) fix(convos): give each mined exchange its own authored_at
+- [#3311](https://github.com/MemPalace/mempalace/pull/3311) fix(tunnels): keep unusable rows instead of refusing every tunnel write
 
 ---
 
