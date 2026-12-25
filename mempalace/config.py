@@ -1232,6 +1232,13 @@ class MempalaceConfig:
         return None if value is None else str(value).strip().lower()
 
     @property
+    def embedding_model_chosen(self) -> bool:
+        """Whether the environment or config.json names a model, even the default one."""
+        return bool(os.environ.get("MEMPALACE_EMBEDDING_MODEL")) or (
+            "embedding_model" in self._file_config
+        )
+
+    @property
     def embedding_threads(self) -> int:
         """Cap on the embedder's ONNX Runtime intra-op thread pool.
 

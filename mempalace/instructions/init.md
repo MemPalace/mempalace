@@ -55,6 +55,11 @@ before continuing.
 
 Run `mempalace init --yes <dir>` where `<dir>` is the directory from Step 4.
 
+The default embedding model is English-only. If the user's notes or questions
+are in another language, add `--embedding-model embeddinggemma` (multilingual,
+runs locally, ~300 MB download). Do this before the first mine: changing the
+model later means re-embedding the whole palace.
+
 If this fails, report the error and stop.
 
 ## Step 6: Configure MCP server

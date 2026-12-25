@@ -192,12 +192,34 @@ def cmd_init(args):
     # Pass 3: protect git repos from accidentally committing per-project files
     _ensure_mempalace_files_gitignored(args.dir)
 
+    # Right before the mine prompt: the first mine settles the model.
+    _print_language_notice(cfg)
+
     # Pass 4: offer to run mine immediately. The directory just had its
     # rooms + entities set up, so 99% of users will mine next anyway —
     # asking here removes the "remember to type the next command" friction.
     # `--auto-mine` skips the prompt and mines automatically; `--yes` is
     # SCOPED to entity auto-accept and does NOT imply mining.
     _maybe_run_mine_after_init(args, cfg)
+
+
+def _print_language_notice(cfg) -> None:
+    """Say that the default embedding model is English-only, while it is free to change.
+
+    Silent once a model was chosen (``minilm`` included) and once the palace
+    has a store, because from then on a change means re-embedding it.
+    """
+    if cfg.embedding_model_chosen:
+        return
+    from ..backends.registry import detect_backends_for_path
+
+    if detect_backends_for_path(cfg.palace_path):
+        return
+    print(
+        "\n  The default embedding model is English-only. For notes in other languages, run init\n"
+        "  again with `--embedding-model embeddinggemma` (local, ~300 MB download) before the\n"
+        "  first mine; changing the model later re-embeds the whole palace.\n"
+    )
 
 
 def _record_env_backend(cfg) -> None:

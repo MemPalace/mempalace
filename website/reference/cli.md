@@ -41,6 +41,7 @@ What it does:
 2. Detects rooms from `<dir>`'s folder structure
 3. Saves detected entities to `<dir>/entities.json`
 4. Ensures the global `~/.mempalace/` config directory exists
+5. For a palace with nothing filed yet and no embedding model chosen, says that the default model is English-only
 
 Running `mempalace init` with no argument will exit with
 `error: the following arguments are required: dir`.

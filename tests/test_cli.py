@@ -549,6 +549,55 @@ def test_cmd_init_does_not_freeze_the_environment_palace(tmp_path, monkeypatch):
     assert saved == {}
 
 
+@pytest.fixture
+def no_model_in_env(monkeypatch):
+    monkeypatch.delenv("MEMPALACE_EMBEDDING_MODEL", raising=False)
+
+
+def test_cmd_init_says_the_default_model_is_english_only(
+    tmp_path, monkeypatch, capsys, no_model_in_env
+):
+    saved = _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "palace"))
+    out = capsys.readouterr().out
+    assert out.count("--embedding-model embeddinggemma") == 1
+    assert "English" in out
+    # The notice informs; it does not choose for the user.
+    assert "embedding_model" not in saved
+
+
+@pytest.mark.parametrize("model", ["embeddinggemma", "minilm"])
+def test_cmd_init_language_notice_is_silent_once_a_model_was_chosen(
+    tmp_path, monkeypatch, capsys, no_model_in_env, model
+):
+    palace = str(tmp_path / "palace")
+    _run_init_into(tmp_path, monkeypatch, palace=palace, embedding_model=model)
+    _run_init_into(tmp_path, monkeypatch, palace=palace)
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+def test_cmd_init_language_notice_respects_a_model_from_the_environment(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "minilm")
+    _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "palace"))
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("artifact", ["chroma.sqlite3", "sqlite_exact.sqlite3"])
+def test_cmd_init_language_notice_is_silent_for_a_palace_with_a_store(
+    tmp_path, monkeypatch, capsys, no_model_in_env, artifact
+):
+    """After the first mine the model can only change by re-embedding."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    conn = sqlite3.connect(palace / artifact)
+    conn.execute("CREATE TABLE t (x)")
+    conn.commit()
+    conn.close()
+    _run_init_into(tmp_path, monkeypatch, palace=str(palace))
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
 def test_cmd_init_keeps_an_aaak_entities_json(tmp_path, monkeypatch, capsys):
     """``entities.json`` is also the AAAK entity-code file ``compress`` reads;
     init must not overwrite the user's codes with its detection record."""
