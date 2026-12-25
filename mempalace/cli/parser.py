@@ -1274,6 +1274,10 @@ def main():
     except KeyboardInterrupt:
         exit_code = 130
         raise
+    except RuntimeError as exc:
+        exit_code = 1
+        _exit_on_refused_index(exc)
+        raise
     except BaseException:
         exit_code = 1
         raise

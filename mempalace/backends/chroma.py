@@ -5,6 +5,7 @@ import contextlib
 import datetime as _dt
 import hashlib
 import heapq
+import itertools
 import json
 import logging
 import math
@@ -1065,6 +1066,11 @@ def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional
         return None
 
 
+#: The repair that works on an index Chroma cannot open: it reads the rows from
+#: ``chroma.sqlite3`` and keeps the original palace beside the rebuilt one.
+REBUILD_FROM_SQLITE_COMMAND = "mempalace repair --mode from-sqlite --archive-existing"
+
+
 class HNSWReplayIncompleteError(RuntimeError):
     """Automatic native recovery cannot establish complete vector replay."""
 
@@ -1164,46 +1170,25 @@ def _incomplete_rebuild_message(entry: dict) -> str:
 _UNVOUCHED_FLUSH_SNIFFED: dict[tuple[str, str], float] = {}
 
 
-def quarantine_stale_hnsw(
-    palace_path: str, stale_seconds: float = 300.0, *, require_replay: bool = False
-) -> list[str]:
-    """Rename HNSW segment dirs that look unsafe to open.
+def _stale_hnsw_segments(
+    palace_path: str, stale_seconds: float = 300.0, *, sound: Optional[dict] = None
+) -> Iterator[tuple[str, str]]:
+    """Yield ``(segment dir, reason)`` for each dir :func:`quarantine_stale_hnsw` would rename.
 
-    This catches three classes of HNSW corruption before ChromaDB opens the
-    native segment reader:
-
-    1. stale-by-mtime segments whose ``index_metadata.pickle`` fails the
-       existing format sniff-test;
-    2. structurally impossible HNSW payloads where ``link_lists.bin`` is much
-       larger than ``data_level0.bin``.
-
-    The second check is intentionally not gated by mtime. A segment with a
-    300x link/data ratio is unsafe regardless of whether its mtime is recent;
-    letting Chroma open it can SIGSEGV before Python fallback code runs.
-
-    The original directory is renamed, not deleted, so recovery remains
-    possible if the heuristic ever misfires.
-
-    Native pre-open callers require complete replay and refuse before renaming
-    when it cannot be established. Explicit maintenance callers retain the
-    ledger-recording quarantine behavior when ``require_replay`` is false.
+    Read-only. ``sound`` is the capacity probe's record of segments whose
+    metadata loaded (see ``_SOUND_HNSW_SEGMENTS``). The probe runs far more
+    often than an open, so with it a structurally healthy segment is passed
+    over before the timestamp query and the opcode walk.
     """
-
     db_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.isfile(db_path):
-        return []
+        return
 
     try:
         sqlite_mtime = os.path.getmtime(db_path)
-    except OSError:
-        return []
-
-    moved: list[str] = []
-
-    try:
         entries = os.listdir(palace_path)
     except OSError:
-        return []
+        return
 
     for name in entries:
         if not _is_segment_dir_name(name):
@@ -1231,6 +1216,14 @@ def quarantine_stale_hnsw(
         header_corrupt = binary_header is not None and _hnsw_binary_header_has_impossible_counts(
             binary_header
         )
+
+        if (
+            sound is not None
+            and not payload_corrupt
+            and not header_corrupt
+            and (seg_dir in sound or _segment_appears_healthy(seg_dir))
+        ):
+            continue
 
         # Baseline staleness against this segment's own last write, not the
         # shared sqlite mtime — see _segment_last_write_epoch.
@@ -1282,12 +1275,6 @@ def quarantine_stale_hnsw(
             )
             continue
 
-        if _segment_is_held(seg_dir):
-            continue
-
-        stamp = filename_stamp()
-        target = f"{seg_dir}{_DRIFT_SUFFIX}{stamp}"
-
         if header_corrupt:
             reason = (
                 "header.bin contains impossible HNSW element counts "
@@ -1307,6 +1294,41 @@ def quarantine_stale_hnsw(
             )
         else:
             reason = f"last write {gap:.0f}s newer than HNSW and integrity check failed"
+
+        yield seg_dir, reason
+
+
+def quarantine_stale_hnsw(
+    palace_path: str, stale_seconds: float = 300.0, *, require_replay: bool = False
+) -> list[str]:
+    """Rename HNSW segment dirs that look unsafe to open.
+
+    This catches three classes of HNSW corruption before ChromaDB opens the
+    native segment reader:
+
+    1. stale-by-mtime segments whose ``index_metadata.pickle`` fails the
+       existing format sniff-test;
+    2. structurally impossible HNSW payloads where ``link_lists.bin`` is much
+       larger than ``data_level0.bin``.
+
+    The second check is intentionally not gated by mtime. A segment with a
+    300x link/data ratio is unsafe regardless of whether its mtime is recent;
+    letting Chroma open it can SIGSEGV before Python fallback code runs.
+
+    The original directory is renamed, not deleted, so recovery remains
+    possible if the heuristic ever misfires.
+
+    Native pre-open callers require complete replay and refuse before renaming
+    when it cannot be established. Explicit maintenance callers retain the
+    ledger-recording quarantine behavior when ``require_replay`` is false.
+    """
+    moved: list[str] = []
+    for seg_dir, reason in _stale_hnsw_segments(palace_path, stale_seconds):
+        if _segment_is_held(seg_dir):
+            continue
+
+        stamp = filename_stamp()
+        target = f"{seg_dir}{_DRIFT_SUFFIX}{stamp}"
 
         try:
             _quarantine_segment_dir(
@@ -1469,6 +1491,10 @@ def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
     pickle_path = os.path.join(palace_path, segment_id, "index_metadata.pickle")
     if not os.path.isfile(pickle_path):
         return None
+    seg_dir = os.path.join(palace_path, segment_id)
+    signature, count = _SOUND_HNSW_SEGMENTS.get(seg_dir, (None, None))
+    if signature is not None and signature == _segment_signature(seg_dir):
+        return count
     id_to_label = _hnsw_id_to_label(pickle_path)
     return None if id_to_label is None else len(id_to_label)
 
@@ -1760,8 +1786,35 @@ def _segment_id_safe(palace_path: str, collection_name: str) -> Optional[str]:
         return None
 
 
+# Segments whose ``index_metadata.pickle`` the probe has loaded and found sound:
+# ``{segment dir: (_segment_signature, label count)}``. The pickle is the
+# expensive part of the probe on a large palace, and it only changes on a flush.
+_SOUND_HNSW_SEGMENTS: dict[str, tuple[tuple, Optional[int]]] = {}
+
+
+def _segment_signature(seg_dir: str) -> tuple:
+    """Signature of the segment files whose damage makes an open unsafe."""
+    return tuple(
+        _stat_signature(os.path.join(seg_dir, name))
+        for name in ("header.bin", "data_level0.bin", "link_lists.bin", "index_metadata.pickle")
+    )
+
+
+def _palace_segments_signature(palace_path: str) -> tuple:
+    """Signature of every live segment dir: damage in any of them blocks the open."""
+    try:
+        names = sorted(os.listdir(palace_path))
+    except Exception:
+        return ()
+    return tuple(
+        (name, _segment_signature(os.path.join(palace_path, name)))
+        for name in names
+        if _is_segment_dir_name(name) and not _is_quarantined_name(name)
+    )
+
+
 def _capacity_fingerprint(palace_path: str, segment_id: Optional[str]) -> tuple:
-    """Signature over every file the probe reads: sqlite, pickle, and header.
+    """Signature over every file the probe reads: sqlite, segment files, ledger.
 
     All parts must be captured for the same ``segment_id`` so a rewrite of
     ``index_metadata.pickle`` is caught. The probe reads that pickle partway
@@ -1773,6 +1826,7 @@ def _capacity_fingerprint(palace_path: str, segment_id: Optional[str]) -> tuple:
         _db_family_signature(palace_path),
         _pickle_signature(palace_path, segment_id),
         _header_signature(palace_path, segment_id),
+        _palace_segments_signature(palace_path),
         _stat_signature(_quarantine_ledger_path(palace_path)),
     )
 
@@ -1789,6 +1843,7 @@ def reset_hnsw_capacity_cache() -> None:
     global _capacity_cache_generation
     _capacity_cache_generation += 1
     _capacity_cache.clear()
+    _SOUND_HNSW_SEGMENTS.clear()
 
 
 def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_drawers") -> dict:
@@ -1806,7 +1861,8 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
     * ``sqlite_count``     — embeddings present in chroma.sqlite3
     * ``hnsw_count``       — elements chromadb's pickle knows about
     * ``divergence``       — ``sqlite_count - hnsw_count`` when both known
-    * ``diverged``         — True when divergence exceeds the threshold
+    * ``diverged``         — True when divergence exceeds the threshold, or when
+      the index is damaged in a way the pre-open pass would refuse to open
     * ``status``           — ``"ok"`` | ``"diverged"`` | ``"unknown"``
     * ``message``          — human-readable summary
 
@@ -1846,7 +1902,7 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
     # Snapshot the files the probe is about to read, before it reads them, and
     # again after — using the segment id the probe itself resolved. Caching
     # only when both snapshots agree makes an external write during the probe
-    # (sqlite, pickle, OR header) fall through uncached rather than pin a verdict
+    # (sqlite OR any segment file) fall through uncached rather than pin a verdict
     # the disk no longer supports.
     before = _capacity_fingerprint(palace_path, _segment_id_safe(palace_path, collection_name))
     out = _hnsw_capacity_status_uncached(palace_path, collection_name)
@@ -1938,8 +1994,13 @@ def _hnsw_capacity_status_uncached(
             )
             return out
 
+        refused = _refused_open_reason(palace_path)
         hnsw_count = _hnsw_element_count(palace_path, seg_id)
         out["hnsw_count"] = hnsw_count
+        if refused is not None:
+            out.update({"status": "diverged", "diverged": True, "message": refused})
+            return out
+
         sync_threshold = _read_sync_threshold(palace_path, collection_name)
         has_explicit_sync_threshold = _collection_has_sync_threshold_metadata(
             palace_path,
@@ -2366,26 +2427,19 @@ def _load_hnsw_metadata_stable(meta_path: str, *, sleep=time.sleep) -> tuple[str
     return "corrupt", f"invalid index_metadata.pickle: {failure}"
 
 
-def quarantine_invalid_hnsw_metadata(
-    palace_path: str, *, require_replay: bool = False
-) -> list[str]:
-    """Quarantine segment dirs whose ``index_metadata.pickle`` is unreadable or invalid.
+def _invalid_hnsw_segments(
+    palace_path: str, *, sound: Optional[dict] = None
+) -> Iterator[tuple[str, str]]:
+    """Yield ``(segment dir, reason)`` for each unloadable or invalid ``index_metadata.pickle``.
 
-    Chroma's persisted HNSW metadata is untrusted disk state. If a segment has
-    labels but invalid or partial metadata, current Chroma versions can accept
-    the pickle and crash later in the Rust loader. We rename the entire segment
-    out of the way before ``PersistentClient`` opens so Chroma can rebuild
-    cleanly instead of touching known-bad metadata.
-
-    ``require_replay`` refuses a native pre-open pass before renaming if the
-    retained queue cannot establish complete vector coverage.
+    Read-only. The capacity probe passes ``sound``: segments recorded there and
+    unchanged on disk since are skipped, and each one that loads clean is added.
     """
     try:
         entries = os.listdir(palace_path)
     except OSError:
-        return []
+        return
 
-    moved: list[str] = []
     for name in entries:
         if not _is_segment_dir_name(name):
             continue
@@ -2399,6 +2453,13 @@ def quarantine_invalid_hnsw_metadata(
         meta_path = os.path.join(seg_dir, "index_metadata.pickle")
         if not os.path.isfile(meta_path):
             continue
+
+        signature = None
+        if sound is not None:
+            signature = _segment_signature(seg_dir)
+            if sound.get(seg_dir, (None, None))[0] == signature:
+                continue
+            sound.pop(seg_dir, None)
 
         reason = None
         outcome, value = _load_hnsw_metadata_stable(meta_path)
@@ -2441,9 +2502,28 @@ def quarantine_invalid_hnsw_metadata(
                     elif dimensionality is not None and not _valid_dimensionality(dimensionality):
                         reason = f"invalid dimensionality {dimensionality!r}"
 
-        if reason is None:
-            continue
+        if reason is not None:
+            yield seg_dir, reason
+        elif sound is not None:
+            sound[seg_dir] = (signature, len(id_to_label) if id_to_label is not None else None)
 
+
+def quarantine_invalid_hnsw_metadata(
+    palace_path: str, *, require_replay: bool = False
+) -> list[str]:
+    """Quarantine segment dirs whose ``index_metadata.pickle`` is unreadable or invalid.
+
+    Chroma's persisted HNSW metadata is untrusted disk state. If a segment has
+    labels but invalid or partial metadata, current Chroma versions can accept
+    the pickle and crash later in the Rust loader. We rename the entire segment
+    out of the way before ``PersistentClient`` opens so Chroma can rebuild
+    cleanly instead of touching known-bad metadata.
+
+    ``require_replay`` refuses a native pre-open pass before renaming if the
+    retained queue cannot establish complete vector coverage.
+    """
+    moved: list[str] = []
+    for seg_dir, reason in _invalid_hnsw_segments(palace_path):
         if _segment_is_held(seg_dir):
             continue
 
@@ -2465,6 +2545,41 @@ def quarantine_invalid_hnsw_metadata(
             logger.exception("Failed to quarantine invalid HNSW metadata in %s", seg_dir)
 
     return moved
+
+
+def _refused_open_reason(palace_path: str) -> Optional[str]:
+    """Why :meth:`ChromaBackend._prepare_palace_for_open` would refuse this palace, or ``None``.
+
+    Runs the same scans as the pre-open quarantine but renames nothing. The
+    refusal covers every segment in the palace, because one client opens them
+    all: a damaged closets index blocks the drawers too. Damage the queue can
+    replay is not reported; the next open heals it.
+    """
+    if len(_SOUND_HNSW_SEGMENTS) >= _CAPACITY_CACHE_MAX_ENTRIES:
+        _SOUND_HNSW_SEGMENTS.clear()
+    before = _palace_segments_signature(palace_path)
+    damaged = itertools.chain(
+        _invalid_hnsw_segments(palace_path, sound=_SOUND_HNSW_SEGMENTS),
+        _stale_hnsw_segments(palace_path, sound=_SOUND_HNSW_SEGMENTS),
+    )
+    for seg_dir, reason in damaged:
+        segment_id = os.path.basename(seg_dir)
+        if _unreplayable_embedding_count(palace_path, segment_id) == 0:
+            continue
+        # The open leaves a segment another process holds in place.
+        if _segment_holder_pid(seg_dir) is not None:
+            continue
+        # A flush in progress looks like damage until its last file lands.
+        time.sleep(_HNSW_METADATA_STABILITY_DELAY_SECONDS)
+        if _palace_segments_signature(palace_path) != before:
+            return None
+        return (
+            f"The vector index cannot be opened: HNSW segment {segment_id} is damaged "
+            f"({reason}) and Chroma's write-ahead queue cannot rebuild it. Drawers are "
+            "intact in SQLite and keyword search still works. Vector reads and writes are "
+            f"disabled until `{REBUILD_FROM_SQLITE_COMMAND}` rebuilds the index."
+        )
+    return None
 
 
 def _quarantine_hnsw_under_palace_lock(palace_path: str) -> bool:
