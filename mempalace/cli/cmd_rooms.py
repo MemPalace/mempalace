@@ -171,6 +171,16 @@ def cmd_rooms(args):
         )
         for room, n in s["per_room"].items():
             print(f"    {room:<28} {n}")
+        if from_rooms is None and s["diary_kept"]:
+            print(
+                f"  Left {s['diary_kept']} agent diary drawers in room 'diary': "
+                "mempalace_diary_read finds them by that room."
+            )
+        if s["diary_moved"]:
+            print(
+                f"  WARNING: {s['diary_moved']} of the drawers to move are agent diary entries. "
+                "mempalace_diary_read will no longer return them; search still will."
+            )
 
     if not apply:
         plan = plan_rooms(col, wing, decider, threshold=threshold, from_rooms=from_rooms)
