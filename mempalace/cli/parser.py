@@ -19,6 +19,14 @@ def _reconfigure_stdio_utf8_on_windows():
     reconfigure_stdio_utf8_on_windows(stdout_errors="replace", stderr_errors="replace")
 
 
+def _note_hook_mine(hook_mine: bool) -> None:
+    """Let a mine that a save hook started remember which request it answers."""
+    if hook_mine:
+        from ..hooks_cli import note_mine_request
+
+        note_mine_request()
+
+
 def main():
     """CLI entry point for the ``mempalace`` console script.
 
@@ -1264,10 +1272,7 @@ def main():
     exit_code = 0
     hook_mine = args.command == "mine" and bool(os.environ.get("MEMPALACE_MINE_PID_FILE"))
     try:
-        if hook_mine:
-            from ..hooks_cli import note_mine_request
-
-            note_mine_request()
+        _note_hook_mine(hook_mine)
         dispatch[args.command](args)
     except SystemExit as exc:
         if exc.code is None:
