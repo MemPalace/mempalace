@@ -45,7 +45,6 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -819,7 +818,7 @@ class KnowledgeGraph:
         active fact matched, so nothing changed.
         """
         pred = predicate.lower().replace(" ", "_")
-        ended = sanitize_iso_temporal(ended or date.today().isoformat(), "ended")
+        ended = sanitize_iso_temporal(ended or utc_now_z(), "ended")
 
         with self._lock, self._write_txn() as conn:
             sub_id = self._resolve_entity_id(conn, subject)

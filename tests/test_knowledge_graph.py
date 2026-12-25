@@ -313,6 +313,18 @@ class TestInvalidation:
         assert chess[0]["valid_to"] == "2026-01-01"
         assert chess[0]["current"] is False
 
+    def test_invalidate_defaults_to_current_utc_instant(self, kg, monkeypatch):
+        import mempalace.knowledge_graph as knowledge_graph
+
+        monkeypatch.setattr(knowledge_graph, "utc_now_z", lambda: "2026-06-02T12:00:00Z")
+        kg.add_triple("Alice", "works_at", "Acme", valid_from="2020-01-01")
+
+        assert kg.invalidate("Alice", "works_at", "Acme") == 1
+
+        ended = kg.query_entity("Alice", direction="outgoing")[0]
+        assert ended["valid_to"] == "2026-06-02T12:00:00Z"
+        assert kg.query_entity("Alice", as_of="2026-06-02T12:00:00Z", direction="outgoing") == []
+
     def test_invalidate_rejects_ended_before_valid_from(self, kg):
         kg.add_triple(
             "Alice",
