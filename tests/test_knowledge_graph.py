@@ -166,8 +166,12 @@ class TestTripleOperations:
         )
         assert tid1 != tid2
 
-    def test_closed_replay_with_different_provenance_stays_separate(self, kg):
-        # Independently sourced assertions of the same interval are distinct.
+    def test_closed_replay_with_different_provenance_stays_separate(self, kg, monkeypatch):
+        # Independently sourced assertions of the same interval are distinct,
+        # also when one clock tick covers both writes.
+        monkeypatch.setattr(
+            "mempalace.knowledge_graph.utc_now_iso", lambda: "2026-01-01T00:00:00.000000+00:00"
+        )
         tid1 = kg.add_triple(
             "Alice",
             "lived_in",
@@ -185,6 +189,83 @@ class TestTripleOperations:
             source_closet="notebook-b",
         )
         assert tid1 != tid2
+
+    @pytest.mark.parametrize("open_from", [None, "2020-01-01"], ids=["undated", "dated"])
+    @pytest.mark.parametrize(
+        "closed",
+        [
+            ("2010-01-01", "2012-12-31"),  # apart from the open row
+            ("2010-01-01", "2019-12-31"),  # ends the day before it starts
+            ("2010-01-01", "2020-01-01"),  # shares its first day
+            ("2010-01-01", "2020-01-01T00:00:00Z"),  # ends on its first instant
+            ("2018-01-01", "2022-12-31"),  # overlaps it
+            ("2020-01-01", "2022-12-31"),  # starts with it
+            (None, "2012-12-31"),  # end known, start unknown
+        ],
+        ids=["apart", "adjacent", "same-day", "same-instant", "overlap", "same-start", "no-start"],
+    )
+    def test_closed_period_is_stored_beside_the_open_row(self, kg, monkeypatch, open_from, closed):
+        # One clock tick can cover both writes (15 ms on some Windows builds).
+        monkeypatch.setattr(
+            "mempalace.knowledge_graph.utc_now_iso", lambda: "2026-01-01T00:00:00.000000+00:00"
+        )
+        start, end = closed
+        open_id = kg.add_triple("Ann", "works_at", "Acme", valid_from=open_from)
+        closed_id = kg.add_triple("Ann", "works_at", "Acme", valid_from=start, valid_to=end)
+        replay_id = kg.add_triple("Ann", "works_at", "Acme", valid_from=start, valid_to=end)
+
+        assert closed_id != open_id
+        assert replay_id == closed_id
+        rows = {(f["valid_from"], f["valid_to"]) for f in kg.query_entity("Ann")}
+        assert rows == {(open_from, None), (start, end)}
+        assert kg.stats()["triples"] == 2
+
+    def test_same_periods_are_stored_in_either_order(self, kg):
+        open_period = dict(valid_from="2020-01-01")
+        closed_period = dict(valid_from="2010-01-01", valid_to="2012-12-31")
+        kg.add_triple("Ann", "works_at", "Acme", **open_period)
+        kg.add_triple("Ann", "works_at", "Acme", **closed_period)
+        kg.add_triple("Bob", "works_at", "Acme", **closed_period)
+        kg.add_triple("Bob", "works_at", "Acme", **open_period)
+
+        def periods(name):
+            return {(f["valid_from"], f["valid_to"]) for f in kg.query_entity(name)}
+
+        assert periods("Ann") == periods("Bob")
+        assert len(kg.query_entity("Ann", as_of="2011-06-01")) == 1
+        assert len(kg.query_entity("Ann", as_of="2015-06-01")) == 0
+
+    def test_blank_dates_mean_no_date(self, kg):
+        """A client can send "" for an optional field; that is not a closed period."""
+        open_id = kg.add_triple("Ann", "works_at", "Acme", valid_from="", valid_to="")
+        (stored,) = kg.query_entity("Ann")
+        assert (stored["valid_from"], stored["valid_to"]) == (None, None)
+        assert stored["current"] is True
+
+        again = kg.add_triple("Ann", "works_at", "Acme", valid_to="", return_not_applied=True)
+        assert again == (open_id, [])
+        dated = kg.add_triple("Ann", "works_at", "Acme", valid_from="2020-01-01", valid_to="")
+        assert dated == open_id
+        (stored,) = kg.query_entity("Ann")
+        assert (stored["valid_from"], stored["valid_to"]) == ("2020-01-01", None)
+
+    def test_return_not_applied_tells_a_new_row_from_a_reused_one(self, kg):
+        def add(**kwargs):
+            return kg.add_triple("Ann", "works_at", "Acme", return_not_applied=True, **kwargs)
+
+        open_id, not_applied = add(source_closet="cap_1", confidence=0.9)
+        assert not_applied is None
+        assert add(source_closet="cap_1", confidence=0.9) == (open_id, [])
+        # A blank start is filled in, so nothing was dropped.
+        assert add(valid_from="2020-01-01", confidence=0.9) == (open_id, [])
+        assert add(
+            valid_from="2018-01-01", source_closet="cap_2", source_file="a.md", confidence=0.4
+        ) == (open_id, ["valid_from", "source_closet", "confidence"])
+
+        closed_id, not_applied = add(valid_from="2010-01-01", valid_to="2012-12-31")
+        assert closed_id != open_id
+        assert not_applied is None
+        assert add(valid_from="2010-01-01", valid_to="2012-12-31") == (closed_id, [])
 
     def test_invalidated_triple_allows_re_add(self, kg):
         tid1 = kg.add_triple("Alice", "works_at", "Acme")

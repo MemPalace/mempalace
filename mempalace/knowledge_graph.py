@@ -675,6 +675,7 @@ class KnowledgeGraph:
         source_file: str = None,
         source_drawer_id: str = None,
         adapter_name: str = None,
+        return_not_applied: bool = False,
     ):
         """
         Add a relationship triple: subject → predicate → object.
@@ -684,14 +685,24 @@ class KnowledgeGraph:
         they default to ``None`` so every existing caller stays
         source-compatible.
 
+        A fact with ``valid_to`` is a period that has its own row, also while
+        the same fact is open. It never ends the open row; ``invalidate`` does.
+
+        Returns the triple's id. With ``return_not_applied=True``, returns
+        ``(triple_id, not_applied)``: ``None`` for a new row, or, when an
+        existing row was reused, the names of the supplied fields that row
+        does not hold.
+
         Examples:
             add_triple("Max", "child_of", "Alice", valid_from="2015-04-01")
             add_triple("Max", "does", "swimming", valid_from="2025-01-01")
             add_triple("Alice", "worried_about", "Max injury", valid_from="2026-01-01")
         """
 
-        valid_from = sanitize_iso_temporal(valid_from, "valid_from")
-        valid_to = sanitize_iso_temporal(valid_to, "valid_to")
+        # "" passes the sanitizer. Stored as is, a blank valid_to is neither open
+        # nor a period, so it must mean the same as an omitted one.
+        valid_from = sanitize_iso_temporal(valid_from, "valid_from") or None
+        valid_to = sanitize_iso_temporal(valid_to, "valid_to") or None
 
         # Reject inverted intervals. Use temporal comparison keys rather than
         # raw string comparison so legacy date-only values and canonical UTC
@@ -740,6 +751,7 @@ class KnowledgeGraph:
                 # replaces a weaker one so stronger evidence wins.
                 updates = []
                 params = []
+                not_applied = []
                 for col, new_val, old_val in (
                     ("valid_from", valid_from, existing["valid_from"]),
                     ("source_closet", source_closet, existing["source_closet"]),
@@ -750,16 +762,20 @@ class KnowledgeGraph:
                     if old_val is None and new_val is not None:
                         updates.append(f"{col} = ?")
                         params.append(new_val)
+                    elif new_val and new_val != old_val:
+                        not_applied.append(col)
                 if confidence > (existing["confidence"] or 0):
                     updates.append("confidence = ?")
                     params.append(confidence)
+                elif confidence != existing["confidence"]:
+                    not_applied.append("confidence")
                 if updates:
                     params.append(existing["id"])
                     conn.execute(
                         f"UPDATE triples SET {', '.join(updates)} WHERE id = ?",
                         params,
                     )
-                return existing["id"]
+                return (existing["id"], not_applied) if return_not_applied else existing["id"]
 
             # An identical closed assertion is a replay, not a new fact.
             # The open-row check above only deduplicates open triples, so
@@ -788,9 +804,21 @@ class KnowledgeGraph:
                     ),
                 ).fetchone()
                 if replayed:
-                    return replayed["id"]  # Identical closed assertion already stored
+                    # Identical closed assertion already stored
+                    return (replayed["id"], []) if return_not_applied else replayed["id"]
 
-            triple_id = make_triple_id(sub_id, pred, obj_id, valid_from, utc_now_iso())
+            # One clock tick can cover two rows that differ only in these fields,
+            # so the time alone does not keep their ids apart.
+            details = (
+                valid_to,
+                confidence,
+                source_closet,
+                source_file,
+                source_drawer_id,
+                adapter_name,
+            )
+            recorded_at = f"{details!r}|{utc_now_iso()}"
+            triple_id = make_triple_id(sub_id, pred, obj_id, valid_from, recorded_at)
             conn.execute(
                 """INSERT INTO triples (
                     id, subject, predicate, object, valid_from, valid_to,
@@ -811,7 +839,7 @@ class KnowledgeGraph:
                     adapter_name,
                 ),
             )
-            return triple_id
+            return (triple_id, None) if return_not_applied else triple_id
 
     @_sqlite_retry()
     def invalidate(self, subject: str, predicate: str, obj: str, ended: str = None):

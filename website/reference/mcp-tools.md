@@ -331,9 +331,12 @@ Add a fact to the knowledge graph.
 | `predicate` | string | **Yes** | Relationship type (e.g. "loves", "works_on") |
 | `object` | string | **Yes** | The entity being connected to |
 | `valid_from` | string | No | When this became true (YYYY-MM-DD) |
+| `valid_to` | string | No | When this stopped being true (YYYY-MM-DD). The period is stored on its own and does not end the same fact if it is still open; use `mempalace_kg_invalidate` for that |
 | `source_closet` | string | No | Closet ID where this fact appears |
 
-**Returns:** `{ success, triple_id, fact }`
+**Returns:** `{ success, triple_id, fact, reason?, not_applied? }`
+
+`reason: "already_exists"` means that the fact was already stored and `triple_id` is the existing one. Blank fields on it are filled in from the call; `not_applied` lists the supplied fields that differ from what is stored and were not saved.
 
 ---
 
