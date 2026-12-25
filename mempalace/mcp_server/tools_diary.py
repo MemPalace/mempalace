@@ -448,6 +448,7 @@ def _tool_reconnect_locked():
         _vector_disabled, \
         _vector_disabled_reason
     from .. import palace as palace_module
+    from ..backends._chroma_tally import forget as forget_wing_room_counts
 
     close_errors = []
     palace_ref = PalaceRef(id=_config.palace_path, local_path=_config.palace_path)
@@ -499,6 +500,9 @@ def _tool_reconnect_locked():
     # so drop that too — otherwise the "re-run" would be served
     # from the verdict this reconnect is meant to discard.
     reset_hnsw_capacity_cache()
+    # A script that edited rows in place left no trace in Chroma's log, which
+    # is what the kept wing/room counts are checked against.
+    forget_wing_room_counts(_config.palace_path)
     _vector_disabled = False
     _vector_disabled_reason = ""
     # Drain the per-path KnowledgeGraph cache so a replaced sqlite file is

@@ -750,19 +750,21 @@ class TestOverviewCaches:
         assert mcp_server._sqlite_taxonomy() == first
         assert len(calls) == 1
 
-    def test_taxonomy_recounts_after_the_db_changes(
+    def test_taxonomy_is_not_recounted_when_no_drawer_changed(
         self, monkeypatch, config, palace_path, collection, kg
     ):
+        """A commit that wrote no record of this collection moves the file's
+        stat, not its counts."""
         from mempalace import mcp_server
 
         self._seed(monkeypatch, config, collection, kg)
         calls = self._spy(monkeypatch, "_sqlite_wing_room_counts")
 
-        mcp_server._sqlite_taxonomy()
+        first = mcp_server._sqlite_taxonomy()
         self._touch_db_as_peer(palace_path)
         monkeypatch.setattr(mcp_server, "_taxonomy_cache_time", 0.0)
-        mcp_server._sqlite_taxonomy()
-        assert len(calls) == 2
+        assert mcp_server._sqlite_taxonomy() == first
+        assert len(calls) == 1
 
     def test_taxonomy_recounts_a_changed_db_inside_the_ttl(
         self, monkeypatch, config, palace_path, collection, kg
@@ -777,9 +779,13 @@ class TestOverviewCaches:
         self._seed(monkeypatch, config, collection, kg)
         calls = self._spy(monkeypatch, "_sqlite_wing_room_counts")
 
-        mcp_server._sqlite_taxonomy()
-        self._touch_db_as_peer(palace_path)
-        mcp_server._sqlite_taxonomy()
+        before, _ = mcp_server._sqlite_taxonomy()
+        # The fixture's raw Chroma client is a writer MemPalace does not track.
+        collection.add(
+            ids=["peer"], documents=["peer drawer"], metadatas=[{"wing": "wing_a", "room": "r"}]
+        )
+        after, _ = mcp_server._sqlite_taxonomy()
+        assert after == before + 1
         assert len(calls) == 2
 
     def test_taxonomy_slower_than_ttl_is_still_cached(

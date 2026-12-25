@@ -15,11 +15,11 @@ def _tool_status_via_sqlite() -> dict:
     gets a working status response — and crucially the
     ``vector_disabled`` flag — without us touching the vector segment.
     """
-    from ..backends.chroma_sqlite import _sqlite_wing_room_counts
+    from ..backends._chroma_tally import wing_room_counts
 
     if not os.path.isfile(os.path.join(_config.palace_path, "chroma.sqlite3")):
         return _no_palace()
-    counts = _sqlite_wing_room_counts(_config.palace_path, _config.collection_name)
+    counts = wing_room_counts(_config.palace_path, _config.collection_name)
     if counts is None:
         logger.error("tool_status sqlite fallback read failed")
     total, wing_rooms = counts or (0, {})
@@ -67,9 +67,9 @@ def _sqlite_taxonomy():
     # Taken before the query, so a write that lands during it invalidates.
     fingerprint = _palace_db_fingerprint()
     # The Chroma database/WAL fingerprint changes on committed writes, so a
-    # different fingerprint recounts even inside the TTL. The TTL is the fallback
-    # for backends whose file stat misses commits (sqlite_exact's WAL) and
-    # for a palace whose file cannot be stat'ed.
+    # different fingerprint asks the backend again even inside the TTL. The TTL
+    # is the fallback for backends whose file stat misses commits
+    # (sqlite_exact's WAL) and for a palace whose file cannot be stat'ed.
     fingerprint_matches = (
         _taxonomy_cache is not None
         and fingerprint is not None
@@ -85,9 +85,10 @@ def _sqlite_taxonomy():
     counts = None
     try:
         if _is_chroma_backend():
-            from ..backends.chroma_sqlite import _sqlite_wing_room_counts
+            # Counts every drawer only when a write went past this process.
+            from ..backends._chroma_tally import wing_room_counts
 
-            counts = _sqlite_wing_room_counts(_config.palace_path, _config.collection_name)
+            counts = wing_room_counts(_config.palace_path, _config.collection_name)
         elif _selected_backend_name() in {"sqlite_exact", "rust_exact"}:
             from ..backends.sqlite_exact import sqlite_wing_room_counts
 

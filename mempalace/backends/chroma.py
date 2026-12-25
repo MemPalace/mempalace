@@ -33,6 +33,7 @@ from ..stored_text import (
     restore_rows,
 )
 from ..timeutil import filename_stamp
+from ._chroma_tally import track_write
 from ._filters import matches_where_document, validate_where
 from ._inproc_sqlite import (
     open_reader as open_palace_reader,
@@ -2929,6 +2930,10 @@ def _count_write(ids) -> None:
             _written_ids_floor = max(_written_ids_floor, tag)
 
 
+def _as_id_list(ids) -> list[str]:
+    return [ids] if isinstance(ids, str) else list(ids)
+
+
 def _validate_list_batch(ids, documents, metadatas, embeddings) -> None:
     # prepare_stored_write zips documents with metadata, so a longer column would be
     # silently truncated. A bare string id is Chroma's one-record shape and is
@@ -3044,7 +3049,7 @@ class ChromaCollection(BaseCollection):
         return operation(self._current())
 
     @contextlib.contextmanager
-    def _write_lock(self, ids, *, guard_disk: bool = True):
+    def _write_lock(self, ids, *, guard_disk: bool = True, touched_ids=None):
         """Acquire ``mine_palace_lock`` for the configured palace, if any.
 
         No-op (yields immediately) when ``self._palace_path`` is None.
@@ -3064,6 +3069,10 @@ class ChromaCollection(BaseCollection):
         guard inside the lock before the write reaches Chroma and raises
         ``HnswDiskGuardError`` when free space or an HNSW segment's size says
         the write is unsafe; see :mod:`mempalace.backends.chroma_disk_guard`.
+
+        Keeps the wing/room counts behind status in step with the write (see
+        :mod:`mempalace.backends._chroma_tally`). ``touched_ids`` returns the
+        ids of the affected records when they are not ``ids``.
         """
         _count_write(ids)
         if self._palace_path is None:
@@ -3088,7 +3097,12 @@ class ChromaCollection(BaseCollection):
             # have been left by a writer that died mid-write.
             note_write_started(self._palace_path)
             try:
-                yield
+                with track_write(
+                    self._palace_path,
+                    self._collection_name(),
+                    touched_ids or (lambda: _as_id_list(ids)),
+                ):
+                    yield
             finally:
                 note_write_finished(self._palace_path)
                 if self._backend is not None:
@@ -3439,6 +3453,17 @@ class ChromaCollection(BaseCollection):
             embeddings=[list(v) for v in out_embeds] if out_embeds is not None else None,
         )
 
+    def _ids_to_delete(self, *, ids=None, where=None) -> list[str]:
+        """The ids Chroma logs a delete for: the given ones, stored or not, or
+        those a ``where`` matches."""
+        if where is None:
+            return _as_id_list(ids)
+        found = self._call(
+            lambda collection: collection.get(ids=ids, where=where, include=[]),
+            retry_on_reset=False,
+        )
+        return found["ids"]
+
     def delete(self, *, ids=None, where=None):
         validate_where(where)
         kwargs: dict[str, Any] = {}
@@ -3448,7 +3473,9 @@ class ChromaCollection(BaseCollection):
             kwargs["where"] = encode_where(where)
         # Removed rows need no scan.
         # A delete frees space, so the disk guard never blocks it.
-        with self._write_lock((), guard_disk=False):
+        with self._write_lock(
+            (), guard_disk=False, touched_ids=lambda: self._ids_to_delete(**kwargs)
+        ):
             self._call(lambda collection: collection.delete(**kwargs), retry_on_reset=False)
 
     def count(self):
