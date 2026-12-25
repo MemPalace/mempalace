@@ -20,8 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   default) and `minilm-l2` (`cross-encoder/ms-marco-MiniLM-L-2-v2`, faster on
   CPU), selectable via `MEMPALACE_RERANK_MODEL` / `rerank_model`, along with `rerank_pool`
   (`MEMPALACE_RERANK_POOL`, default `40`) and `rerank_max_length`
-  (`MEMPALACE_RERANK_MAX_LENGTH`, default `256`). Any model-load or inference
-  error logs a one-shot warning and falls back to the hybrid-rank order.
+  (`MEMPALACE_RERANK_MAX_LENGTH`, default `512`). A query with a pair longer
+  than `rerank_max_length`, or any model-load or inference error, logs a
+  one-shot warning and keeps the hybrid-rank order.
 
 ### Bug Fixes
 

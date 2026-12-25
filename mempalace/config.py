@@ -346,7 +346,9 @@ class InvalidHybridRankFusionError(ValueError):
 DEFAULT_RERANK_ENABLED = False
 DEFAULT_RERANK_MODEL = "minilm-l6"
 DEFAULT_RERANK_POOL = 40
-DEFAULT_RERANK_MAX_LENGTH = 256
+# A pair longer than this sends the whole query back to hybrid order, so the
+# default is the most the built-in MiniLM presets accept.
+DEFAULT_RERANK_MAX_LENGTH = 512
 _MAX_RERANK_POOL = 500
 _MIN_RERANK_MAX_LENGTH = 32
 _MAX_RERANK_MAX_LENGTH = 512
@@ -1480,8 +1482,9 @@ class MempalaceConfig:
         """Maximum token length for each ``(query, candidate)`` rerank pair.
 
         Priority: env ``MEMPALACE_RERANK_MAX_LENGTH`` > ``rerank_max_length`` in
-        ``config.json`` > ``256``. Clamped to ``[32, 512]``; invalid values fall
-        back to the default.
+        ``config.json`` > ``512``. Clamped to ``[32, 512]``; invalid values fall
+        back to the default. One pair over the limit keeps the hybrid order for
+        the whole query, so lowering this trades reranked queries for speed.
         """
         val = env_int("MEMPALACE_RERANK_MAX_LENGTH")
         if val is None or val < 1:

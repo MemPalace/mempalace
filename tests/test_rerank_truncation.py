@@ -140,3 +140,10 @@ def test_truncation_warning_does_not_log_private_content(monkeypatch, caplog):
     _apply(monkeypatch, model, "q", hits)
     assert "RerankInputTruncatedError" in caplog.text
     assert secret not in caplog.text
+
+
+def test_truncation_warning_names_the_setting_not_a_broken_install(monkeypatch, caplog):
+    model = _runner()
+    _apply(monkeypatch, model, "q", [{"text": "doc " * 25}])
+    assert "rerank_max_length" in caplog.text
+    assert "unavailable" not in caplog.text

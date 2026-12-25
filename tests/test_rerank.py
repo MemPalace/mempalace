@@ -171,7 +171,7 @@ def test_rerank_config_defaults_and_precedence(tmp_path, monkeypatch):
     assert cfg.rerank_enabled is DEFAULT_RERANK_ENABLED is False
     assert cfg.rerank_model == DEFAULT_RERANK_MODEL == "minilm-l6"
     assert cfg.rerank_pool == DEFAULT_RERANK_POOL == 40
-    assert cfg.rerank_max_length == DEFAULT_RERANK_MAX_LENGTH == 256
+    assert cfg.rerank_max_length == DEFAULT_RERANK_MAX_LENGTH == 512
 
     (cfg_dir / "config.json").write_text(
         json.dumps(

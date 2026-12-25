@@ -163,7 +163,7 @@ class CrossEncoderReranker:
         self,
         model: str = "minilm-l6",
         *,
-        max_length: int = 256,
+        max_length: int = 512,
         device: str = "auto",
         num_threads: int = 0,
         batch_size: int = _RERANK_BATCH_SIZE,

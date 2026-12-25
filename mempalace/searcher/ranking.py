@@ -359,11 +359,19 @@ def _apply_cross_encoder_rerank(
         from .._once import first_time
 
         if first_time("rerank_fallback", type(exc).__name__, str(exc)):
-            logger.warning(
-                "Local ONNX reranker unavailable (%s: %s); falling back to hybrid ranking",
-                type(exc).__name__,
-                exc,
-            )
+            if type(exc).__name__ == "RerankInputTruncatedError":
+                logger.warning(
+                    "Reranking skipped (%s: %s); keeping hybrid ranking. The limit is "
+                    "rerank_max_length / MEMPALACE_RERANK_MAX_LENGTH (at most 512).",
+                    type(exc).__name__,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Local ONNX reranker unavailable (%s: %s); falling back to hybrid ranking",
+                    type(exc).__name__,
+                    exc,
+                )
         if stats is not None:
             stats["rerank_fallback"] = type(exc).__name__
         return hits[:n_results]
