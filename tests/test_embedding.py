@@ -749,6 +749,85 @@ def test_minilm_ef_model_override_falls_back_to_upstream_build(monkeypatch):
     assert len(calls) == 2
 
 
+class _ShortOfMemorySession:
+    """An ONNX session that fails like ONNX Runtime above ``fits`` documents."""
+
+    def __init__(self, fits, message="Status Message: bad allocation"):
+        self.fits, self.message, self.batches = fits, message, []
+
+    def run(self, _outputs, inputs):
+        import numpy as np
+
+        ids = inputs["input_ids"]
+        self.batches.append(len(ids))
+        if len(ids) > self.fits:
+            raise RuntimeError(f"[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : {self.message}")
+        # One hidden state per document, distinct for each: (1, document id).
+        return [np.stack([np.ones(len(ids)), ids[:, 0]], axis=1)[:, None, :]]
+
+
+def _minilm_with_session(session):
+    ef = embedding._build_ef_class()(preferred_providers=["CPUExecutionProvider"])
+    ef._download_model_if_not_exists = lambda: None
+    ef.tokenizer = SimpleNamespace(
+        encode=lambda doc: SimpleNamespace(ids=[int(doc)], attention_mask=[1])
+    )
+    if session is not None:
+        ef.model = session
+    return ef
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Status Message: bad allocation", "std::bad_alloc", "Failed to allocate memory for buffer"],
+)
+def test_minilm_ef_finishes_in_smaller_runs_when_memory_is_short(caplog, message):
+    """#1247: a 32-document run that does not fit in memory failed the whole
+    file. Every document must come back, in order, with its usual vector."""
+    docs = [str(n) for n in range(1, 71)]
+    expected = _minilm_with_session(_ShortOfMemorySession(fits=32))(docs)
+    session = _ShortOfMemorySession(fits=9, message=message)
+
+    got = _minilm_with_session(session)(docs)
+
+    assert [list(v) for v in got] == [list(v) for v in expected]
+    # Work already done is kept, and the size that fits is used for the rest.
+    assert session.batches == [32, 16] + [8] * 8 + [6]
+    assert "Not enough memory to embed 32 documents at once" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "fits, message, runs",
+    [
+        (0, "Status Message: bad allocation", [32, 16, 8, 4, 2, 1]),
+        (0, "Got invalid dimensions for input", [32]),
+    ],
+    ids=["one document does not fit", "another failure"],
+)
+def test_minilm_ef_raises_what_smaller_runs_cannot_fix(fits, message, runs):
+    session = _ShortOfMemorySession(fits=fits, message=message)
+    with pytest.raises(RuntimeError, match=message):
+        _minilm_with_session(session)([str(n) for n in range(1, 41)])
+    assert session.batches == runs
+
+
+def test_minilm_ef_does_not_reload_a_model_that_did_not_fit(monkeypatch):
+    """Smaller runs do not make the model itself smaller."""
+    import onnxruntime as ort
+
+    loads = []
+
+    def no_memory(model_path, providers=None, sess_options=None):
+        loads.append(model_path)
+        raise RuntimeError("Load model from model.onnx failed:bad allocation")
+
+    monkeypatch.setattr(ort, "InferenceSession", no_memory)
+
+    with pytest.raises(RuntimeError, match="bad allocation"):
+        _minilm_with_session(None)._forward(["1", "2", "3", "4"])
+    assert len(loads) == 2  # our session, then upstream's build of it
+
+
 def test_describe_device_uses_resolved_effective_device(monkeypatch):
     monkeypatch.setattr(
         embedding,
