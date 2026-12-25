@@ -34,7 +34,11 @@ from .fsio import atomic_write_json, encoding_metadata, move_aside, read_source_
 # ``mempalace.miner.compute_hallways_for_wing``. The integration call
 # lives at the end of _mine_impl, alongside the existing
 # ``_compute_topic_tunnels_for_wing`` post-mine block.
-from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
+from .hallways import (
+    WingTooLargeForHallways,
+    compute_hallways_for_wing,
+    hallways_current,
+)
 from .ids import ID_RECIPE, make_drawer_id_from_chunk
 from .metadata_types import is_bookkeeping
 from .palace import (
@@ -2343,8 +2347,15 @@ def _compute_hallways_after_mine(wing, collection, graph_config) -> None:
     already committed. A wing over ``hallway_auto_max_wing_drawers`` gets one
     line on stdout, with the rest of the mine's output, naming the wing, the
     setting and the rebuild command, so its hallways never go stale silently.
+
+    Skipped when the wing's drawers are the ones its hallways were computed
+    from. That asks the palace, not this mine's own write count: the drawers
+    of a mine killed before this step are filed already, and the next mine,
+    which files nothing, still has to catch up.
     """
     try:
+        if hallways_current(wing, collection, graph_config):
+            return
         hallways_created = compute_hallways_for_wing(
             wing,
             col=collection,
