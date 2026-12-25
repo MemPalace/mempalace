@@ -779,21 +779,28 @@ def tool_search(
     return result
 
 
+_DUPLICATE_CHECK_UNAVAILABLE = {
+    "error": "Duplicate check unavailable",
+    "hint": (
+        "The content may already be filed. To restore the vector index, run "
+        "`mempalace repair --mode from-sqlite --archive-existing`."
+    ),
+}
+
+
 def tool_check_duplicate(content: str, threshold: float = 0.9):
+    """Look for near-copies of ``content`` among the stored drawers.
+
+    ``is_duplicate`` is only present when the vector index answered. An index
+    that cannot is an error, never "not a duplicate": the caller would file a
+    second copy of what the palace already holds.
+    """
     _refresh_vector_disabled_flag()
     if _vector_disabled:
-        # Without a usable HNSW we can't compute cosine similarity for
-        # near-duplicate detection. Report the limitation rather than
-        # silently returning "not a duplicate" — false negatives here
-        # would let the AI re-file content the palace already holds.
         return {
-            "is_duplicate": False,
-            "matches": [],
+            **_DUPLICATE_CHECK_UNAVAILABLE,
             "vector_disabled": True,
             "vector_disabled_reason": _vector_disabled_reason,
-            "hint": (
-                "duplicate detection requires vector search; run `mempalace repair` to restore"
-            ),
         }
     col = _get_collection()
     if not col:
@@ -825,6 +832,13 @@ def tool_check_duplicate(content: str, threshold: float = 0.9):
                             "content": doc[:200] + "..." if len(doc) > 200 else doc,
                         }
                     )
+        elif stored := col.count():
+            # The nearest rows come back whatever their distance, so no row at
+            # all means the index lost them, not that nothing is similar.
+            return {
+                **_DUPLICATE_CHECK_UNAVAILABLE,
+                "details": f"The vector index returned none of the {stored} stored rows.",
+            }
         return {
             "is_duplicate": len(duplicates) > 0,
             "matches": duplicates,

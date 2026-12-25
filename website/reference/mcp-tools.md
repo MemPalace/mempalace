@@ -103,7 +103,7 @@ Check if content already exists in the palace before filing.
 | `content` | string | **Yes** | Content to check |
 | `threshold` | number | No | Similarity threshold 0–1 (default: 0.85–0.87) |
 
-**Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`
+**Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`. When the vector index cannot answer, the result is `{ error, hint, ... }` without `is_duplicate`: the content may already be filed.
 
 ---
 

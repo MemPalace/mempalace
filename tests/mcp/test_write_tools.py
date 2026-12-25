@@ -1,6 +1,7 @@
 """MCP server tests — drawer write/update/delete and delete-by-source."""
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -404,9 +405,57 @@ class TestWriteTools:
         monkeypatch.setattr(mcp_server, "_get_collection", fail_get_collection)
         result = mcp_server.tool_check_duplicate("content")
 
-        assert result["is_duplicate"] is False
+        # No verdict: a False here reads as "safe to file" while the palace may
+        # already hold the content.
+        assert "is_duplicate" not in result
+        assert result["error"] == "Duplicate check unavailable"
         assert result["vector_disabled"] is True
         assert result["vector_disabled_reason"] == "capacity mismatch"
+        assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["hint"]
+
+    def test_check_duplicate_reports_an_index_that_lost_every_drawer(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """An index that lost its vectors after Chroma purged the queue reopens
+        empty. The capacity probe cannot tell, and the query matches nothing."""
+        import sqlite3
+        from contextlib import closing
+
+        from mempalace import mcp_server
+        from mempalace.backends import PalaceRef
+        from mempalace.backends.chroma import ChromaBackend
+
+        text = "The harbour office moved to pier 7."
+        backend = ChromaBackend()
+        try:
+            backend.get_collection(
+                palace=PalaceRef(id=palace_path, local_path=palace_path),
+                collection_name="mempalace_drawers",
+                create=True,
+            ).add(ids=["d7"], documents=[text], metadatas=[{"wing": "w", "room": "r"}])
+        finally:
+            backend.close()
+        with closing(sqlite3.connect(Path(palace_path) / "chroma.sqlite3")) as conn:
+            conn.execute("DELETE FROM embeddings_queue")
+            conn.commit()
+        _patch_mcp_server(monkeypatch, config, kg)
+        mcp_server._force_chroma_cache_reset()
+
+        result = mcp_server.tool_check_duplicate(text)
+
+        assert "is_duplicate" not in result
+        assert result["error"] == "Duplicate check unavailable"
+        assert "none of the 1 stored rows" in result["details"]
+        assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["hint"]
+
+    def test_check_duplicate_in_an_empty_palace_is_not_an_error(
+        self, monkeypatch, config, palace_path, collection, kg
+    ):
+        from mempalace.mcp_server import tool_check_duplicate
+
+        _patch_mcp_server(monkeypatch, config, kg)
+
+        assert tool_check_duplicate("first memory") == {"is_duplicate": False, "matches": []}
 
     def test_checkpoint_files_items_and_writes_diary(self, monkeypatch, config, palace_path, kg):
         _patch_mcp_server(monkeypatch, config, kg)

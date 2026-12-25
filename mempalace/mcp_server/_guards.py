@@ -1220,9 +1220,9 @@ def _force_chroma_cache_reset() -> None:
 # ── Vector-search disabled flag ──────────────────────────────────
 # Set when ``hnsw_capacity_status`` reports a divergence between sqlite
 # and the HNSW segment large enough that chromadb would segfault on
-# segment load. While this is set, vector-shaped tools (``search``,
-# ``check_duplicate``) route to the sqlite-only BM25 fallback in
-# :func:`mempalace.searcher._bm25_only_via_sqlite`. Cleared after a
+# segment load. While this is set, ``search`` routes to the sqlite-only
+# BM25 fallback in :func:`mempalace.searcher._bm25_only_via_sqlite` and
+# ``check_duplicate`` reports that it cannot answer. Cleared after a
 # successful repair via :func:`tool_reconnect` (which re-runs the probe).
 _vector_disabled = False
 _vector_disabled_reason = ""
