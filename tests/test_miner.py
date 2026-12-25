@@ -17,6 +17,7 @@ from mempalace.miner import (
     detect_room,
     load_config,
     mine,
+    process_file,
     scan_project,
     status,
 )
@@ -3154,18 +3155,19 @@ class TestChunkTextLineRanges:
 
 
 def _naive_chunk_line_ranges(content, *, chunk_size, chunk_overlap, min_chunk_size):
-    """Pre-#2054 reference implementation of chunk_text's line locators.
+    """Reference implementation of chunk_text's line locators.
 
     Same windowing as ``chunk_text`` but recomputes ``(line_start, line_end)``
-    with the original full-prefix ``content.count("\\n", 0, pos)`` form. The
-    incremental-anchor rewrite must stay byte-identical to this on every input,
-    so this is the golden reference the tests below compare against.
+    with a full-prefix ``content.count("\\n", 0, pos)`` of the chunk's first and
+    last characters. The incremental-anchor form must stay byte-identical to
+    this on every input, so this is the golden reference the tests below compare
+    against.
     """
-    content = content.strip()
+    content = content.rstrip()
     if not content:
         return []
     out = []
-    start = 0
+    start = content.rfind("\n", 0, len(content) - len(content.lstrip())) + 1
     while start < len(content):
         end = min(start + chunk_size, len(content))
         if end < len(content):
@@ -3178,9 +3180,165 @@ def _naive_chunk_line_ranges(content, *, chunk_size, chunk_overlap, min_chunk_si
                     end = newline_pos
         chunk = content[start:end].strip()
         if len(chunk) >= min_chunk_size:
-            out.append((content.count("\n", 0, start) + 1, content.count("\n", 0, end) + 1))
+            first = content.index(chunk, start)
+            last = first + len(chunk)
+            out.append((content.count("\n", 0, first) + 1, content.count("\n", 0, last) + 1))
         start = end - chunk_overlap if end < len(content) else end
     return out
+
+
+def _chunks_before_leading_whitespace_fix(content, chunk_size=800, overlap=100, minimum=50):
+    """The chunk texts filed for ``content`` while it was stripped first."""
+    content = content.strip()
+    out = []
+    start = 0
+    while start < len(content):
+        end = min(start + chunk_size, len(content))
+        if end < len(content):
+            for boundary in ("\n\n", "\n"):
+                pos = content.rfind(boundary, start, end)
+                if pos > start + chunk_size // 2:
+                    end = pos
+                    break
+        chunk = content[start:end].strip()
+        if len(chunk) >= minimum:
+            out.append(chunk)
+        start = end - overlap if end < len(content) else end
+    return out
+
+
+_PYTHON_SOURCE = "\n".join(
+    f"class Thing{i}:\n"
+    f"    def method_{i}(self, value):\n"
+    f"        if value > {i}:\n"
+    f"            return value * {i}\n\n\n"
+    f"        return None\n"
+    for i in range(120)
+)
+
+
+class TestChunkTextKeepsTheRealFile:
+    """Line numbers count from the file as read, and a chunk is a slice of it."""
+
+    def test_leading_blank_lines_count(self):
+        from mempalace.miner import chunk_text
+
+        body = "\n".join(f"line number {i}" for i in range(1, 20))
+        (chunk,) = chunk_text("\n  \n" + body + "\n\n", "/x.md")
+        assert chunk["content"] == body
+        assert (chunk["line_start"], chunk["line_end"]) == (3, 21)
+
+    def test_indented_first_line_keeps_its_indentation(self):
+        from mempalace.miner import chunk_text
+
+        body = "    def first(self):\n        return 'a method cut from a class body'"
+        (chunk,) = chunk_text("\n\n" + body + "\n", "/x.py")
+        assert chunk["content"] == body
+        assert (chunk["line_start"], chunk["line_end"]) == (3, 4)
+
+    def test_ideographic_indentation_is_kept(self):
+        from mempalace.miner import chunk_text
+
+        text = "\u3000\u3000" + "\u6587" * 60
+        (chunk,) = chunk_text(text, "/x.md")
+        assert chunk["content"] == text
+
+    @pytest.mark.parametrize("prefix", ["", "\n\n\n", "\n\n    # indented\n"])
+    @pytest.mark.parametrize("size,overlap", [(800, 100), (300, 0), (200, 90), (60, 10)])
+    def test_every_chunk_is_found_on_the_lines_it_names(self, prefix, size, overlap):
+        from mempalace.miner import chunk_text
+
+        text = prefix + _PYTHON_SOURCE
+        lines = text.split("\n")
+        chunks = chunk_text(text, "/x.py", size, overlap, 5)
+        assert len(chunks) > 5
+        for chunk in chunks:
+            named = lines[chunk["line_start"] - 1 : chunk["line_end"]]
+            assert chunk["content"] in "\n".join(named)
+            assert len(chunk["content"]) <= size
+            first, *rest = chunk["content"].split("\n")
+            assert first in named[0]
+            assert (rest or [first])[-1] in named[-1]
+            # A first line that is whole has its indentation, or did not fit.
+            if first == named[0].strip() and first != named[0]:
+                indent = len(named[0]) - len(named[0].lstrip())
+                assert len(chunk["content"]) + indent > size
+
+    def test_indentation_longer_than_a_chunk_stays_out(self):
+        from mempalace.miner import chunk_text
+
+        text = "head line\n" + " " * 500 + "word " * 40
+        chunks = chunk_text(text, "/x.txt", 100, 10, 5)
+        assert all(len(c["content"]) <= 100 for c in chunks)
+        assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
+        assert {c["line_start"] for c in chunks[1:]} == {2}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\n".join(f"line {i} with some words" for i in range(500)),
+            "\n\n".join(f"paragraph {i} " + "x " * (i % 150) for i in range(80)),
+            "\n\n\n\n".join(f"section {i}\ntext" for i in range(300)),
+            "one very long line " * 400,
+        ],
+    )
+    def test_unindented_text_is_filed_as_before(self, text):
+        """Same texts in the same order: same drawer ids, no new embeddings."""
+        from mempalace.miner import chunk_text
+
+        before = _chunks_before_leading_whitespace_fix(text)
+        for source in (text, text + "\n\n", "\n\n" + text):
+            chunks = chunk_text(source, "/x.md")
+            assert [c["content"] for c in chunks] == before
+            assert [c["chunk_index"] for c in chunks] == list(range(len(before)))
+
+    def test_indented_text_keeps_its_chunk_numbering(self):
+        """Only the indentation in front of a chunk is new."""
+        from mempalace.miner import chunk_text
+
+        before = _chunks_before_leading_whitespace_fix(_PYTHON_SOURCE)
+        after = [c["content"] for c in chunk_text(_PYTHON_SOURCE, "/x.py")]
+        assert after != before
+        assert [text.strip() for text in after] == before
+
+
+class TestProcessFileLineNumbers:
+    TEXT = "\n\n    def first(self):\n        return 'a method cut from a class body'\n"
+
+    def _mine(self, path, collection):
+        return process_file(
+            path, path.parent, collection, "wing", [{"name": "general"}], "agent", False
+        )
+
+    def test_drawer_metadata_names_the_lines_of_the_file(self, tmp_path, collection):
+        source = tmp_path / "fragment.py"
+        source.write_text(self.TEXT, encoding="utf-8")
+        assert self._mine(source, collection)[0] == 1
+        got = collection.get(where={"source_file": str(source)})
+        assert got["documents"] == [self.TEXT.strip("\n")]
+        assert (got["metadatas"][0]["line_start"], got["metadatas"][0]["line_end"]) == (3, 4)
+
+    def test_file_mined_before_the_fix_is_not_filed_again(self, tmp_path, collection):
+        """An unchanged file keeps its drawer; the next edit renews it in place."""
+        source = tmp_path / "fragment.py"
+        source.write_text(self.TEXT, encoding="utf-8")
+        self._mine(source, collection)
+        (row_id,) = collection.get(where={"source_file": str(source)})["ids"]
+        old_meta = collection.get(ids=[row_id])["metadatas"][0]
+        old_meta.update(line_start=1, line_end=2)
+        old_text = self.TEXT.strip()
+        collection.upsert(ids=[row_id], documents=[old_text], metadatas=[old_meta])
+
+        assert self._mine(source, collection)[0] == 0
+        assert collection.get(ids=[row_id])["documents"] == [old_text]
+
+        later = os.path.getmtime(source) + 10
+        os.utime(source, (later, later))
+        assert self._mine(source, collection)[0] == 1
+        got = collection.get(where={"source_file": str(source)})
+        assert got["ids"] == [row_id]
+        assert got["documents"] == [self.TEXT.strip("\n")]
+        assert got["metadatas"][0]["line_start"] == 3
 
 
 class TestChunkTextLineRangesIncremental:
