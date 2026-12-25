@@ -733,7 +733,10 @@ TOOLS = {
                 },
                 "updated_by": {
                     "type": "string",
-                    "description": "Who is editing this drawer (optional)",
+                    "description": (
+                        "Most recent editor; omitted on an edit clears prior attribution "
+                        "(optional)"
+                    ),
                 },
             },
             "required": ["drawer_id"],

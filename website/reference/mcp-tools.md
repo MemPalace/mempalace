@@ -297,6 +297,9 @@ Before the overwrite, the replaced text and metadata are appended verbatim to `d
 | `content` | string | No | New content (omit to keep existing) |
 | `wing` | string | No | New wing (omit to keep existing) |
 | `room` | string | No | New room (omit to keep existing) |
+| `updated_by` | string | No | Identity of the editor; omit on an edit to clear previous editor attribution |
+
+`added_by` is unchanged. A call with only `drawer_id` is a no-op and leaves attribution unchanged.
 
 **Returns:** `{ success, drawer_id, wing, room, closets_deleted, revision_id? }` (plus `chunks` and `chunk_ids` for a chunked drawer)
 

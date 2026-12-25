@@ -1630,8 +1630,8 @@ def tool_list_drawers(
 _SOURCE_READ_KEYS = ("source_encoding", "transforms")
 
 
-def _drop_source_read_stamps(col, meta: dict) -> None:
-    for key in _SOURCE_READ_KEYS:
+def _drop_metadata_keys(col, meta: dict, keys) -> None:
+    for key in keys:
         if key not in meta:
             continue
         if getattr(col, "upsert_merges_metadata", False) is True:
@@ -1639,6 +1639,10 @@ def _drop_source_read_stamps(col, meta: dict) -> None:
             meta[key] = None
         else:
             del meta[key]
+
+
+def _drop_source_read_stamps(col, meta: dict) -> None:
+    _drop_metadata_keys(col, meta, _SOURCE_READ_KEYS)
 
 
 def tool_update_drawer(
@@ -1700,6 +1704,9 @@ def tool_update_drawer(
         if updated_by is not None:
             updated_by = strip_lone_surrogates(updated_by)
             new_meta["updated_by"] = updated_by
+        else:
+            # An unnamed edit must not be attributed to a previous editor.
+            _drop_metadata_keys(col, new_meta, ("updated_by",))
 
         new_meta["last_modified"] = utc_now_iso()
 

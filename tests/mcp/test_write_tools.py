@@ -1356,6 +1356,42 @@ class TestWriteTools:
         assert metadata["added_by"] == "miner"
         assert "updated_by" not in wal_calls[0][1]
 
+    @pytest.mark.parametrize("chunked", [False, True])
+    @pytest.mark.parametrize("edit", ["content", "wing", "room"])
+    def test_unnamed_update_clears_previous_editor(
+        self, monkeypatch, config, palace_path, kg, chunked, edit
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, col = _get_collection(palace_path, create=True)
+        del _client
+        from mempalace import mcp_server
+
+        text = "A" * (config.chunk_size * 2 if chunked else 20)
+        added = mcp_server.tool_add_drawer("demo", "notes", text, added_by="miner")
+        assert added["success"]
+        drawer_id = added["drawer_id"]
+        ids = added.get("chunk_ids", [drawer_id])
+        assert (len(ids) > 1) is chunked
+
+        assert mcp_server.tool_update_drawer(drawer_id, updated_by="codex")["success"]
+        assert mcp_server.tool_update_drawer(drawer_id)["noop"]
+        named = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(named) == len(ids)
+        assert all(meta["updated_by"] == "codex" for meta in named)
+
+        changes = {"content": "B" * len(text), "wing": "other", "room": "moved"}
+        result = mcp_server.tool_update_drawer(drawer_id, **{edit: changes[edit]})
+        assert result["success"], result
+        metadata = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(metadata) == len(ids)
+        assert all("updated_by" not in meta for meta in metadata)
+        assert all(meta["added_by"] == "miner" for meta in metadata)
+
+        assert mcp_server.tool_update_drawer(drawer_id, updated_by="another")["success"]
+        renamed = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(renamed) == len(ids)
+        assert all(meta["updated_by"] == "another" for meta in renamed)
+
     def test_update_drawer_schema_exposes_updated_by(self):
         from mempalace import mcp_server
 
