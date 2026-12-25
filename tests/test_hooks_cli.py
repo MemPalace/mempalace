@@ -2052,7 +2052,10 @@ def test_child_output_does_not_overwrite_lines_logged_after_the_spawn(tmp_path, 
     while "END" not in log.read_text() and time.time() < end:
         time.sleep(0.02)
 
-    first, second, third = log.read_text().splitlines()
+    # A job that allows no breakaway makes the spawn retry, which logs a line.
+    first, second, third = (
+        line for line in log.read_text().splitlines() if "CREATE_BREAKAWAY_FROM_JOB" not in line
+    )
     assert first.endswith("] before the spawn")
     assert second.endswith("] Resumed something (attempt 2)")
     assert third == "child output " * 20 + "END"
