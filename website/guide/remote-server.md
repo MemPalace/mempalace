@@ -297,11 +297,9 @@ messages between machines.
     before you send it again. A mine keeps the files it finished; run it again
     for the rest.
 
-  The server checks every 15 seconds at most, so it can act that much late. It
-  times one write at a time: if another write runs between two files of a mine,
-  the rest of that mine is no longer timed. If writes hang again after a
-  restart, the index may be damaged: on a ChromaDB palace, compare its counts
-  with `mempalace repair-status`.
+  The server checks every 15 seconds at most, so it can act that much late. If
+  writes hang again after a restart, the index may be damaged: on a ChromaDB
+  palace, compare its counts with `mempalace repair-status`.
 - **Logs**: the server logs to stderr. Set `MEMPALACE_LOG_FILE` to a path to
   append the same lines to a file, with timestamps. Over HTTP, a palace call
   that waited or ran for `MEMPALACE_SLOW_CALL_WARN_SECS` (default `20`; `0`
