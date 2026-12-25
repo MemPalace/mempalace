@@ -207,6 +207,9 @@ def import_graph_rows(source_path: str, target_path: str, apply: bool = False) -
         insert = f"INSERT INTO triples ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})"
         for record in source.execute(f"SELECT {', '.join(cols)} FROM triples"):
             row = dict(record)
+            # An older release can have stored a blank date; it means no date.
+            row["valid_from"] = row["valid_from"] or None
+            row["valid_to"] = row["valid_to"] or None
             if row["subject"] not in entity_ids or row["object"] not in entity_ids:
                 numbers["entity_conflicts"].append(row["id"])
                 continue
@@ -519,6 +522,32 @@ class KnowledgeGraph:
             conn.execute("ALTER TABLE triples ADD COLUMN source_drawer_id TEXT")
         if "adapter_name" not in existing:
             conn.execute("ALTER TABLE triples ADD COLUMN adapter_name TEXT")
+        self._clear_blank_dates(conn)
+
+    @staticmethod
+    def _clear_blank_dates(conn):
+        """Store a blank ``valid_from`` / ``valid_to`` as NULL, which is what it means.
+
+        Releases up to 3.12.1 stored ``""`` when a client sent a blank date.
+        Every query tests for "no end" with ``IS NULL``, so such a fact was
+        neither open nor ended. Checked first because an UPDATE takes the
+        write lock even when it matches nothing.
+        """
+        blank = "valid_from = '' OR valid_to = ''"
+        if conn.execute(f"SELECT 1 FROM triples WHERE {blank} LIMIT 1").fetchone() is None:
+            return
+        try:
+            cur = conn.execute(
+                "UPDATE triples SET valid_from = NULLIF(valid_from, ''), "
+                f"valid_to = NULLIF(valid_to, '') WHERE {blank}"
+            )
+        except sqlite3.OperationalError as exc:
+            # A graph that can only be read must still open.
+            if "readonly" not in str(exc).lower():
+                raise
+            logger.warning("Facts with a blank date stay out of some queries: %s", exc)
+            return
+        logger.info("Stored the blank dates of %d fact(s) as no date", cur.rowcount)
 
     def _conn(self):
         if self._connection is None:
@@ -690,8 +719,10 @@ class KnowledgeGraph:
             add_triple("Alice", "worried_about", "Max injury", valid_from="2026-01-01")
         """
 
-        valid_from = sanitize_iso_temporal(valid_from, "valid_from")
-        valid_to = sanitize_iso_temporal(valid_to, "valid_to")
+        # "" passes the sanitizer. Stored as is, a blank valid_to is neither open
+        # nor a period, so it must mean the same as an omitted one.
+        valid_from = sanitize_iso_temporal(valid_from, "valid_from") or None
+        valid_to = sanitize_iso_temporal(valid_to, "valid_to") or None
 
         # Reject inverted intervals. Use temporal comparison keys rather than
         # raw string comparison so legacy date-only values and canonical UTC
@@ -730,9 +761,9 @@ class KnowledgeGraph:
             ).fetchone()
             if existing:
                 # Idempotent write preserving the original id, but with
-                # NULL-field backfill so a later adapter can add provenance
+                # empty-field backfill so a later adapter can add provenance
                 # (RFC 002 §5.5) or a start date that the first writer did
-                # not know. Non-NULL fields are never overwritten — explicit
+                # not know. Non-empty fields are never overwritten — explicit
                 # invalidate() is the only path to change settled values.
                 # Confidence is the one exception: a strictly higher value
                 # replaces a weaker one so stronger evidence wins.
@@ -745,7 +776,7 @@ class KnowledgeGraph:
                     ("source_drawer_id", source_drawer_id, existing["source_drawer_id"]),
                     ("adapter_name", adapter_name, existing["adapter_name"]),
                 ):
-                    if old_val is None and new_val is not None:
+                    if not old_val and new_val:
                         updates.append(f"{col} = ?")
                         params.append(new_val)
                 if confidence > (existing["confidence"] or 0):
@@ -769,9 +800,10 @@ class KnowledgeGraph:
                     """SELECT id FROM triples
                     WHERE subject=? AND predicate=? AND object=?
                       AND valid_from IS ? AND valid_to IS ?
-                      AND confidence IS ? AND source_closet IS ?
-                      AND source_file IS ? AND source_drawer_id IS ?
-                      AND adapter_name IS ?""",
+                      AND confidence IS ? AND COALESCE(source_closet, '') = ?
+                      AND COALESCE(source_file, '') = ?
+                      AND COALESCE(source_drawer_id, '') = ?
+                      AND COALESCE(adapter_name, '') = ?""",
                     (
                         sub_id,
                         pred,
@@ -779,10 +811,10 @@ class KnowledgeGraph:
                         valid_from,
                         valid_to,
                         confidence,
-                        source_closet,
-                        source_file,
-                        source_drawer_id,
-                        adapter_name,
+                        source_closet or "",
+                        source_file or "",
+                        source_drawer_id or "",
+                        adapter_name or "",
                     ),
                 ).fetchone()
                 if replayed:
@@ -883,7 +915,7 @@ class KnowledgeGraph:
         Returns the new triple's id. If no open ``old_obj`` triple exists the
         successor is still opened, so ``supersede`` degrades to ``add_triple``.
         """
-        if at is None:
+        if not at:
             boundary = utc_now_z()
         elif _is_date_only_temporal(at):
             boundary = f"{at}T00:00:00Z"
@@ -992,7 +1024,7 @@ class KnowledgeGraph:
         normalized fact must still point at the drawer it came from.
         ``source_file`` here is only a fallback for an original carrying none.
         """
-        if at is None:
+        if not at:
             boundary = utc_now_z()
         elif _is_date_only_temporal(at):
             boundary = f"{at}T00:00:00Z"
@@ -1399,7 +1431,9 @@ class KnowledgeGraph:
             raise ValueError(f"table must be one of {sorted(self._REPLICATION_TABLES)}")
         if not row.get("id"):
             raise ValueError("replicated row is missing 'id'")
-        values = [row.get(col) for col in columns]
+        # A peer on an older release can hold a blank date; it means no date.
+        dates = ("valid_from", "valid_to")
+        values = [row.get(col) or None if col in dates else row.get(col) for col in columns]
         with self._lock, self._write_txn() as conn:
             conn.execute(
                 f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
