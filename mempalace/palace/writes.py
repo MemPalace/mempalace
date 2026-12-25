@@ -240,8 +240,8 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
 # its text: the same bytes decoded the same way, and a transformation a later
 # turn first needed (a new ``transforms`` entry, a stray byte that changes the
 # file's ``source_encoding``) did not touch text that came out unchanged. The
-# registry row carries the file's current values. ``authored_at`` has one
-# exception, see ``_dated_too_late``.
+# registry row carries the file's current values. The one stamp corrected on a
+# settled drawer is an ``authored_at`` that is too late (``_dated_too_late``).
 _REFILE_STATE_KEYS = frozenset(
     {
         "filed_at",
@@ -300,8 +300,6 @@ def _settled(stored: Optional[tuple], doc, meta: dict, total: int) -> bool:
         return False
     if meta.get("source_fingerprint") and not old_meta.get("source_fingerprint"):
         # Filed before source fingerprints: upgraded once, like the file.
-        return False
-    if _dated_too_late(old_meta, meta):
         return False
     old_total = old_meta.get("chunk_total")
     if isinstance(old_total, (int, float)) and old_total > total:
@@ -416,11 +414,14 @@ def _settling_refile(
         # A settled drawer has its vector too: _split_unchanged only offers
         # one for reuse when its dimension fits, so a row a re-mine should
         # heal (no vector, another embedder's) is never skipped.
-        moved = [
-            (row, vector)
-            for row, vector in zip(reuse, reuse_vectors)
-            if not _settled(prior.get(row[0]), row[1], row[2], total)
-        ]
+        moved, redated = [], []
+        for row, vector in zip(reuse, reuse_vectors):
+            drawer_id, doc, meta = row
+            if not _settled(prior.get(drawer_id), doc, meta, total):
+                moved.append((row, vector))
+            elif _dated_too_late(prior[drawer_id][1], meta):
+                old_meta = prior[drawer_id][1]
+                redated.append((drawer_id, {**old_meta, "authored_at": meta["authored_at"]}))
         reuse = [row for row, _ in moved]
         reuse_vectors = [vector for _, vector in moved]
         if preserving:
@@ -433,6 +434,11 @@ def _settling_refile(
                     if drawer_id in prior and prior[drawer_id][0] != doc
                 ],
                 "remine_overwrite",
+            )
+        if redated:
+            collection.update(
+                ids=[drawer_id for drawer_id, _ in redated],
+                metadatas=[meta for _, meta in redated],
             )
         _upsert(collection, reuse, embeddings=reuse_vectors)
         _upsert(collection, to_embed)
@@ -505,7 +511,8 @@ def write_file_drawers(
     (the convo miner's registry row) stamped with the source state being
     filed and no ``chunk_total``. When it is given and no ``before_complete``
     waits, the re-file takes one pass: drawers already stored as given (see
-    :func:`_settled`) are left as they are, the others are written with their
+    :func:`_settled`) are left as they are, except that an ``authored_at``
+    that is too late is corrected, the others are written with their
     real ``chunk_total``, and ``completion`` is written last. Until it is, the
     file reads as unfinished. When the file also has stale drawers, the
     drawers written go in with ``chunk_total`` one over their count, the stale

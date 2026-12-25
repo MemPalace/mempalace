@@ -7,13 +7,16 @@ from pathlib import Path
 import pytest
 
 from mempalace import palace
-from mempalace.convo_miner import _date_chunks, chunk_exchanges, mine_convos
-from mempalace.normalize import ink_length, normalize_conversations, recording_transforms
+from mempalace.convo_miner import chunk_exchanges, mine_convos
+from mempalace.normalize import normalize_conversations, recording_transforms
 
 # (user message, reply, day it was sent)
 MYSQL = ("Which database do we use for billing?", "We use MySQL for the billing service.", 2)
 DEPLOY = ("How do we deploy the billing service?", "With a rolling restart of all workers.", 5)
 POSTGRES = ("Is that still the database we use?", "No, the billing service uses Postgres.", 9)
+
+
+OLD_MINE = "2026-04-01T08:00:00"
 
 
 def _sent(day, second=1):
@@ -155,11 +158,10 @@ def test_a_palace_with_file_wide_dates_is_corrected_without_embedding(tmp_path):
     source = tmp_path / "session.jsonl"
     _write(source, [MYSQL, DEPLOY, POSTGRES])
     filed = _mine(source, tmp_path)
+    # Filed a while ago with the newest date in the file, as older versions did.
+    stored = [{**row[2], "authored_at": _sent(9), "filed_at": OLD_MINE} for row in filed]
     col = palace.get_collection(str(tmp_path / "palace"))
-    col.update(
-        ids=[row[0] for row in filed],
-        metadatas=[{**row[2], "authored_at": _sent(9)} for row in filed],
-    )
+    col.update(ids=[row[0] for row in filed], metadatas=stored)
     vectors = col.get(ids=[filed[0][0]], include=["embeddings"])["embeddings"]
     # The session goes on, so the next mine reads the file again.
     _write(source, [MYSQL, DEPLOY, POSTGRES, DEPLOY])
@@ -168,6 +170,11 @@ def test_a_palace_with_file_wide_dates_is_corrected_without_embedding(tmp_path):
 
     assert _dates(rows) == [_sent(2), _sent(5), _sent(9), _sent(5)]
     assert [row[1] for row in rows[:3]] == [row[1] for row in filed]
+    # Only the date moves. A new ``filed_at`` would make --since return them as new.
+    assert [row[2] for row in rows[:3]] == [
+        {**meta, "authored_at": _sent(day)} for meta, day in zip(stored, (2, 5, 9))
+    ]
+    assert rows[3][2]["filed_at"] > OLD_MINE
     col = palace.get_collection(str(tmp_path / "palace"))
     after = col.get(ids=[filed[0][0]], include=["embeddings"])["embeddings"]
     assert [list(v) for v in after] == [list(v) for v in vectors]
@@ -190,6 +197,9 @@ def test_general_extraction_and_plain_text_keep_their_dates(tmp_path):
 @pytest.mark.parametrize("count", [1, 2, 6])
 def test_chunks_are_dated_whatever_their_size(tmp_path, chunk_size, count):
     """Every chunk begins in the exchange whose unique word it holds first."""
+    from mempalace.convo_miner import _date_chunks
+    from mempalace.normalize import ink_length
+
     source = tmp_path / "session.jsonl"
     exchanges = [
         (f"d{day} ask", "\n\n".join([f"  d{day} word\u00a0\u3000 d{day}"] * day * 9), day)
@@ -209,20 +219,74 @@ def test_chunks_are_dated_whatever_their_size(tmp_path, chunk_size, count):
     assert sum(ink_length(chunk["content"]) for chunk in chunks) == ink_length(transcript)
 
 
-def test_backfill_script_leaves_exchange_dates_alone(tmp_path):
+@pytest.fixture
+def backfill():
     script = Path(__file__).resolve().parents[1] / "scripts" / "backfill_authored_at.py"
     spec = importlib.util.spec_from_file_location("backfill_authored_at", script)
-    backfill = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(backfill)
-    sessions = tmp_path / "sessions"
-    sessions.mkdir()
-    source = sessions / "session.jsonl"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_backfill(backfill, tmp_path, sessions):
+    col = palace.get_collection(str(tmp_path / "palace"))
+    return backfill.backfill_authored_at(col, [str(sessions)], apply=True)["updated"]
+
+
+def test_backfill_script_leaves_exchange_dates_alone(tmp_path, backfill):
+    source = tmp_path / "session.jsonl"
     _write(source, [MYSQL, DEPLOY, POSTGRES])
     rows = _mine(source, tmp_path)
     col = palace.get_collection(str(tmp_path / "palace"))
     col.update(ids=[rows[0][0]], metadatas=[{**rows[0][2], "authored_at": ""}])
 
-    stats = backfill.backfill_authored_at(col, [str(sessions)], apply=True)
+    assert _run_backfill(backfill, tmp_path, tmp_path) == 1
+    assert _dates(_rows(tmp_path)) == [_sent(9), _sent(5), _sent(9)]
 
-    assert stats["updated"] == 1
+
+def test_backfill_script_leaves_a_partly_written_exchange_alone(tmp_path, backfill):
+    source = tmp_path / "session.jsonl"
+    long_reply = "\n".join(
+        f"Step {n} of the rollout is a restart of worker {n}." for n in range(60)
+    )
+    records = [
+        _claude("user", MYSQL[0], _sent(2, 0)),
+        _claude("assistant", MYSQL[1], _sent(2)),
+        _claude("user", POSTGRES[0], _sent(3, 0)),
+        _claude("assistant", POSTGRES[1], _sent(3)),
+        _claude("user", DEPLOY[0], _sent(5, 0)),
+        _claude("assistant", long_reply, _sent(5, 10)),
+    ]
+    source.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    _mine(source, tmp_path)
+    # The answer goes on after the first mine, and another exchange follows.
+    records += [
+        _claude("assistant", "\n".join([long_reply, "All workers are up."]), _sent(5, 50)),
+        _claude("user", MYSQL[0], _sent(9, 0)),
+        _claude("assistant", MYSQL[1], _sent(9)),
+    ]
+    source.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    dates = _dates(_mine(source, tmp_path))
+    assert {_sent(5, 10), _sent(5, 50)} < set(dates)
+
+    assert _run_backfill(backfill, tmp_path, tmp_path) == 0
+    assert _dates(_rows(tmp_path)) == dates
+
+
+def test_backfill_script_keeps_dates_of_a_transcript_it_cannot_parse(
+    tmp_path, backfill, monkeypatch
+):
+    source = tmp_path / "session.jsonl"
+    _write(source, [MYSQL, DEPLOY, POSTGRES])
+    rows = _mine(source, tmp_path)
+    col = palace.get_collection(str(tmp_path / "palace"))
+    col.update(ids=[rows[0][0]], metadatas=[{**rows[0][2], "authored_at": ""}])
+
+    def unparsed(path):
+        raise ValueError("unknown record")
+
+    monkeypatch.setattr(backfill, "normalize", unparsed)
+
+    # Only the drawer without a date gets the file's.
+    assert _run_backfill(backfill, tmp_path, tmp_path) == 1
     assert _dates(_rows(tmp_path)) == [_sent(9), _sent(5), _sent(9)]

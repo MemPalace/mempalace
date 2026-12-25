@@ -11,7 +11,8 @@ imported.
   saved while the answer was still being written, the drawers filed then keep the date
   they had.
 - A drawer that also holds a very short next exchange has the date of the first one.
-- An exchange without a valid timestamp falls back to `filed_at`.
+- An exchange without a valid timestamp falls back to `filed_at`. If its drawers are already
+  filed and nothing else about them changes, they keep the date they have.
 - `--extract general` files memories, not exchanges, and gives them the most recent date
   in the file.
 
@@ -76,19 +77,22 @@ existing behavior. Content-date filtering would require a separate explicit API.
 New conversation mines populate `authored_at` automatically. Drawers mined before this
 feature only have `filed_at`, and drawers mined by 3.12 and earlier have the most recent
 date of the whole transcript. When a mine reads such a transcript again, it replaces a date
-that is too late with the exchange's own; the text and its embedding are kept.
+that is too late with the exchange's own; the text and its embedding are kept. A drawer that
+needs only this correction also keeps its `filed_at`, so `since` and `before` find it as they
+did. Drawers without a verified source fingerprint, such as those from 3.12.1, are refiled once
+as described next, and that sets a new `filed_at`.
 
 Normal mining reprocesses legacy transcripts without a
 verified source fingerprint once; it skips unchanged, verified transcripts at the
 current normalization and chunker versions. The same applies to verified drawers whose
 timestamp was previously selected by text order across different UTC offsets or fractional
-precision. With the updated timestamp selector, the existing backfill also
-corrects those values from the retained source transcripts. For a metadata-only
-backfill or an explicit rebuild:
+precision. For a metadata-only backfill or an explicit rebuild:
 
 1. **In-place backfill for Chroma, for transcripts that have moved (no re-embedding).** `scripts/backfill_authored_at.py`
    reads each convos drawer's source transcript and updates only the `authored_at` metadata. It sets
-   the most recent date of the file, and keeps a stored date that belongs to one of its exchanges.
+   the most recent date of the file on drawers that have no date from it. A date that occurs in the
+   transcript is kept, and so is every stored date when the transcript cannot be parsed. Only a
+   transcript without dated exchanges has an earlier date from it replaced.
    Idempotent and safe to re-run; embeddings are untouched.
 
    ```bash
