@@ -2546,3 +2546,299 @@ def test_wal_dir_nests_under_config_dir():
 
     assert wal._WAL_FILE.parent.parent == mcp_server._config.config_dir
     assert wal._WAL_FILE.parent.name == "wal"
+
+
+class TestOversizedResponseBackstop:
+    """The MAX_RESPONSE_CHARS backstop must degrade structurally, not textually.
+
+    Slicing already-serialized JSON at a character offset produces text that no
+    longer parses, so a caller doing json.loads gets a decode error instead of a
+    smaller result — and a drawer's stored text can be cut mid-word. Every case
+    below asserts the shipped payload is still valid JSON.
+    """
+
+    def _fit(self, monkeypatch, result, cap=800, tool_name="mempalace_kg_query"):
+        from mempalace import mcp_server
+
+        monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", cap)
+        return mcp_server._fit_response(result, tool_name=tool_name)
+
+    def test_small_response_passes_through_untouched(self, monkeypatch):
+        payload = {"entity": "x", "facts": [{"a": 1}], "count": 1}
+        result, text = self._fit(monkeypatch, payload)
+        assert result is payload
+        assert json.loads(text) == payload
+
+    def test_oversized_list_payload_stays_valid_json(self, monkeypatch):
+        payload = {
+            "entity": "hub",
+            "facts": [{"object": "y" * 200, "i": i} for i in range(200)],
+            "count": 200,
+        }
+        result, text = self._fit(monkeypatch, payload)
+        # The whole point: it must still parse.
+        parsed = json.loads(text)
+        assert parsed["truncated"] is True
+        assert parsed["total"] == 200
+        assert 0 < len(parsed["facts"]) < 200
+        assert "narrow your query" in parsed["truncation_notice"]
+
+    def test_backstop_keeps_the_total_of_an_already_capped_result(self, monkeypatch):
+        """A result _cap_facts already cut keeps its true total when trimmed again."""
+        payload = {
+            "entity": "hub",
+            "facts": [{"object": "c" * 200, "i": i} for i in range(100)],
+            "count": 100,
+            "total": 250,
+            "truncated": True,
+            "truncation_notice": "150 more fact(s) omitted (showing first 100 of 250)",
+        }
+        _result, text = self._fit(monkeypatch, payload)
+        parsed = json.loads(text)
+        assert parsed["total"] == 250
+        assert 0 < len(parsed["facts"]) < 100
+        assert parsed["truncation_notice"].startswith("150 more fact(s) omitted")
+        assert "narrow your query" in parsed["truncation_notice"]
+
+    def test_existing_notice_field_survives_truncation(self, monkeypatch):
+        """Truncation reports in its own field and never overwrites a tool's ``notice``.
+
+        KG tools set ``notice`` (_with_kg_notice) to name a graph the palace does
+        not read; trimming an oversized KG response must keep that message.
+        """
+        payload = {
+            "entity": "hub",
+            "facts": [{"object": "n" * 200, "i": i} for i in range(200)],
+            "count": 200,
+            "notice": "graph notice",
+        }
+        _result, text = self._fit(monkeypatch, payload)
+        parsed = json.loads(text)
+        assert parsed["truncated"] is True
+        assert parsed["notice"] == "graph notice"
+        assert "narrow your query" in parsed["truncation_notice"]
+
+    def test_kept_items_are_whole_never_sliced(self, monkeypatch):
+        """Every fact that ships must be intact — truncation drops, never cuts."""
+        facts = [{"object": "z" * 200, "i": i} for i in range(200)]
+        payload = {"entity": "hub", "facts": facts, "count": 200}
+        _result, text = self._fit(monkeypatch, payload)
+        parsed = json.loads(text)
+        for i, fact in enumerate(parsed["facts"]):
+            assert fact == facts[i], "a surviving fact was altered, not merely dropped"
+
+    def test_count_field_matches_what_actually_ships(self, monkeypatch):
+        payload = {
+            "entity": "hub",
+            "facts": [{"object": "q" * 200, "i": i} for i in range(200)],
+            "count": 200,
+        }
+        _result, text = self._fit(monkeypatch, payload)
+        parsed = json.loads(text)
+        assert parsed["count"] == len(parsed["facts"])
+
+    def test_result_fits_under_the_cap(self, monkeypatch):
+        payload = {"facts": [{"object": "w" * 200} for _ in range(200)]}
+        _result, text = self._fit(monkeypatch, payload, cap=900)
+        assert len(text) <= 900
+
+    def test_unshrinkable_payload_becomes_structured_object(self, monkeypatch):
+        """No list to drop from -> structured error, still valid JSON."""
+        payload = {"stats": "m" * 5000}
+        _result, text = self._fit(monkeypatch, payload, cap=800, tool_name="mempalace_kg_stats")
+        parsed = json.loads(text)
+        assert parsed["error"] == "response_too_large"
+        assert parsed["tool"] == "mempalace_kg_stats"
+        assert parsed["truncated"] is True
+        assert parsed["cap_chars"] == 800
+        assert parsed["size_chars"] > 800
+
+    def test_stored_text_is_never_cut_mid_word(self, monkeypatch):
+        """A drawer's text either ships whole or does not ship at all."""
+        body = "the quick brown fox " * 400
+        payload = {"drawers": [{"id": i, "content": body} for i in range(20)]}
+        _result, text = self._fit(monkeypatch, payload, cap=3000)
+        parsed = json.loads(text)
+        for drawer in parsed.get("drawers", []):
+            assert drawer["content"] == body, "drawer content was truncated mid-value"
+
+    def test_non_dict_payload_still_valid_json(self, monkeypatch):
+        _result, text = self._fit(monkeypatch, ["item" * 500 for _ in range(50)], cap=800)
+        json.loads(text)  # must not raise
+
+    def test_dispatch_response_is_parseable_end_to_end(self, monkeypatch):
+        """Through the real chokepoint: the text field must always json.loads."""
+        from mempalace import mcp_server
+
+        monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", 700)
+        monkeypatch.setitem(
+            mcp_server.TOOLS,
+            "mempalace_kg_stats",
+            {
+                **mcp_server.TOOLS["mempalace_kg_stats"],
+                "handler": lambda: {
+                    "facts": [{"object": "v" * 200, "i": i} for i in range(100)],
+                    "count": 100,
+                },
+            },
+        )
+        resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "mempalace_kg_stats", "arguments": {}},
+            }
+        )
+        text = resp["result"]["content"][0]["text"]
+        assert len(text) <= 700
+        parsed = json.loads(text)
+        assert parsed["truncated"] is True
+
+    # ── Review items for the cap: by-id reads, paged totals, kg_query views ──
+
+    @staticmethod
+    def _call(name, arguments):
+        from mempalace import mcp_server
+
+        resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert "error" not in resp, resp
+        return resp["result"]["content"][0]["text"]
+
+    def test_get_drawer_larger_than_the_cap_is_returned_whole(
+        self, monkeypatch, config, collection, kg
+    ):
+        """A read by id has nothing to narrow, so the stored text ships whole."""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        content = "verbatim drawer text " * 4000  # 84,000 chars, over the 50,000 default
+        assert len(content) > mcp_server.MAX_RESPONSE_CHARS
+        added = mcp_server.tool_add_drawer(wing="test", room="big", content=content)
+
+        text = self._call("mempalace_get_drawer", {"drawer_id": added["drawer_id"]})
+        parsed = json.loads(text)
+        assert "error" not in parsed, parsed
+        assert parsed["content"] == content
+
+    def test_artifact_larger_than_the_cap_is_returned_whole(self, monkeypatch, config):
+        from mempalace import mcp_server
+
+        monkeypatch.setattr(mcp_server, "_config", config)
+        monkeypatch.setattr(mcp_server, "_logstream_by_path", {})
+        try:
+            content = "a" * 80_000
+            assert len(content) > mcp_server.MAX_RESPONSE_CHARS
+            put = json.loads(
+                self._call(
+                    "mempalace_artifact_put",
+                    {"kind": "log", "content": content, "created_by": "test"},
+                )
+            )
+            got = json.loads(
+                self._call("mempalace_artifact_get", {"artifact_id": put["artifact"]["id"]})
+            )
+            assert "error" not in got, got
+            assert got["artifact"]["content"] == content
+        finally:
+            for ls in mcp_server._logstream_by_path.values():
+                ls.close()
+
+    def test_get_drawers_leaves_out_only_the_drawer_that_does_not_fit(
+        self, monkeypatch, config, collection, kg
+    ):
+        """The big drawer first must not cost the small one after it."""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        big = mcp_server.tool_add_drawer(wing="test", room="big", content="big text " * 600)
+        small = mcp_server.tool_add_drawer(wing="test", room="small", content="small text")
+        monkeypatch.setattr(mcp_server, "MAX_RESPONSE_CHARS", 3000)
+
+        ids = [big["drawer_id"], "drawer_missing_xyz", small["drawer_id"]]
+        text = self._call("mempalace_get_drawers", {"drawer_ids": ids})
+        assert len(text) <= 3000
+        parsed = json.loads(text)
+        assert parsed["truncated"] is True
+        assert parsed["omitted_ids"] == [big["drawer_id"]]
+        assert [r["drawer_id"] for r in parsed["results"]] == ids
+        assert parsed["results"][0] == {"drawer_id": big["drawer_id"], "omitted": True}
+        assert "error" in parsed["results"][1]
+        assert parsed["results"][2]["content"] == "small text"
+        assert parsed["count"] == 3
+        assert parsed["errors"] == 1
+        assert "mempalace_get_drawer" in parsed["truncation_notice"]
+
+        # The omitted id reads whole through the singular tool.
+        whole = json.loads(self._call("mempalace_get_drawer", {"drawer_id": big["drawer_id"]}))
+        assert whole["content"] == "big text " * 600
+
+    def test_existing_integer_total_is_kept_and_notice_names_next_offset(self, monkeypatch):
+        """A client pages to ``total`` by ``offset``, so the cap keeps both truthful."""
+        payload = {
+            "drawers": [{"id": i, "content": "p" * 100} for i in range(100)],
+            "total": 130,
+            "count": 100,
+            "offset": 0,
+            "limit": 100,
+        }
+        _result, text = self._fit(
+            monkeypatch, payload, cap=4000, tool_name="mempalace_list_drawers"
+        )
+        parsed = json.loads(text)
+        shipped = len(parsed["drawers"])
+        assert 0 < shipped < 100
+        assert parsed["total"] == 130
+        assert parsed["count"] == shipped
+        assert f"continue from offset={shipped}" in parsed["truncation_notice"]
+
+    def test_next_offset_counts_from_the_requested_offset(self, monkeypatch):
+        payload = {
+            "timeline": [{"fact": "t" * 100, "i": i} for i in range(100)],
+            "total": 400,
+            "count": 100,
+            "offset": 200,
+            "limit": 100,
+        }
+        _result, text = self._fit(monkeypatch, payload, cap=4000, tool_name="mempalace_kg_timeline")
+        parsed = json.loads(text)
+        shipped = len(parsed["timeline"])
+        assert parsed["total"] == 400
+        assert f"continue from offset={200 + shipped}" in parsed["truncation_notice"]
+
+    def test_kg_query_lists_agree_when_the_response_cap_bites(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """250 ordinary facts at the default caps: every list comes from the same rows."""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        for i in range(200):
+            kg.add_triple("Hub", "links_to", f"Node number {i:03d} " + "x" * 120)
+        for i in range(50):
+            kg.add_triple(
+                "Hub",
+                "linked_to",
+                f"Old node {i:03d} " + "y" * 120,
+                valid_from="2020-01-01",
+                valid_to="2021-01-01",
+            )
+
+        text = self._call("mempalace_kg_query", {"entity": "Hub"})
+        assert len(text) <= mcp_server.MAX_RESPONSE_CHARS
+        parsed = json.loads(text)
+        buckets = parsed["active_facts"] + parsed["historical_facts"] + parsed["future_facts"]
+        assert 0 < parsed["count"] < mcp_server.KG_RESULT_CAP
+        assert len(parsed["facts"]) == parsed["count"] == len(buckets)
+        assert sorted(map(json.dumps, buckets)) == sorted(map(json.dumps, parsed["facts"]))
+        assert parsed["total"] == 250
+        assert parsed["truncated"] is True
+        assert f"showing first {parsed['count']} of 250" in parsed["truncation_notice"]
+        assert "response cap" in parsed["truncation_notice"]

@@ -5,6 +5,29 @@ if __name__ != "mempalace.mcp_server":
 
 # ==================== KNOWLEDGE GRAPH ====================
 
+# Max facts returned by a single kg_query response. A broad query (e.g. a hub
+# entity with thousands of relationships) can otherwise return hundreds of
+# thousands of characters and overflow the caller's context window. Override
+# via MEMPALACE_KG_RESULT_CAP.
+KG_RESULT_CAP = max(1, env_int("MEMPALACE_KG_RESULT_CAP", 100))
+
+
+def _cap_facts(results: list, *, narrow_hint: str) -> tuple[list, Optional[str]]:
+    """Cap a fact list to ``KG_RESULT_CAP``; return (kept, truncation_notice).
+
+    Returns the full list unchanged (and ``None`` notice) when within the cap.
+    Over the cap, returns the first ``KG_RESULT_CAP`` facts plus a notice the
+    caller surfaces in the response so truncation is never silent.
+    """
+    if not isinstance(results, list) or len(results) <= KG_RESULT_CAP:
+        return results, None
+    omitted = len(results) - KG_RESULT_CAP
+    notice = (
+        f"{omitted} more fact(s) omitted (showing first {KG_RESULT_CAP} of "
+        f"{len(results)}); {narrow_hint}"
+    )
+    return results[:KG_RESULT_CAP], notice
+
 
 def _temporal_bound_key(value, *, end: bool = False) -> Optional[str]:
     if not value:
@@ -39,48 +62,90 @@ def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
     results = _call_kg(
         lambda kg: kg.query_entity(entity, as_of=as_of, direction=direction), read=True
     )
-    if as_of is None:
-        now_key = utc_now_z()
-        active = []
-        historical = []
-        future = []
-        for row in results:
-            bucket = _fact_interval_bucket(row, now_key)
-            if bucket == "future":
-                future.append(row)
-            elif bucket == "historical":
-                historical.append(row)
-            else:
-                active.append(row)
-    else:
-        active = results
-        historical = []
-        future = []
-    payload = {
-        "entity": entity,
-        "as_of": as_of,
-        "active_facts": active,
-        "historical_facts": historical,
-        "future_facts": future,
-        "facts": results,
-        "count": len(results),
-    }
-    if results:
-        resolved_names = {
-            r.get("subject") if r.get("direction") == "outgoing" else r.get("object")
-            for r in results
+    total = len(results) if isinstance(results, list) else None
+    narrow_hint = "narrow with as_of= or direction= to see the rest"
+    # Cap before bucketing: the active / historical / future split and the flat
+    # facts list are all views of the same rows, so capping only one of them
+    # would leave the response as large as it was. One capped set feeds all four.
+    facts, notice = _cap_facts(results, narrow_hint=narrow_hint)
+
+    def build(rows: list, notice: Optional[str]) -> dict:
+        if as_of is None:
+            now_key = utc_now_z()
+            active = []
+            historical = []
+            future = []
+            for row in rows:
+                bucket = _fact_interval_bucket(row, now_key)
+                if bucket == "future":
+                    future.append(row)
+                elif bucket == "historical":
+                    historical.append(row)
+                else:
+                    active.append(row)
+        else:
+            active = rows
+            historical = []
+            future = []
+        payload = {
+            "entity": entity,
+            "as_of": as_of,
+            "active_facts": active,
+            "historical_facts": historical,
+            "future_facts": future,
+            "facts": rows,
+            "count": len(rows),
         }
-        resolved_names.discard(None)
-        if len(resolved_names) == 1:
-            resolved = next(iter(resolved_names))
-            if resolved != entity:
-                payload["resolved_from"] = entity
-                payload["entity"] = resolved
-    else:
-        candidates = _call_kg(lambda kg: kg.find_entity_candidates(entity), read=True)
-        if candidates:
-            payload["candidates"] = candidates
-    return _with_kg_notice(payload)
+        if notice is not None:
+            payload["total"] = total
+            payload["truncated"] = True
+            payload["truncation_notice"] = notice
+        if results:
+            # Resolve from every matched row, not just the rows that ship, so
+            # trimming the response cannot change which entity it names.
+            resolved_names = {
+                r.get("subject") if r.get("direction") == "outgoing" else r.get("object")
+                for r in results
+            }
+            resolved_names.discard(None)
+            if len(resolved_names) == 1:
+                resolved = next(iter(resolved_names))
+                if resolved != entity:
+                    payload["resolved_from"] = entity
+                    payload["entity"] = resolved
+        else:
+            candidates = _call_kg(lambda kg: kg.find_entity_candidates(entity), read=True)
+            if candidates:
+                payload["candidates"] = candidates
+        return _with_kg_notice(payload)
+
+    def fits(payload: dict) -> bool:
+        return len(json.dumps(payload, indent=2, ensure_ascii=False)) <= MAX_RESPONSE_CHARS
+
+    payload = build(facts, notice)
+    if isinstance(facts, list) and facts and not fits(payload):
+        # Each fact appears twice (in ``facts`` and in one bucket), so the
+        # response-size backstop, which trims only the largest list, would
+        # leave the lists and ``count`` disagreeing. Lower the fact count here
+        # instead, before bucketing, so every list comes from the same rows.
+        def size_notice(kept: int) -> str:
+            return (
+                f"{total - kept} more fact(s) omitted (showing first {kept} of {total}); "
+                f"more would exceed the {MAX_RESPONSE_CHARS}-char response cap. {narrow_hint}"
+            )
+
+        best = build([], size_notice(0))
+        lo, hi = 1, len(facts) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            trial = build(facts[:mid], size_notice(mid))
+            if fits(trial):
+                best = trial
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        payload = best
+    return payload
 
 
 def tool_kg_add(

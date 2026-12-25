@@ -3,6 +3,181 @@ if __name__ != "mempalace.mcp_server":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.mcp_server")
 
 
+# Hard ceiling (in characters) on any single serialized tool response, applied
+# at the dispatch chokepoint as a backstop against context overflow. ~50KB.
+# Override via MEMPALACE_MAX_RESPONSE_CHARS.
+MAX_RESPONSE_CHARS = max(1000, env_int("MEMPALACE_MAX_RESPONSE_CHARS", 50000))
+
+# Reads of one stored item by id. Their arguments cannot narrow or page the
+# result, so capping them would leave stored text unreadable. They ship whole.
+_RESPONSE_CAP_EXEMPT_TOOLS = frozenset({"mempalace_get_drawer", "mempalace_artifact_get"})
+
+
+def _dumps_response(payload) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _response_too_large(tool_name: Optional[str], original_chars: int, hint: str) -> tuple:
+    payload = {
+        "error": "response_too_large",
+        "tool": tool_name,
+        "size_chars": original_chars,
+        "cap_chars": MAX_RESPONSE_CHARS,
+        "truncated": True,
+        "truncation_notice": (
+            f"Response was {original_chars} chars, over the {MAX_RESPONSE_CHARS}-char "
+            f"cap, and could not be reduced by dropping whole items. {hint}"
+        ),
+    }
+    return payload, _dumps_response(payload)
+
+
+def _fit_drawer_batch(result: dict, *, tool_name: Optional[str], original_chars: int) -> tuple:
+    """Fit a ``get_drawers`` batch by leaving out whole drawers, never the batch.
+
+    Drawers are taken in input order while they fit. A drawer that does not fit
+    keeps its slot as ``{"drawer_id", "omitted": true}``, so later, smaller
+    drawers still ship and every slot stays in input order. The left-out ids
+    are listed in ``omitted_ids`` for the caller to read one at a time with
+    ``mempalace_get_drawer``, which is not capped.
+    """
+    slots = result["results"]
+    stubs = []
+    omitted_ids = []
+    for slot in slots:
+        if isinstance(slot, dict) and "error" not in slot and "drawer_id" in slot:
+            stubs.append({"drawer_id": slot["drawer_id"], "omitted": True})
+            omitted_ids.append(slot["drawer_id"])
+        else:
+            stubs.append(slot)
+
+    def build(shipped: list, omitted: list) -> dict:
+        trial = dict(result)
+        trial["results"] = shipped
+        trial["truncated"] = True
+        trial["omitted_ids"] = omitted
+        trial["truncation_notice"] = (
+            f"{len(omitted)} drawer(s) left out to stay under the {MAX_RESPONSE_CHARS}-char "
+            "cap; their slots hold only drawer_id and omitted. Read each id in omitted_ids "
+            "with mempalace_get_drawer, which returns a drawer whole."
+        )
+        return trial
+
+    shipped = list(stubs)
+    size = len(_dumps_response(build(shipped, omitted_ids)))
+    if size > MAX_RESPONSE_CHARS:
+        return _response_too_large(tool_name, original_chars, "Request fewer drawer ids.")
+
+    def nested_len(item) -> int:
+        # A list item inside the top-level object is indented 4 more spaces on
+        # every line after its first, so this is its exact serialized length
+        # there (the first line's indent is the same for a stub and a drawer).
+        text = _dumps_response(item)
+        return len(text) + 4 * text.count("\n")
+
+    # ``size`` stays an upper bound: putting a drawer back also shortens
+    # omitted_ids and the notice, which is not credited.
+    kept = set()
+    for i, slot in enumerate(slots):
+        if shipped[i] is slot:
+            continue
+        grown = size - nested_len(shipped[i]) + nested_len(slot)
+        if grown <= MAX_RESPONSE_CHARS:
+            shipped[i] = slot
+            kept.add(i)
+            size = grown
+    omitted = [
+        stub["drawer_id"] for i, stub in enumerate(stubs) if stub is not slots[i] and i not in kept
+    ]
+    trial = build(shipped, omitted)
+    text = _dumps_response(trial)
+    if len(text) > MAX_RESPONSE_CHARS:  # defensive: the bound above should hold
+        return _response_too_large(tool_name, original_chars, "Request fewer drawer ids.")
+    return trial, text
+
+
+def _fit_response(result, *, tool_name: Optional[str]) -> tuple[object, str]:
+    """Return ``(payload, serialized_text)`` that fits ``MAX_RESPONSE_CHARS``.
+
+    Degrades *structurally*, never textually. Slicing already-serialized JSON at
+    a character offset hands the caller text that no longer parses — a worse
+    failure for a program calling ``json.loads`` than for a human reading it,
+    and it can cut a drawer's stored text mid-word. Instead:
+
+    * reads of one item by id (``_RESPONSE_CAP_EXEMPT_TOOLS``) are not capped;
+    * ``get_drawers`` leaves out whole drawers and names them in ``omitted_ids``;
+    * other dict payloads carrying a list: drop whole items off the end of the
+      largest list until the payload fits. An integer ``total`` the tool already
+      reported is kept, and a paged result's notice names the next ``offset``;
+    * anything else (or a payload still too large once the list is exhausted):
+      replaced with a structured "response too large" object.
+
+    Either way the response parses as valid JSON at every size.
+    """
+    text = _dumps_response(result)
+    if len(text) <= MAX_RESPONSE_CHARS or tool_name in _RESPONSE_CAP_EXEMPT_TOOLS:
+        return result, text
+
+    original_chars = len(text)
+
+    if (
+        tool_name == "mempalace_get_drawers"
+        and isinstance(result, dict)
+        and isinstance(result.get("results"), list)
+    ):
+        return _fit_drawer_batch(result, tool_name=tool_name, original_chars=original_chars)
+
+    if isinstance(result, dict):
+        lists = [(k, v) for k, v in result.items() if isinstance(v, list) and v]
+        if lists:
+            key, items = max(lists, key=lambda kv: len(kv[1]))
+            # A tool's own integer ``total`` counts every matching row (a paged
+            # tool, or a result _cap_facts already cut); a client pages until it
+            # reaches it, so it must never be replaced by the length of this list.
+            prior_total = result.get("total")
+            keep_total = isinstance(prior_total, int) and not isinstance(prior_total, bool)
+            offset = result.get("offset")
+            paged = isinstance(offset, int) and not isinstance(offset, bool)
+            prior_notice = (
+                result.get("truncation_notice") if result.get("truncated") is True else None
+            )
+            # Serialized length grows monotonically with the item count, so the
+            # largest prefix that still fits can be found by bisection.
+            best: Optional[tuple[dict, str]] = None
+            lo, hi = 1, len(items)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                trial = dict(result)
+                trial[key] = items[:mid]
+                # Keep a sibling count field consistent with what actually ships
+                # rather than leaving it describing the untruncated list.
+                if isinstance(trial.get("count"), int) and trial["count"] == len(items):
+                    trial["count"] = mid
+                trial["total"] = prior_total if keep_total else len(items)
+                trial["truncated"] = True
+                next_step = f"continue from offset={offset + mid}" if paged else "narrow your query"
+                backstop_notice = (
+                    f"{len(items) - mid} more item(s) omitted (showing first {mid} of "
+                    f"{len(items)}); the full response was {original_chars} chars, over "
+                    f"the {MAX_RESPONSE_CHARS}-char cap — {next_step}"
+                )
+                trial["truncation_notice"] = (
+                    f"{prior_notice}. Then {backstop_notice}"
+                    if isinstance(prior_notice, str) and prior_notice
+                    else backstop_notice
+                )
+                trial_text = _dumps_response(trial)
+                if len(trial_text) <= MAX_RESPONSE_CHARS:
+                    best = (trial, trial_text)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is not None:
+                return best
+
+    return _response_too_large(tool_name, original_chars, "Narrow your query.")
+
+
 def _internal_tool_error(
     req_id, tool_name: str, exc: BaseException = None, include_message: bool = False
 ) -> dict:
@@ -677,11 +852,17 @@ def _tool_result_is_error(result) -> bool:
     )
 
 
-def _tool_call_response(req_id, result) -> dict:
+def _tool_call_response(req_id, result, tool_name: Optional[str] = None) -> dict:
     """The JSON-RPC response carrying a tool's result as MCP text content."""
-    tool_result = {
-        "content": [{"type": "text", "text": json.dumps(result, indent=2, ensure_ascii=False)}]
-    }
+    # Backstop against any tool returning an oversized payload that
+    # would overflow the caller's context (one real incident: a broad
+    # kg_query returned ~675K chars). Per-tool caps (e.g. _cap_facts)
+    # handle the common cases gracefully; this is the last line of
+    # defense for everything else. _fit_response drops whole items or
+    # substitutes a structured object, so the result stays valid JSON
+    # at every size, and truncation is announced rather than silent.
+    _, text = _fit_response(result, tool_name=tool_name)
+    tool_result = {"content": [{"type": "text", "text": text}]}
     if _tool_result_is_error(result):
         tool_result["isError"] = True
     return {"jsonrpc": "2.0", "id": req_id, "result": tool_result}
@@ -1105,7 +1286,9 @@ def handle_request(request):
         }
     if method == "tools/call":
         refusal, result = call_tool(req_id, params, forward_refused_writes=True)
-        return refusal if refusal is not None else _tool_call_response(req_id, result)
+        if refusal is not None:
+            return refusal
+        return _tool_call_response(req_id, result, tool_name=params.get("name"))
 
     # Notifications (missing id) must never get a response
     if req_id is None:
