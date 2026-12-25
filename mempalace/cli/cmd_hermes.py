@@ -277,3 +277,11 @@ def cmd_hermes_install(args):
 
     if pip_failed or files_missing or backfill_error or config_error:
         sys.exit(1)
+
+
+def cmd_hermes(args, print_help) -> None:
+    """Dispatch ``mempalace hermes <subcommand>``; bare ``hermes`` prints help."""
+    if getattr(args, "hermes_command", None) == "install":
+        cmd_hermes_install(args)
+    else:
+        print_help()

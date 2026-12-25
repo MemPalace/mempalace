@@ -1225,11 +1225,7 @@ def main():
         return
 
     if args.command == "hermes":
-        if not getattr(args, "hermes_command", None):
-            p_hermes.print_help()
-            return
-        if args.hermes_command == "install":
-            cmd_hermes_install(args)
+        cmd_hermes(args, p_hermes.print_help)
         return
 
     if args.command == "palace":
