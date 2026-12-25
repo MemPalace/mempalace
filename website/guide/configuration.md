@@ -15,7 +15,7 @@ Located at `~/.mempalace/config.json`:
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
+| `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers. `~` is expanded, and a relative path starts at the folder that holds `config.json`, whatever folder you run from |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
 | `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` (the ranking search has always used) or reciprocal-rank fusion (`rrf`, k=60). Any other value makes search fail with an error naming the setting and the accepted values |
