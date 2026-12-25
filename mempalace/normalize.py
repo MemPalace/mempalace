@@ -338,7 +338,7 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
 
     normalized = _attempt(_try_claude_code_jsonl, content)
     if normalized is not None:
-        return _bundle([normalized])
+        return [normalized] if normalized else []
 
     normalized = _attempt(_try_codex_jsonl, content)
     if normalized:
@@ -361,11 +361,11 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
 
     normalized = _attempt(_try_gemini_jsonl, content)
     if normalized is not None:
-        return _bundle([normalized])
+        return [normalized] if normalized else []
 
     normalized = _attempt(_try_pi_jsonl, content)
     if normalized is not None:
-        return _bundle([normalized])
+        return [normalized] if normalized else []
 
     try:
         data = json.loads(content)
@@ -387,7 +387,7 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
     for parser in (_try_chatgpt_json, _try_continue_json, _try_slack_json):
         normalized = _attempt(parser, data)
         if normalized is not None:
-            return _bundle([normalized])
+            return [normalized] if normalized else []
 
     return None
 
@@ -396,23 +396,110 @@ def _transcript(messages: list, known_format: bool) -> Optional[str]:
     """The transcript of one conversation, or None when the parser that
     collected ``messages`` cannot claim the source.
 
-    Two messages are evidence enough. Below that the caller vouches for the
-    format with ``known_format``, from a marker unrelated JSON does not carry:
-    a chat with one message is then a transcript like any other, and one with
-    none is ``""``.
+    Two messages are evidence enough. Below that the caller vouches with
+    ``known_format`` that the source carries a marker of its format and that
+    nothing in it was left unread: a chat with one message is then a transcript
+    like any other, and one with none is ``""``. Otherwise the source is better
+    kept whole than reduced to the one message the parser understood.
     """
     if known_format or len(messages) >= 2:
         return _messages_to_transcript(messages)
     return None
 
 
-def _bundle(transcripts: list) -> Optional[list]:
-    """The conversations of a source, given what its parser made of each:
-    ``[]`` when every one is known to be empty, None when none was read."""
-    found = [t for t in transcripts if t]
-    if found or (transcripts and None not in transcripts):
-        return found
-    return None
+def _split_export(read_conversation, conversations: list) -> Optional[list]:
+    """The transcripts of an export's conversations, or None to keep it whole.
+
+    ``read_conversation(conversation, partly)`` returns the messages of one, or
+    None when it cannot claim it; ``partly`` accepts one lone message even when
+    something beside it could not be read. An export holding a full exchange is
+    always split, so a conversation has no raw text to fall back to there and
+    the message that can be read is filed. Any other export is split only when
+    every conversation in it was read completely.
+    """
+
+    def read(conversation, partly=False):
+        return _attempt(lambda source: read_conversation(source, partly), conversation)
+
+    found = [read(conversation) for conversation in conversations]
+    if not found:
+        return None
+    if None in found:
+        if not any(messages and len(messages) >= 2 for messages in found):
+            return None
+        found = [
+            read(conversation, partly=True) if messages is None else messages
+            for conversation, messages in zip(conversations, found)
+        ]
+    return [_messages_to_transcript(messages) for messages in found if messages]
+
+
+# Fields of a message that describe it. Anything else in one may be text.
+_MESSAGE_METADATA = frozenset(
+    (
+        "created_at",
+        "id",
+        "index",
+        "model",
+        "parent_message_uuid",
+        "role",
+        "sender",
+        "sessionId",
+        "timestamp",
+        "tokens",
+        "type",
+        "updated_at",
+        "usage",
+        "uuid",
+    )
+)
+
+_PICTURE_BLOCKS = ("image", "image_asset_pointer", "image_url", "imageUrl")
+
+
+def _is_picture(block) -> bool:
+    if not isinstance(block, dict):
+        return False
+    inline = block.get("inlineData")
+    if isinstance(inline, dict):
+        return str(inline.get("mimeType", "")).startswith("image/")
+    return (block.get("type") or block.get("content_type")) in _PICTURE_BLOCKS
+
+
+def _has_unread_content(content) -> bool:
+    """Whether ``_extract_content`` leaves out part of ``content``, pictures aside."""
+    if isinstance(content, str):
+        return False
+    if not isinstance(content, list):
+        return bool(content) and not _extract_content(content)
+    for block in content:
+        if isinstance(block, str) or not block or _is_picture(block):
+            continue
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "text":
+            unread = "text" not in block
+        elif kind == "tool_result":
+            unread = isinstance(block.get("content"), list) and _has_unread_content(
+                block["content"]
+            )
+        elif kind == "thinking":
+            # Newer models leave only a signature here.
+            unread = bool(block.get("thinking"))
+        else:
+            unread = kind not in ("tool_use", "redacted_thinking")
+        if unread:
+            return True
+    return False
+
+
+def _has_unread_field(message: dict, *read: str) -> bool:
+    """Whether ``message`` holds anything under a field other than those the
+    parser ``read`` and the ones that only describe it."""
+    return any(
+        value and isinstance(value, (str, list, dict))
+        for key, value in message.items()
+        if key not in read and key not in _MESSAGE_METADATA
+    )
 
 
 def _try_claude_code_jsonl(content: str) -> Optional[str]:
@@ -420,12 +507,14 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
     is_session = False
+    unread = False
     tool_use_map = {}  # tool_use_id → tool_name
 
     for line in lines:
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
+            unread = True
             continue
         if not isinstance(entry, dict):
             continue
@@ -433,17 +522,19 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
         # system, summary and other entries carry session bookkeeping and UI
         # chrome rather than conversation, so skipping them is not recorded.
         message = entry.get("message", {})
+        if msg_type in ("human", "user", "assistant"):
+            is_session = is_session or isinstance(entry.get("sessionId"), str)
+            # Qwen Code logs the same rows with the text under "parts", so a
+            # row without "content" was not read.
+            if (
+                not isinstance(message, dict)
+                or message.get("content") is None
+                or _has_unread_content(message["content"])
+            ):
+                unread = True
         if not isinstance(message, dict):
             continue
         msg_content = message.get("content", "")
-        # Qwen Code logs the same rows with the text under "parts", which is
-        # not read here, so a row without "content" says nothing.
-        if (
-            msg_type in ("human", "user", "assistant")
-            and isinstance(entry.get("sessionId"), str)
-            and isinstance(message.get("content"), (str, list))
-        ):
-            is_session = True
 
         # Build tool_use_map from assistant messages
         if msg_type == "assistant" and isinstance(msg_content, list):
@@ -472,6 +563,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
                     messages.append(("user", text))
                 else:
                     _record("tool_result_omitted")
+                    unread = True
         elif msg_type == "assistant":
             text = _extract_content(msg_content, tool_use_map=tool_use_map)
             if text:
@@ -485,7 +577,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
                 else:
                     messages.append(("assistant", text))
 
-    return _transcript(messages, known_format=is_session)
+    return _transcript(messages, known_format=is_session and not unread)
 
 
 def _try_codex_jsonl(content: str) -> Optional[str]:
@@ -653,10 +745,12 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
     has_session_metadata = False
+    unread = False
     for line in lines:
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
+            unread = True
             continue
         if not isinstance(entry, dict):
             continue
@@ -669,19 +763,25 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
         # Discard everything (including user/gemini turns) until the
         # session_metadata sentinel has been seen.
         if not has_session_metadata:
+            unread = True
             continue
 
         if entry_type not in ("user", "gemini"):
             # Skips message_update, system events, anything else.
+            unread = unread or entry_type != "message_update"
             continue
 
+        # "thoughts" and "toolCalls" of a reply, for example.
+        unread = unread or _has_unread_field(entry, "content")
         content_blocks = entry.get("content", [])
         if not isinstance(content_blocks, list):
+            unread = unread or bool(content_blocks)
             continue
 
         parts = []
         for block in content_blocks:
             if not isinstance(block, dict):
+                unread = unread or bool(block)
                 continue
             text = block.get("text", "")
             if isinstance(text, str) and text:
@@ -689,6 +789,7 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
             elif any(key != "text" for key in block):
                 # functionCall, functionResponse, inlineData and the like.
                 _record("conversations.content_block_drop")
+                unread = unread or not _is_picture(block)
         joined = "".join(parts)
         if not joined.strip():
             continue
@@ -700,9 +801,11 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
 
     if not has_session_metadata:
         return None
-    # Only a file with nothing but its header is known to be empty: any other
-    # line may hold text this parser does not read.
-    return _transcript(messages, known_format=bool(messages) or len(lines) == 1)
+    return _transcript(messages, known_format=not unread)
+
+
+# Pi entries that record a setting or a name, not something said.
+_PI_BOOKKEEPING = ("model_change", "thinking_level_change", "label", "session_info")
 
 
 def _try_pi_jsonl(content: str) -> Optional[str]:
@@ -719,10 +822,12 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
     has_session_header = False
+    unread = False
     for line in lines:
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
+            unread = True
             continue
         if not isinstance(entry, dict):
             continue
@@ -733,18 +838,29 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
             continue
 
         if entry_type != "message":
+            # Compaction and branch summaries, extension messages and any type
+            # not known here hold text.
+            unread = unread or entry_type not in _PI_BOOKKEEPING
             continue
 
         message = entry.get("message", {})
         if not isinstance(message, dict):
+            unread = True
             continue
 
         role = message.get("role", "")
         if role == "toolResult":
             if message.get("content"):
                 _record("tool_result_omitted")
+                unread = True
             continue
         text = _extract_content(message.get("content", ""))
+        if (
+            role not in ("user", "assistant")
+            or message.get("content") is None
+            or _has_unread_content(message["content"])
+        ):
+            unread = True
 
         if role == "user" and text:
             messages.append(("user", text))
@@ -753,9 +869,7 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
 
     if not has_session_header:
         return None
-    # Only a file with nothing but its header is known to be empty: any other
-    # line may hold text this parser does not read.
-    return _transcript(messages, known_format=bool(messages) or len(lines) == 1)
+    return _transcript(messages, known_format=not unread)
 
 
 def _try_gemini_json(data) -> Optional[str]:
@@ -871,27 +985,41 @@ def _try_claude_ai_json_split(data) -> Optional[list]:
     # Privacy export: array of conversation objects, each containing its own
     # message list under "chat_messages" or "messages" (both variants seen in the wild).
     if data and isinstance(data[0], dict) and ("chat_messages" in data[0] or "messages" in data[0]):
-        return _bundle(
-            [_attempt(_claude_conversation, convo) for convo in data if isinstance(convo, dict)]
-        )
+        return _split_export(_claude_conversation, data)
 
     # Flat messages list
-    return _bundle([_claude_conversation({key: data})])
+    return _split_export(_claude_conversation, [{key: data}])
 
 
-def _claude_conversation(convo: dict) -> Optional[str]:
-    """The transcript of one Claude.ai conversation object.
+def _claude_conversation(convo, partly: bool) -> Optional[list]:
+    """The messages of one Claude.ai conversation object, or None when it
+    cannot be claimed (see ``_split_export``).
 
     Only the privacy export calls its list ``chat_messages``; one lone
     ``{role, content}`` item under ``messages`` could be anything.
     """
+    if not isinstance(convo, dict):
+        return None
     chat_msgs = convo.get("chat_messages") or convo.get("messages", [])
+    if not isinstance(chat_msgs, list):
+        return None
     messages = _collect_claude_messages(chat_msgs)
-    # Messages without text may still carry it in an attachment, so only an
-    # empty list is known to be an empty conversation.
-    return _transcript(
-        messages, known_format="chat_messages" in convo and bool(messages or not chat_msgs)
-    )
+    if len(messages) >= 2 or (partly and messages):
+        return messages
+    if "chat_messages" in convo and not any(map(_has_unread_claude_text, chat_msgs)):
+        return messages
+    return None
+
+
+def _has_unread_claude_text(item) -> bool:
+    """Whether ``_collect_claude_messages`` leaves out part of ``item``, such as
+    the text of an attachment."""
+    if not isinstance(item, dict):
+        return bool(item)
+    role = item.get("role") or item.get("sender", "")
+    if role not in ("user", "human", "assistant", "ai"):
+        return _has_unread_field(item)
+    return _has_unread_content(item.get("content")) or _has_unread_field(item, "content", "text")
 
 
 def _collect_claude_messages(items) -> list:
@@ -920,7 +1048,14 @@ def _collect_claude_messages(items) -> list:
 
 
 def _try_chatgpt_json(data) -> Optional[str]:
-    """ChatGPT conversations.json with mapping tree.
+    """ChatGPT conversations.json with mapping tree."""
+    messages = _chatgpt_messages_of(data, partly=False)
+    return _messages_to_transcript(messages) if messages else None
+
+
+def _chatgpt_messages_of(data, partly: bool) -> Optional[list]:
+    """The messages of one ChatGPT conversation object, or None when it cannot
+    be claimed (see ``_split_export``).
 
     Every nested shape is type-checked rather than assumed: this parser is
     reached from ``_try_chatgpt_export_json_split`` for each element of any
@@ -934,21 +1069,54 @@ def _try_chatgpt_json(data) -> Optional[str]:
     # user moved away from are not filed. Without a usable current_node, the
     # first-child walk from the root.
     active_path = _chatgpt_active_path(mapping, data.get("current_node"))
-    messages = (
-        _attempt(_chatgpt_conversation, active_path)
-        or _attempt(_chatgpt_conversation, _chatgpt_root_path(mapping))
-        or _attempt(_chatgpt_messages, active_path)
+    messages = _attempt(_chatgpt_conversation, active_path) or _attempt(
+        _chatgpt_conversation, _chatgpt_root_path(mapping)
     )
-    if not messages:
-        # No usable current_node and no exchange either way. A lone message is
-        # the conversation only when the tree holds no other one.
-        everything = _attempt(
-            _chatgpt_messages, [node for node in mapping.values() if isinstance(node, dict)]
-        )
-        messages = everything if len(everything) == 1 else None
     if messages:
-        return _messages_to_transcript(messages)
-    return None
+        return messages
+    nodes = [node for node in mapping.values() if isinstance(node, dict)]
+    if not partly and any(_has_unread_chatgpt_text(node.get("message")) for node in nodes):
+        return None
+    messages = _attempt(_chatgpt_messages, active_path)
+    if messages:
+        return messages
+    # No usable current_node and no exchange either way. A lone message is the
+    # conversation only when the tree holds no other one.
+    messages = _attempt(_chatgpt_messages, nodes)
+    return messages if len(messages) == 1 else None
+
+
+def _has_unread_chatgpt_text(message) -> bool:
+    """Whether ``_chatgpt_messages`` leaves out text of ``message``: code, tool
+    output, reasoning, or anything said by neither the user nor the assistant.
+    The user's custom instructions, repeated in every conversation, do not count.
+    """
+    if not isinstance(message, dict):
+        return bool(message)
+    content = message.get("content")
+    if not isinstance(content, dict):
+        return bool(content)
+    if content.get("content_type") in ("user_editable_context", "model_editable_context"):
+        return False
+    author = message.get("author")
+    role = author.get("role") if isinstance(author, dict) else None
+    parts = content.get("parts")
+    if isinstance(parts, list):
+        # A picture the user sent is only a pointer. One a tool made comes with
+        # its prompt.
+        for part in parts:
+            if isinstance(part, str):
+                if part.strip() and role not in ("user", "assistant"):
+                    return True
+            elif part and not (role == "user" and _is_picture(part)):
+                return True
+    elif parts:
+        return True
+    return any(
+        value and isinstance(value, (str, list, dict))
+        for key, value in content.items()
+        if key not in ("content_type", "language", "parts", "response_format_name")
+    )
 
 
 def _chatgpt_conversation(path: list) -> Optional[list]:
@@ -1058,7 +1226,7 @@ def _try_chatgpt_export_json_split(data) -> Optional[list]:
         return None
 
     # None, not [], so an array of other JSON still reaches the later parsers.
-    return _bundle([_attempt(_try_chatgpt_json, convo) for convo in data])
+    return _split_export(_chatgpt_messages_of, data)
 
 
 def _try_slack_json(data) -> Optional[str]:
@@ -1078,8 +1246,10 @@ def _try_slack_json(data) -> Optional[str]:
     seen_users = {}
     last_role = None
     has_timestamp = False
+    unread = False
     for item in data:
         if not isinstance(item, dict) or item.get("type") != "message":
+            unread = True
             continue
         # Exports carry "user": null for bots and deleted accounts; file
         # those turns under "unknown" rather than dropping or crashing on them.
@@ -1090,9 +1260,18 @@ def _try_slack_json(data) -> Optional[str]:
         if item.get("files") or item.get("attachments"):
             # Uploaded files and link attachments are not filed.
             _record("conversations.content_block_drop")
+            unread = True
+        # What a person types is repeated as a rich_text block. An app's blocks
+        # say more than its "text".
+        blocks = item.get("blocks")
+        if isinstance(blocks, list) and any(
+            not isinstance(block, dict) or block.get("type") != "rich_text" for block in blocks
+        ):
+            unread = True
         text = item.get("text")
         text = text.strip() if isinstance(text, str) else ""
         if not text:
+            unread = True
             continue
         if user_id not in seen_users:
             # Alternate roles so exchange chunking works with any number of speakers
@@ -1108,7 +1287,7 @@ def _try_slack_json(data) -> Optional[str]:
         has_timestamp = has_timestamp or isinstance(item.get("ts"), str)
     # Slack writes one file per channel and day, so one message is common. Its
     # "ts" tells a lone one from other JSON with a "type": "message".
-    transcript = _transcript(messages, known_format=has_timestamp)
+    transcript = _transcript(messages, known_format=has_timestamp and not unread)
     if transcript is None:
         return None
     _record("speaker_role_assignment")
@@ -1131,9 +1310,13 @@ def _try_continue_json(data) -> Optional[str]:
         return None
 
     messages = []
+    unread = False
     for item in history:
         if not isinstance(item, dict):
+            unread = True
             continue
+        # The text of attached "contextItems", for example.
+        unread = unread or _has_unread_field(item, "content")
         role = item.get("role", "")
         content = item.get("content", "")
 
@@ -1146,12 +1329,14 @@ def _try_continue_json(data) -> Optional[str]:
                         parts.append(block.get("text", ""))
                     else:
                         _record("conversations.content_block_drop")
+                        unread = unread or not _is_picture(block)
                 elif isinstance(block, str):
                     parts.append(block)
             text = "\n".join(p for p in parts if p).strip()
         elif isinstance(content, str):
             text = content.strip()
         else:
+            unread = unread or bool(content)
             continue
 
         if not text:
@@ -1169,16 +1354,14 @@ def _try_continue_json(data) -> Optional[str]:
                 _record("synthesized_marker")
             else:
                 _record("tool_result_omitted")
+                unread = True
         else:
             # System and other roles are not filed.
             _record("conversations.content_block_drop")
+            unread = True
 
-    # Without a sessionId a short "history" could belong to any program, and an
-    # item this parser could not read is not an empty session.
-    return _transcript(
-        messages,
-        known_format=isinstance(data.get("sessionId"), str) and bool(messages or not history),
-    )
+    # Without a sessionId a short "history" could belong to any program.
+    return _transcript(messages, known_format=isinstance(data.get("sessionId"), str) and not unread)
 
 
 def _extract_content(content, tool_use_map: dict = None) -> str:
