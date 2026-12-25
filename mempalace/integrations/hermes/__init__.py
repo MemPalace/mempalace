@@ -295,6 +295,99 @@ def _normalize_content(content: Any) -> str:
     return str(content)
 
 
+# Roles a turn is built from. ``system`` rows and anything else are left out,
+# so they never land on the assistant side of a filed turn.
+_TURN_ROLES = frozenset({"user", "assistant", "tool"})
+
+# Hermes compaction (``session_rules/turns.py``). Hermes flags its generated
+# summary row with ``_compressed_summary``, and MemoryManager does not remove
+# it before the provider hooks run. A summary merged into a kept message keeps
+# that message's own text before the delimiter (after an optional header); the
+# legacy form keeps live text after the end marker.
+_HERMES_SUMMARY_FLAG = "_compressed_summary"
+_HERMES_MERGED_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+_HERMES_MERGED_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_HERMES_SUMMARY_END_MARKER = (
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+
+
+def _part_text(part: Any) -> Optional[str]:
+    if isinstance(part, str):
+        return part
+    if isinstance(part, dict) and isinstance(part.get("text"), str):
+        return part["text"]
+    return None
+
+
+def _with_part_text(part: Any, text: str) -> Any:
+    return {**part, "text": text} if isinstance(part, dict) else text
+
+
+def _without_compaction_summary(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``msg`` with a Hermes compaction summary taken out of it.
+
+    Unflagged messages come back as they are; the flag, not the text, decides,
+    so a user who pastes the delimiter is never cut. A flagged message keeps
+    only the real content a merge carried along, and is None when it was all
+    summary. Mirrors Hermes' ``_strip_context_summary_handoff_message``.
+    """
+    if not msg.get(_HERMES_SUMMARY_FLAG):
+        return msg
+    content = msg.get("content")
+    kept: Any = None
+    if isinstance(content, str):
+        if _HERMES_MERGED_DELIMITER in content:
+            kept = content.split(_HERMES_MERGED_DELIMITER, 1)[0].strip()
+            if kept.startswith(_HERMES_MERGED_HEADER):
+                kept = kept[len(_HERMES_MERGED_HEADER) :].lstrip()
+        elif _HERMES_SUMMARY_END_MARKER in content:
+            kept = content.split(_HERMES_SUMMARY_END_MARKER, 1)[1].lstrip()
+    elif isinstance(content, list):
+        for index, part in enumerate(content):
+            text = _part_text(part)
+            if text is not None and _HERMES_MERGED_DELIMITER in text:
+                before = text.split(_HERMES_MERGED_DELIMITER, 1)[0].rstrip()
+                kept = list(content[:index])
+                if before.strip():
+                    kept.append(_with_part_text(part, before))
+                first = _part_text(kept[0]) if kept else None
+                if first is not None and first.lstrip().startswith(_HERMES_MERGED_HEADER):
+                    first = first.lstrip()[len(_HERMES_MERGED_HEADER) :].lstrip()
+                    kept = ([_with_part_text(kept[0], first)] if first else []) + kept[1:]
+                break
+        else:
+            for index, part in enumerate(content):
+                text = _part_text(part)
+                if text is not None and _HERMES_SUMMARY_END_MARKER in text:
+                    remainder = text.split(_HERMES_SUMMARY_END_MARKER, 1)[1].lstrip()
+                    kept = ([_with_part_text(part, remainder)] if remainder else []) + list(
+                        content[index + 1 :]
+                    )
+                    break
+    if not kept:
+        return None
+    cleaned = {key: value for key, value in msg.items() if key != _HERMES_SUMMARY_FLAG}
+    cleaned["content"] = kept
+    return cleaned
+
+
+def _turn_messages(messages: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """The messages a turn is built from: allowed roles, summaries taken out.
+
+    ``sync_turn``'s fingerprint and ``_segment_turns`` both read this view,
+    so the two keep correlating byte-exactly.
+    """
+    result = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or msg.get("role") not in _TURN_ROLES:
+            continue
+        cleaned = _without_compaction_summary(msg)
+        if cleaned is not None:
+            result.append(cleaned)
+    return result
+
+
 def _is_real_user_message(msg: Dict[str, Any]) -> bool:
     """True for user messages a human actually authored this turn.
 
@@ -323,7 +416,7 @@ def _turn_fingerprint_from_messages(messages: List[Dict[str, Any]]) -> str:
     dict ``_segment_turns`` sees later — so coverage checks correlate
     byte-exactly despite ``sync_turn``'s cleaned/stripped text arguments.
     """
-    for msg in reversed(messages or []):
+    for msg in reversed(_turn_messages(messages)):
         if _is_real_user_message(msg):
             normalized = _normalize_content(msg.get("content"))
             if normalized:
@@ -340,14 +433,16 @@ def _segment_turns(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
 
     A turn spans one real user message plus everything (assistant
     replies, tool_use, tool results) up to the next real user message —
-    folded into the segment's ``assistant`` side in order. Messages
+    folded into the segment's ``assistant`` side in order. Only
+    ``_TURN_ROLES`` count, and a Hermes compaction summary is never part of a
+    turn: see ``_without_compaction_summary``. Messages
     before the first real user message form an anchorless preamble
     segment (``turn_fp == ""``), which downstream dedup can only match
     by exact text. Segments empty on both sides are dropped.
     """
     segments: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
-    for msg in messages or []:
+    for msg in _turn_messages(messages):
         if _is_real_user_message(msg):
             user_text = _normalize_content(msg.get("content"))
             current = {

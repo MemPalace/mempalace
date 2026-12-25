@@ -1616,6 +1616,130 @@ def test_safety_net_waits_out_a_mine_holding_the_palace_lock(
     assert any("asked while a mine ran" in d for d in docs)
 
 
+# Hermes compaction summaries, in the shapes session_rules/turns.py writes.
+_SUMMARY_BODY = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted. GENERATED_SUMMARY"
+)
+
+
+def _merged(prior):
+    return (
+        "[PRIOR CONTEXT — for reference only; not a new message]\n"
+        f"{prior}\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n{_SUMMARY_BODY}"
+    )
+
+
+def test_segment_turns_leaves_out_a_standalone_summary(integration_module):
+    seg = integration_module._segment_turns
+    for role in ("user", "assistant"):
+        turns = seg(
+            [
+                {"role": "user", "content": "kept question"},
+                {"role": "assistant", "content": "kept answer"},
+                {"role": role, "content": _SUMMARY_BODY, "_compressed_summary": True},
+            ]
+        )
+        assert turns == [
+            {
+                "user": "kept question",
+                "assistant": "kept answer",
+                "turn_fp": integration_module.make_turn_fingerprint("kept question"),
+            }
+        ]
+
+
+def test_segment_turns_keeps_the_real_text_a_merged_summary_carries(integration_module):
+    seg = integration_module._segment_turns
+    fp = integration_module.make_turn_fingerprint
+    turns = seg(
+        [
+            {"role": "user", "content": _merged("real question"), "_compressed_summary": True},
+            {"role": "assistant", "content": "real answer"},
+        ]
+    )
+    assert turns == [
+        {"user": "real question", "assistant": "real answer", "turn_fp": fp("real question")}
+    ]
+
+    # List content, as some providers send it.
+    turns = seg(
+        [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": _merged("listed question")}],
+                "_compressed_summary": True,
+            },
+            {"role": "assistant", "content": "listed answer"},
+        ]
+    )
+    assert [t["user"] for t in turns] == ["listed question"]
+    assert "GENERATED_SUMMARY" not in turns[0]["assistant"]
+
+
+def test_segment_turns_keeps_live_text_after_a_legacy_end_marker(integration_module):
+    end = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+    turns = integration_module._segment_turns(
+        [
+            {
+                "role": "user",
+                "content": f"{_SUMMARY_BODY}\n{end}\nlive question",
+                "_compressed_summary": True,
+            },
+            {"role": "assistant", "content": "live answer"},
+        ]
+    )
+    assert [(t["user"], t["assistant"]) for t in turns] == [("live question", "live answer")]
+
+
+def test_segment_turns_leaves_out_system_rows(integration_module):
+    turns = integration_module._segment_turns(
+        [
+            {"role": "system", "content": "SYSTEM_PROMPT"},
+            {"role": "user", "content": "q"},
+            {"role": "system", "content": "SYSTEM_NOTE"},
+            {"role": "assistant", "content": "a"},
+            {"role": "tool", "content": "tool output"},
+        ]
+    )
+    assert [(t["user"], t["assistant"]) for t in turns] == [("q", "a\n\ntool output")]
+
+
+def test_segment_turns_leaves_an_unflagged_pasted_delimiter_alone(integration_module):
+    pasted = _merged("my own words")
+    turns = integration_module._segment_turns(
+        [{"role": "user", "content": pasted}, {"role": "assistant", "content": "ok"}]
+    )
+    assert turns[0]["user"] == pasted
+
+
+def test_session_end_after_compression_files_no_summary(initialized_provider):
+    """The window after an in-place compression: the summary row and a kept
+    turn whose message the summary was merged into. The kept turn was synced
+    before the merge, so nothing is filed, and the summary never is."""
+    kept = [
+        {"role": "user", "content": "what did we decide?"},
+        {"role": "assistant", "content": "ship on friday"},
+    ]
+    initialized_provider.sync_turn("what did we decide?", "ship on friday", messages=kept)
+    initialized_provider._worker_queue.join()
+    pre = initialized_provider._collection.count()
+
+    window = [
+        {"role": "user", "content": _SUMMARY_BODY, "_compressed_summary": True},
+        {
+            "role": "user",
+            "content": _merged("what did we decide?"),
+            "_compressed_summary": True,
+        },
+        {"role": "assistant", "content": "ship on friday"},
+    ]
+    initialized_provider.on_session_end(window)
+    initialized_provider._worker_queue.join()
+    assert initialized_provider._collection.count() == pre
+    docs = initialized_provider._collection.get(include=["documents"]).get("documents") or []
+    assert not any("GENERATED_SUMMARY" in d for d in docs)
+
+
 def test_double_session_end_is_idempotent(initialized_provider):
     # session_end fires more than once in Hermes (best-effort interrupt hook
     # plus real shutdown). Drawers the first pass files carry turn_fp, so
