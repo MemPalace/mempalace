@@ -1,7 +1,8 @@
 """Tests for the `hallways` CLI command."""
 
-import pytest
 from argparse import Namespace
+
+import pytest
 
 import mempalace.hallways as hallways_mod
 from mempalace.cli import cmd_hallways
@@ -153,3 +154,18 @@ def test_rebuild_refuses_cleanly_when_the_palace_is_held(monkeypatch, capsys):
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert "held by PID 42" in err and "Traceback" not in err
+
+
+def test_text_and_missing_counts_sort_as_numbers(monkeypatch, capsys):
+    # The store keeps records verbatim, so a hand-edited count may be text.
+    rows = [
+        {"entity_a": "A", "entity_b": "B", "co_occurrence_count": 2, "label": "A <-> B"},
+        {"entity_a": "C", "entity_b": "D", "co_occurrence_count": "9", "label": "C <-> D"},
+        {"entity_a": "E", "entity_b": "F", "co_occurrence_count": "many", "label": "E <-> F"},
+        {"entity_a": "G", "entity_b": "H", "label": "G <-> H"},
+    ]
+    monkeypatch.setattr(hallways_mod, "list_hallways", lambda wing=None, config=None: list(rows))
+    cmd_hallways(Namespace(wing=None, limit=50))
+    out = capsys.readouterr().out
+    assert "4 hallway(s)" in out
+    assert out.index("C <-> D") < out.index("A <-> B") < out.index("E <-> F")

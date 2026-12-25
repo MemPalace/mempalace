@@ -373,8 +373,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
     # overhead, and removing the tmpfile eliminates a small leak
     # window if the script is interrupted between mktemp and rm -f.
     # gh-PR review suggested this simplification.
-    NON_EMPTY="$(printf '%s' "$NEW_JSON" | "$PYTHON_BIN" -c '
-import json, sys
+    NON_EMPTY="$(printf '%s' "$NEW_JSON" | PYTHONSAFEPATH=1 "$PYTHON_BIN" -c '
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import json
 cfg = json.load(sys.stdin)
 hooks = cfg.get("hooks", {})
 extras = [k for k in cfg.keys() if k not in ("version", "hooks")]

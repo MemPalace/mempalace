@@ -34,7 +34,9 @@ jobs:
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Build wheels
@@ -42,14 +44,15 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist -m crates/mempalace-py/Cargo.toml
-          sccache: 'true'
+          # A release build must not reuse cache entries other runs wrote.
+          sccache: ${{ github.event_name != 'release' }}
       - name: Smoke-test wheel on matching host architecture
         if: (runner.arch == 'X64' && startsWith(matrix.target, 'x86_64')) || (runner.arch == 'ARM64' && startsWith(matrix.target, 'aarch64'))
         run: |
           python -c "import glob, subprocess, sys; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *glob.glob('dist/*.whl')])"
           python -c "from mempalace_core_rs import NativeVectorIndex"
       - name: Upload wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-${{ matrix.target }}
           path: dist
@@ -72,6 +75,8 @@ jobs:
             binary_path: target/release/mempalace-native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       - name: Build binary
         run: cargo build --release --locked --bin mempalace-native
@@ -82,7 +87,7 @@ jobs:
           mkdir -p dist-bin
           cp ${{ matrix.binary_path }} dist-bin/${{ matrix.artifact_name }}
         shell: bash
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact_name }}
           path: dist-bin/${{ matrix.artifact_name }}
@@ -94,10 +99,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: native-assets
           merge-multiple: true
+      - name: Write and verify checksums for the staged assets
+        run: |
+          python3 scripts/write_release_checksums.py native-assets
+          cd native-assets
+          sha256sum --check SHA256SUMS
       - name: Attach native wheels and executables to the release
         env:
           GH_TOKEN: ${{ github.token }}
