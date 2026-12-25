@@ -475,6 +475,231 @@ def _segment_turns(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     return result
 
 
+def load_hermes_config(hermes_home: str) -> Dict[str, Any]:
+    """``$HERMES_HOME/mempalace.json`` with the environment overrides applied.
+
+    Only a non-empty env var counts: ``export MEMPALACE_WING=`` (e.g. from a
+    deactivation script) is intent to unset, not to set the wing to "".
+    """
+    config: Dict[str, Any] = {}
+    if hermes_home:
+        config_path = Path(hermes_home) / "mempalace.json"
+        if config_path.exists():
+            try:
+                config.update(json.loads(config_path.read_text()))
+            except Exception as exc:
+                logger.debug("MemPalace config load failed: %s", exc)
+    for env_key, conf_key in (
+        ("MEMPALACE_PALACE_PATH", "palace_path"),
+        ("MEMPALACE_IDENTITY_PATH", "identity_path"),
+        ("MEMPALACE_WING", "wing"),
+    ):
+        value = os.environ.get(env_key)
+        if value:
+            config[conf_key] = value
+    return config
+
+
+def read_wing_config(palace_path: str) -> Dict[str, Any]:
+    """The ``wings`` of ``wing_config.json`` beside the palace, or ``{}``."""
+    wing_config_path = Path(palace_path).parent / "wing_config.json"
+    if not wing_config_path.exists():
+        logger.debug("MemPalace: no wing_config.json — run `mempalace init` to configure wings")
+        return {}
+    try:
+        with open(wing_config_path) as f:
+            return (json.load(f) or {}).get("wings", {})
+    except Exception as exc:
+        logger.warning("MemPalace wing config load failed: %s", exc)
+        return {}
+
+
+class PalaceTarget:
+    """Where Hermes conversation goes: palace, collection, and wing routing.
+
+    The live provider, ``mempalace hermes install`` and ``backfill.py`` all
+    resolve it through :func:`resolve_palace_target`, so old sessions land
+    in the palace, collection and wings the provider reads.
+    """
+
+    def __init__(
+        self,
+        palace_path: str,
+        collection_name: str,
+        wing: str = "",
+        wing_config: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.palace_path = palace_path
+        self.collection_name = collection_name
+        self.wing = wing
+        self.wing_config = wing_config or {}
+
+    def classify_wing(self, text: str) -> str:
+        # A pinned wing wins outright: its purpose is "don't auto-classify
+        # this profile's turns", so keyword routing on top would make it dead.
+        if self.wing:
+            return self.wing
+        return _match_wing_by_keywords(text, self.wing_config)
+
+
+def resolve_palace_target(
+    hermes_home: str, config: Optional[Dict[str, Any]] = None
+) -> PalaceTarget:
+    """Resolve the provider's palace, collection and wing for ``hermes_home``.
+
+    Palace: ``MEMPALACE_PALACE_PATH``, then ``palace_path`` in
+    ``$HERMES_HOME/mempalace.json``, then mempalace's own config
+    (``MempalaceConfig().palace_path``). The collection always follows
+    mempalace's own config, which is what search reads. ``config`` is the
+    already-loaded :func:`load_hermes_config` result, when the caller has it.
+    """
+    if config is None:
+        config = load_hermes_config(hermes_home)
+    mempalace_config = MempalaceConfig()
+    configured = config.get("palace_path") or mempalace_config.palace_path
+    palace_path = str(Path(configured).expanduser())
+    return PalaceTarget(
+        palace_path=palace_path,
+        collection_name=mempalace_config.collection_name,
+        wing=str(config.get("wing") or ""),
+        wing_config=read_wing_config(palace_path),
+    )
+
+
+def _scan_filed_pairs(col: Any, source_files: List[str]) -> Counter:
+    """Multiset of (turn_fp, document text) pairs already filed.
+
+    One counter entry per PHYSICAL drawer — dedup consumes a whole
+    drawer atomically, never its fingerprint and text separately
+    (independent counters let one drawer protect two segments, which
+    under-files and loses a turn). Paginated per source_file; the FIFO
+    worker guarantees every earlier file_turn upsert has landed before
+    this runs, so the scan is authoritative.
+    """
+    pair_counts: Counter = Counter()
+    for source_file in source_files:
+        offset = 0
+        while True:
+            batch = col.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["documents", "metadatas"],
+            )
+            batch_ids = batch.get("ids") or []
+            documents = batch.get("documents") or []
+            metadatas = batch.get("metadatas") or []
+            for doc, meta in zip(documents, metadatas):
+                if doc:
+                    pair_counts[((meta or {}).get("turn_fp") or "", doc)] += 1
+            if not batch_ids:
+                break
+            offset += len(batch_ids)
+    return pair_counts
+
+
+def _uncovered_segments(
+    segments: List[Dict[str, str]], pair_counts: Counter
+) -> List[Dict[str, str]]:
+    """The segments no filed drawer covers, consuming ``pair_counts`` as it goes.
+
+    ``pair_counts`` is ``_scan_filed_pairs``' multiset. The three matching
+    passes are described on ``MempalaceMemoryProvider._file_missing_exchanges``;
+    the backfill shares them so a re-run, or a session the live provider
+    already filed, files only what is missing.
+    """
+    fp_totals: Counter = Counter()
+    text_totals: Counter = Counter()
+    for (pair_fp, pair_text), count in pair_counts.items():
+        if pair_fp:
+            fp_totals[pair_fp] += count
+        text_totals[pair_text] += count
+
+    def consume(pair: tuple[str, str]) -> None:
+        # One physical drawer leaves ALL indexes at once — the invariant
+        # that makes over-skipping (data loss) impossible: skips map 1:1
+        # onto distinct filed drawers. It also guarantees the donor
+        # next(...) lookups below: a positive total implies a positive
+        # pair count exists (totals are sums of non-negatives kept in
+        # lockstep here).
+        pair_counts[pair] -= 1
+        if pair[0]:
+            fp_totals[pair[0]] -= 1
+        text_totals[pair[1]] -= 1
+
+    # ---- Pass 1: exact (fp, text) matches, for EVERY segment, before
+    # any donor arm runs. A greedy single pass let an earlier segment's
+    # fingerprint-donor arm steal the drawer a later segment would have
+    # exact-matched — re-filing the covered turn and silently losing the
+    # missed one (see
+    # test_interrupted_then_retried_identical_prompt_keeps_both).
+    remaining: List[Dict[str, str]] = []
+    for seg in segments:
+        pair = (seg["turn_fp"], _compose_exchange_text(seg["user"], seg["assistant"]))
+        if pair_counts.get(pair, 0) > 0:
+            consume(pair)
+        else:
+            remaining.append(seg)
+
+    # ---- Pass 2: fingerprint coverage, grouped per fingerprint.
+    # Same-fp segments are occurrences of the same user turn; D drawers
+    # with that fp attest D covered occurrences. When occurrences
+    # outnumber drawers we cannot tell WHICH are covered — file them
+    # ALL: bounded duplication of a covered turn is acceptable; guessing
+    # risks losing the missed one, which is not.
+    to_file: List[Dict[str, str]] = []
+    text_pass: List[Dict[str, str]] = []
+    by_fp: Dict[str, List[Dict[str, str]]] = {}
+    for seg in remaining:
+        if seg["turn_fp"]:
+            by_fp.setdefault(seg["turn_fp"], []).append(seg)
+        else:
+            text_pass.append(seg)
+    for fp, group in by_fp.items():
+        available = fp_totals.get(fp, 0)
+        if available == 0:
+            # No fp coverage — these may still text-match a drawer whose
+            # fingerprint differs (sync_turn saw an injected snapshot).
+            text_pass.extend(group)
+        elif len(group) <= available:
+            for index in range(len(group)):
+                donor_text = next(
+                    (t for (f, t), c in pair_counts.items() if f == fp and c > 0),
+                    None,
+                )
+                if donor_text is None:
+                    # Unreachable while consume() keeps totals and pairs
+                    # in lockstep — if a future edit breaks that, filing
+                    # is the loss-safe answer.
+                    to_file.extend(group[index:])
+                    break
+                consume((fp, donor_text))
+        else:
+            to_file.extend(group)
+
+    # ---- Pass 3: exact-text coverage for anchorless segments and
+    # fp-missed segments. Identical texts are byte-identical content,
+    # so which occurrence a donor drawer covers is immaterial.
+    by_text: Dict[str, List[Dict[str, str]]] = {}
+    for seg in text_pass:
+        by_text.setdefault(_compose_exchange_text(seg["user"], seg["assistant"]), []).append(seg)
+    for text, group in by_text.items():
+        available = min(len(group), text_totals.get(text, 0))
+        covered = 0
+        while covered < available:
+            donor_fp = next(
+                (f for (f, t), c in pair_counts.items() if t == text and c > 0),
+                None,
+            )
+            if donor_fp is None:
+                break  # invariant breach — fall through to filing (loss-safe)
+            consume((donor_fp, text))
+            covered += 1
+        to_file.extend(group[covered:])
+
+    return to_file
+
+
 def _compose_exchange_text(user: str, assistant: str) -> str:
     """The exact drawer text ``_file_turn`` writes. Dedup compares against
     this composition, so there must be precisely one implementation."""
@@ -927,9 +1152,8 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
             # config (env var > ~/.mempalace/config.json > default) so this
             # provider agrees with `mempalace init`-managed setups instead
             # of hardcoding the default location.
-            mempalace_config = MempalaceConfig()
-            configured = self._config.get("palace_path") or mempalace_config.palace_path
-            self._palace_path = str(Path(configured).expanduser())
+            target = resolve_palace_target(self._hermes_home, self._config)
+            self._palace_path = target.palace_path
             # Publish the resolved palace so the mcp_server passthrough
             # tools (drawer CRUD, duplicate check, tunnels, taxonomy)
             # read and write the SAME palace live filing and search use.
@@ -941,9 +1165,8 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
             # configurable on the Hermes side: a second knob would let the
             # write and read sides diverge silently, making the provider
             # look mute.
-            self._collection_name = mempalace_config.collection_name
-
-            self._load_wing_config()
+            self._collection_name = target.collection_name
+            self._wing_config = target.wing_config
             self._load_identity()
 
             # Backend init: failures (slow disk, locked SQLite, missing palace)
@@ -1462,39 +1685,10 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
     # ----- Internal: config + wing routing + identity ---------------------
 
     def _load_config(self) -> Dict[str, Any]:
-        config: Dict[str, Any] = {}
-        if self._hermes_home:
-            config_path = Path(self._hermes_home) / "mempalace.json"
-            if config_path.exists():
-                try:
-                    config.update(json.loads(config_path.read_text()))
-                except Exception as exc:
-                    logger.debug("MemPalace config load failed: %s", exc)
-        for env_key, conf_key in (
-            ("MEMPALACE_PALACE_PATH", "palace_path"),
-            ("MEMPALACE_IDENTITY_PATH", "identity_path"),
-            ("MEMPALACE_WING", "wing"),
-        ):
-            # Only honor a non-empty env var. ``export MEMPALACE_WING=`` (e.g.
-            # from a deactivation script) is intent to *unset*, not to set the
-            # wing to the empty string.
-            value = os.environ.get(env_key)
-            if value:
-                config[conf_key] = value
-        return config
+        return load_hermes_config(self._hermes_home)
 
     def _load_wing_config(self) -> None:
-        wing_config_path = Path(self._palace_path).parent / "wing_config.json"
-        if not wing_config_path.exists():
-            self._wing_config = {}
-            logger.debug("MemPalace: no wing_config.json — run `mempalace init` to configure wings")
-            return
-        try:
-            with open(wing_config_path) as f:
-                self._wing_config = (json.load(f) or {}).get("wings", {})
-        except Exception as exc:
-            logger.warning("MemPalace wing config load failed: %s", exc)
-            self._wing_config = {}
+        self._wing_config = read_wing_config(self._palace_path)
 
     def _load_identity(self) -> None:
         identity_path = Path(
@@ -1543,14 +1737,12 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
             self._wake_up_done.set()
 
     def _classify_wing(self, text: str) -> str:
-        # If the user pinned a default wing in config, honor it without running
-        # keyword classification. The config field's whole purpose is "don't
-        # auto-classify this profile's turns" — silently keyword-routing on
-        # top of it would make the setting functionally dead.
-        forced = self._config.get("wing")
-        if forced:
-            return str(forced)
-        return _match_wing_by_keywords(text, self._wing_config)
+        return PalaceTarget(
+            self._palace_path,
+            self._collection_name,
+            str(self._config.get("wing") or ""),
+            self._wing_config,
+        ).classify_wing(text)
 
     def _note_write_failure(self, operation: str, exc: Optional[BaseException] = None) -> None:
         """Count a failed write and log it without the verbatim payload."""
@@ -1627,35 +1819,8 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
                 return
 
     def _scan_filed(self, col: Any, source_files: List[str]) -> Counter:
-        """Multiset of (turn_fp, document text) pairs already filed.
-
-        One counter entry per PHYSICAL drawer — dedup consumes a whole
-        drawer atomically, never its fingerprint and text separately
-        (independent counters let one drawer protect two segments, which
-        under-files and loses a turn). Paginated per source_file; the FIFO
-        worker guarantees every earlier file_turn upsert has landed before
-        this runs, so the scan is authoritative.
-        """
-        pair_counts: Counter = Counter()
-        for source_file in source_files:
-            offset = 0
-            while True:
-                batch = col.get(
-                    where={"source_file": source_file},
-                    limit=1000,
-                    offset=offset,
-                    include=["documents", "metadatas"],
-                )
-                batch_ids = batch.get("ids") or []
-                documents = batch.get("documents") or []
-                metadatas = batch.get("metadatas") or []
-                for doc, meta in zip(documents, metadatas):
-                    if doc:
-                        pair_counts[((meta or {}).get("turn_fp") or "", doc)] += 1
-                if not batch_ids:
-                    break
-                offset += len(batch_ids)
-        return pair_counts
+        """The pair multiset ``_scan_filed_pairs`` reads (a seam for tests)."""
+        return _scan_filed_pairs(col, source_files)
 
     def _file_missing_exchanges(self, payload: Dict[str, Any]) -> None:
         """Safety net for session_end / pre_compress: file only uncovered turns.
@@ -1724,96 +1889,7 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
                     "(duplicates possible, nothing lost): %s",
                     exc,
                 )
-        fp_totals: Counter = Counter()
-        text_totals: Counter = Counter()
-        for (pair_fp, pair_text), count in pair_counts.items():
-            if pair_fp:
-                fp_totals[pair_fp] += count
-            text_totals[pair_text] += count
-
-        def consume(pair: tuple[str, str]) -> None:
-            # One physical drawer leaves ALL indexes at once — the invariant
-            # that makes over-skipping (data loss) impossible: skips map 1:1
-            # onto distinct filed drawers. It also guarantees the donor
-            # next(...) lookups below: a positive total implies a positive
-            # pair count exists (totals are sums of non-negatives kept in
-            # lockstep here).
-            pair_counts[pair] -= 1
-            if pair[0]:
-                fp_totals[pair[0]] -= 1
-            text_totals[pair[1]] -= 1
-
-        # ---- Pass 1: exact (fp, text) matches, for EVERY segment, before
-        # any donor arm runs. A greedy single pass let an earlier segment's
-        # fingerprint-donor arm steal the drawer a later segment would have
-        # exact-matched — re-filing the covered turn and silently losing the
-        # missed one (see
-        # test_interrupted_then_retried_identical_prompt_keeps_both).
-        remaining: List[Dict[str, str]] = []
-        for seg in segments:
-            pair = (seg["turn_fp"], _compose_exchange_text(seg["user"], seg["assistant"]))
-            if pair_counts.get(pair, 0) > 0:
-                consume(pair)
-            else:
-                remaining.append(seg)
-
-        # ---- Pass 2: fingerprint coverage, grouped per fingerprint.
-        # Same-fp segments are occurrences of the same user turn; D drawers
-        # with that fp attest D covered occurrences. When occurrences
-        # outnumber drawers we cannot tell WHICH are covered — file them
-        # ALL: bounded duplication of a covered turn is acceptable; guessing
-        # risks losing the missed one, which is not.
-        to_file: List[Dict[str, str]] = []
-        text_pass: List[Dict[str, str]] = []
-        by_fp: Dict[str, List[Dict[str, str]]] = {}
-        for seg in remaining:
-            if seg["turn_fp"]:
-                by_fp.setdefault(seg["turn_fp"], []).append(seg)
-            else:
-                text_pass.append(seg)
-        for fp, group in by_fp.items():
-            available = fp_totals.get(fp, 0)
-            if available == 0:
-                # No fp coverage — these may still text-match a drawer whose
-                # fingerprint differs (sync_turn saw an injected snapshot).
-                text_pass.extend(group)
-            elif len(group) <= available:
-                for index in range(len(group)):
-                    donor_text = next(
-                        (t for (f, t), c in pair_counts.items() if f == fp and c > 0),
-                        None,
-                    )
-                    if donor_text is None:
-                        # Unreachable while consume() keeps totals and pairs
-                        # in lockstep — if a future edit breaks that, filing
-                        # is the loss-safe answer.
-                        to_file.extend(group[index:])
-                        break
-                    consume((fp, donor_text))
-            else:
-                to_file.extend(group)
-
-        # ---- Pass 3: exact-text coverage for anchorless segments and
-        # fp-missed segments. Identical texts are byte-identical content,
-        # so which occurrence a donor drawer covers is immaterial.
-        by_text: Dict[str, List[Dict[str, str]]] = {}
-        for seg in text_pass:
-            by_text.setdefault(_compose_exchange_text(seg["user"], seg["assistant"]), []).append(
-                seg
-            )
-        for text, group in by_text.items():
-            available = min(len(group), text_totals.get(text, 0))
-            covered = 0
-            while covered < available:
-                donor_fp = next(
-                    (f for (f, t), c in pair_counts.items() if t == text and c > 0),
-                    None,
-                )
-                if donor_fp is None:
-                    break  # invariant breach — fall through to filing (loss-safe)
-                consume((donor_fp, text))
-                covered += 1
-            to_file.extend(group[covered:])
+        to_file = _uncovered_segments(segments, pair_counts)
 
         for seg in to_file:
             self._file_turn(
