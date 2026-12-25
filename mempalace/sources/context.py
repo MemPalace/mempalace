@@ -15,6 +15,7 @@ contract is stable.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol
 
@@ -65,6 +66,10 @@ class PalaceContext:
             core so drawers can carry ``metadata["adapter_name"]``.
         adapter_version: Version of the adapter currently ingesting.
         progress_hooks: Optional callables core invokes on progress events.
+        agent: Who started the mine (``--agent``); recorded as ``added_by``.
+        requested_wing: The wing the user asked for (``--wing``), or ``None``.
+            Adapters read it from ``SourceRef.options["wing"]``; core uses its
+            copy to leave filed drawers in place and to report the exceptions.
 
     Methods are intentionally thin wrappers so the concrete mine loop in
     core can swap implementations without changing adapter code.
@@ -78,12 +83,20 @@ class PalaceContext:
     adapter_name: str = ""
     adapter_version: str = ""
     progress_hooks: list[ProgressHook] = field(default_factory=list)
+    agent: str = ""
+    requested_wing: Optional[str] = None
 
     # Internal: flag set by :meth:`skip_current_item` and checked by the core
     # mine loop between yields. Not part of the adapter-facing contract; the
     # adapter only needs to know that calling :meth:`skip_current_item` stops
     # drawer emission for the current ``SourceItemMetadata``.
     _skip_requested: bool = False
+
+    # Internal: drawers whose wing the user would not expect, for the mine
+    # loop to report. See :meth:`_settle_wing`.
+    _wing_not_applied: Counter = field(default_factory=Counter)
+    _wing_kept: Counter = field(default_factory=Counter)
+    _wing_changed: Counter = field(default_factory=Counter)
 
     # ------------------------------------------------------------------
     # Adapter-facing surface
@@ -98,8 +111,17 @@ class PalaceContext:
         source file (§5.1), which it may not: that one is a reading of
         this machine's filesystem, and a value from anywhere else would be a
         number ``sync`` weighs a removal against.
+
+        ``route_hint`` fills the ``wing``/``room``/``hall`` the metadata leaves
+        out (§2.5), and ``agent`` is recorded as ``added_by`` unless the adapter
+        names one.
         """
         meta = dict(record.metadata)
+        if record.route_hint is not None:
+            for key in ("wing", "room", "hall"):
+                value = getattr(record.route_hint, key)
+                if value and not meta.get(key):
+                    meta[key] = value
         meta.setdefault("source_file", record.source_file)
         meta.setdefault("chunk_index", record.chunk_index)
         # A drawer an adapter files names a source the same way a mined one
@@ -127,12 +149,42 @@ class PalaceContext:
             meta.setdefault("adapter_name", self.adapter_name)
         if self.adapter_version:
             meta.setdefault("adapter_version", self.adapter_version)
+        if self.agent:
+            meta.setdefault("added_by", self.agent)
         drawer_id = _build_drawer_id(record)
+        surprise = self._settle_wing(drawer_id, meta)
         self.drawer_collection.upsert(
             documents=[record.content],
             ids=[drawer_id],
             metadatas=[meta],
         )
+        # Counted after the write, so a drawer that failed is not reported.
+        if surprise is not None:
+            counter, wing = surprise
+            counter[wing] += 1
+
+    def _settle_wing(self, drawer_id: str, meta: dict) -> Optional[tuple[Counter, Any]]:
+        """Keep a filed drawer in its wing when ``--wing`` names another one.
+
+        The drawer id does not contain the wing, so writing the requested wing
+        over a drawer filed earlier would move it. Without ``--wing`` the
+        adapter's own routing stands, as before, and a change is only reported.
+        An adapter that gives no wing never takes a drawer out of the one it
+        has: Chroma would keep the old wing and sqlite_exact would drop it.
+
+        Returns the counter and key to report the drawer under, if any.
+        """
+        wing = meta.get("wing")
+        existing = self.drawer_collection.get(ids=[drawer_id], include=["metadatas"])
+        stored = next((m.get("wing") for m in existing.get("metadatas") or [] if m), None)
+        asked = self.requested_wing
+        moves = bool(stored) and stored != wing
+        if moves and (asked or not wing):
+            meta["wing"] = stored
+            return (self._wing_kept, stored) if asked and stored != asked else None
+        if moves:
+            return self._wing_changed, (stored, wing)
+        return (self._wing_not_applied, wing) if asked and wing != asked else None
 
     def skip_current_item(self) -> None:
         """Signal to core that the current ``SourceItemMetadata`` is up-to-date

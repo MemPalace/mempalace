@@ -222,6 +222,8 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 project=wing,
                 related_drawer_id=payload.get("related_drawer_id"),
                 explicit_palace=bool(payload.get("explicit_palace")),
+                agent=agent,
+                limit=limit,
             )
         elif mode == "convos":
             from .convo_miner import mine_convos
@@ -296,6 +298,10 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
             "exit_code": code,
         }
     except Exception as exc:
+        if source_adapter:
+            # The CLI shows a job's error only when its stderr is empty, and a
+            # source mine may already have reported moved drawers there.
+            print(f"mempalace: mine failed: {exc}", file=sys.stderr)
         return {"success": False, "error": f"mine failed: {exc}", "exit_code": 1}
 
     result_mode = "source" if source_adapter else mode

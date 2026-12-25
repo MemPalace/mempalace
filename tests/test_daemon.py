@@ -1441,6 +1441,8 @@ def test_run_mine_source_adapter_dispatches_through_adapter_runner(tmp_path, mon
         "project": None,
         "related_drawer_id": None,
         "explicit_palace": False,
+        "agent": "mempalace",
+        "limit": 0,
     }
     assert out == {
         "success": True,

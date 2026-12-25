@@ -14,6 +14,7 @@ from mempalace.sources import (
     AdapterSchema,
     BaseSourceAdapter,
     DrawerRecord,
+    RouteHint,
     SourceItemMetadata,
     register,
     reset_adapters,
@@ -41,11 +42,25 @@ class _FixtureAdapter(BaseSourceAdapter):
 
 
 class _FakeCollection:
-    def __init__(self):
+    """``merges`` picks what an upsert does with metadata keys it leaves out:
+    Chroma keeps the stored ones, sqlite_exact drops them."""
+
+    def __init__(self, merges=False):
+        self.merges = merges
         self.upserts = []
+        self.stored = {}
 
     def upsert(self, **kwargs):
         self.upserts.append(kwargs)
+        for drawer_id, meta in zip(kwargs["ids"], kwargs["metadatas"], strict=True):
+            kept = self.stored.get(drawer_id, {}) if self.merges else {}
+            self.stored[drawer_id] = {**kept, **meta}
+
+    def get(self, *, ids, include=None):
+        return {"metadatas": [self.stored[i] for i in ids if i in self.stored]}
+
+    def wings(self):
+        return [meta.get("wing") for meta in self.stored.values()]
 
 
 class _FakeKnowledgeGraph:
@@ -132,6 +147,70 @@ class _InvalidResultAdapter(BaseSourceAdapter):
         return AdapterSchema(version="1.0", fields={})
 
 
+class _RoutingAdapter(BaseSourceAdapter):
+    """Two source files with interleaved chunks; honours ``options["wing"]``."""
+
+    name = "routing"
+    options_seen = []
+
+    def _route(self, options):
+        return options.get("wing") or "adapter-wing"
+
+    def _record(self, name, chunk, wing):
+        return DrawerRecord(
+            content=f"{name}{chunk}",
+            source_file=f"fixture://{name}",
+            chunk_index=chunk,
+            metadata={"wing": wing},
+        )
+
+    def ingest(self, *, source, palace):
+        self.options_seen.append(dict(source.options))
+        wing = self._route(source.options)
+        for chunk in range(2):
+            for name in ("a", "b"):
+                yield self._record(name, chunk, wing)
+
+    def describe_schema(self):
+        return AdapterSchema(version="1.0", fields={})
+
+
+class _HintAdapter(_RoutingAdapter):
+    def _record(self, name, chunk, wing):
+        return DrawerRecord(
+            content=f"{name}{chunk}",
+            source_file=f"fixture://{name}",
+            chunk_index=chunk,
+            route_hint=RouteHint(wing=wing, room="hinted"),
+        )
+
+
+class _OwnWingAdapter(_RoutingAdapter):
+    def _route(self, options):
+        return "adapter-wing"
+
+
+class _NoWingAdapter(_RoutingAdapter):
+    """Gives a wing only when the user asks for one."""
+
+    def _record(self, name, chunk, wing):
+        metadata = {} if wing == "adapter-wing" else {"wing": wing}
+        return DrawerRecord(
+            content=f"{name}{chunk}",
+            source_file=f"fixture://{name}",
+            chunk_index=chunk,
+            metadata=metadata,
+        )
+
+
+class _FailingAdapter(_RoutingAdapter):
+    """Files one drawer, then fails."""
+
+    def ingest(self, *, source, palace):
+        yield next(super().ingest(source=source, palace=palace))
+        raise RuntimeError("network died")
+
+
 def _hold_palace_lock(palace_path, ready_flag, release_flag):
     """Hold a writer lease in a separate process for contention coverage."""
     from mempalace.palace import mine_palace_lock
@@ -155,11 +234,12 @@ def _isolated_fixture_adapter():
         yield
     finally:
         unregister("fixture")
+        unregister("routing")
         reset_adapters()
 
 
-def _mine_args(*, source=None, mode=None, dry_run=False, palace=None):
-    return argparse.Namespace(
+def _mine_args(*, source=None, mode=None, dry_run=False, palace=None, **options):
+    args = argparse.Namespace(
         dir="/source",
         palace=palace,
         source=source,
@@ -176,6 +256,220 @@ def _mine_args(*, source=None, mode=None, dry_run=False, palace=None):
         max_chunks_per_file=None,
         redetect_origin=False,
     )
+    vars(args).update(options)
+    return args
+
+
+@pytest.fixture
+def filed(monkeypatch):
+    """The collection a non-dry-run mine writes to."""
+    from mempalace import knowledge_graph, palace
+
+    collection = _FakeCollection()
+    _RoutingAdapter.options_seen.clear()
+    monkeypatch.setattr(cli, "MempalaceConfig", _FakeConfig)
+    monkeypatch.setattr(palace, "get_collection", lambda palace_path: collection)
+    monkeypatch.setattr(knowledge_graph, "KnowledgeGraph", _FakeKnowledgeGraph)
+    return collection
+
+
+@pytest.mark.parametrize("adapter", [_RoutingAdapter, _HintAdapter])
+def test_mine_source_files_drawers_in_the_requested_wing(filed, capsys, adapter):
+    register("routing", adapter)
+
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    assert _RoutingAdapter.options_seen == [{"wing": "work"}]
+    assert filed.wings() == ["work"] * 4
+    if adapter is _HintAdapter:
+        assert {meta["room"] for meta in filed.stored.values()} == {"hinted"}
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_mine_source_says_when_the_adapter_uses_its_own_wing(filed, capsys, dry_run):
+    register("routing", _OwnWingAdapter)
+
+    cli.cmd_mine(_mine_args(source="routing", wing="work", dry_run=dry_run))
+
+    assert filed.wings() == ([] if dry_run else ["adapter-wing"] * 4)
+    err = capsys.readouterr().err
+    assert "--wing 'work' not applied to 4 drawer(s)" in err
+    assert "files them in wing 'adapter-wing'" in err
+    assert ("A dry run does not read the palace" in err) is dry_run
+
+
+def test_mine_source_wing_does_not_move_or_duplicate_filed_drawers(filed, capsys):
+    register("routing", _RoutingAdapter)
+    cli.cmd_mine(_mine_args(source="routing"))
+    assert capsys.readouterr().err == ""
+
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    assert filed.wings() == ["adapter-wing"] * 4
+    err = capsys.readouterr().err
+    assert "4 drawer(s) were already filed in wing 'adapter-wing' and stay there" in err
+    assert "not applied" not in err
+
+
+def test_mine_source_keeps_drawers_already_in_the_requested_wing(filed, capsys):
+    """An adapter that ignores --wing does not pull them out of it."""
+    register("routing", _RoutingAdapter)
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+    register("routing", _OwnWingAdapter)
+
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    assert filed.wings() == ["work"] * 4
+    assert capsys.readouterr().err == ""
+
+
+def test_mine_source_without_wing_reports_drawers_the_adapter_moves(filed, capsys):
+    register("routing", _RoutingAdapter)
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    cli.cmd_mine(_mine_args(source="routing"))
+
+    assert filed.wings() == ["adapter-wing"] * 4
+    assert "4 drawer(s) moved from wing 'work' to wing 'adapter-wing'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("merges", [True, False])
+def test_mine_source_keeps_the_wing_when_the_adapter_gives_none(filed, capsys, merges):
+    filed.merges = merges
+    register("routing", _NoWingAdapter)
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    cli.cmd_mine(_mine_args(source="routing"))
+
+    assert filed.wings() == ["work"] * 4
+    assert capsys.readouterr().err == ""
+
+    cli.cmd_mine(_mine_args(source="routing", wing="other"))
+
+    assert filed.wings() == ["work"] * 4
+    err = capsys.readouterr().err
+    assert "4 drawer(s) were already filed in wing 'work' and stay there" in err
+
+
+def test_mine_source_reports_moved_drawers_when_the_adapter_fails(filed, capsys):
+    register("routing", _RoutingAdapter)
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+    register("routing", _FailingAdapter)
+
+    with pytest.raises(RuntimeError, match="network died"):
+        cli.cmd_mine(_mine_args(source="routing"))
+
+    assert filed.wings() == ["adapter-wing"] + ["work"] * 3
+    assert "1 drawer(s) moved from wing 'work' to wing 'adapter-wing'" in capsys.readouterr().err
+
+
+def test_mine_source_does_not_report_a_drawer_that_was_not_written(filed, capsys, monkeypatch):
+    register("routing", _RoutingAdapter)
+    cli.cmd_mine(_mine_args(source="routing", wing="work"))
+
+    def refuse(**kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(filed, "upsert", refuse)
+    with pytest.raises(OSError, match="disk full"):
+        cli.cmd_mine(_mine_args(source="routing"))
+
+    assert capsys.readouterr().err == ""
+
+
+def test_mine_source_media_applies_limit_and_names_the_unused_agent(filed, capsys, tmp_path):
+    from mempalace.sources.media import MediaAdapter
+
+    # Built in, but tests that empty the registry may have run before this one.
+    register("media", MediaAdapter)
+    for name in ("a.png", "b.png", "c.png"):
+        (tmp_path / name).write_bytes(b"image bytes")
+
+    cli.cmd_mine(_mine_args(source="media", dir=str(tmp_path), agent="bob", limit=2, dry_run=True))
+
+    captured = capsys.readouterr()
+    assert "2 media asset(s) would be written" in captured.out
+    assert captured.err == "mempalace: no effect with --source media: --agent\n"
+
+
+def test_mine_source_records_the_agent_and_limits_source_files(filed, capsys):
+    register("routing", _RoutingAdapter)
+
+    cli.cmd_mine(_mine_args(source="routing", agent="bob", limit=1))
+
+    metas = list(filed.stored.values())
+    # The one file kept has both of its interleaved chunks.
+    assert [(m["source_file"], m["chunk_index"]) for m in metas] == [
+        ("fixture://a", 0),
+        ("fixture://a", 1),
+    ]
+    assert {m["added_by"] for m in metas} == {"bob"}
+    assert "2 drawer(s) written" in capsys.readouterr().out
+
+
+def test_mine_source_names_options_without_effect(filed, capsys):
+    register("routing", _RoutingAdapter)
+
+    cli.cmd_mine(
+        _mine_args(
+            source="routing",
+            no_gitignore=True,
+            include_ignored=["x"],
+            extract="general",
+            max_chunks_per_file=0,
+            redetect_origin=True,
+            include_subagents=True,
+            related_drawer_id="drawer",
+        )
+    )
+
+    assert capsys.readouterr().err == (
+        "mempalace: no effect with --source routing: --related-drawer-id, --no-gitignore, "
+        "--include-ignored, --extract, --max-chunks-per-file, --redetect-origin, "
+        "--include-subagents\n"
+    )
+
+
+def test_daemon_mine_source_applies_the_same_options(filed, tmp_path, capsys):
+    from mempalace.service import run_mine
+
+    register("routing", _OwnWingAdapter)
+
+    result = run_mine(
+        {
+            "palace_path": str(tmp_path / "palace"),
+            "source": str(tmp_path),
+            "source_adapter": "routing",
+            "wing": "work",
+            "agent": "bob",
+            "limit": 1,
+        }
+    )
+
+    assert result["success"], result
+    assert "--wing 'work' not applied to 2 drawer(s)" in capsys.readouterr().err
+    assert {m["added_by"] for m in filed.stored.values()} == {"bob"}
+
+
+def test_daemon_mine_source_shows_the_error_next_to_the_moved_drawers(filed, tmp_path, capsys):
+    """The CLI prints a failed job's error only when its stderr is empty."""
+    from mempalace.service import execute_job, print_job_result
+
+    payload = {
+        "palace_path": str(tmp_path / "palace"),
+        "source": str(tmp_path),
+        "source_adapter": "routing",
+    }
+    register("routing", _RoutingAdapter)
+    assert execute_job("mine", {**payload, "wing": "work"})["success"]
+    register("routing", _FailingAdapter)
+
+    assert print_job_result(execute_job("mine", payload)) == 1
+
+    err = capsys.readouterr().err
+    assert "1 drawer(s) moved from wing 'work' to wing 'adapter-wing'" in err
+    assert err.count("mempalace: mine failed: network died") == 1
 
 
 def test_cmd_mine_source_dispatches_registered_adapter_through_palace_context(monkeypatch):

@@ -41,6 +41,7 @@ def cmd_mine(args):
     }
     if source_adapter:
         payload["source_adapter"] = source_adapter
+        _warn_unused_source_options(args, source_adapter)
 
     dedupe_key = None
     if getattr(args, "hook_routing", False):
@@ -111,6 +112,8 @@ def cmd_mine(args):
                 project=payload["wing"],
                 related_drawer_id=payload["related_drawer_id"],
                 explicit_palace=payload["explicit_palace"],
+                agent=payload["agent"],
+                limit=payload["limit"],
             )
         except (UnknownSourceAdapterError, UnsupportedSourceAdapterProtocolError) as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
@@ -330,6 +333,81 @@ class _DryRunKnowledgeGraphProxy:
         self.operations.append(("supersede", args, kwargs))
 
 
+def _warn_unused_source_options(args, source_name: str) -> None:
+    """Name the given options that a ``--source`` mine has no use for.
+
+    They steer the built-in file and conversation miners. An adapter decides
+    itself what to read and how to split it.
+    """
+    is_media = source_name == "media"
+    unused = [
+        flag
+        for flag, given in (
+            # Media assets have no field for the agent.
+            ("--agent", is_media and args.agent != "mempalace"),
+            ("--related-drawer-id", not is_media and getattr(args, "related_drawer_id", None)),
+            ("--no-gitignore", args.no_gitignore),
+            ("--include-ignored", args.include_ignored),
+            ("--extract", args.extract != "exchange"),
+            ("--max-chunks-per-file", getattr(args, "max_chunks_per_file", None) is not None),
+            ("--redetect-origin", getattr(args, "redetect_origin", False)),
+            ("--include-subagents", getattr(args, "include_subagents", False)),
+        )
+        if given
+    ]
+    if unused:
+        print(
+            f"mempalace: no effect with --source {source_name}: {', '.join(unused)}",
+            file=sys.stderr,
+        )
+
+
+def _limit_source_files(results, limit: int):
+    """Drop results that belong to a source file beyond the first ``limit``.
+
+    The adapter is still read to its end: it may interleave files, so stopping
+    at the first extra file could leave an earlier one without its last drawers.
+    """
+    seen = set()
+    for result in results:
+        source_file = getattr(result, "source_file", None)
+        if source_file is not None and source_file not in seen:
+            if len(seen) >= limit:
+                continue
+            seen.add(source_file)
+        yield result
+
+
+def _report_source_wings(context, dry_run: bool) -> None:
+    """Say which drawers of a ``--source`` mine are not where one would expect."""
+    asked = context.requested_wing
+    for wing, count in context._wing_not_applied.items():
+        print(
+            f"  --wing {asked!r} not applied to {count} drawer(s): source adapter "
+            f"{context.adapter_name!r} files them in "
+            f"{f'wing {wing!r}' if wing else 'no wing'}.",
+            file=sys.stderr,
+        )
+    for wing, count in context._wing_kept.items():
+        print(
+            f"  {count} drawer(s) were already filed in wing {wing!r} and stay there; "
+            f"--wing {asked!r} does not move them.",
+            file=sys.stderr,
+        )
+    for (old, new), count in context._wing_changed.items():
+        print(
+            f"  {count} drawer(s) moved from wing {old!r} to wing {new!r}: without --wing, "
+            f"source adapter {context.adapter_name!r} chooses the wing.",
+            file=sys.stderr,
+        )
+    if dry_run and asked:
+        print(
+            "  A dry run does not read the palace: drawers already filed in another "
+            "wing would stay there.",
+            file=sys.stderr,
+        )
+
+
 def mine_source_adapter(
     *,
     source_name: str,
@@ -339,6 +417,8 @@ def mine_source_adapter(
     project: Optional[str] = None,
     related_drawer_id: Optional[str] = None,
     explicit_palace: bool = False,
+    agent: str = "mempalace",
+    limit: int = 0,
 ) -> int:
     """Run an explicitly selected RFC 002 source adapter through ``PalaceContext``.
 
@@ -384,6 +464,7 @@ def mine_source_adapter(
     lock = mine_palace_lock(palace_path) if not dry_run else contextlib.nullcontext()
     with lock:
         knowledge_graph = None
+        context = None
         try:
             if dry_run:
                 drawer_collection = _DryRunCollectionProxy()
@@ -400,6 +481,8 @@ def mine_source_adapter(
                 config=MempalaceConfig(palace_path=palace_path),
                 adapter_name=adapter.name,
                 adapter_version=adapter.adapter_version,
+                agent=agent,
+                requested_wing=project if source_name != "media" else None,
             )
             drawers_written = 0
             media_failures = 0
@@ -410,10 +493,16 @@ def mine_source_adapter(
                     source_options["project"] = project
                 if related_drawer_id:
                     source_options["related_drawer_id"] = related_drawer_id
-            for result in adapter.ingest(
+            elif project:
+                # RFC 002, routing: the adapter honours an explicit --wing.
+                source_options["wing"] = project
+            results = adapter.ingest(
                 source=SourceRef(local_path=source_path, options=source_options),
                 palace=context,
-            ):
+            )
+            if limit > 0:
+                results = _limit_source_files(results, limit)
+            for result in results:
                 if isinstance(result, SourceItemMetadata):
                     # Non-incremental adapters may report a cursor or version
                     # while still doing a complete re-extract.  Incremental
@@ -469,6 +558,9 @@ def mine_source_adapter(
         finally:
             if knowledge_graph is not None and hasattr(knowledge_graph, "close"):
                 knowledge_graph.close()
+            # Also when the adapter failed: the drawers before that are filed.
+            if context is not None:
+                _report_source_wings(context, dry_run)
 
 
 def cmd_sweep(args):
