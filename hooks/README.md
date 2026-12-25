@@ -124,7 +124,7 @@ same entry point as a follow-up wherever their own session-end event is availabl
 The legacy shell scripts are wrappers. Do not edit them to change save
 behavior. `mempalace hook run` owns that:
 
-- **Save interval** — `SAVE_INTERVAL` in `mempalace/hooks_cli.py` (15 human messages).
+- **Save interval** — The Stop hook saves every 15 human messages. Change it with `hooks.save_interval` in `~/.mempalace/config.json` or `MEMPALACE_HOOKS_SAVE_INTERVAL` in the environment, which wins. `0` turns off the Stop hook's saves only; PreCompact and SessionEnd still save.
 - **`MEMPAL_DIR`** — Optional project directory. When set in the environment, the Python hook mines it with `--mode projects` in addition to the transcript. The wrappers do not set this variable.
 - **`MEMPAL_PYTHON`** — Interpreter used by every hook wrapper, legacy and plugin. Resolution (`mempal_hook_run.sh`): `$MEMPAL_PYTHON`, then `mempalace` on `PATH`, then `python3`, then `python`, taking the first that can import mempalace. When none can, the legacy hooks print `{}` and exit 0; the Claude Code and Codex plugin hooks exit 1 so the harness reports the failure.
 - **`MEMPAL_VERBOSE`** — No longer read by the legacy Stop wrapper. To have the Stop hook block and ask the AI to save instead of saving silently, set `hooks.silent_save` to `false` in `~/.mempalace/config.json`.
