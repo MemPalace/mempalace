@@ -269,7 +269,7 @@ class _MilvusConfig:
             raise BackendError(str(exc)) from exc
         db_filename = options.get("db_filename") or DEFAULT_DB_FILENAME
         return cls(
-            uri=str(uri).strip() if uri else None,
+            uri=os.path.expanduser(str(uri).strip()) if uri else None,
             token=str(token) if token else None,
             db_name=str(db_name).strip() if db_name else None,
             namespace=str(namespace).strip() if namespace else None,

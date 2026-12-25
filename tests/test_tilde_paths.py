@@ -58,6 +58,27 @@ def test_server_tls_files(home, monkeypatch):
     assert (Path(cert), Path(key)) == (home / "cert.pem", home / "key.pem")
 
 
+def test_secret_file(home, monkeypatch):
+    from mempalace.secret_env import read_secret_env
+
+    (home / "token").write_text("s3cret\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", "~/token")
+
+    assert read_secret_env("MEMPALACE_MCP_HTTP_TOKEN") == "s3cret"
+
+
+@pytest.mark.parametrize("server", ["http://localhost:19530", "https://example.com/~team"])
+def test_milvus_uri(home, monkeypatch, server):
+    from mempalace.backends.milvus import _MilvusConfig
+
+    monkeypatch.setenv("MEMPALACE_MILVUS_URI", "~/shared.db")
+    assert Path(_MilvusConfig.from_options().uri) == home / "shared.db"
+
+    monkeypatch.setenv("MEMPALACE_MILVUS_URI", server)
+    assert _MilvusConfig.from_options().uri == server
+
+
 def test_server_log_file(home):
     # Logging is configured once, when the package is imported.
     result = subprocess.run(
