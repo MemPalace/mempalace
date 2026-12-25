@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import paths
 from .config import MempalaceConfig
-from .fsio import decode_source, encoding_metadata
+from .fsio import atomic_write_json, decode_source, encoding_metadata
 from .miner import _extract_entities_for_metadata
 from .palace import (
     StaleDrawerPurgeFailed,
@@ -119,7 +119,7 @@ def ingest_diaries(
         state: dict = {}
     else:
         try:
-            state = json.loads(state_file.read_text())
+            state = json.loads(state_file.read_text(encoding="utf-8"))
         except Exception:
             state = {}
 
@@ -213,8 +213,11 @@ def ingest_diaries(
 
             # A full rebuild writes the new drawers, then drops the file's
             # others: legacy file-level drawers, trailing entries the file no
-            # longer has, and their AAAK summaries. A failed prune leaves the
-            # state untouched, so the next ingest rebuilds the file again.
+            # longer has, and their AAAK summaries. A diary is preserved
+            # memory, so every entry text the rebuild overwrites or drops is
+            # journaled first, and drawers other producers filed for the same
+            # path stay. A failed prune or journal append leaves the state
+            # untouched, so the next ingest rebuilds the file again.
             try:
                 write_file_drawers(
                     drawers_col,
@@ -222,6 +225,8 @@ def ingest_diaries(
                     drawers,
                     prune=full_rebuild,
                     aaak_col=aaak_col,
+                    owner="diary",
+                    palace_path=palace_path,
                 )
             except StaleDrawerPurgeFailed as exc:
                 logger.warning("%s", exc)
@@ -268,7 +273,10 @@ def ingest_diaries(
             }
         days_updated += 1
 
-    state_file.write_text(json.dumps(state, indent=2))
+    # Published atomically, so a crash mid-write cannot leave a truncated
+    # state file (which the reader would treat as empty and re-ingest every
+    # diary).
+    atomic_write_json(state_file, state)
     if days_updated:
         print(f"Diary: {days_updated} days updated, {closets_created} new closets")
 

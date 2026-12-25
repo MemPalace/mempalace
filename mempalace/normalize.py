@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional, Tuple
 
+from ._source_state import SourceChangedDuringReadError
 from .fsio import read_source_text
 
 
@@ -149,15 +150,17 @@ def strip_noise(text: str) -> str:
 _MAX_TRANSCRIPT_BYTES = 500 * 1024 * 1024  # 500 MB safety limit
 
 
-def _read_transcript_file(filepath: str) -> str:
+def _read_transcript_file(filepath: str, *, source_metadata: Optional[dict] = None) -> str:
     """Read a transcript source file with the same safety checks normalize()
     and normalize_conversations() both need: no symlinks, regular files only,
     size-capped, BOM-tolerant.
     """
-    return _read_transcript_file_with_mtime(filepath)[0]
+    return _read_transcript_file_with_mtime(filepath, source_metadata=source_metadata)[0]
 
 
-def _read_transcript_file_with_mtime(filepath: str) -> Tuple[str, float]:
+def _read_transcript_file_with_mtime(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Tuple[str, float]:
     """``_read_transcript_file`` plus the mtime from the ``fstat`` taken
     before the read. A stat after the read can record an mtime for bytes
     the read never saw, and the next mine then skips the appended tail.
@@ -166,7 +169,11 @@ def _read_transcript_file_with_mtime(filepath: str) -> Tuple[str, float]:
     on the run as ``encoding``.
     """
     try:
-        text, encoding, mtime = read_source_text(filepath, max_bytes=_MAX_TRANSCRIPT_BYTES)
+        text, encoding, mtime = read_source_text(
+            filepath, max_bytes=_MAX_TRANSCRIPT_BYTES, source_metadata=source_metadata
+        )
+    except SourceChangedDuringReadError:
+        raise
     except OSError as e:
         raise IOError(f"Could not read {filepath}: {e}") from e
     run = _NORMALIZE_RUN.get()
@@ -190,10 +197,17 @@ def normalize(filepath: str) -> str:
     if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
         return content
 
+    ext = Path(filepath).suffix.lower()
+
+    # Try Aider markdown normalization (filename fingerprint to avoid false positives)
+    if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
+        normalized = _try_aider_md(content)
+        if normalized:
+            return normalized
+
     # Try JSON normalization. strip_noise is applied inside the Claude Code
     # JSONL parser (the only format that injects system tags/hook chrome);
     # other formats pass through verbatim.
-    ext = Path(filepath).suffix.lower()
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         normalized = _try_normalize_json(content)
         if normalized:
@@ -202,18 +216,23 @@ def normalize(filepath: str) -> str:
     return content
 
 
-def normalize_conversations(filepath: str) -> list:
+def normalize_conversations(filepath: str, *, source_metadata: Optional[dict] = None) -> list:
     """Like normalize(), but keeps each conversation in a bundle export (a
     Claude.ai privacy export, a ChatGPT ``conversations.json``) as a separate
     string instead of joining them into one. Non-bundle formats normalize to a
     one-element list.
+
+    When supplied, source_metadata receives the source state verified before
+    and after reading. Persist it with the content rather than statting again.
     """
-    return normalize_conversations_with_mtime(filepath)[0]
+    return normalize_conversations_with_mtime(filepath, source_metadata=source_metadata)[0]
 
 
-def normalize_conversations_with_mtime(filepath: str) -> Tuple[list, float]:
+def normalize_conversations_with_mtime(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Tuple[list, float]:
     """``normalize_conversations`` plus the mtime of the bytes it read."""
-    content, mtime = _read_transcript_file_with_mtime(filepath)
+    content, mtime = _read_transcript_file_with_mtime(filepath, source_metadata=source_metadata)
     return _split_conversations(content, filepath), mtime
 
 
@@ -226,12 +245,61 @@ def _split_conversations(content: str, filepath: str) -> list:
         return [content]
 
     ext = Path(filepath).suffix.lower()
+
+    # An Aider history holds one conversation, so this is always a one-element
+    # list. It still has to run here: convo_miner ingests through this function,
+    # never through normalize().
+    if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
+        normalized = _try_aider_md(content)
+        if normalized:
+            return [normalized]
+
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         split = _try_normalize_json_split(content)
         if split:
             return split
 
     return [content]
+
+
+def _try_aider_md(content: str) -> Optional[str]:
+    """Aider chat history markdown (.aider.chat.history.md)."""
+    lines = content.split("\n")
+    messages = []
+    prompt_lines = None
+    assistant_lines = []
+
+    def flush():
+        prompt = "\n".join(prompt_lines).strip()
+        if prompt:
+            messages.append(("user", prompt))
+            assistant_text = "\n".join(assistant_lines).strip()
+            if assistant_text:
+                messages.append(("assistant", assistant_text))
+
+    for line in lines:
+        if line.startswith("#### ") or line == "####":
+            # Aider writes each line of a multi-line prompt as its own
+            # "#### " line. Lines with no reply between them are one prompt.
+            if prompt_lines is not None and not "\n".join(assistant_lines).strip():
+                prompt_lines.append(line[5:])
+                assistant_lines = []
+                continue
+            if prompt_lines is not None:
+                flush()
+            prompt_lines = [line[5:]]
+            assistant_lines = []
+            continue
+
+        if prompt_lines is not None:
+            assistant_lines.append(line)
+
+    if prompt_lines is not None:
+        flush()
+
+    if len(messages) >= 2:
+        return _messages_to_transcript(messages)
+    return None
 
 
 def _try_normalize_json(content: str) -> Optional[str]:

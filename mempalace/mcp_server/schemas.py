@@ -348,8 +348,12 @@ TOOLS = {
                 },
                 "candidate_strategy": {
                     "type": "string",
-                    "enum": ["vector", "union"],
-                    "description": "Candidate source strategy. 'vector' preserves default semantic search; 'union' also merges backend BM25 lexical candidates before reranking.",
+                    "enum": ["vector", "union", "lexical"],
+                    "description": (
+                        "Candidate source strategy. 'vector' preserves default semantic search; "
+                        "'union' also merges backend BM25 lexical candidates before reranking; "
+                        "'lexical' runs FTS5/BM25 lexical search only without loading embeddings."
+                    ),
                 },
                 "cli_compatible": {
                     "type": "boolean",
@@ -406,6 +410,14 @@ TOOLS = {
                 },
                 "source_file": {"type": "string", "description": "Where this came from (optional)"},
                 "added_by": {"type": "string", "description": "Who is filing this (default: mcp)"},
+                "created_by": {
+                    "type": "string",
+                    "description": "Alias for 'added_by' (artifact_put's spelling). 'added_by' wins if both are given.",
+                },
+                "from_agent": {
+                    "type": "string",
+                    "description": "Alias for 'added_by' (event tools' spelling). 'added_by' wins if both are given.",
+                },
             },
             "required": ["wing", "room", "content"],
         },
@@ -456,13 +468,21 @@ TOOLS = {
                     "type": "string",
                     "description": "Who is filing these drawers. An explicit value takes precedence; otherwise the diary agent_name, else 'checkpoint'.",
                 },
+                "created_by": {
+                    "type": "string",
+                    "description": "Alias for 'added_by' (artifact_put's spelling). 'added_by' wins if both are given.",
+                },
+                "from_agent": {
+                    "type": "string",
+                    "description": "Alias for 'added_by' (event tools' spelling). 'added_by' wins if both are given.",
+                },
             },
             "required": ["items"],
         },
         "handler": tool_checkpoint,
     },
     "mempalace_delete_drawer": {
-        "description": "Delete a drawer by ID. Irreversible. Its earlier revisions in drawer_revisions.jsonl are removed too.",
+        "description": "Delete a drawer by ID. Irreversible. Its earlier revisions in drawer_revisions.jsonl are removed too, except text a re-mine journaled for that position, which stays until its source is deleted with mempalace_delete_by_source.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -484,7 +504,8 @@ TOOLS = {
             "`deleted`/`errors` totals, including a one-ID call. An empty "
             "list, a non-list, or more than 500 IDs is rejected with `error` "
             "and deletes nothing. Each deleted drawer's earlier revisions are "
-            "removed too."
+            "removed too, except re-mine history, which goes with its source "
+            "(mempalace_delete_by_source)."
         ),
         "input_schema": {
             "type": "object",
@@ -679,12 +700,21 @@ TOOLS = {
                     "description": "Offset for pagination (default 0)",
                     "minimum": 0,
                 },
+                "sort": {
+                    "type": "string",
+                    "enum": ["storage", "recent"],
+                    "description": "Ordering: 'storage' (default) or 'recent' (newest filed_at first).",
+                },
+                "include_content": {
+                    "type": "boolean",
+                    "description": "Include full verbatim drawer content for each item on the returned page (default false).",
+                },
             },
         },
         "handler": tool_list_drawers,
     },
     "mempalace_update_drawer": {
-        "description": "Update an existing drawer's content and/or metadata (wing, room). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until the drawer is deleted.",
+        "description": "Update an existing drawer's content and/or metadata (wing, room). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until the drawer or its source is deleted.",
         "input_schema": {
             "type": "object",
             "properties": {

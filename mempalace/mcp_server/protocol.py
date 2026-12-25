@@ -726,20 +726,26 @@ def _normalize_envelope(request: dict) -> "tuple[str, dict]":
 
 
 def _tool_catalog_entry(name: str, tool: dict) -> dict:
-    """Build one tools/list row, including MCP ToolAnnotations when set.
+    """Build one tools/list row with its MCP ToolAnnotations.
 
     Plan modes, read-only subagents, and schema-pruning harnesses use
     ``annotations.readOnlyHint`` to admit inspection tools without a
-    host-side allowlist.
+    host-side allowlist. The MCP defaults for the other hints are
+    ``destructiveHint: true`` and ``openWorldHint: true``, so every tool says
+    ``openWorldHint: false`` (a memory store is the spec's own example of a
+    closed world) and the additive writers say ``destructiveHint: false``.
     """
-    entry = {
+    annotations = {"openWorldHint": False}
+    if _tool_capabilities.classify_tool(name) == "read":
+        annotations["readOnlyHint"] = True
+    elif name in _tool_capabilities.ADDITIVE_TOOLS:
+        annotations["destructiveHint"] = False
+    return {
         "name": name,
         "description": tool["description"],
         "inputSchema": tool["input_schema"],
+        "annotations": annotations,
     }
-    if _tool_capabilities.classify_tool(name) == "read":
-        entry["annotations"] = {"readOnlyHint": True}
-    return entry
 
 
 class ToolArgumentError(ValueError):
@@ -843,6 +849,14 @@ _STRICT_TYPES = {
 }
 
 
+# Tools that file drawers call the writer 'added_by', but the shared-brain
+# rules used to name it 'from_agent/created_by' (the event and artifact
+# spellings). Both are accepted as aliases on these tools so already-rendered
+# instruction files work; 'added_by' wins when it is supplied too.
+IDENTITY_ALIAS_TOOLS = ("mempalace_add_drawer", "mempalace_checkpoint")
+IDENTITY_ALIAS_KEYS = ("created_by", "from_agent")
+
+
 def _check_strict(value, schema, where):
     expected = schema.get("type")
     wanted = _STRICT_TYPES.get(expected)
@@ -902,7 +916,7 @@ def validate_tool_arguments(tool_name: str, arguments: dict) -> dict:
     return checked
 
 
-def call_tool(req_id, params: dict, internal: bool = False):
+def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
     """Validate, gate, and run one tools/call.
 
     Returns ``(error_response, None)`` when the call is refused or fails, and
@@ -913,6 +927,10 @@ def call_tool(req_id, params: dict, internal: bool = False):
     A handler exception reaches a client as its class only, never ``str(exc)``,
     except a ValueError, which tools raise to refuse an input. ``internal``
     callers (the daemon's job record) keep every message.
+
+    ``forward_refused_writes`` lets a write refused because the palace daemon
+    holds the writer lease run in that daemon instead. Only client transports
+    pass it; the daemon itself never does, so it cannot queue work for itself.
     """
     if not isinstance(params, dict) or "name" not in params:
         return _json_rpc_error(
@@ -970,6 +988,10 @@ def call_tool(req_id, params: dict, internal: bool = False):
     lease_held_before = _MCP_WRITER_LOCK_CM is not None
     preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
     if preflight_error is not None:
+        if forward_refused_writes:
+            forwarded = _forward_peer_refused_write(req_id, tool_name, tool_args, preflight_error)
+            if forwarded is not None:
+                return forwarded
         return preflight_error, None
 
     # 'content' is an accepted alias for diary_write's 'entry' (callers often
@@ -983,6 +1005,20 @@ def call_tool(req_id, params: dict, internal: bool = False):
         # all (or passed it as null). An explicit entry — even "" — wins.
         if "entry" not in tool_args or tool_args["entry"] is None:
             tool_args["entry"] = content_val
+
+    # The shared-brain rules block used to tell every agent to pass its identity
+    # as 'from_agent/created_by' on every call, but the memory tools spell the
+    # writer 'added_by'. Instruction files rendered from that wording are still
+    # in the wild, so accept both names on the tools that file drawers. An
+    # explicit added_by — even "" — wins, and the alias never reaches a handler.
+    if tool_name in IDENTITY_ALIAS_TOOLS:
+        if "added_by" not in tool_args or tool_args["added_by"] is None:
+            for alias in IDENTITY_ALIAS_KEYS:
+                if alias in tool_args:
+                    tool_args["added_by"] = tool_args[alias]
+                    break
+        for alias in IDENTITY_ALIAS_KEYS:
+            tool_args.pop(alias, None)
     try:
         with _write_stall_watch(tool_name):
             return None, _decorate_mcp_tool_result(
@@ -1044,6 +1080,7 @@ def handle_request(request):
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mempalace", "version": __version__},
+                "instructions": MCP_SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":
@@ -1067,7 +1104,7 @@ def handle_request(request):
             },
         }
     if method == "tools/call":
-        refusal, result = call_tool(req_id, params)
+        refusal, result = call_tool(req_id, params, forward_refused_writes=True)
         return refusal if refusal is not None else _tool_call_response(req_id, result)
 
     # Notifications (missing id) must never get a response
