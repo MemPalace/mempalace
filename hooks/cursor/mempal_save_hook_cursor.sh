@@ -160,7 +160,9 @@ WING="$(mempal_infer_wing "$MEMPAL_WORKSPACE")"
 # need shell quoting.
 _mempal_build_followup() {
     "$MEMPAL_PYTHON_BIN" -c '
-import json, sys
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import json
 wing = sys.argv[1] if len(sys.argv) > 1 else "cursor_session"
 msg = (
     "MemPalace save checkpoint. Call mempalace_checkpoint ONCE with: "
@@ -234,21 +236,20 @@ mempal_log "stop" "$MEMPAL_CONV_ID" "TRIGGERING SAVE at counter=$NEXT"
 #
 # Both run with stdout/stderr appended to the cursor log and are
 # backgrounded so a slow mine cannot push the hook past its
-# Cursor-configured timeout. `command -v mempalace` gates so a user
-# without the CLI on PATH (e.g. a fresh GUI-launched session) does
-# not see a noisy error.
-if command -v mempalace >/dev/null 2>&1; then
+# Cursor-configured timeout. An explicit interpreter is sufficient even
+# when the CLI is not on PATH; otherwise use the installed CLI.
+if [ -n "${MEMPAL_PYTHON:-}" ] || command -v mempalace >/dev/null 2>&1; then
     if mempal_is_valid_transcript "$MEMPAL_TRANSCRIPT" \
         && [ -f "$MEMPAL_TRANSCRIPT" ]; then
-        ( mempalace mine "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos \
-            >> "$MEMPAL_CURSOR_LOG" 2>&1 ) &
+        ( mempal_cursor_mine "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos ) \
+            >> "$MEMPAL_CURSOR_LOG" 2>&1 < /dev/null &
     elif [ -n "$MEMPAL_TRANSCRIPT" ]; then
         mempal_log "stop" "$MEMPAL_CONV_ID" \
             "skipping invalid transcript path: $MEMPAL_TRANSCRIPT"
     fi
     if [ -n "$MEMPAL_DIR" ] && [ -d "$MEMPAL_DIR" ]; then
-        ( mempalace mine "$MEMPAL_DIR" --mode projects \
-            >> "$MEMPAL_CURSOR_LOG" 2>&1 ) &
+        ( mempal_cursor_mine "$MEMPAL_DIR" --mode projects ) \
+            >> "$MEMPAL_CURSOR_LOG" 2>&1 < /dev/null &
     fi
 else
     mempal_log "stop" "$MEMPAL_CONV_ID" \
