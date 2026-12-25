@@ -1696,7 +1696,7 @@ def _load_clone_aliases() -> dict:
 
     parsed = empty
     try:
-        with path.open(encoding="utf-8") as fh:
+        with path.open(encoding="utf-8-sig") as fh:
             raw = json.load(fh).get("aliases")
         if not isinstance(raw, dict):
             raise ValueError("'aliases' must be an object")

@@ -3763,3 +3763,14 @@ def test_project_wing_ignores_malformed_clone_aliases(tmp_path):
     (hooks_cli_mod.PALACE_ROOT / "clone_aliases.json").write_text("{not json", encoding="utf-8")
     path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/joy-web-3")
     assert _project_wing(path) == "joy_web_3"
+
+
+def test_project_wing_reads_clone_aliases_saved_with_a_bom(tmp_path):
+    """Some Windows editors save UTF-8 with a BOM; config.json accepts one too."""
+    from mempalace.hooks_cli import _project_wing
+
+    (hooks_cli_mod.PALACE_ROOT / "clone_aliases.json").write_text(
+        json.dumps({"aliases": {"joy-web*": "joy_web"}}), encoding="utf-8-sig"
+    )
+    path = _write_transcript_with_cwd(tmp_path, "/Users/me/dev/joy-web-3")
+    assert _project_wing(path) == "joy_web"
