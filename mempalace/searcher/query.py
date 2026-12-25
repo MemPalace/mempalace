@@ -134,11 +134,11 @@ def _fetch_in_window(col, fetch, metadatas_of, *, pool_size, wanted, window) -> 
     if "supports_filed_window" in _backend_capabilities(col):
         try:
             return fetch(filed_window=window), False
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "Search inside the date window failed; filtering the ranked pool instead",
-                exc_info=True,
+                "Search inside the date window failed; filtering the ranked pool instead: %s", exc
             )
+            logger.debug("Date window read failed", exc_info=True)
             return result, True
     return result, len(metadatas) >= pool_size
 

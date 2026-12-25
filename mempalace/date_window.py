@@ -120,6 +120,10 @@ def window_text_core(
     in-window; only the days around each bound do. An open side takes any text
     that starts with a digit, and a window without such days gives bounds that
     match nothing.
+
+    Text is all this looks at: a value that starts like a date in range but
+    does not parse passes here and fails ``filed_at_in_window``, so callers
+    still apply that test to what comes back.
     """
     return (
         "0" if since_dt is None else _utc_day(since_dt, 2, ":"),

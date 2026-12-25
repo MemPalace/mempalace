@@ -276,7 +276,7 @@ def test_backend_without_the_capability_says_so(crowded, monkeypatch, capsys):
     assert "NOTICE" not in capsys.readouterr().out
 
 
-def test_failed_window_query_is_reported(palace_path, backend, monkeypatch, capsys):
+def test_failed_window_query_is_reported(palace_path, backend, monkeypatch, capsys, caplog):
     """A drawer missing from the vector index makes the narrowed query raise."""
     _file(palace_path, backend, _crowd(10, JUNE) + _january())
     col = get_collection(palace_path, create=False)
@@ -291,3 +291,7 @@ def test_failed_window_query_is_reported(palace_path, backend, monkeypatch, caps
     assert search_memories(QUERY, palace_path, **JANUARY)["date_filter_pool_truncated"] is True
     search(QUERY, palace_path, **JANUARY)
     assert "NOTICE" in capsys.readouterr().out
+    # The CLI shows warnings on the terminal: the cause, not a traceback.
+    failed = [r for r in caplog.records if "date window failed" in r.getMessage()]
+    assert failed and all("Error finding id" in r.getMessage() for r in failed)
+    assert not any(r.exc_info for r in failed)
