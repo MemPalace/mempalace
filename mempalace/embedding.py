@@ -63,6 +63,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import threading
 from typing import Optional
 
@@ -194,6 +195,49 @@ _EF_CACHE: dict = {}
 # later lazy-loads its own copy of the model.
 _EF_CACHE_LOCK = threading.Lock()
 
+# One-shot guard for _preload_cuda_dlls: the CUDA and cuDNN libraries only
+# need loading once per process, before the first CUDA InferenceSession. The
+# lock keeps two threads building sessions at once (a warmup thread and the
+# first tool call) from both paying the preload.
+_CUDA_PRELOAD_DONE = False
+_CUDA_PRELOAD_LOCK = threading.Lock()
+
+
+def _preload_cuda_dlls(ort, providers) -> None:
+    """Call ``onnxruntime.preload_dlls()`` once, before the first CUDA session.
+
+    ``mempalace[gpu]`` with ``onnxruntime-gpu[cuda,cudnn]`` installs the CUDA
+    and cuDNN runtimes as ``nvidia-*`` wheels inside site-packages, which is
+    not on the Windows DLL search path. ``CUDAExecutionProvider`` is still
+    reported as available, so ``describe_device()`` says ``cuda``, but the
+    session cannot load ``cublasLt64_*.dll`` / ``cudnn64_*.dll`` and ONNX
+    Runtime falls back to CPU. ``preload_dlls()`` (onnxruntime >= 1.21) loads
+    those wheels explicitly; it does nothing where nothing needs loading.
+
+    Only a provider list that asks for CUDA pays it: CPU, DirectML and CoreML
+    sessions never load the CUDA libraries. Called at session build time, not
+    from ``_resolve_providers``, so a status check stays cheap. Never raises:
+    a failed preload logs one warning and leaves today's CPU fallback.
+    """
+    global _CUDA_PRELOAD_DONE
+    if _CUDA_PRELOAD_DONE or "CUDAExecutionProvider" not in (providers or ()):
+        return
+    with _CUDA_PRELOAD_LOCK:
+        if _CUDA_PRELOAD_DONE:
+            return
+        _CUDA_PRELOAD_DONE = True
+        preload = getattr(ort, "preload_dlls", None)
+        if not callable(preload):  # onnxruntime < 1.21
+            return
+        try:
+            preload()
+        except Exception:
+            logger.warning(
+                "onnxruntime.preload_dlls() failed; the CUDA session may fall back to "
+                "CPU if the CUDA/cuDNN libraries are not on the search path",
+                exc_info=True,
+            )
+
 
 def _resolve_providers(device: str, model: Optional[str] = None) -> tuple[list, str]:
     """Return ``(provider_list, effective_device)`` for ``device``.
@@ -313,6 +357,61 @@ def _resolve_embeddinggemma_batch_size() -> int:
         return _EMBEDDINGGEMMA_BATCH_SIZE
 
 
+def _prepare_tokenizer(tokenizer, *, max_length: int, padding: dict | None = None):
+    """Apply truncation and padding to ``tokenizer`` and return what encodes.
+
+    ``tokenizers`` 0.x configures a ``Tokenizer`` in place with
+    ``enable_truncation`` / ``enable_padding`` and encodes with it directly.
+    1.0 removed those methods and the encode methods from ``Tokenizer``:
+    truncation and padding are properties, and ``Tokenizer.compile()`` builds
+    the ``CompiledTokenizer`` that encodes. Both APIs share the same defaults
+    (``Padding()`` matches a bare ``enable_padding()``; ``Truncation`` matches
+    ``enable_truncation``), so the same arguments give the same token ids and
+    attention masks either way, and stored vectors stay valid across the
+    upgrade.
+
+    ``padding`` holds keyword arguments accepted by both ``enable_padding``
+    and ``tokenizers.Padding`` (``pad_id``, ``pad_token``, ``length``, ...).
+    The returned object has ``encode``, ``encode_batch``, ``token_to_id`` and
+    ``get_vocab_size`` under either version.
+    """
+    padding = padding or {}
+    if hasattr(tokenizer, "enable_padding"):  # tokenizers 0.x
+        tokenizer.enable_truncation(max_length=max_length)
+        tokenizer.enable_padding(**padding)
+        return tokenizer
+
+    from tokenizers import Padding, Truncation
+
+    tokenizer.truncation = Truncation(max_length=max_length)
+    tokenizer.padding = Padding(**padding)
+    return tokenizer.compile()
+
+
+class EmbeddingModelDownloadError(RuntimeError):
+    """The MiniLM model files could not be fetched on first use.
+
+    MiniLM embeds on this machine, but chromadb downloads its ONNX files
+    once, on the first embed, into ``~/.cache/chroma``. On a machine with no
+    route to that host the fetch dies inside httpx, and the caller got a
+    transport traceback that names neither the model nor the directory.
+    Raised for transport failures only: a full disk or a checksum mismatch
+    keeps its own error, since the network advice would be wrong for them.
+    """
+
+    def __init__(self, model_name: str, url: str, download_path, cause: BaseException):
+        self.download_path = str(download_path)
+        self.cause = cause
+        super().__init__(
+            f"Could not download the embedding model {model_name!r}: "
+            f"{type(cause).__name__}: {cause}\n"
+            "MemPalace embeds on this machine, but the model files are fetched once, "
+            f"on first use, from {url} into {self.download_path}. Check the network "
+            "or proxy settings and retry, or copy that directory from a machine that "
+            "already has it."
+        )
+
+
 def _build_ef_class():
     """Subclass ``ONNXMiniLM_L6_V2`` with name ``"default"``.
 
@@ -340,11 +439,47 @@ def _build_ef_class():
         def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol; embed_query routes here
             return super().__call__(as_text_batch(input))
 
+        if hasattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists"):
+            # Private upstream hook: only wrap it while chromadb still has it.
+            # If a release renames it, the override is left out and a failed
+            # first download surfaces as upstream raises it, as before, rather
+            # than shadowing a name upstream no longer calls (or calling a
+            # super() method that no longer exists).
+
+            def _download_model_if_not_exists(self):
+                # Upstream's only network call, made on the first embed of a
+                # machine that has no cached model.
+                import httpx
+
+                try:
+                    super()._download_model_if_not_exists()
+                except httpx.HTTPError as exc:
+                    raise EmbeddingModelDownloadError(
+                        self.MODEL_NAME, self.MODEL_DOWNLOAD_URL, self.DOWNLOAD_PATH, exc
+                    ) from exc
+
         def _forward(self, documents, batch_size=32):
             # Every upstream embed path (__call__, embed_query) runs the
             # session here, so this is the one place to serialize it.
             with _run_guard(self._preferred_providers, self._run_lock):
                 return super()._forward(documents, batch_size)
+
+        @cached_property
+        def tokenizer(self):
+            # Upstream configures its tokenizer with enable_truncation /
+            # enable_padding, which tokenizers 1.0 removed. Same file and the
+            # same settings as upstream (256 tokens, padded to 256 with
+            # [PAD]=0), applied through the version adapter so the vectors
+            # stay identical. Upstream's _forward only calls encode() and
+            # reads .ids / .attention_mask, which a CompiledTokenizer serves.
+            tokenizer = self.Tokenizer.from_file(
+                os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, "tokenizer.json")
+            )
+            return _prepare_tokenizer(
+                tokenizer,
+                max_length=256,
+                padding={"pad_id": 0, "pad_token": "[PAD]", "length": 256},
+            )
 
         @cached_property
         def model(self):
@@ -363,6 +498,7 @@ def _build_ef_class():
                 ort = self.ort
                 providers = self._preferred_providers or ort.get_available_providers()
                 providers = [p for p in providers if p != "CoreMLExecutionProvider"]
+                _preload_cuda_dlls(ort, providers)
                 so = ort.SessionOptions()
                 so.log_severity_level = 3
                 so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -389,6 +525,14 @@ def _build_ef_class():
 # the model (~300 MB) downloads on first call and is cached by huggingface_hub.
 _EMBEDDINGGEMMA_REPO = "onnx-community/embeddinggemma-300m-ONNX"
 _EMBEDDINGGEMMA_ONNX = "model_quantized.onnx"
+# Pinned commit of _EMBEDDINGGEMMA_REPO (its ``main`` since 2025-09-04).
+# The palace records only the model name, so the vectors it stores have to
+# come from the same weights every time. An unpinned ``main`` would pick up
+# whatever the repo publishes next. With a full commit hash, a cached file
+# also loads without asking the Hub where ``main`` points. Unpinned, every
+# cold load makes that request, and a proxy that refuses it (403) fails the
+# load even though the model is cached.
+_EMBEDDINGGEMMA_REVISION = "5090578d9565bb06545b4552f76e6bc2c93e4a66"
 _EMBEDDINGGEMMA_PREFIX = "task: sentence similarity | query: "
 _EMBEDDINGGEMMA_DIM = 384  # Matryoshka truncation — first 384 dims of the 768
 _EMBEDDINGGEMMA_MAX_LEN = 2048
@@ -407,6 +551,85 @@ _EMBEDDINGGEMMA_BATCH_SIZE = 32
 # Short document embedded once per model load to prove the execution provider
 # actually computes (see _embeddinggemma_session_is_healthy).
 _EMBEDDINGGEMMA_WITNESS = "mempalace embedding provider health check"
+
+# huggingface_hub >= 1.32 stores cache blobs in content-sharded subdirectories
+# (hub/blobs/<2 hex>/<sha>), so a snapshot's model file and its external-data
+# sibling are symlinks into two different real directories. onnxruntime >= 1.30
+# validates that a model's external data resolves inside the model's own
+# directory and refuses the load otherwise. Both files are hardlinked —
+# no copy, no second 300 MB — into a private directory placed beside the
+# models--* trees, where HF's own cache tooling does not look, and the session
+# is built from there.
+_HF_BLOBS_DIRNAME = "blobs"
+_EXTERNAL_DATA_DIRNAME = "mempalace-onnx-external-data"
+
+
+def _hf_hub_root(real_blob_path: str) -> Optional[str]:
+    """Return the HF hub directory holding a sharded cache blob, or None."""
+    parts = real_blob_path.split(os.sep)
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] == _HF_BLOBS_DIRNAME:
+            return os.sep.join(parts[:i]) or os.sep
+    return None
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    """Hardlink src onto dst, copying if this filesystem refuses the link."""
+    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
+    try:
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _co_locate_external_data(model_path: str, data_path: str) -> str:
+    """Return a loadable path for model_path with its external data alongside.
+
+    Returns model_path untouched when the two files already share a real
+    directory, or when the cache layout is not the sharded one this exists for:
+    guessing at an unfamiliar layout risks loading the wrong bytes.
+    """
+    model_real = os.path.realpath(model_path)
+    data_real = os.path.realpath(data_path)
+    if os.path.dirname(model_real) == os.path.dirname(data_real):
+        return model_path
+    hub = _hf_hub_root(model_real) or _hf_hub_root(data_real)
+    if hub is None:
+        return model_path
+    key = hashlib.sha1(f"{model_real}\n{data_real}".encode("utf-8")).hexdigest()[:16]
+    target_dir = os.path.join(hub, _EXTERNAL_DATA_DIRNAME, key)
+    target_model = os.path.join(target_dir, os.path.basename(model_path))
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        # Named by the snapshot paths, not the blobs' own sha filenames: the
+        # model's protobuf refers to its external data by this exact name.
+        for src, name in (
+            (model_real, os.path.basename(model_path)),
+            (data_real, os.path.basename(data_path)),
+        ):
+            dst = os.path.join(target_dir, name)
+            if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
+                continue
+            _link_or_copy(src, dst)
+    except OSError as exc:
+        logger.warning(
+            "Could not co-locate EmbeddingGemma external data under %s (%s) — "
+            "loading from the snapshot path instead, which onnxruntime >= 1.30 "
+            "may reject: %s",
+            target_dir,
+            type(exc).__name__,
+            exc,
+        )
+        return model_path
+    return target_model
 
 
 def _embeddinggemma_gather_patch(model_path: str):
@@ -466,6 +689,7 @@ def _new_embeddinggemma_session(ort, model_path, patch, intra_op_num_threads, pr
     On an ONNX Runtime too old to point an in-memory model at its external
     data, a patch that has external data is not tried at all.
     """
+    _preload_cuda_dlls(ort, providers)
     if (
         patch is not None
         and patch.external_data_dir is not None
@@ -479,8 +703,15 @@ def _new_embeddinggemma_session(ort, model_path, patch, intra_op_num_threads, pr
             *_ORT_MIN_EXTERNAL_DATA_FOLDER,
         )
         patch = None
-    if patch is not None:
+
+    def session_options():
         so = _intra_op_session_options(intra_op_num_threads) or ort.SessionOptions()
+        # The CPU arena keeps the largest batch's high-water mark for the life of the server.
+        so.enable_cpu_mem_arena = False
+        return so
+
+    if patch is not None:
+        so = session_options()
         if patch.external_data_dir is not None:
             so.add_session_config_entry(
                 "session.model_external_initializers_file_folder_path", patch.external_data_dir
@@ -493,11 +724,7 @@ def _new_embeddinggemma_session(ort, model_path, patch, intra_op_num_threads, pr
                 "unchanged, which dequantizes the full token table on every run",
                 exc_info=True,
             )
-    return ort.InferenceSession(
-        model_path,
-        sess_options=_intra_op_session_options(intra_op_num_threads),
-        providers=providers,
-    )
+    return ort.InferenceSession(model_path, sess_options=session_options(), providers=providers)
 
 
 def _sanitize_embeddinggemma_input_ids(tokenizer, input_ids, np):
@@ -642,12 +869,23 @@ class EmbeddinggemmaONNX:
                 _EMBEDDINGGEMMA_ONNX,
             )
             model_path = hf_hub_download(
-                _EMBEDDINGGEMMA_REPO, subfolder="onnx", filename=_EMBEDDINGGEMMA_ONNX
+                _EMBEDDINGGEMMA_REPO,
+                subfolder="onnx",
+                filename=_EMBEDDINGGEMMA_ONNX,
+                revision=_EMBEDDINGGEMMA_REVISION,
             )
-            hf_hub_download(
-                _EMBEDDINGGEMMA_REPO, subfolder="onnx", filename=_EMBEDDINGGEMMA_ONNX + "_data"
+            data_path = hf_hub_download(
+                _EMBEDDINGGEMMA_REPO,
+                subfolder="onnx",
+                filename=_EMBEDDINGGEMMA_ONNX + "_data",
+                revision=_EMBEDDINGGEMMA_REVISION,
             )
-            tok_path = hf_hub_download(_EMBEDDINGGEMMA_REPO, filename="tokenizer.json")
+            tok_path = hf_hub_download(
+                _EMBEDDINGGEMMA_REPO, filename="tokenizer.json", revision=_EMBEDDINGGEMMA_REVISION
+            )
+            # Both downloads above are symlinks into the blob store; on a
+            # sharded store they resolve apart and ORT rejects the model.
+            model_path = _co_locate_external_data(model_path, data_path)
 
             patch = _embeddinggemma_gather_patch(model_path)
             session = _new_embeddinggemma_session(
@@ -660,9 +898,9 @@ class EmbeddinggemmaONNX:
                 out_names.index("sentence_embedding") if "sentence_embedding" in out_names else 1
             )
 
-            tokenizer = Tokenizer.from_file(tok_path)
-            tokenizer.enable_padding()
-            tokenizer.enable_truncation(max_length=_EMBEDDINGGEMMA_MAX_LEN)
+            tokenizer = _prepare_tokenizer(
+                Tokenizer.from_file(tok_path), max_length=_EMBEDDINGGEMMA_MAX_LEN
+            )
 
             # Accelerators can compute this graph wrongly rather than refuse
             # it, so an accelerated session has to prove itself before it
@@ -1537,3 +1775,50 @@ def get_embedder_identity(device: Optional[str] = None, model: Optional[str] = N
         model_name=current_model_name(model),
         dimension=probe_dimension(device=device, model=model),
     )
+
+
+def clear_embedding_cache() -> int:
+    """Drop cached embedding functions and release any loaded model/tokenizer state.
+
+    Intended for long-lived processes (such as IDE sidecars) that unload the
+    embedder after an idle period to reclaim RAM/commit charge. Returns the
+    number of cached entries evicted.
+    """
+    import gc
+    import sys
+
+    with _EF_CACHE_LOCK:
+        evicted = list(_EF_CACHE.values())
+        _EF_CACHE.clear()
+
+    for ef in evicted:
+        load_lock = getattr(ef, "_load_lock", None)
+        ctx = load_lock if load_lock is not None else contextlib.nullcontext()
+        with ctx:
+            ef_dict = getattr(ef, "__dict__", None)
+            if isinstance(ef_dict, dict):
+                # Drop @cached_property sessions (ONNXMiniLM_L6_V2.model / tokenizer)
+                ef_dict.pop("model", None)
+                ef_dict.pop("tokenizer", None)
+            for attr in ("_session", "_tokenizer", "_np", "_output_idx", "_model"):
+                if hasattr(ef, attr):
+                    try:
+                        setattr(ef, attr, None)
+                    except Exception:
+                        pass
+            if hasattr(ef, "_resolved_device"):
+                try:
+                    ef._resolved_device = None
+                except Exception:
+                    pass
+
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda = getattr(torch_mod, "cuda", None)
+        try:
+            if cuda is not None and cuda.is_available():
+                cuda.empty_cache()
+        except Exception:
+            pass
+    return len(evicted)
