@@ -32,10 +32,12 @@ Auto-generated from the highest-importance drawers in the palace. Groups by room
 
 The generation process:
 1. Fetches a candidate window of the 2,000 most recently filed drawers
-2. Scores each by importance/emotional weight, breaking ties by filing time
-3. Takes the top 15 moments
-4. Groups by room for readability
-5. Truncates to fit within 3,200 characters
+2. Ranks them by importance/emotional weight, then by filing time, and takes the
+   first 60 as candidates
+3. Looks at the text of those candidates and picks up to 15 moments: importance
+   first, then salience, then filing time
+4. Groups by room for readability, the room of the best drawer first
+5. Cuts the lowest-ranked moments at a limit of about 3,200 characters
 
 Step 1 asks the storage backend for the newest drawers directly when it can
 push the ordering into storage (pgvector does; it advertises
@@ -53,6 +55,26 @@ than the window the newest drawers may not all be in the running.
 [deploy-process]
   - Switched to blue-green deploys after the January outage  (session_2026-02-01.md)
 ```
+
+### Which moments Layer 1 picks
+
+Importance comes first. Salience decides among drawers of equal importance, and
+most drawers have none set. It is a few text checks, with no LLM call:
+
+- A drawer with a word that reports a result (shipped, fixed, decided, root cause)
+  comes before one without. The word list is short and English; a result in other
+  words or in another language is ranked by the next check.
+- A drawer that starts with a lowercase letter ranks lower, and so does one that
+  does not read as prose: many digits and signs, as in most JSON, logs and tables,
+  or a marker of tool output or a harness message.
+
+Exactly the same text in the same room of the same wing takes one line, the one
+of the copy that ranks highest. No other candidate is filtered out; its text only
+changes its rank.
+
+A drawer that is not among the 60 candidates is not considered. Copies count
+among the 60, so a palace with many of them can show fewer than 15 moments. What
+Layer 1 does not show stays in the palace.
 
 ## Layer 2: On-Demand Recall
 
