@@ -180,14 +180,25 @@ where
         Err(err) => return Err(err),
     };
     let palace = match config.as_ref().and_then(|value| value.get("palace_path")) {
-        Some(serde_json::Value::String(path)) => expand_user(PathBuf::from(path), home)?,
+        Some(serde_json::Value::String(path)) if !path.is_empty() => {
+            let path = expand_user(PathBuf::from(path), home)?;
+            // A relative path starts at the folder of config.json, not at the
+            // current one. has_root: "/palace" is not absolute on Windows.
+            if path.is_absolute() || path.has_root() {
+                path
+            } else {
+                absolute_lexical(config_dir.join(path))?
+            }
+        }
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => {
+            config_dir.join("palace")
+        }
         Some(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "configured palace_path must be a string; pass --db explicitly",
             ))
         }
-        None => config_dir.join("palace"),
     };
     Ok(palace.join("sqlite_exact.sqlite3"))
 }
@@ -509,6 +520,30 @@ mod path_tests {
         assert!(resolve(&[("MEMPALACE_CONFIG_DIR", &config)], Some(&home)).is_err());
         std::fs::write(config.join("config.json"), b"{broken").unwrap();
         assert!(resolve(&[("MEMPALACE_CONFIG_DIR", &config)], Some(&home)).is_err());
+    }
+
+    #[test]
+    fn configured_relative_palace_starts_at_the_config_folder() {
+        // Same rule as MempalaceConfig.palace_path in mempalace/config.py.
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let absolute = temp.path().join("absolute");
+        for (value, palace) in [
+            (serde_json::json!("mypalace"), config.join("mypalace")),
+            (serde_json::json!("../shared"), temp.path().join("shared")),
+            (serde_json::json!(absolute), absolute.clone()),
+            (serde_json::json!(""), config.join("palace")),
+            (serde_json::json!(null), config.join("palace")),
+        ] {
+            let body = serde_json::json!({ "palace_path": value }).to_string();
+            std::fs::write(config.join("config.json"), body).unwrap();
+            assert_eq!(
+                resolve(&[("MEMPALACE_CONFIG_DIR", &config)], None).unwrap(),
+                palace.join("sqlite_exact.sqlite3"),
+                "{value}"
+            );
+        }
     }
 
     #[test]

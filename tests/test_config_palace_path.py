@@ -1,8 +1,10 @@
-"""Tests for palace_path tilde expansion in MempalaceConfig."""
+"""Tests for how MempalaceConfig resolves palace_path."""
 
 import json
 import os
 import tempfile
+
+import pytest
 
 from mempalace.config import MempalaceConfig
 
@@ -81,3 +83,135 @@ def test_init_does_not_freeze_an_env_var_palace_path():
     assert "palace_path" not in saved
     later_cfg = MempalaceConfig(config_dir=config_dir)
     assert later_cfg.palace_path == os.path.join(config_dir, "palace")
+
+
+# ── A relative palace_path in config.json ─────────────────────────────
+
+
+def _relative_config(tmp_path, monkeypatch, value="mypalace"):
+    """A config dir whose file says ``value``, and an unrelated current folder."""
+    for name in ("MEMPALACE_PALACE_PATH", "MEMPALACE_PALACE", "MEMPAL_PALACE_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(json.dumps({"palace_path": value}), encoding="utf-8")
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    return config_dir, here
+
+
+def _make_palace(path):
+    """A folder every release recognises as a ChromaDB palace."""
+    path.mkdir(parents=True)
+    (path / "chroma.sqlite3").write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+
+
+def test_relative_palace_path_does_not_depend_on_the_current_folder(tmp_path, monkeypatch):
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    cfg = MempalaceConfig(config_dir=str(config_dir))
+
+    from_here = cfg.palace_path
+    monkeypatch.chdir(tmp_path)
+
+    assert from_here == cfg.palace_path == str(config_dir / "mypalace")
+    assert MempalaceConfig(config_dir=str(config_dir)).palace_path == from_here
+    # The files kept beside the palace follow it.
+    assert cfg.tunnel_file == str(config_dir / "tunnels.json")
+
+
+def test_relative_palace_path_collapses_parent_segments(tmp_path, monkeypatch):
+    config_dir, _ = _relative_config(tmp_path, monkeypatch, "../shared/palace")
+    cfg = MempalaceConfig(config_dir=str(config_dir))
+    assert cfg.palace_path == str(tmp_path / "shared" / "palace")
+
+
+def test_relative_palace_path_with_a_relative_config_dir(tmp_path, monkeypatch):
+    _relative_config(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    assert MempalaceConfig(config_dir="config").palace_path == str(tmp_path / "config" / "mypalace")
+
+
+def test_empty_palace_path_is_the_default_palace(tmp_path, monkeypatch):
+    """An empty value is "not set", as it is for the environment variables:
+    neither the current folder nor the config folder itself is the palace."""
+    config_dir, _ = _relative_config(tmp_path, monkeypatch, "")
+    assert MempalaceConfig(config_dir=str(config_dir)).palace_path == str(config_dir / "palace")
+
+
+def test_relative_environment_and_argument_stay_on_the_current_folder(tmp_path, monkeypatch):
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    cfg = MempalaceConfig(config_dir=str(config_dir), palace_path="mypalace")
+    assert cfg.palace_path == str(here / "mypalace")
+
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", "mypalace")
+    assert MempalaceConfig(config_dir=str(config_dir)).palace_path == str(here / "mypalace")
+
+
+def test_palace_left_in_the_current_folder_is_reported_once(tmp_path, monkeypatch, capsys):
+    """Earlier releases created the palace under the current folder. It is not
+    opened any more, so its owner has to be told where it is."""
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    _make_palace(here / "mypalace")
+
+    assert MempalaceConfig(config_dir=str(config_dir)).palace_path == str(config_dir / "mypalace")
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    # Also shown while --palace has that palace open, so not "is not being used".
+    assert f"no longer points to the palace at {here / 'mypalace'}:" in captured.err
+    assert json.dumps(str(here / "mypalace"), ensure_ascii=False) in captured.err
+    assert str(config_dir / "mypalace") in captured.err
+
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("backend", ["milvus", "pgvector", "qdrant"])
+def test_report_for_a_remote_backend_does_not_advise_the_full_path(
+    tmp_path, monkeypatch, capsys, backend
+):
+    """These backends key their tables on the path as it was written, and refuse
+    the same folder under its full path."""
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    (here / "mypalace").mkdir()
+    (here / "mypalace" / f"{backend}_backend.json").write_text("{}", encoding="utf-8")
+
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    err = capsys.readouterr().err
+    assert str(here / "mypalace") in err
+    assert 'mempalace --palace "mypalace"' in err
+    assert json.dumps(str(here / "mypalace"), ensure_ascii=False) not in err
+
+
+@pytest.mark.parametrize(
+    ("value", "argument"),
+    [("data\\mypalace", '"data\\mypalace"'), ("data\\", '"data\\\\"')],
+    ids=["inside", "at-the-end"],
+)
+def test_reported_command_passes_the_value_as_configured(
+    tmp_path, monkeypatch, capsys, value, argument
+):
+    """Windows shells do not undo a doubled backslash, and a server backend
+    refuses the palace under any other spelling. Only one right before the
+    closing quote has to be doubled, or it would escape that quote."""
+    config_dir, here = _relative_config(tmp_path, monkeypatch, value)
+    (here / value).mkdir(parents=True)
+    (here / value / "qdrant_backend.json").write_text("{}", encoding="utf-8")
+
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    assert f"with mempalace --palace {argument}, run from" in capsys.readouterr().err
+
+
+def test_no_report_when_the_new_location_holds_a_palace(tmp_path, monkeypatch, capsys):
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    _make_palace(here / "mypalace")
+    _make_palace(config_dir / "mypalace")
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    assert capsys.readouterr().err == ""
+
+
+def test_no_report_for_a_same_named_folder_that_is_not_a_palace(tmp_path, monkeypatch, capsys):
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    (here / "mypalace").mkdir()
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    assert capsys.readouterr().err == ""
