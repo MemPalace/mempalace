@@ -228,7 +228,7 @@ class TestColdStartDiagnostics:
         assert result.returncode == 0, f"stderr={result.stderr!r}"
         assert marker.read_text().split(",") == [
             "StreamHandler",
-            "FileHandler",
+            "_PrivateRotatingFileHandler",
         ], marker.read_text()
         log_path = tmp_path / "home_with_palace" / ".mempalace" / "mcp_server.log"
         assert log_path.exists(), "default logfile was not written into the palace root"
@@ -265,6 +265,96 @@ class TestColdStartDiagnostics:
         body = log_path.read_text(encoding="utf-8")
         assert "Uncaught exception" in body, body
         assert "RuntimeError: boom-1902" in body, body
+
+    def test_uncaught_exception_in_a_thread_reaches_the_default_log_file(self, tmp_path):
+        env_overrides = {
+            "MEMPALACE_LOG_FILE": None,
+            **self._clean_home_env(tmp_path, with_palace=True),
+        }
+        extra = (
+            "import threading\n"
+            "from mempalace import mcp_server  # noqa: F401\n"
+            "def _boom():\n"
+            "    raise RuntimeError('thread-boom-1902')\n"
+            "t = threading.Thread(target=_boom, name='boom-thread')\n"
+            "t.start()\n"
+            "t.join()\n"
+            "raise SystemExit(0)\n"
+        )
+        result = self._run_main(env_overrides, extra_code=extra)
+        assert result.returncode == 0, f"stderr={result.stderr!r}"
+        log_path = tmp_path / "home_with_palace" / ".mempalace" / "mcp_server.log"
+        body = log_path.read_text(encoding="utf-8")
+        assert "Uncaught exception in thread 'boom-thread'" in body, body
+        assert "RuntimeError: thread-boom-1902" in body, body
+
+    def test_embedding_host_keeps_its_own_crash_hooks(self, tmp_path):
+        """A host that configured logging before importing the server keeps its hooks."""
+        marker = tmp_path / "hooks.txt"
+        extra = (
+            "import logging, pathlib, sys, threading\n"
+            "logging.basicConfig(level=logging.WARNING)\n"
+            "def host_hook(*a): pass\n"
+            "def host_thread_hook(a): pass\n"
+            "sys.excepthook = host_hook\n"
+            "threading.excepthook = host_thread_hook\n"
+            "from mempalace import mcp_server  # noqa: F401\n"
+            f"pathlib.Path({str(marker)!r}).write_text("
+            "f'{sys.excepthook is host_hook},{threading.excepthook is host_thread_hook}'"
+            ")\n"
+            "raise SystemExit(0)\n"
+        )
+        result = self._run_main(
+            {"MEMPALACE_LOG_FILE": None, **self._clean_home_env(tmp_path, with_palace=True)},
+            extra_code=extra,
+        )
+        assert result.returncode == 0, f"stderr={result.stderr!r}"
+        assert marker.read_text() == "True,True"
+
+    def test_standalone_server_installs_crash_hooks(self, tmp_path):
+        marker = tmp_path / "hooks.txt"
+        extra = (
+            "import pathlib, sys, threading\n"
+            "from mempalace import mcp_server\n"
+            f"pathlib.Path({str(marker)!r}).write_text("
+            "f'{sys.excepthook is mcp_server._log_uncaught},"
+            "{threading.excepthook is mcp_server._log_uncaught_in_thread}'"
+            ")\n"
+            "raise SystemExit(0)\n"
+        )
+        result = self._run_main(
+            {"MEMPALACE_LOG_FILE": None, **self._clean_home_env(tmp_path)}, extra_code=extra
+        )
+        assert result.returncode == 0, f"stderr={result.stderr!r}"
+        assert marker.read_text() == "True,True"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_default_log_file_is_owner_only_and_rotates(self, tmp_path):
+        """Like hook.log: 0o600, also for a file an earlier version left wider, and after rotation."""
+        marker = tmp_path / "log.txt"
+        env_overrides = {
+            "MEMPALACE_LOG_FILE": None,
+            **self._clean_home_env(tmp_path, with_palace=True),
+        }
+        log_path = tmp_path / "home_with_palace" / ".mempalace" / "mcp_server.log"
+        log_path.write_text("left by an older server\n")
+        log_path.chmod(0o644)
+        extra = (
+            "import logging, pathlib\n"
+            "from mempalace import mcp_server\n"
+            "h = [x for x in logging.getLogger().handlers"
+            " if isinstance(x, mcp_server._PrivateRotatingFileHandler)][0]\n"
+            "h.doRollover()\n"
+            f"pathlib.Path({str(marker)!r}).write_text(f'{{h.maxBytes}},{{h.backupCount}}')\n"
+            "raise SystemExit(0)\n"
+        )
+        result = self._run_main(env_overrides, extra_code=extra)
+        assert result.returncode == 0, f"stderr={result.stderr!r}"
+        assert marker.read_text() == f"{5 * 1024 * 1024},1"
+        backup = log_path.with_name("mcp_server.log.1")
+        assert "left by an older server" in backup.read_text()
+        assert (log_path.stat().st_mode & 0o777) == 0o600
+        assert (backup.stat().st_mode & 0o777) == 0o600
 
     def test_log_file_set_attaches_file_handler_and_persists_startup_line(self, tmp_path):
         log_path = tmp_path / "mcp.log"
