@@ -248,20 +248,27 @@ def tool_event_ack(
 
 
 def tool_exact_text_put(source: str, record_id: str, content: str):
+    """Store an immutable local record without embedding."""
     _call_logstream(lambda ls: ls.put_exact_text(source, record_id, content))
     return {"success": True}
 
 
 def tool_exact_text_get(source: str, record_id: str):
+    """Fetch one local record, distinguishing missing from empty."""
     content = _call_logstream(lambda ls: ls.get_exact_text(source, record_id))
     return {"found": content is not None, "content": content}
 
 
 def tool_exact_text_get_many(records: list):
-    return {"contents": _call_logstream(lambda ls: ls.get_exact_text_many(records))}
+    """Return ordered records or a retryable size error."""
+    try:
+        return {"contents": _call_logstream(lambda ls: ls.get_exact_text_many(records))}
+    except ExactTextBatchTooLarge:
+        return {"success": False, "error": "exact_text_batch_too_large"}
 
 
 def tool_exact_text_delete_source(source: str):
+    """Remove all local exact texts under a single source."""
     deleted = _call_logstream(lambda ls: ls.delete_exact_text_source(source))
     return {"success": True, "deleted": deleted}
 

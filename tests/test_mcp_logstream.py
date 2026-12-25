@@ -630,3 +630,21 @@ def test_exact_text_tools_delete_only_the_requested_source(patched_server):
     assert deleted == {"success": True, "deleted": 1}
     gone = _result(_call(patched_server, "mempalace_exact_text_get", args))
     assert gone == {"found": False, "content": None}
+
+
+def test_light_exact_text_round_trip(patched_server, monkeypatch):
+    from mempalace import mcp_light_server as light
+
+    ref = {"source": "src", "record_id": "r"}
+    query = light.tool_palace_query
+    execute = light.tool_palace_exec
+    assert execute({"action": "exact_text_put", **ref, "content": " x "}) == {"success": True}
+    assert query({"target": "exact_text_get", **ref}) == {"found": True, "content": " x "}
+    assert query({"target": "exact_text_get_many", "records": [ref]}) == {"contents": [" x "]}
+    ls = next(iter(patched_server._logstream_by_path.values()))
+    monkeypatch.setattr(ls, "max_artifact_bytes", 3)
+    result = _result(
+        _call(patched_server, "mempalace_exact_text_get_many", {"records": [ref, ref]})
+    )
+    assert result["error"] == "exact_text_batch_too_large"
+    assert execute({"action": "exact_text_delete_source", "source": "src"})["deleted"] == 1

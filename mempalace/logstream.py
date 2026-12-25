@@ -104,6 +104,16 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{stamp}_{secrets.token_hex(6)}"
 
 
+class ExactTextBatchTooLarge(ValueError):
+    """The caller must request fewer exact texts at once."""
+
+
+def _exact_key(value, field: str) -> str:
+    if _sanitize_routing(value, field) != value:
+        raise ValueError(f"{field} must not require normalization")
+    return value
+
+
 def _sanitize_routing(value, field_name: str, required: bool = True) -> Optional[str]:
     """Validate a short routing field (stream, room, agent, correlation_id).
 
@@ -1012,8 +1022,8 @@ class Logstream:
 
     def put_exact_text(self, source: str, record_id: str, content: str) -> None:
         """Commit local exact text under an immutable, source-scoped ID."""
-        source = _sanitize_routing(source, "source")
-        record_id = _sanitize_routing(record_id, "record_id")
+        source = _exact_key(source, "source")
+        record_id = _exact_key(record_id, "record_id")
         if not isinstance(content, str) or len(content.encode("utf-8")) > self.max_artifact_bytes:
             raise ValueError("Invalid exact-text content or size")
         with self._lock, self._conn() as conn:
@@ -1029,11 +1039,13 @@ class Logstream:
                 raise ValueError("Exact-text ID already refers to different content")
 
     def get_exact_text(self, source: str, record_id: str) -> Optional[str]:
+        """Return verbatim text or None for a missing key."""
         return self.get_exact_text_many([{"source": source, "record_id": record_id}])[0]
 
     def get_exact_text_many(self, records: list[dict]) -> list[Optional[str]]:
-        if not isinstance(records, list) or len(records) > 500:
-            raise ValueError("Expected at most 500 exact-text references")
+        """Read in request order, counting duplicates against the UTF-8 byte budget."""
+        if not isinstance(records, list) or len(records) > MAX_LIST_LIMIT:
+            raise ValueError(f"Expected at most {MAX_LIST_LIMIT} exact-text references")
         if not records:
             return []
         values = []
@@ -1043,27 +1055,34 @@ class Logstream:
             values.extend(
                 (
                     position,
-                    _sanitize_routing(record.get("source"), "source"),
-                    _sanitize_routing(record.get("record_id"), "record_id"),
+                    _exact_key(record.get("source"), "source"),
+                    _exact_key(record.get("record_id"), "record_id"),
                 )
             )
         placeholders = ", ".join(["(?, ?, ?)"] * len(records))
+        # Sorting joined content in SQLite would materialize the entire batch.
+        contents: list[Optional[str]] = [None] * len(records)
+        remaining = self.max_artifact_bytes
         with self._lock:
-            rows = (
-                self._conn()
-                .execute(
-                    f"""WITH requested(position, source, id) AS (VALUES {placeholders})
-                SELECT exact_text.content FROM requested
-                LEFT JOIN exact_text USING (source, id)
-                ORDER BY requested.position""",
-                    values,
-                )
-                .fetchall()
+            rows = self._conn().execute(
+                f"""WITH requested(position, source, id) AS (VALUES {placeholders})
+                SELECT requested.position, exact_text.content FROM requested
+                JOIN exact_text USING (source, id)""",
+                values,
             )
-        return [row["content"] for row in rows]
+            try:
+                for position, content in rows:
+                    remaining -= len(content.encode("utf-8"))
+                    if remaining < 0:
+                        raise ExactTextBatchTooLarge("Request a smaller exact-text batch")
+                    contents[position] = content
+            finally:
+                rows.close()
+        return contents
 
     def delete_exact_text_source(self, source: str) -> int:
-        source = _sanitize_routing(source, "source")
+        """Delete only this exact source and return the number of records removed."""
+        source = _exact_key(source, "source")
         with self._lock, self._conn() as conn:
             return conn.execute("DELETE FROM exact_text WHERE source = ?", (source,)).rowcount
 

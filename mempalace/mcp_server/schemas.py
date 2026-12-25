@@ -1133,13 +1133,13 @@ TOOLS = {
         "handler": tool_exact_text_get,
     },
     "mempalace_exact_text_get_many": {
-        "description": "Fetch up to 500 exact texts in request order, using null for missing records.",
+        "description": f"Fetch up to {MAX_LIST_LIMIT} exact texts in order. Missing entries are null. Split requests on exact_text_batch_too_large.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "records": {
                     "type": "array",
-                    "maxItems": 500,
+                    "maxItems": MAX_LIST_LIMIT,
                     "items": {
                         "type": "object",
                         "properties": {

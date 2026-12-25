@@ -693,6 +693,9 @@ Acknowledge an event: appends a new `event.ack` routed back to the original writ
 Commit local UTF-8 text without embedding. Pass `source` (string), `record_id`
 (string), and `content` (string, up to 4 MiB by default). Retrying an identical
 write succeeds. An existing ID with different content is rejected.
+All four operations require nonempty keys of at most 256 characters. Leading
+or trailing whitespace, control characters and lone surrogates are rejected.
+Keys are never silently trimmed.
 
 **Returns:** `{ success: true }`
 
@@ -712,6 +715,9 @@ Read up to 500 exact-text records in one call. Pass `records`, an array of
 `{ source, record_id }` objects with string fields.
 
 **Returns:** `{ contents }`. Entries follow request order, with `null` for missing records.
+The combined UTF-8 content, including duplicates, must fit the artifact size
+limit (4 MiB by default). On `{ success: false, error: "exact_text_batch_too_large" }`,
+split the request into smaller batches. No partial results are returned.
 
 ---
 

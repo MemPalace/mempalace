@@ -1,6 +1,11 @@
 # Lightweight MCP Integration & Palace Query Language (PQL)
 
-The **MemPalace Lightweight MCP Server** reduces the MCP tool surface from **51 separate tools down to 3 high-density tools** (`palace_query`, `palace_exec`, `palace_coordinate`). This saves **>80–90% of schema context tokens** on every AI interaction. The full server also exposes the local exact-text tools.
+The **MemPalace Lightweight MCP Server** reduces the MCP tool surface from **51 separate tools down to 3 high-density tools** (`palace_query`, `palace_exec`, `palace_coordinate`).
+
+For local exact text, use structured JSON. Pass `target: "exact_text_get"` or
+`target: "exact_text_get_many"` to `palace_query`. Pass `action: "exact_text_put"`
+or `action: "exact_text_delete_source"` to `palace_exec`. Use the same arguments
+and [limits as the full server](../reference/mcp-tools.md).
 
 ---
 
