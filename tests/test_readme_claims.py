@@ -115,6 +115,7 @@ TOOL_COUNT_CLAIM_FILES = {
     "website/reference/mcp-tools.md": 1,
     "website/reference/modules.md": 1,
     "mempalace/cli/parser.py": 1,
+    "mempalace/instructions/help.md": 1,
     "mempalace/instructions_cli.py": 1,
     "mempalace/mcp_light_server.py": 1,
 }
@@ -361,6 +362,13 @@ class TestNoUnlistedTools:
             f"Add sections for these to "
             f"{MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)}."
         )
+
+    def test_help_instructions_list_every_tool_once(self):
+        """`mempalace instructions help` prints this list to agents."""
+        listed = re.findall(
+            r"^- (mempalace_\w+) -- \S", _read(MEMPALACE_PKG / "instructions" / "help.md"), re.M
+        )
+        assert sorted(listed) == sorted(_tools_dict_keys())
 
 
 # ---------------------------------------------------------------------------
@@ -726,6 +734,14 @@ class TestDialectNotLossless:
             "dialect.py docstring still claims 'lossless' somewhere. "
             "AAAK is lossy — remove any positive lossless claims."
         )
+
+    def test_compress_help_makes_no_ratio_claim(self):
+        """docs/HISTORY.md retracts "30x lossless compression"; `mempalace
+        compress` prints the ratio it measured instead."""
+        src = _read(MEMPALACE_PKG / "cli" / "parser.py")
+        block = src.split('"compress",', 1)[1].split("add_argument", 1)[0]
+        assert "lossy" in block
+        assert not re.search(r"\d+x", block)
 
 
 # ---------------------------------------------------------------------------

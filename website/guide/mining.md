@@ -12,7 +12,9 @@ Scans code, docs, and notes. Respects `.gitignore` by default.
 mempalace mine ~/projects/myapp
 ```
 
-Each file becomes a drawer, tagged with a wing (project name) and room (topic). Rooms are auto-detected from your folder structure during `mempalace init`.
+Each file is split into one or more drawers of up to 800 characters, tagged with a wing (project name) and room (topic). Rooms are auto-detected from your folder structure during `mempalace init`.
+
+Neighbouring drawers from one file overlap: each starts with about the last 100 characters of the one before, so text near a cut keeps some context on both sides. Both can match the same search, which looks like a duplicate but is not one. [`chunk_overlap`](/guide/configuration#global-config) sets the length; `0` turns the overlap off.
 
 Options:
 ```bash
