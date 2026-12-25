@@ -1,6 +1,6 @@
 [project]
 name = "mempalace"
-version = "3.12.0"
+version = "3.12.1"
 description = "Give your AI a memory — mine projects and conversations into a searchable palace. No API key required."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,7 +34,10 @@ dependencies = [
     # needs no extra pip command. The 300 MB ONNX model itself is
     # lazy-downloaded on first use, not at install time.
     "huggingface_hub>=0.20",
-    "tokenizers>=0.15",
+    # tokenizers 1.0 removed Tokenizer.enable_truncation / enable_padding,
+    # which both chromadb's built-in ONNX embedder and the embeddinggemma
+    # path call. Capped until both work against the 1.x API.
+    "tokenizers>=0.15,<1",
     "numpy>=1.24",
     # Tier 6a content-date extraction uses dateutil for natural-language
     # date parsing (filename + content body branches). It happens to install
