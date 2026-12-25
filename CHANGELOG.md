@@ -459,6 +459,11 @@ changes.
   reader's budget.** Layer 1 now falls back to the collection after a failed
   read if time remains in the hook. A read that is still running at its
   deadline continues to stop wake-up from starting a second read.
+- **Layer 1 prints the room of its highest-ranked drawer first.** Rooms were
+  printed in alphabetical order before the limit of about 3,200 characters, so
+  the highest-ranked drawer could be cut because its room name sorted late, while
+  lower-ranked ones stayed. Rooms now print in the order of their highest-ranked
+  drawer. (#1629)
 - **ONNX Runtime's telemetry is off.**
   - **The problem:** ONNX Runtime 1.29+ sends 1DS telemetry from its Linux
     and macOS wheels: a process with an embedding session open contacted

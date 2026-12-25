@@ -330,6 +330,19 @@ def test_layer1_cap_covers_room_lines():
     assert "more in L3 search" in result
 
 
+def test_layer1_size_cap_cuts_the_lowest_ranked_room():
+    """Rooms print in the order of their best drawer, not of the alphabet."""
+    result = _layer1_story(
+        ["chatter " * 8, "the outcome " * 5],
+        [{"room": "aaa", "importance": 1}, {"room": "zzz", "importance": 5}],
+        max_chars=100,
+    )
+    assert "[zzz]" in result
+    assert "the outcome" in result
+    assert "chatter" not in result
+    assert "more in L3 search" in result
+
+
 def test_layer1_renders_a_room_name_stored_with_newlines():
     """Palaces mined before room names were validated can still hold one."""
     result = _layer1_story(["a memory"], [{"room": "notes\n## x"}])
