@@ -1280,25 +1280,7 @@ def compute_hallways_for_wing(
     # Read → materialize → write in one transaction under the hallway lock,
     # so a concurrent writer cannot replace the wing from the same snapshot.
     with _hallway_file_lock(config), _writing(config) as conn:
-        # A pair's stored record is the row with the id the pair gets now,
-        # or one stored under another id: reversed entity order or a
-        # spelling since merged into a file. The latter are found by pair
-        # here; the last row of a pair, by rowid, wins.
-        moved: dict = {}
-        for rowid, hallway_id, entity_a, entity_b in conn.execute(
-            "SELECT rowid, id, entity_a, entity_b FROM hallways WHERE wing = ? ORDER BY rowid",
-            (wing,),
-        ):
-            key = tuple(
-                sorted(
-                    [
-                        file_keys.get(str(entity_a), str(entity_a)),
-                        file_keys.get(str(entity_b), str(entity_b)),
-                    ]
-                )
-            )
-            if hallway_id != _hallway_id(wing, *key):
-                moved[key] = rowid
+        moved = _moved_rows(conn, wing, file_keys)
         conn.execute("CREATE TEMP TABLE kept (id TEXT PRIMARY KEY)")
 
         created: list[dict] = []
@@ -1370,6 +1352,32 @@ def compute_hallways_for_wing(
         )
 
     return created
+
+
+def _moved_rows(conn: sqlite3.Connection, wing: str, file_keys: dict[str, str]) -> dict:
+    """``{pair: rowid}`` of the wing's records stored under another id than the pair's.
+
+    A pair's stored record is the row with the id the pair gets now, or one
+    stored under another id: reversed entity order or a spelling since merged
+    into a file. Only the latter are returned; the last row of a pair, by
+    rowid, wins.
+    """
+    moved: dict = {}
+    for rowid, hallway_id, entity_a, entity_b in conn.execute(
+        "SELECT rowid, id, entity_a, entity_b FROM hallways WHERE wing = ? ORDER BY rowid",
+        (wing,),
+    ):
+        key = tuple(
+            sorted(
+                [
+                    file_keys.get(str(entity_a), str(entity_a)),
+                    file_keys.get(str(entity_b), str(entity_b)),
+                ]
+            )
+        )
+        if hallway_id != _hallway_id(wing, *key):
+            moved[key] = rowid
+    return moved
 
 
 def _preserved_dynamics(raw: str) -> dict:
