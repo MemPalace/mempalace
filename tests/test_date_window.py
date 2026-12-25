@@ -10,7 +10,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from mempalace import timeutil
-from mempalace.date_window import filed_at_in_window, parse_date_bound, parse_window
+from mempalace.date_window import (
+    filed_at_in_window,
+    parse_date_bound,
+    parse_window,
+    window_text_bounds,
+    window_text_core,
+)
 
 UTC = timezone.utc
 
@@ -127,3 +133,46 @@ class TestFiledAtInWindow:
         )
         assert filed_at_in_window(legacy, since, before)
         assert filed_at_in_window(current, since, before)
+
+
+class TestWindowTextBounds:
+    """The text ranges SQL readers narrow by, against the exact comparison."""
+
+    VALUES = [
+        (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=7 * step))
+        .astimezone(timezone(timedelta(hours=offset)))
+        .isoformat()
+        for step in range(40)
+        for offset in (-12, 0, 14)
+    ] + ["2026-01-05", "2026-01-05 09:30:00", "2026-01-05T09:30", "2026-01-06T00:00:00Z"]
+
+    @pytest.mark.parametrize(
+        "since, before",
+        [
+            ("2026-01-05", "2026-01-06"),
+            ("2026-01-03T13:45:00+05:30", "2026-01-10T01:00:00-08:00"),
+            ("2026-01-05", None),
+            (None, "2026-01-05"),
+            ("0001-01-01", "2026-01-05"),
+            ("2026-01-05", "9999-12-31"),
+        ],
+    )
+    def test_core_is_inside_the_window_and_bounds_are_outside_it(self, since, before):
+        window = parse_window(since, before)
+        lower, upper = window_text_bounds(*window)
+        core_lower, core_upper = window_text_core(*window)
+        for value in self.VALUES:
+            inside = filed_at_in_window(value, *window)
+            if inside:
+                assert (lower is None or lower <= value) and (upper is None or value < upper)
+            if core_lower <= value < core_upper:
+                assert inside, value
+
+    @pytest.mark.parametrize("since, before", [("9999-12-31", None), (None, "0001-01-01")])
+    def test_core_off_the_calendar_matches_nothing(self, since, before):
+        lower, upper = window_text_core(*parse_window(since, before))
+        assert not any(lower <= value < upper for value in [*self.VALUES, "9999-12-31"])
+
+    def test_core_leaves_text_that_is_no_date_to_the_exact_test(self):
+        lower, upper = window_text_core(datetime(2026, 1, 1), None)
+        assert not lower <= "unknown" < upper

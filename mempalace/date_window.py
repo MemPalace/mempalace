@@ -17,7 +17,7 @@ Semantics:
   silently include rows of unknown age.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from .timeutil import localize, parse_iso, parse_timestamp
@@ -81,3 +81,47 @@ def filed_at_in_window(
     if before_dt is not None and filed_dt >= localize(before_dt):
         return False
     return True
+
+
+def _utc_day(dt: datetime, shift: int, off_calendar):
+    """ISO date of ``dt``'s UTC day plus ``shift`` days, or ``off_calendar``."""
+    try:
+        return (localize(dt).astimezone(timezone.utc) + timedelta(days=shift)).date().isoformat()
+    except OverflowError:
+        return off_calendar
+
+
+def window_text_bounds(
+    since_dt: Optional[datetime], before_dt: Optional[datetime]
+) -> tuple[Optional[str], Optional[str]]:
+    """``(lower, upper)`` text bounds holding every ``filed_at`` in the window.
+
+    For readers that can range-compare the stored text through an index:
+    ``lower <= filed_at < upper`` keeps everything ``filed_at_in_window``
+    accepts, plus up to two days either side, so the caller still applies that
+    test to what comes back. The bounds are whole days because ISO-8601
+    spellings of one instant (bare date, space separator, ``Z`` or an offset)
+    only share the ``YYYY-MM-DD`` prefix, and a stored date can sit up to a day
+    either side of the instant's UTC date. A side is ``None`` when it is open
+    or falls off the calendar (``before="9999-12-31"`` as "no upper bound").
+    """
+    return (
+        None if since_dt is None else _utc_day(since_dt, -1, None),
+        None if before_dt is None else _utc_day(before_dt, 2, None),
+    )
+
+
+def window_text_core(
+    since_dt: Optional[datetime], before_dt: Optional[datetime]
+) -> tuple[str, str]:
+    """``(lower, upper)`` text bounds that lie wholly inside the window.
+
+    A timestamp with ``lower <= filed_at < upper`` needs no parsing to be known
+    in-window; only the days around each bound do. An open side takes any text
+    that starts with a digit, and a window without such days gives bounds that
+    match nothing.
+    """
+    return (
+        "0" if since_dt is None else _utc_day(since_dt, 2, ":"),
+        ":" if before_dt is None else _utc_day(before_dt, -1, "0"),
+    )

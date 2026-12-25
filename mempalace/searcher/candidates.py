@@ -7,16 +7,13 @@ def _candidate_pool_size(n_results: int, date_window_active: bool) -> int:
     """Rerank-pool size for the drawer vector query.
 
     Without a date window this is the historical ``n_results * 3``
-    over-fetch. With one, the window filters the pool AFTER retrieval
-    (ChromaDB rejects string operands for ``$gte``/``$lt``, so ``filed_at``
-    can't be range-filtered server-side), and a narrow window over a large
-    palace would starve a 3x pool even though matching drawers exist —
-    recall is the design requirement. Widen to ``n_results * 15``, capped
-    at 500 (the ceiling the filter-fallback path already uses) — except
-    the pool never drops below ``n_results`` itself, or an oversized
-    request could return fewer rows than an unfiltered query would.
-    ``date_filter_pool_truncated`` in the response flags a full pool so a
-    capped result is never silent.
+    over-fetch. With one, the first query is still over the whole scope and
+    the window filters its pool, which is enough for a window most drawers
+    are in. Widen to ``n_results * 15``, capped at 500 (the ceiling the
+    filter-fallback path already uses) — except the pool never drops below
+    ``n_results`` itself, or an oversized request could return fewer rows
+    than an unfiltered query would. When that pool holds too few in-window
+    drawers, ``_fetch_in_window`` ranks the window's drawers alone.
     """
     if not date_window_active:
         return n_results * 3
@@ -34,8 +31,8 @@ def _candidate_pool_limits(
 ) -> tuple[int, int]:
     """Return vector-query and pre-enrichment candidate limits.
 
-    Date-window searches retain the wider current-develop pool because the
-    timestamp constraint is applied after retrieval. The normal vector path
+    Date-window searches use the wider pool of ``_candidate_pool_size``
+    because its first query ignores the window. The normal vector path
     also remains at least four times wide through closet enrichment. Union
     mode keeps only the requested top vector candidates before lexical merge.
     """
@@ -410,17 +407,16 @@ def _search_result_envelope(
     before,
     hits: list,
     candidates_fetched: int,
-    pool_size: int,
-    date_window_active: bool,
+    window_incomplete: bool = False,
     stats: dict = None,
     distance_metric: str = None,
 ) -> dict:
     """Assemble the ``search_memories`` response dict.
 
-    When a date window is active and the widened candidate pool came back
-    full, drawers beyond the pool never got a chance to match the window —
-    ``date_filter_pool_truncated`` flags it so a thin result under a date
-    filter is never mistaken for "that's all there was". ``stats`` adds what
+    ``window_incomplete`` means the date window was only applied to a capped
+    pool ranked without it (see ``_fetch_in_window``), so in-window drawers
+    beyond the pool were never seen. ``date_filter_pool_truncated`` says so:
+    a thin result must not read as "that's all there was". ``stats`` adds what
     a filter dropped (``filtered_by_max_distance``) or a candidate source
     that failed (``candidate_strategy_fallback``). ``distance_metric`` names
     the scale each hit's raw ``distance`` is on.
@@ -439,7 +435,7 @@ def _search_result_envelope(
     }
     if distance_metric:
         result["distance_metric"] = distance_metric
-    if date_window_active and candidates_fetched >= pool_size:
+    if window_incomplete:
         result["date_filter_pool_truncated"] = True
     if stats:
         result.update(stats)

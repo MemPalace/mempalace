@@ -20,7 +20,6 @@ import math
 import os
 import re
 import sqlite3
-from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -36,6 +35,7 @@ from ..backends.chroma_sqlite import (
     _decoded_rows,
     _filtered_candidate_rows,
     _fts_candidate_rows,
+    _in_window_sql,
     _match_sql,
     _newest_row_ids,
 )
@@ -72,7 +72,7 @@ from ..search_util import (
     palace_wing_aliases,
 )
 from ..stored_text import decode_record, encode_filter
-from ..timeutil import localize, recency_key
+from ..timeutil import recency_key
 
 logger = logging.getLogger(__name__)
 

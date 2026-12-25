@@ -107,6 +107,42 @@ def _query_drawers_with_filter_fallback(
         }
 
 
+def _fetch_in_window(col, fetch, metadatas_of, *, pool_size, wanted, window) -> tuple:
+    """``(result, incomplete)``: the best candidates inside a date window.
+
+    ``fetch(**scope)`` runs one backend read for up to ``pool_size`` rows. The
+    first read ignores ``window``. Its rows are ranked, so once ``wanted`` of
+    them are in the window they are the window's best and nothing is missing;
+    a window most drawers are in costs no more than no window. Otherwise
+    closer drawers from other dates may have filled the pool, and the read is
+    repeated over the window's drawers only. That includes a pool that came
+    back short, which is no proof that it held every match: a vector index can
+    fail to reach some drawers, and lexical reads cap the rows they score.
+
+    ``incomplete`` is true when the repeat fails, and when a backend without
+    ``supports_filed_window`` filled the first pool; both keep that pool.
+    ``window`` is ``(since_dt, before_dt)``, or ``None`` for no window. Callers
+    still drop the rows outside it.
+    """
+    result = fetch()
+    if window is None:
+        return result, False
+    metadatas = metadatas_of(result)
+    inside = sum(filed_at_in_window((meta or {}).get("filed_at"), *window) for meta in metadatas)
+    if inside >= wanted:
+        return result, False
+    if "supports_filed_window" in _backend_capabilities(col):
+        try:
+            return fetch(filed_window=window), False
+        except Exception:
+            logger.warning(
+                "Search inside the date window failed; filtering the ranked pool instead",
+                exc_info=True,
+            )
+            return result, True
+    return result, len(metadatas) >= pool_size
+
+
 def _backend_capabilities(col) -> frozenset:
     backend = getattr(col, "_backend", None)
     if backend is None:
@@ -114,6 +150,59 @@ def _backend_capabilities(col) -> frozenset:
         backend = getattr(inner, "_backend", None) if inner is not None else None
     caps = getattr(backend, "capabilities", None) if backend is not None else None
     return caps if isinstance(caps, (set, frozenset)) else frozenset()
+
+
+def _query_drawers_in_window(
+    drawers_col,
+    dkwargs,
+    query,
+    n_results,
+    wing,
+    room,
+    source_file=None,
+    *,
+    window,
+    wanted,
+) -> tuple:
+    """The drawer vector query under an optional date window (``_fetch_in_window``)."""
+    if window is not None and "supports_filed_window" in _backend_capabilities(drawers_col):
+        # Embedded here so a repeated read does not embed the query again.
+        from ..backends.embedding_wrapper import _embed_texts
+
+        dkwargs = {key: value for key, value in dkwargs.items() if key != "query_texts"}
+        dkwargs["query_embeddings"] = _embed_texts([query], query=True)
+
+    def fetch(**scope):
+        if scope:
+            return drawers_col.query(**dkwargs, **scope)
+        return _query_drawers_with_filter_fallback(
+            drawers_col, dkwargs, query, n_results, wing, room, source_file
+        )
+
+    return _fetch_in_window(
+        drawers_col,
+        fetch,
+        lambda results: _first_or_empty(results, "metadatas"),
+        pool_size=dkwargs["n_results"],
+        wanted=wanted,
+        window=window,
+    )
+
+
+def _lexical_in_window(drawers_col, *, query, pool_size, wanted, where, window) -> tuple:
+    """Lexical candidates under an optional date window (``_fetch_in_window``)."""
+    return _fetch_in_window(
+        drawers_col,
+        lambda **scope: drawers_col.lexical_search(
+            query=query, n_results=pool_size, where=where or None, **scope
+        ),
+        lambda result: [
+            getattr(hit, "metadata", None) for hit in getattr(result, "hits", None) or []
+        ],
+        pool_size=pool_size,
+        wanted=wanted,
+        window=window,
+    )
 
 
 def _closet_boosts(closets_col, *, query: str, n_results: int, where: dict) -> dict:
@@ -217,10 +306,13 @@ def _lexical_only_search(
     where = build_where_filter(wing, room, source_file, col=drawers_col)
     pool_size = max(n_results * 3, n_results) if date_window_active else n_results
     try:
-        lex = drawers_col.lexical_search(
+        lex, window_incomplete = _lexical_in_window(
+            drawers_col,
             query=query,
-            n_results=pool_size,
-            where=where or None,
+            pool_size=pool_size,
+            wanted=n_results,
+            where=where,
+            window=(since_dt, before_dt) if date_window_active else None,
         )
     except UnsupportedCapabilityError:
         return _search_error_result(
@@ -267,8 +359,7 @@ def _lexical_only_search(
         before=before,
         hits=hits,
         candidates_fetched=len(raw_hits),
-        pool_size=pool_size,
-        date_window_active=date_window_active,
+        window_incomplete=window_incomplete,
     )
     envelope["strategy"] = "lexical"
     return envelope
@@ -315,9 +406,9 @@ def search_memories(
             results) — ``[since, before)`` window semantics shared with
             ``list_drawers``: compared as instants (see ``date_window``), drawers
             with missing/unparseable ``filed_at`` excluded while a bound is
-            active. Filtering happens after retrieval (ChromaDB rejects
-            string operands for ``$gte``/``$lt``), so the candidate pool is
-            widened via ``_candidate_pool_size`` — see
+            active. When better-ranked drawers from other dates fill the
+            candidate pool, the window's drawers are ranked on their own; a
+            backend that cannot do that sets
             ``date_filter_pool_truncated`` in the response.
         before: Optional exclusive ISO upper bound; see ``since``.
         n_results: Max results to return.
@@ -443,6 +534,10 @@ def search_memories(
         _candidate_pool_limits(candidate_strategy, n_results, date_window_active),
         _pool_scale,
     )
+    # The pool this search would rank without a window.
+    wanted, _ = _scaled_pool_limits(
+        _candidate_pool_limits(candidate_strategy, n_results), _pool_scale
+    )
     try:
         dkwargs = {
             "query_texts": [query],
@@ -451,8 +546,16 @@ def search_memories(
         }
         if where:
             dkwargs["where"] = where
-        drawer_results = _query_drawers_with_filter_fallback(
-            drawers_col, dkwargs, query, n_results, wing, room, source_file
+        drawer_results, window_incomplete = _query_drawers_in_window(
+            drawers_col,
+            dkwargs,
+            query,
+            n_results,
+            wing,
+            room,
+            source_file,
+            window=(since_dt, before_dt) if date_window_active else None,
+            wanted=min(wanted, pool_size),
         )
     except Exception as e:
         # The configured embedding function could not be built: the
@@ -591,8 +694,7 @@ def search_memories(
         before=before,
         hits=hits,
         candidates_fetched=candidates_fetched,
-        pool_size=pool_size,
-        date_window_active=date_window_active,
+        window_incomplete=window_incomplete,
         stats=stats,
         distance_metric=metric,
     )

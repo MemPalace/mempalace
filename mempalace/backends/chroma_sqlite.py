@@ -16,6 +16,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Iterable, Iterator, Optional
 
+from ..date_window import filed_at_in_window, window_text_bounds, window_text_core
 from ..lexical import tokenize
 from ..stored_text import FLAG, decode_record, decode_value, encode_filter, encode_where
 from ..timeutil import recency_floor, recency_key
@@ -149,6 +150,80 @@ def _match_sql(equalities, row_id: str, alias: str = "w") -> tuple[str, list]:
         for _, values in equalities
     )
     return sql, [part for key, values in equalities for part in (key, *values)]
+
+
+def _filed_window_sql(conn, window, value: str = "fw.string_value") -> tuple[str, list]:
+    """Predicate: the metadata row ``fw`` is a ``filed_at`` inside ``window``.
+
+    ``window`` is ``(since_dt, before_dt)``. Chroma refuses string operands for
+    ``$gte``/``$lt``, so the date window is evaluated here. The text range uses
+    the ``(key, string_value)`` index. On the days around each bound the text
+    does not settle it, and ``filed_at_in_window`` is called from SQL, so no
+    drawer of a neighbouring day takes a candidate slot.
+    """
+    conn.create_function("filed_in_window", 1, lambda text: filed_at_in_window(text, *window))
+    sql, params = "fw.key = 'filed_at'", []
+    for op, bound in zip((">=", "<"), window_text_bounds(*window)):
+        if bound is not None:
+            sql += f" AND {value} {op} ?"
+            params.append(bound)
+    sql += f" AND (({value} >= ? AND {value} < ?) OR filed_in_window({value}))"
+    return sql, [*params, *window_text_core(*window)]
+
+
+def _in_window_sql(conn, window, row_id: str) -> tuple[str, list]:
+    """``AND EXISTS`` clause: the row ``row_id`` was filed inside ``window``.
+
+    Empty when ``window`` is ``None``.
+    """
+    if window is None:
+        return "", []
+    # ``+`` keeps SQLite on the ``(id, key)`` lookup. Through the filed_at index
+    # it would walk the whole window again for every row tested.
+    sql, params = _filed_window_sql(conn, window, "+fw.string_value")
+    return (
+        f" AND EXISTS (SELECT 1 FROM embedding_metadata fw WHERE fw.id = {row_id} AND {sql})",
+        params,
+    )
+
+
+def sqlite_ids_filed_in_window(
+    palace_path: str,
+    collection_name: str,
+    window,
+    where: Optional[dict] = None,
+    *,
+    expected_collection_id: Optional[str] = None,
+) -> list[str]:
+    """Stored ids of the drawers filed inside ``window`` that match ``where``.
+
+    Raises ``sqlite3.Error`` when the read fails, when queued writes have not
+    reached the metadata tables, or when ``where`` is not string equalities:
+    a caller must not mistake any of those for an empty window.
+    """
+    equalities = _string_equalities(where)
+    if equalities is None:
+        raise sqlite3.NotSupportedError("the date window supports string equality filters only")
+    with _ready_snapshot(palace_path, collection_name) as snapshot:
+        if snapshot is None:
+            raise MetadataRecoveryPending("metadata recovery pending; use collection reader")
+        conn = snapshot[0]
+        _require_collection_identity(conn, collection_name, expected_collection_id)
+        window_sql, window_params = _filed_window_sql(conn, window)
+        match_sql, match_params = _match_sql(
+            [(key, tuple(encode_filter(v) for v in values)) for key, values in equalities], "e.id"
+        )
+        # Driven from the filed_at index, so a narrow window reads its own rows.
+        rows = conn.execute(
+            f"""
+            SELECT e.embedding_id FROM embedding_metadata fw
+            CROSS JOIN embeddings e ON e.id = fw.id
+            WHERE {window_sql} AND e.segment_id = ?
+            {match_sql}
+            """,
+            (*window_params, snapshot[1][1], *match_params),
+        )
+        return [row[0] for row in rows]
 
 
 def _equality_sizes(conn, equalities) -> list[int]:
@@ -486,7 +561,7 @@ _LEXICAL_DIRECT_MAX = 5_000
 
 
 def _small_collection_matches(
-    conn, collection_name: str, tokens: list[str], limit: Optional[int]
+    conn, collection_name: str, tokens: list[str], limit: Optional[int], filed_window=None
 ) -> Optional[list[int]]:
     """Row ids of a small collection that the full-text index would match.
 
@@ -498,20 +573,32 @@ def _small_collection_matches(
     it, on any term as a case-insensitive substring. Rows matching rarer
     terms go first, newest first among equals, so a ``limit`` keeps the rows
     the BM25 re-rank would score highest. ``None`` when the collection is
-    larger than that.
+    larger than that. With ``filed_window``, only the rows filed inside it
+    are counted and read.
     """
+    source = """collections c
+            JOIN segments s ON s.collection = c.id
+            CROSS JOIN embeddings e ON e.segment_id = s.id"""
+    window_sql, window_params = "", []
+    if filed_window is not None:
+        # Driven from the filed_at index, so a narrow window reads its own rows.
+        source = """embedding_metadata fw
+            CROSS JOIN embeddings e ON e.id = fw.id
+            JOIN segments s ON e.segment_id = s.id
+            JOIN collections c ON s.collection = c.id"""
+        window_sql, window_params = _filed_window_sql(conn, filed_window)
+        window_sql = f"AND {window_sql}"
     row_ids = [
         row[0]
         for row in conn.execute(
-            """
+            f"""
             SELECT e.id
-            FROM collections c
-            JOIN segments s ON s.collection = c.id
-            CROSS JOIN embeddings e ON e.segment_id = s.id
+            FROM {source}
             WHERE c.name = ?
+            {window_sql}
             LIMIT ?
             """,
-            (collection_name, _LEXICAL_DIRECT_MAX + 1),
+            (collection_name, *window_params, _LEXICAL_DIRECT_MAX + 1),
         )
     ]
     if len(row_ids) > _LEXICAL_DIRECT_MAX:
@@ -544,7 +631,9 @@ def _small_collection_matches(
     return picked if limit is None else picked[:limit]
 
 
-def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], limit: int):
+def _lexical_recency_rows(
+    conn, collection_name: str, where: Optional[dict], limit: int, filed_window=None
+):
     """Decode recency candidates in batches, applying scope before any cap.
 
     Short terms and unavailable FTS still need the entire scoped corpus for
@@ -552,8 +641,10 @@ def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], lim
     Use the caller's transaction for both scoring passes and keep the existing
     timestamp order (or id order on older schemas), including stable score ties.
     """
-    limit_sql = "" if where else "LIMIT ?"
-    params = (collection_name,) + (() if where else (limit,))
+    window_sql, window_params = _in_window_sql(conn, filed_window, "e.id")
+    scoped = where or filed_window
+    limit_sql = "" if scoped else "LIMIT ?"
+    params = (collection_name, *window_params) + (() if scoped else (limit,))
 
     def newest(order):
         return conn.execute(
@@ -563,6 +654,7 @@ def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], lim
             JOIN segments s ON e.segment_id = s.id
             JOIN collections c ON s.collection = c.id
             WHERE c.name = ?
+            {window_sql}
             ORDER BY {order}
             {limit_sql}
             """,
@@ -589,13 +681,15 @@ def _sqlite_lexical_stream(
     where: Optional[dict],
     limit: int,
     expected_collection_id: Optional[str] = None,
+    filed_window=None,
 ):
     """Yield a repeatable decoded-row iterator factory on one read snapshot.
 
     Preserve the historical candidate population and order. Scoped searches
     must consider every match, but need not keep all documents/metadata in
     memory. Each pass decodes at most256 rows at a time. The small-collection
-    selector remains bounded by ``_LEXICAL_DIRECT_MAX``.
+    selector remains bounded by ``_LEXICAL_DIRECT_MAX``. ``filed_window`` is a
+    scope like ``where``, applied before a row is decoded.
     """
     db_path = _db_file(palace_path)
     if db_path is None:
@@ -610,16 +704,18 @@ def _sqlite_lexical_stream(
             raise CollectionIdentityChanged("collection identity is unavailable") from exc
         raise
     tokens = [t for t in tokenize(query) if len(t) >= 3]
+    scoped = where or filed_window
 
     def rows():
         row_ids = None
         recency = not tokens
         if tokens:
             row_ids = _small_collection_matches(
-                conn, collection_name, tokens, None if where else limit
+                conn, collection_name, tokens, None if scoped else limit, filed_window
             )
         if row_ids is None and tokens:
-            limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
+            limit_sql = "" if scoped else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
+            window_sql, window_params = _in_window_sql(conn, filed_window, "e.id")
             try:
                 cursor = conn.execute(
                     f"""
@@ -630,9 +726,11 @@ def _sqlite_lexical_stream(
                         JOIN collections c ON s.collection = c.id
                         WHERE embedding_fulltext_search MATCH ?
                           AND c.name = ?
+                        {window_sql}
                         {limit_sql}
                         """,
-                    (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
+                    (" OR ".join(tokens), collection_name, *window_params)
+                    + (() if scoped else (limit,)),
                 )
             except sqlite3.Error:
                 recency = True
@@ -644,7 +742,7 @@ def _sqlite_lexical_stream(
                     cursor.close()
                 return  # A clean FTS miss must not select unrelated recent rows.
         if recency:
-            yield from _lexical_recency_rows(conn, collection_name, where, limit)
+            yield from _lexical_recency_rows(conn, collection_name, where, limit, filed_window)
             return
         for start in range(0, len(row_ids or []), 256):
             yield from _decoded_rows(conn, row_ids[start : start + 256], where)

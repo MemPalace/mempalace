@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+from ..date_window import filed_at_in_window, window_text_bounds
 from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     decode_record,
@@ -1069,6 +1070,7 @@ class SQLiteExactCollection(BaseCollection):
         where=None,
         where_document=None,
         include=None,
+        filed_window=None,
     ) -> QueryResult:
         if query_texts is not None:
             raise ValueError(
@@ -1095,6 +1097,10 @@ class SQLiteExactCollection(BaseCollection):
             ids, mat, norms = self._rank_vectors(
                 cur, collection_id, where=where, where_document=where_document
             )
+            if filed_window is not None and ids:
+                filed = self._ids_filed_in_window(cur, collection_id, filed_window)
+                keep = [i for i, doc_id in enumerate(ids) if doc_id in filed]
+                ids, mat, norms = [ids[i] for i in keep], mat[keep], norms[keep]
 
             for query_vector in query_embeddings:
                 q = _as_vector_array(query_vector)
@@ -1154,6 +1160,23 @@ class SQLiteExactCollection(BaseCollection):
             distances=outer_dists,
             embeddings=outer_embeds if spec.embeddings else None,
         )
+
+    @staticmethod
+    def _ids_filed_in_window(cur, collection_id: int, window) -> set[str]:
+        """Ids of the records filed inside ``window``, ``(since_dt, before_dt)``."""
+        # Spelled like the filed_at index so the planner can use it.
+        ts = _json_field_sql("filed_at", locus_columns=False)
+        sql = f"SELECT id, {ts} FROM documents WHERE collection_id = ?"
+        params: list = [collection_id]
+        for op, bound in zip((">=", "<"), window_text_bounds(*window)):
+            if bound is not None:
+                sql += f" AND {ts} {op} ?"
+                params.append(bound)
+        return {
+            doc_id
+            for doc_id, filed_at in cur.execute(sql, params)
+            if filed_at_in_window(filed_at, *window)
+        }
 
     def _rank_vectors(
         self,
@@ -1630,13 +1653,28 @@ class SQLiteExactCollection(BaseCollection):
             ).fetchall()
         return {str(decode_value(key)): int(count) for key, count in rows if key is not None}
 
-    def lexical_search(self, *, query: str, n_results: int = 10, where: Optional[dict] = None):
+    def lexical_search(
+        self,
+        *,
+        query: str,
+        n_results: int = 10,
+        where: Optional[dict] = None,
+        filed_window=None,
+    ):
         validate_where(where)
         with self._cursor() as cur:
-            hits = self._lexical_search_fts(cur, query=query, n_results=n_results, where=where)
+            hits = self._lexical_search_fts(
+                cur, query=query, n_results=n_results, where=where, filed_window=filed_window
+            )
             if hits is not None:
                 return LexicalResult(hits=hits)
             rows = self._rows(cur, where=where)
+        if filed_window is not None:
+            rows = [
+                row
+                for row in rows
+                if filed_at_in_window(row["metadata"].get("filed_at"), *filed_window)
+            ]
         scores = bm25_scores(query, [row["document"] for row in rows])
         scored = [
             LexicalHit(
@@ -1651,7 +1689,9 @@ class SQLiteExactCollection(BaseCollection):
         scored.sort(key=lambda hit: hit.score, reverse=True)
         return LexicalResult(hits=scored[:n_results])
 
-    def _lexical_search_fts(self, cur, *, query: str, n_results: int, where: Optional[dict]):
+    def _lexical_search_fts(
+        self, cur, *, query: str, n_results: int, where: Optional[dict], filed_window=None
+    ):
         if not self._fts_available(cur):
             return None
         tokens = [t for t in tokenize(query) if len(t) >= 2]
@@ -1660,9 +1700,10 @@ class SQLiteExactCollection(BaseCollection):
         fts_query = " OR ".join(tokens)
         collection_id = self._collection_id(cur)
         try:
-            limit_sql = "" if where else "LIMIT ?"
+            scoped = where or filed_window
+            limit_sql = "" if scoped else "LIMIT ?"
             params = (fts_query, collection_id)
-            if not where:
+            if not scoped:
                 params = (*params, max(n_results * 5, n_results))
             rows = cur.execute(
                 f"""
@@ -1677,6 +1718,9 @@ class SQLiteExactCollection(BaseCollection):
         except sqlite3.Error:
             logger.debug("sqlite_exact FTS query failed; using Python lexical scan", exc_info=True)
             return None
+        if filed_window is not None:
+            filed = self._ids_filed_in_window(cur, collection_id, filed_window)
+            rows = [row for row in rows if row[0] in filed]
         if not rows:
             return []
         ids = [row[0] for row in rows]
@@ -1808,6 +1852,7 @@ class SQLiteExactBackend(BaseBackend):
             "supports_metadata_filters",
             "supports_metadata_facets",
             "supports_lexical_search",
+            "supports_filed_window",
             "local_mode",
         }
     )

@@ -911,6 +911,13 @@ class BaseBackend(ABC):
 
     name: ClassVar[str]
     spec_version: ClassVar[str] = "1.0"
+    #: ``supports_filed_window``: ``query()`` and ``lexical_search()`` accept
+    #: ``filed_window=(since_dt, before_dt)`` (either side may be ``None``) and
+    #: rank only the records whose ``filed_at`` satisfies
+    #: ``date_window.filed_at_in_window``, together with ``where``. They raise
+    #: rather than return a partial answer when they cannot apply it. Without
+    #: the token, search applies the dates after ranking and tells the caller
+    #: when the answer may be incomplete.
     capabilities: ClassVar[frozenset[str]] = frozenset()
     #: The space ``query()`` reports ``distances`` in (RFC 001 §2.1).
     #: One of ``"cosine"`` | ``"l2"`` | ``"ip"``. The contract for the

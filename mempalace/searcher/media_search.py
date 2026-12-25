@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from functools import partial
 from pathlib import Path
 
 from ..backends.base import CollectionNotInitializedError, PalaceNotFoundError
@@ -40,6 +41,7 @@ def search_with_media(
     from . import (
         _beyond_max_distance,
         _distance_to_similarity,
+        _fetch_in_window,
         _result_date_fields,
         _search_result_envelope,
         build_where_filter,
@@ -94,20 +96,29 @@ def search_with_media(
             )
         candidates = []
         fetched = 0
-        pool_full = False
+        window_incomplete = False
         for result_type, col in collections:
             count = col.count()
             if not count:
                 continue
-            raw = col.query(
+            query_drawers = partial(
+                col.query,
                 query_embeddings=query_vectors,
                 n_results=min(pool_size, count),
                 where=build_where_filter(wing, room, source_file, col=col) or None,
                 include=["documents", "metadatas", "distances"],
             )
+            raw, incomplete = _fetch_in_window(
+                col,
+                query_drawers,
+                lambda result: result["metadatas"][0],
+                pool_size=pool_size,
+                wanted=n_results,
+                window=(since_dt, before_dt) if date_active else None,
+            )
+            window_incomplete = window_incomplete or incomplete
             ids = raw["ids"][0]
             fetched += len(ids)
-            pool_full = pool_full or len(ids) >= pool_size
             for record_id, text, metadata, distance in zip(
                 ids, raw["documents"][0], raw["metadatas"][0], raw["distances"][0]
             ):
@@ -162,8 +173,7 @@ def search_with_media(
             before=before,
             hits=[item[2] for item in candidates[:n_results]],
             candidates_fetched=fetched,
-            pool_size=pool_size,
-            date_window_active=date_active and pool_full,
+            window_incomplete=window_incomplete,
         )
         result["ranking"] = "shared_cosine"
         result["query_task"] = query_task

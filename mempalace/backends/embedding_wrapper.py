@@ -253,7 +253,9 @@ class EmbeddingCollection(BaseCollection):
         where: Optional[dict] = None,
         where_document: Optional[dict] = None,
         include: Optional[list[str]] = None,
+        **scope,
     ):
+        # ``scope``: ``filed_window``, for the backends that advertise it.
         if query_texts is not None and query_embeddings is None:
             query_embeddings = _embed_texts(_as_list(query_texts), query=True)
             query_texts = None
@@ -264,6 +266,7 @@ class EmbeddingCollection(BaseCollection):
             where=where,
             where_document=where_document,
             include=include,
+            **scope,
         )
 
     def get(
@@ -293,8 +296,10 @@ class EmbeddingCollection(BaseCollection):
     def health(self):
         return self._inner.health()
 
-    def lexical_search(self, *, query: str, n_results: int = 10, where: Optional[dict] = None):
-        return self._inner.lexical_search(query=query, n_results=n_results, where=where)
+    def lexical_search(
+        self, *, query: str, n_results: int = 10, where: Optional[dict] = None, **scope
+    ):
+        return self._inner.lexical_search(query=query, n_results=n_results, where=where, **scope)
 
     def get_recent(
         self,

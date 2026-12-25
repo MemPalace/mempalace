@@ -39,6 +39,7 @@ from ._inproc_sqlite import (
     palace_db_lock,
 )
 from ._magic import has_sqlite_magic
+from ._numpy import np
 from ._sidecar import EMBEDDER_SIDECAR_FILENAME, read_embedder_sidecar, write_embedder_sidecar
 from .base import (
     BaseBackend,
@@ -52,6 +53,7 @@ from .base import (
     PalaceNotFoundError,
     PalaceRef,
     QueryResult,
+    UnsupportedCapabilityError,
     _IncludeSpec,
     initialize_last_modified_metadata,
     validate_write_batch,
@@ -73,6 +75,7 @@ from .chroma_sqlite import (
     sqlite_diary_rows as sqlite_diary_rows,
     sqlite_documents_for_ids as sqlite_documents_for_ids,
     sqlite_drawer_rows as sqlite_drawer_rows,
+    sqlite_ids_filed_in_window,
     sqlite_iter_metadata,
     sqlite_lexical_rows,
     sqlite_list_id_metadata as sqlite_list_id_metadata,
@@ -2826,6 +2829,22 @@ def _validate_list_batch(ids, documents, metadatas, embeddings) -> None:
         )
 
 
+# Up to this many ids are ranked by reading their vectors, not through the
+# index. Reading 1,000 takes about 0.15 s, and the cost grows with the count.
+_EXACT_RANK_MAX_IDS = 1_000
+
+
+def _distances_to(query, vectors, metric: str):
+    """Distance of each row of ``vectors`` from ``query`` on Chroma's scale for ``metric``."""
+    if metric == "l2":
+        return ((vectors - query) ** 2).sum(axis=1)
+    dots = vectors @ query
+    if metric == "ip":
+        return 1.0 - dots
+    norms = np.linalg.norm(vectors, axis=1) * np.linalg.norm(query)
+    return 1.0 - dots / np.maximum(norms, np.finfo(np.float32).tiny)
+
+
 class ChromaCollection(BaseCollection):
     """Thin adapter translating ChromaDB dict returns into typed results.
 
@@ -3191,6 +3210,7 @@ class ChromaCollection(BaseCollection):
         where=None,
         where_document=None,
         include=None,
+        filed_window=None,
     ) -> QueryResult:
         if getattr(self, "_require_embeddings", False) and query_texts is not None:
             raise ValueError("caller-vector collection requires query_embeddings")
@@ -3223,12 +3243,24 @@ class ChromaCollection(BaseCollection):
             kwargs["query_texts"] = query_texts
         if query_embeddings is not None:
             kwargs["query_embeddings"] = query_embeddings
-        if where is not None:
-            kwargs["where"] = encode_where(where)
-        if where_document is not None:
-            raw = self._query_document_filtered(where_document, **kwargs)
+        if filed_window is not None:
+            if query_embeddings is None or where_document is not None:
+                raise UnsupportedCapabilityError(
+                    "filed_window needs query_embeddings and no where_document"
+                )
+            ids = self._ids_filed_in_window(filed_window, where)
+            if not ids:
+                return QueryResult.empty(
+                    num_queries=len(chosen), embeddings_requested=spec.embeddings
+                )
+            raw = self._query_ids(ids, **kwargs)
         else:
-            raw = self._call(lambda collection: collection.query(**kwargs))
+            if where is not None:
+                kwargs["where"] = encode_where(where)
+            if where_document is not None:
+                raw = self._query_document_filtered(where_document, **kwargs)
+            else:
+                raw = self._call(lambda collection: collection.query(**kwargs))
 
         num_queries = (
             len(query_texts)
@@ -3264,6 +3296,59 @@ class ChromaCollection(BaseCollection):
                 if spec.embeddings and embeddings_raw is not None
                 else None
             ),
+        )
+
+    def _query_ids(self, ids, *, query_embeddings, n_results, include) -> dict:
+        """Chroma's ``query`` response ranked over the stored ``ids`` only.
+
+        A search of the vector index restricted to few ids can miss them: it
+        walks the graph through the other drawers, and a node that walk does
+        not reach is not returned. So up to ``_EXACT_RANK_MAX_IDS`` ids are
+        ranked by reading their vectors, and so are more when the index
+        returned fewer than were asked for.
+        """
+        if len(ids) > _EXACT_RANK_MAX_IDS:
+            raw = self._call(
+                lambda collection: collection.query(
+                    ids=ids, query_embeddings=query_embeddings, n_results=n_results, include=include
+                )
+            )
+            if all(len(found) >= min(n_results, len(ids)) for found in raw["ids"]):
+                return raw
+        metric = self.distance_metric
+        queries = np.asarray(query_embeddings, dtype=np.float32)
+        best: list[list[tuple[float, str]]] = [[] for _ in queries]
+        for start in range(0, len(ids), _EXACT_RANK_MAX_IDS):
+            chunk = ids[start : start + _EXACT_RANK_MAX_IDS]
+            page = self._call(lambda c, chunk=chunk: c.get(ids=chunk, include=["embeddings"]))
+            if not page["ids"]:
+                continue
+            vectors = np.asarray(page["embeddings"], dtype=np.float32)
+            for query, row in zip(queries, best):
+                distances = _distances_to(query, vectors, metric)
+                nearest = np.argsort(distances, kind="stable")[:n_results]
+                row.extend((float(distances[i]), page["ids"][i]) for i in nearest)
+                row.sort()
+                del row[n_results:]
+        stored = [field for field in include if field != "distances"]
+        wanted = list(dict.fromkeys(drawer_id for row in best for _, drawer_id in row))
+        page = self._call(lambda c: c.get(ids=wanted, include=stored))
+        at = {drawer_id: index for index, drawer_id in enumerate(page["ids"])}
+        rows = [[(dist, drawer_id) for dist, drawer_id in row if drawer_id in at] for row in best]
+        raw = {field: [[page[field][at[i]] for _, i in row] for row in rows] for field in stored}
+        raw["ids"] = [[drawer_id for _, drawer_id in row] for row in rows]
+        raw["distances"] = [[dist for dist, _ in row] for row in rows]
+        return raw
+
+    def _ids_filed_in_window(self, filed_window, where) -> list[str]:
+        if self._palace_path is None:
+            raise UnsupportedCapabilityError("the date window needs the palace database")
+        return sqlite_ids_filed_in_window(
+            self._palace_path,
+            self._collection_name(),
+            filed_window,
+            where,
+            expected_collection_id=self._fast_read_identity(),
         )
 
     def get(
@@ -3464,6 +3549,7 @@ class ChromaCollection(BaseCollection):
         query: str,
         n_results: int = 10,
         where: Optional[dict] = None,
+        filed_window=None,
     ) -> LexicalResult:
         """Return lexical BM25 candidates for this collection.
 
@@ -3472,9 +3558,13 @@ class ChromaCollection(BaseCollection):
         reads ``chroma.sqlite3`` directly and remains Chroma-only.
         """
         validate_where(where)
-        sqlite_hits = self._lexical_search_via_sqlite(query=query, n_results=n_results, where=where)
+        sqlite_hits = self._lexical_search_via_sqlite(
+            query=query, n_results=n_results, where=where, filed_window=filed_window
+        )
         if sqlite_hits is not None:
             return LexicalResult(hits=sqlite_hits)
+        if filed_window is not None:
+            raise UnsupportedCapabilityError("the date window needs the palace database")
 
         # Directly-constructed ChromaCollection test doubles may not carry a
         # palace path. Keep lexical_search usable in that shape, but normal
@@ -3527,6 +3617,7 @@ class ChromaCollection(BaseCollection):
         n_results: int,
         where: Optional[dict],
         max_candidates: int = 500,
+        filed_window=None,
     ) -> Optional[list[LexicalHit]]:
         if not self._palace_path:
             return None
@@ -3534,7 +3625,7 @@ class ChromaCollection(BaseCollection):
         if not collection_name:
             return []
         expected_collection_id = self._fast_read_identity()
-        if where and n_results >= 0:
+        if (where or filed_window) and n_results >= 0:
             if n_results == 0:
                 return []
             try:
@@ -3545,9 +3636,12 @@ class ChromaCollection(BaseCollection):
                     where=where,
                     limit=max(max_candidates, n_results),
                     expected_collection_id=expected_collection_id,
+                    filed_window=filed_window,
                 ) as rows:
                     return self._rank_lexical_stream(query, rows, n_results) if rows else []
             except sqlite3.Error:
+                if filed_window is not None:
+                    raise  # an unreadable window is not an empty one
                 return []
         rows = sqlite_lexical_rows(
             self._palace_path,
@@ -3823,6 +3917,7 @@ class ChromaBackend(BaseBackend):
             "supports_contains_fast",
             "supports_lexical_search",
             "supports_recency_order",
+            "supports_filed_window",
             "local_mode",
         }
     )

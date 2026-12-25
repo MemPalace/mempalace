@@ -1395,9 +1395,9 @@ class TestSearchMemoriesDateFilter:
         assert "error" in result
         assert "since" in result["error"]
 
-    def test_pool_truncated_flag_set_when_widened_pool_full(self, palace_path):
-        # n_results=1 -> widened pool = 15; seed 16 in-window drawers so the
-        # backend returns a full pool and the honesty flag must fire.
+    def test_pool_truncated_flag_absent_when_pool_is_full_of_window_drawers(self, palace_path):
+        # n_results=1 -> widened pool = 15, and 16 in-window drawers fill it.
+        # The pool is ranked, so what it left out is weaker, not hidden.
         from mempalace.palace import get_collection
 
         col = get_collection(palace_path, create=True)
@@ -1417,7 +1417,7 @@ class TestSearchMemoriesDateFilter:
         result = search_memories(
             "standup deploy status", palace_path, n_results=1, since="2026-04-01"
         )
-        assert result.get("date_filter_pool_truncated") is True
+        assert "date_filter_pool_truncated" not in result
         assert result["total_before_filter"] >= 15
 
     def test_pool_truncated_flag_absent_on_small_corpus(self, palace_path, seeded_collection):
@@ -1443,15 +1443,16 @@ class TestSearchMemoriesDateFilter:
         assert result.get("fallback") == "bm25_only_via_sqlite"
         assert len(result["results"]) == 4
 
-    def test_bm25_fallback_pool_truncated_flag(self, palace_path, seeded_collection):
-        # Direct call with a tiny max_candidates: the FTS page comes back
-        # full under an active window -> the same honesty flag as the
-        # vector path; without a window the key stays absent.
+    def test_bm25_fallback_full_page_is_not_a_truncated_window(
+        self, palace_path, seeded_collection
+    ):
+        # A tiny max_candidates: the page comes back full, but the window is
+        # applied in SQL before that cut, so it hides nothing by date.
         from datetime import datetime
 
         from mempalace.searcher import _bm25_only_via_sqlite
 
-        truncated = _bm25_only_via_sqlite(
+        result = _bm25_only_via_sqlite(
             "authentication database frontend sprint",
             palace_path,
             n_results=2,
@@ -1459,14 +1460,8 @@ class TestSearchMemoriesDateFilter:
             since_dt=datetime(2026, 1, 1),
             before_dt=None,
         )
-        assert truncated.get("date_filter_pool_truncated") is True
-        unwindowed = _bm25_only_via_sqlite(
-            "authentication database frontend sprint",
-            palace_path,
-            n_results=2,
-            max_candidates=2,
-        )
-        assert "date_filter_pool_truncated" not in unwindowed
+        assert len(result["results"]) == 2
+        assert "date_filter_pool_truncated" not in result
 
     def test_union_strategy_respects_window(self, palace_path, seeded_collection):
         # The out-of-window drawer has the strongest lexical signal for the
