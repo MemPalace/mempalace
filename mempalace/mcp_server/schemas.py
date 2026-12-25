@@ -734,8 +734,7 @@ TOOLS = {
                 "updated_by": {
                     "type": "string",
                     "description": (
-                        "Most recent editor; omitted on an edit clears prior attribution "
-                        "(optional)"
+                        "Most recent editor; omitted on an edit clears prior attribution (optional)"
                     ),
                 },
             },
