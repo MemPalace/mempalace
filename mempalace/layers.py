@@ -263,27 +263,44 @@ def _without_bookkeeping(docs, metas) -> tuple[list, list]:
 _MAX_QUERY_POOL = 1000
 
 
-def _get_drawer_rows(col, kwargs: dict, n: int, max_scan: int = 2000) -> tuple[list, list, bool]:
-    """Page ``col.get`` until ``n`` drawers that are not bookkeeping rows.
+def _recent_drawer_rows(col, where, n: int, max_scan: int = 2000) -> tuple[list, list, bool]:
+    """The ``n`` most recently filed drawers of a scope, newest first.
 
-    Returns ``(docs, metas, capped)``. The scan stops at the end of the scope or
-    after ``max_scan`` rows; ``capped`` says it stopped there short of ``n``.
+    Returns ``(docs, metas, capped)``. Drawers without a ``filed_at`` come last
+    and ties keep a stable order. A backend that orders by date in storage is
+    asked for ``n`` rows, and for more only while bookkeeping rows leave the
+    page short; ``capped`` says that stopped at ``max_scan`` rows. On any other
+    backend every id and date in the scope is read before the ``n`` documents:
+    the rows it lists first are not its newest.
     """
-    docs, metas = [], []
-    offset = 0
-    page = max(n, 500)
-    while len(docs) < n:
-        if offset >= max_scan:
-            return docs, metas, True
-        batch = col.get(**kwargs, limit=page, offset=offset)
-        batch_docs = batch.get("documents") or []
-        kept_docs, kept_metas = _without_bookkeeping(batch_docs, batch.get("metadatas") or [])
-        docs.extend(kept_docs)
-        metas.extend(kept_metas)
-        if len(batch_docs) < page:
-            break
-        offset += len(batch_docs)
-    return docs[:n], metas[:n], False
+    if n <= 0:
+        return [], [], False
+    capabilities = getattr(getattr(col, "_backend", None), "capabilities", ())
+    if "supports_recency_order" in (capabilities or ()):
+        pool = n
+        while True:
+            rows = col.get_recent(limit=pool, where=where, include=["documents", "metadatas"])
+            docs, metas = _without_bookkeeping(rows.documents, rows.metadatas)
+            if len(docs) >= n or len(rows.ids) < pool:
+                return docs[:n], metas[:n], False
+            if pool >= max_scan:
+                return docs, metas, True
+            pool = min(pool * 4, max_scan)
+
+    rows = col.get_all_rows(where=where, include=["metadatas"])
+    dated = [
+        (recency_key((meta or {}).get("filed_at")), drawer_id)
+        for drawer_id, meta in zip(rows.ids, rows.metadatas)
+        if not is_bookkeeping(meta)
+    ]
+    dated.sort(key=lambda row: row[0], reverse=True)
+    chosen = [drawer_id for _, drawer_id in dated[:n]]
+    if not chosen:
+        return [], [], False
+    page = col.get(ids=chosen, include=["documents", "metadatas"])
+    found = dict(zip(page.ids, zip(page.documents, page.metadatas)))
+    kept = [found[drawer_id] for drawer_id in chosen if drawer_id in found]
+    return [doc for doc, _ in kept], [meta for _, meta in kept], False
 
 
 def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
@@ -588,7 +605,7 @@ class Layer2:
     """
     ~200-500 tokens per retrieval.
     Loaded when a specific topic or wing comes up in conversation.
-    Queries ChromaDB with a wing/room filter.
+    Shows the most recently filed drawers of a wing and/or room.
     """
 
     def __init__(self, palace_path: str = None):
@@ -596,20 +613,16 @@ class Layer2:
         self.palace_path = palace_path or cfg.palace_path
 
     def retrieve(self, wing: str = None, room: str = None, n_results: int = 10) -> str:
-        """Retrieve drawers filtered by wing and/or room."""
+        """The newest drawers by ``filed_at``, filtered by wing and/or room."""
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
             return _read_open_failure(exc)
 
-        where = build_where_filter(wing, room, col=col)
-
-        kwargs = {"include": ["documents", "metadatas"]}
-        if where:
-            kwargs["where"] = where
+        where = build_where_filter(wing, room, col=col) or None
 
         try:
-            docs, metas, capped = _get_drawer_rows(col, kwargs, n_results)
+            docs, metas, capped = _recent_drawer_rows(col, where, n_results)
         except Exception as e:
             return f"Retrieval error: {e}"
 

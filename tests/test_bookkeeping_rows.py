@@ -133,19 +133,26 @@ def test_layers_fill_their_page_past_bookkeeping_rows(crowded):
 
 def test_layer2_stops_its_scan_and_says_so(monkeypatch):
     from mempalace import layers
+    from mempalace.backends.base import GetResult
 
-    calls = []
+    limits = []
 
     class _AllRegistry:
-        def get(self, **kwargs):
-            calls.append(kwargs)
-            n = kwargs["limit"]
+        class _backend:
+            capabilities = frozenset({"supports_recency_order"})
+
+        def get_recent(self, *, limit, where, include):
+            limits.append(limit)
             meta = {"wing": "w", "room": "_registry", "ingest_mode": "registry"}
-            return {"documents": ["[registry] x"] * n, "metadatas": [meta] * n}
+            return GetResult(
+                ids=[f"r{i}" for i in range(limit)],
+                documents=["[registry] x"] * limit,
+                metadatas=[meta] * limit,
+            )
 
     monkeypatch.setattr(layers, "_open_for_read", lambda _path: _AllRegistry())
     out = layers.Layer2(palace_path="unused").retrieve(wing="w", n_results=5)
-    assert len(calls) <= 4
+    assert len(limits) <= 6 and max(limits) == 2000
     assert "stopped after scanning 2000 rows" in out
 
 
