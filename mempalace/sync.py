@@ -15,10 +15,11 @@ import logging
 import os
 import stat as stat_module
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Callable, Final, Literal, NamedTuple, Optional, TypedDict
 
-from .config import wing_aliases
+from .config import normalize_wing_name, wing_aliases
 from .metadata_types import is_bookkeeping
 from .miner import GitignoreMatcher, _project_wing, is_gitignored, load_gitignore_matcher
 from .palace import (
@@ -139,7 +140,8 @@ def _load_project_excludes(directory: Path, cache: dict) -> Optional[_ProjectExc
 
     A config the mine would stop on, or whose ``exclude_patterns`` is not a
     list of strings, is a ``problem`` and not a rule: nothing is removed on
-    the strength of a file that could not be understood.
+    the strength of a file that could not be understood. An unquoted number
+    or date is the text the mine makes of it.
     """
     import yaml
 
@@ -159,13 +161,20 @@ def _load_project_excludes(directory: Path, cache: dict) -> Optional[_ProjectExc
         patterns = config.get("exclude_patterns") or []
         if isinstance(patterns, str):
             patterns = [patterns]
-        if not isinstance(patterns, list) or not all(
-            isinstance(p, (str, int)) and not isinstance(p, bool) for p in patterns
-        ):
+        if not isinstance(patterns, list):
             raise ValueError("exclude_patterns is not a list of strings")
+        for number, entry in enumerate(patterns, start=1):
+            if isinstance(entry, bool) or not isinstance(entry, (str, int, float, date)):
+                raise ValueError(
+                    f"entry {number} of exclude_patterns is a {type(entry).__name__}, not a string"
+                )
+        wing = config.get("wing")
+        if wing is None:
+            # The name the mine falls back to, without its "Invalid wing" line.
+            wing = normalize_wing_name(directory.name) or "project"
         cache[directory] = _ProjectExcludes(
             path,
-            wing=_project_wing(config.get("wing"), directory),
+            wing=_project_wing(wing, directory),
             matcher=GitignoreMatcher.from_patterns(directory, patterns),
         )
     except Exception as exc:  # noqa: BLE001 - any unreadable config keeps the drawers
@@ -175,7 +184,7 @@ def _load_project_excludes(directory: Path, cache: dict) -> Optional[_ProjectExc
 
 
 def _excluded_by_project(
-    source_file: str, wing: Optional[str], project_roots: list, cache: dict
+    source_file: str, wing: Optional[str], cache: dict
 ) -> tuple[bool, Optional[_ProjectExcludes], list]:
     """Whether the project a drawer was mined from now excludes its source.
 
@@ -187,8 +196,12 @@ def _excluded_by_project(
     wing, so a config counts for a drawer only when it names that wing. A
     repository commonly excludes ``packages/foo/`` because ``foo`` is mined
     on its own; its pattern must not remove what that mine filed. When
-    several configs between the root and the file name the wing, all of them
-    have to exclude the source, and one that cannot be read keeps it.
+    several configs above the file name the wing, all of them have to exclude
+    the source, and one that cannot be read keeps it.
+
+    Every folder above the file is asked, not only those up to the pass's
+    root. A root is the nearest ``.git`` or ``.gitignore``, or a folder named
+    by hand, and the mined folder can be above it.
 
     Patterns are matched against the file alone, not first against its
     directories: the two differ only for a file named by a ``!`` pattern
@@ -198,14 +211,9 @@ def _excluded_by_project(
         src = Path(source_file).resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         return False, None, []
-    root = _resolve_project_root(src, project_roots)
-    if root is None:
-        return False, None, []
-
-    directories = [d for d in src.parents if d == root or root in d.parents]
     configs = [
         config
-        for d in directories
+        for d in src.parents
         if (config := _matcher_under_current_identity(d, cache, load=_load_project_excludes))
     ]
     unusable = [config for config in configs if config.problem]
@@ -505,8 +513,7 @@ class _ProjectExclusions:
     producer, and answered once per source and wing.
     """
 
-    def __init__(self, project_roots: list):
-        self._roots = project_roots
+    def __init__(self):
         self._configs: dict = {}
         self._verdicts: dict = {}
         self._unusable: dict = {}
@@ -522,7 +529,7 @@ class _ProjectExclusions:
             # Identity on both sides, as in ``_classify_under_identity``.
             directory = os.path.dirname(source_file)
             before = directory_identity(directory)
-            verdict = _excluded_by_project(source_file, wing, self._roots, self._configs)
+            verdict = _excluded_by_project(source_file, wing, self._configs)
             after = directory_identity(directory)
             identity = after if after == before else None
             self._verdicts[source_file, wing] = (*verdict, identity)
@@ -991,7 +998,7 @@ def sync_palace(
         # the loop is synchronous.
         classification_cache: dict = {}
 
-        exclusions = _ProjectExclusions(roots)
+        exclusions = _ProjectExclusions()
 
         # Candidate witnesses per directory, and the drawers whose source
         # file is not at its path. The second list waits for the first to be

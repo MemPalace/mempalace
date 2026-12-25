@@ -11,7 +11,7 @@ from pathlib import Path
 import chromadb
 import pytest
 
-from mempalace.miner import scan_project
+from mempalace.miner import load_config, scan_project
 from mempalace.source_identity import source_directory_identity
 from mempalace.sync import sync_palace
 
@@ -236,6 +236,89 @@ def test_a_subproject_config_excludes_from_the_repository_root(repo, palace_path
     report = sync_palace(palace_path)
 
     assert list(report["by_source"]) == [str(secret)]
+
+
+@pytest.mark.parametrize("marker", [".gitignore", ".git/HEAD"])
+@pytest.mark.parametrize("named", [None, "web"])
+def test_a_config_above_the_root_still_excludes(repo, palace_path, marker, named):
+    """A nested ``.gitignore`` or checkout, and a folder named by hand, make a
+    root below the mined folder. The mine of the repository leaves the file
+    out either way."""
+    (repo / ".git").mkdir()
+    _write(repo / "web" / marker, "dist/\n")
+    kept = _write(repo / "web" / "app.md")
+    secret = _write(repo / "web" / "private" / "k.md")
+    _configure(repo, "web/private/")
+    _seed(palace_path, [_meta(kept), _meta(secret)])
+
+    report = sync_palace(palace_path, project_dirs=named and [str(repo / named)])
+
+    assert (report["excluded"], report["kept"], report["notes"]) == (1, 1, [])
+    assert list(report["by_source"]) == [str(secret)]
+
+
+@pytest.mark.parametrize("named", [None, "web"])
+def test_a_nested_project_is_kept_from_the_config_above_it(repo, palace_path, named):
+    (repo / ".git").mkdir()
+    _write(repo / "web" / ".gitignore", "dist/\n")
+    _write(repo / "web" / "mempalace.yaml", "wing: web\n")
+    own = _write(repo / "web" / "own.md")
+    _configure(repo, "web/")
+    _seed(palace_path, [_meta(own, wing="web")])
+
+    report = sync_palace(palace_path, project_dirs=named and [str(repo / named)])
+
+    assert (report["excluded"], report["kept"]) == (0, 1)
+    assert len(report["notes"]) == 1
+    assert str(own) in report["notes"][0]
+
+
+def test_an_unusable_config_above_the_root_keeps_what_is_under_it(repo, palace_path):
+    _write(repo / "mempalace.yaml", "wing: [unclosed\n")
+    inside = _write(repo / "web" / "a.md")
+    _configure(repo / "web", "a.md")
+    _write(repo / "web" / ".gitignore", "dist/\n")
+    _seed(palace_path, [_meta(inside)])
+
+    report = sync_palace(palace_path)
+
+    assert (report["excluded"], report["kept"], len(report["notes"])) == (0, 1, 1)
+    assert str(repo / "mempalace.yaml") in report["notes"][0]
+
+
+def test_unquoted_dates_and_numbers_are_patterns_as_in_the_mine(repo, palace_path):
+    for name in ("2024-01-01/a.md", "1.5/b.md", "7/c.md", "d.md"):
+        _write(repo / name)
+    before = {str(path) for path in scan_project(str(repo))}
+    _write(repo / "mempalace.yaml", "wing: demo\nexclude_patterns: [2024-01-01, 1.5, 7]\n")
+    patterns = load_config(str(repo))["exclude_patterns"]
+    after = {str(path) for path in scan_project(str(repo), exclude_patterns=patterns)}
+    _seed(palace_path, [_meta(source) for source in sorted(before)])
+
+    report = sync_palace(palace_path, project_dirs=[str(repo)])
+
+    assert len(before - after) == 3
+    assert set(report["by_source"]) == before - after
+
+
+def test_the_note_names_the_entry_that_is_not_a_pattern(repo, palace_path):
+    source = _write(repo / "a.md")
+    _write(repo / "mempalace.yaml", "wing: demo\nexclude_patterns: [a.md, {b: c}]\n")
+    _seed(palace_path, [_meta(source)])
+
+    report = sync_palace(palace_path, project_dirs=[str(repo)])
+
+    assert report["kept"] == 1
+    assert "entry 2 of exclude_patterns is a dict, not a string" in report["notes"][0]
+
+
+def test_a_config_without_a_wing_means_the_folders_own(repo, palace_path, capsys):
+    secret = _write(repo / "secret" / "keys.md")
+    _write(repo / "mempalace.yaml", "exclude_patterns: [secret/]\n")
+    _seed(palace_path, [_meta(secret, wing="repo")])
+
+    assert sync_palace(palace_path, project_dirs=[str(repo)])["excluded"] == 1
+    assert "Invalid wing" not in capsys.readouterr().err
 
 
 def test_a_wing_spelled_the_old_way_is_still_the_projects(repo, palace_path):
