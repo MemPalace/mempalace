@@ -196,7 +196,7 @@ def test_settings_in_xdg_still_apply_after_the_first_write(home):
     after = MempalaceConfig()
     assert (before.collection_name, after.collection_name) == ("mine", "mine")
     assert (before.hooks_auto_save, after.hooks_auto_save) == (False, False)
-    assert after.palace_path == paths.default_palace_path()
+    assert Path(after.palace_path) == Path(paths.default_palace_path())
 
 
 def test_a_palace_path_in_xdg_settings_survives_a_legacy_store(home, tmp_path):
