@@ -26,11 +26,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from mempalace import paths
+from mempalace import paths, transcript_cursor
 from mempalace._env import env_float, env_str, parse_bool
 from mempalace._proc import pid_alive as _pid_alive
 from mempalace.config import MempalaceConfig, normalize_wing_name
 from mempalace.fsio import decode_source
+from mempalace.normalize import codex_response_message
 from mempalace.timeutil import utc_now_iso
 from mempalace.write_routing import (
     ResolvedWriteRoutingPolicy,
@@ -190,8 +191,124 @@ def _validate_transcript_path(transcript_path: str) -> Path:
     return path
 
 
+# Bump when the counting rules below change, so stored cursors are recounted.
+_COUNT_RECIPE = "human-messages/1"
+_CURSOR_SUBDIR = "transcript_cursors"
+
+# A counted line always holds the exact string "user" (a role) or
+# "user_message" (a Codex event type). JSON can spell those only literally or
+# with \u005f / \u006X / \u007X escapes, so a line with none of the three is
+# provably not counted and is never parsed.
+_USER_ESCAPE = re.compile(rb"\\u00[5-7]")
+
+
+def _may_count(line: bytes) -> bool:
+    return b'"user"' in line or b'"user_message"' in line or _USER_ESCAPE.search(line) is not None
+
+
+def _new_count_state() -> dict:
+    return {"count": 0, "codex_events": 0, "codex_items": 0}
+
+
+def _count_entry(state: dict, entry) -> None:
+    """Fold one parsed transcript record into the human-message counters."""
+    try:
+        msg = entry.get("message", {})
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                if "<command-message>" in content:
+                    return
+            elif isinstance(content, list):
+                text = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+                if "<command-message>" in text:
+                    return
+            state["count"] += 1
+        # Codex CLI transcripts nest a user turn as an event_msg
+        # whose payload has type user_message and a message field.
+        elif entry.get("type") == "event_msg":
+            payload = entry.get("payload", {})
+            if isinstance(payload, dict) and payload.get("type") == "user_message":
+                msg_text = payload.get("message", "")
+                if isinstance(msg_text, str) and "<command-message>" not in msg_text:
+                    state["codex_events"] += 1
+        # Newer Codex rollouts may only record the turn as a
+        # response_item message.
+        elif entry.get("type") == "response_item":
+            payload = entry.get("payload", {})
+            if isinstance(payload, dict):
+                turn = codex_response_message(payload)
+                if turn and turn[0] == "user":
+                    state["codex_items"] += 1
+    except (AttributeError, TypeError):
+        # Non-dict records, or a list block whose "text" is not a string.
+        pass
+
+
+def _feed_count(state: dict, chunk: bytes) -> None:
+    for entry in transcript_cursor.iter_records(chunk, keep=_may_count):
+        _count_entry(state, entry)
+
+
+def _count_total(state: dict) -> int:
+    return state["count"] + (state["codex_events"] or state["codex_items"])
+
+
+def _cursor_sidecar(path: Path) -> Path:
+    return STATE_DIR / _CURSOR_SUBDIR / transcript_cursor.sidecar_name(path)
+
+
+def _valid_count_state(state: dict) -> bool:
+    keys = _new_count_state().keys()
+    return state.keys() == keys and all(type(state[k]) is int and state[k] >= 0 for k in keys)
+
+
+def _ensure_cursor_dir() -> None:
+    for d in (STATE_DIR, STATE_DIR / _CURSOR_SUBDIR):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d.chmod(0o700)
+        except (OSError, NotImplementedError):
+            pass
+
+
+def _count_with_cursor(path: Path) -> int:
+    """Count via the stored cursor, parsing only what was appended since."""
+    sidecar = _cursor_sidecar(path)
+    previous = transcript_cursor.load_cursor(sidecar)
+    if previous is not None and not _valid_count_state(previous.state):
+        previous = None
+    scan = transcript_cursor.advance(
+        path,
+        previous,
+        recipe=_COUNT_RECIPE,
+        initial_state=_new_count_state,
+        feed=_feed_count,
+    )
+    if scan is None:
+        return 0
+    if previous is not None and not scan.resumed:
+        _log(f"transcript cursor {scan.reason}; recounted {path.name}")
+    if scan.cursor != previous and _palace_root_exists():
+        try:
+            _ensure_cursor_dir()
+            transcript_cursor.save_cursor(sidecar, scan.cursor)
+        except OSError as exc:
+            _log(f"WARNING: could not save transcript cursor: {exc}")
+    state = dict(scan.cursor.state)
+    if scan.tail:
+        # An unterminated last line still counts, but is not committed: the
+        # writer may be mid-line.
+        _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
 def _count_human_messages(transcript_path: str) -> int:
-    """Count human messages in a JSONL transcript, skipping command-messages."""
+    """Count human messages in a JSONL transcript, skipping command-messages.
+
+    Keeps a verified append cursor per transcript under ``hook_state/`` so a
+    Stop only parses the lines appended since the previous one.
+    """
     path = _validate_transcript_path(transcript_path)
     if path is None:
         if transcript_path:
@@ -199,38 +316,38 @@ def _count_human_messages(transcript_path: str) -> int:
         return 0
     if not path.is_file():
         return 0
-    count = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                    msg = entry.get("message", {})
-                    if isinstance(msg, dict) and msg.get("role") == "user":
-                        content = msg.get("content", "")
-                        if isinstance(content, str):
-                            if "<command-message>" in content:
-                                continue
-                        elif isinstance(content, list):
-                            text = " ".join(
-                                b.get("text", "") for b in content if isinstance(b, dict)
-                            )
-                            if "<command-message>" in text:
-                                continue
-                        count += 1
-                    # Codex CLI transcripts nest a user turn as an event_msg
-                    # whose payload has type user_message and a message field.
-                    elif entry.get("type") == "event_msg":
-                        payload = entry.get("payload", {})
-                        if isinstance(payload, dict) and payload.get("type") == "user_message":
-                            msg_text = payload.get("message", "")
-                            if isinstance(msg_text, str) and "<command-message>" not in msg_text:
-                                count += 1
-                except (json.JSONDecodeError, AttributeError):
-                    pass
+        return _count_with_cursor(path)
     except OSError:
         return 0
-    return count
+    except Exception as exc:  # never let cursor bookkeeping break the hook
+        _log(f"WARNING: transcript cursor failed ({exc!r}); counting without it")
+        try:
+            _cursor_sidecar(path).unlink()
+        except OSError:
+            pass
+    try:
+        scan = transcript_cursor.advance(
+            path, None, recipe=_COUNT_RECIPE, initial_state=_new_count_state, feed=_feed_count
+        )
+    except Exception as exc:
+        _log(f"WARNING: could not count transcript messages ({exc!r})")
+        return 0
+    if scan is None:
+        return 0
+    state = dict(scan.cursor.state)
+    _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
+def _clear_transcript_cursor(transcript_path: str) -> None:
+    """Drop the stored count cursor for a transcript whose session ended."""
+    try:
+        path = _validate_transcript_path(transcript_path) if transcript_path else None
+        if path is not None:
+            _cursor_sidecar(path).unlink()
+    except Exception:  # best-effort cleanup inside a finally; never raise
+        pass
 
 
 _state_dir_initialized = False
@@ -501,14 +618,25 @@ def _spawn_mine(cmd: list) -> bool:
     child_env = os.environ.copy()
     child_env[_MINE_PID_FILE_ENV] = str(pid_file)
     with open(log_path, "a") as log_f:
+        popen_kwargs = _detached_popen_kwargs()
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=log_f,
-                stderr=log_f,
-                env=child_env,
-                **_detached_popen_kwargs(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=log_f, stderr=log_f, env=child_env, **popen_kwargs
+                )
+            except OSError as exc:
+                # A hook child can run inside a Windows job object that does
+                # not allow breakaway; CreateProcess then fails with
+                # WinError 5. Retry once without CREATE_BREAKAWAY_FROM_JOB.
+                breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+                flags = popen_kwargs.get("creationflags", 0)
+                if not (breakaway and flags & breakaway):
+                    raise
+                _log(f"Detached spawn refused ({exc}); retrying without CREATE_BREAKAWAY_FROM_JOB")
+                popen_kwargs["creationflags"] = flags & ~breakaway
+                proc = subprocess.Popen(
+                    cmd, stdout=log_f, stderr=log_f, env=child_env, **popen_kwargs
+                )
         except OSError:
             # Spawn failed; release the slot we just claimed so the next
             # hook fire can try again rather than skipping forever.
@@ -524,11 +652,74 @@ def _spawn_mine(cmd: list) -> bool:
     return True
 
 
-def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
+# How long a hook-spawned mine waits for a palace lock another writer holds
+# before it gives up. The wait happens only in the detached child, never in
+# the hook process. ``MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS=0`` restores the
+# fail-fast behaviour.
+_MINE_LOCK_WAIT_ENV = "MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS"
+_MINE_LOCK_WAIT_DEFAULT = 300.0
+_MINE_LOCK_POLL_MAX_SECONDS = 15.0
+
+
+def _mine_lock_wait_secs() -> float:
+    """Return the configured lock wait for a hook-spawned mine, in seconds."""
+    return max(0.0, env_float(_MINE_LOCK_WAIT_ENV, _MINE_LOCK_WAIT_DEFAULT))
+
+
+def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: str) -> None:
+    """Take the palace lock for a hook-spawned mine, waiting a bounded time.
+
+    A manual mine (no ``MEMPALACE_MINE_PID_FILE``) is left alone: it takes the
+    lock itself and fails fast. A hook-spawned mine has nobody to retry it, so
+    it polls here until the holder exits. The lock is entered on ``stack`` and
+    is re-entrant, so the miner's own acquisition passes through. The per-target
+    PID slot stays claimed during the wait, so later hook fires for the same
+    source skip instead of queueing more waiters; the source is read only
+    after the lock is held, so the waiter mines whatever those fires added.
+
+    When the wait runs out, the refusal is written to ``hook.log`` with a
+    timestamp and the source file name, and ``MineAlreadyRunning`` propagates.
+    """
+    if not os.environ.get(_MINE_PID_FILE_ENV):
+        return
+    from .palace import MineAlreadyRunning, mine_palace_lock
+
+    label = "Transcript ingest" if mode == "convos" else "Mine"
+    name = Path(source).name
+    started = time.monotonic()
+    deadline = started + _mine_lock_wait_secs()
+    delay = 1.0
+    waited = False
+    while True:
+        try:
+            stack.enter_context(mine_palace_lock(palace_path))
+        except MineAlreadyRunning as exc:
+            pid = getattr(exc, "holder_pid", None)
+            holder = f"lock held by PID {pid}" if pid is not None else "lock held"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                elapsed = int(time.monotonic() - started)
+                _log(f"{label} refused ({holder}, waited {elapsed}s): {name}")
+                raise
+            if not waited:
+                _log(f"{label} waiting for the palace lock ({holder}): {name}")
+                waited = True
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _MINE_LOCK_POLL_MAX_SECONDS)
+            continue
+        if waited:
+            elapsed = int(time.monotonic() - started)
+            _log(f"{label} got the palace lock after {elapsed}s: {name}")
+        return
+
+
+def _daemon_mine_dedupe_key(source: str, mode: str, wing: Optional[str] = None) -> str:
     try:
         source_key = str(Path(source).expanduser().resolve())
     except OSError:
         source_key = str(Path(source).expanduser())
+    if wing:
+        return "hook:mine:v2:" + json.dumps([source_key, mode, wing], separators=(",", ":"))
     return f"hook:mine:{mode}:{source_key}"
 
 
@@ -810,6 +1001,8 @@ def _mine_sync():
     for mine_dir, mode in targets:
         try:
             if routing.use_daemon:
+                from .daemon import DaemonWaitTimeout
+
                 try:
                     job = _submit_daemon_job(
                         "mine",
@@ -818,14 +1011,24 @@ def _mine_sync():
                         wait=True,
                         timeout=60,
                     )
-                    result = job.get("result") or {}
+                    result = job.get("result")
                     if _job_deferred_by_lock(job):
                         # Parked behind the palace lock, not failed: the daemon
                         # runs it once the holder exits. Saying "failed" here
                         # would be a false report.
                         _log(f"Daemon sync mine deferred: {_lock_deferral_reason(job)}")
-                    elif job.get("state") != "succeeded" or not result.get("success", True):
-                        _log(f"Daemon sync mine failed: {result.get('error', job.get('error'))}")
+                    elif (
+                        job.get("state") != "succeeded"
+                        or not isinstance(result, dict)
+                        or result.get("success") is not True
+                    ):
+                        error = result.get("error") if isinstance(result, dict) else None
+                        _log(
+                            f"Daemon sync mine failed: {error or job.get('error') or 'invalid result'}"
+                        )
+                except DaemonWaitTimeout as exc:
+                    # Accepted, and the daemon still runs it: not a failure.
+                    _log(f"Daemon sync mine still {exc.state}: job {exc.job_id}")
                 except Exception as exc:
                     # Daemon accepted context — don't fall back (would double-mine).
                     _log(f"Daemon sync mine submission failed: {exc}")
@@ -882,6 +1085,8 @@ _HARNESS_BOILERPLATE_MARKERS = (
     "[Request interrupted by user",  # interruption record, carries no topic
     "[Image:",  # pasted-image placeholder, no words to summarize
     "Base directory for this skill:",  # skill preamble
+    "Another Claude session sent a message:",  # subagent hand-back
+    "The app was quit while you were working.",  # resume notice
 )
 
 
@@ -914,24 +1119,40 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
     Harness-injected messages are skipped (see
     :data:`_HARNESS_BOILERPLATE_MARKERS`) so the checkpoint summarizes the
     conversation rather than the tooling around it.
+
+    Like the normalizer, prefer Codex's canonical event_msg turns and fall
+    back to response_item user text only when no canonical turn exists.
+    Subagent response items contain the parent agent's prompts, not the
+    user's words, and are never used as that fallback.
     """
     path = Path(transcript_path).expanduser()
     if not path.is_file():
         return []
     messages = []
+    codex_items = []
+    has_codex_events = False
+    is_subagent = False
     try:
         with open(path, "rb") as f:
             for raw_line in f:
                 try:
                     entry = json.loads(decode_source(raw_line)[0])
+                    if entry.get("type") == "session_meta":
+                        meta = entry.get("payload")
+                        source = meta.get("source") if isinstance(meta, dict) else None
+                        if isinstance(source, dict) and "subagent" in source:
+                            is_subagent = True
                     # Claude Code format
                     msg = entry.get("message") or entry.get("event_message") or {}
                     if isinstance(msg, dict) and msg.get("role") == "user":
                         content = msg.get("content", "")
                         if isinstance(content, list):
-                            content = " ".join(
-                                b.get("text", "") for b in content if isinstance(b, dict)
-                            )
+                            blocks = [b.get("text", "") for b in content if isinstance(b, dict)]
+                            # Match the counter's rejection of malformed text
+                            # records without aborting later transcript turns.
+                            if any(not isinstance(text, str) for text in blocks):
+                                continue
+                            content = " ".join(blocks)
                         if not isinstance(content, str) or not content.strip():
                             continue
                         if _is_harness_boilerplate(content):
@@ -940,15 +1161,29 @@ def _extract_recent_messages(transcript_path: str, count: int = _RECENT_MSG_COUN
                     # Codex CLI format
                     elif entry.get("type") == "event_msg":
                         payload = entry.get("payload", {})
-                        if isinstance(payload, dict) and payload.get("type") == "user_message":
+                        if isinstance(payload, dict):
                             text = payload.get("message", "")
-                            if isinstance(text, str) and text.strip():
-                                if not _is_harness_boilerplate(text):
+                            role = payload.get("type")
+                            if (
+                                role in ("user_message", "agent_message")
+                                and isinstance(text, str)
+                                and text.strip()
+                            ):
+                                has_codex_events = True
+                                if role == "user_message" and not _is_harness_boilerplate(text):
                                     messages.append(text.strip()[:200])
+                    elif entry.get("type") == "response_item":
+                        payload = entry.get("payload", {})
+                        if isinstance(payload, dict):
+                            turn = codex_response_message(payload)
+                            if turn and turn[0] == "user" and not _is_harness_boilerplate(turn[1]):
+                                codex_items.append(turn[1][:200])
                 except (json.JSONDecodeError, AttributeError):
                     pass
     except OSError:
         return []
+    if not has_codex_events and not is_subagent:
+        messages.extend(codex_items)
     return messages[-count:]
 
 
@@ -1021,56 +1256,131 @@ def run_detached_diary_checkpoint(payload_path: str) -> None:
     The mines start only after the diary write, so they never hold the palace
     lock that write needs.
     """
-    from .miner import _cleanup_mine_pid_file
+    from .miner import _arm_hook_mine_exit_watchdog, _cleanup_mine_pid_file
 
-    path = Path(payload_path)
+    exit_code = 0
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        _log(f"Diary checkpoint payload unreadable: {type(exc).__name__}")
-        payload = None
-    try:
-        if payload is not None:
-            _apply_diary_checkpoint(payload)
-    finally:
+        path = Path(payload_path)
         try:
-            path.unlink()
-        except OSError:
-            pass
-        _cleanup_mine_pid_file()
-    if payload is None:
-        return
-    with _hook_write_routing_context():
-        transcript = payload.get("ingest_transcript")
-        if isinstance(transcript, str) and transcript:
-            _ingest_transcript(transcript)
-        _maybe_auto_ingest()
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _log(f"Diary checkpoint payload unreadable: {type(exc).__name__}")
+            payload = None
+        try:
+            if payload is not None:
+                _apply_diary_checkpoint(payload)
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            _cleanup_mine_pid_file()
+        if payload is None:
+            return
+        with _hook_write_routing_context():
+            transcript = payload.get("ingest_transcript")
+            if isinstance(transcript, str) and transcript:
+                _ingest_transcript(transcript)
+            _maybe_auto_ingest()
+    except SystemExit as exc:
+        exit_code = (
+            exc.code
+            if isinstance(exc.code, int) and not isinstance(exc.code, bool)
+            else (0 if exc.code is None else 1)
+        )
+        raise
+    except BaseException:
+        exit_code = 1
+        raise
+    finally:
+        _arm_hook_mine_exit_watchdog(exit_code=exit_code)
+
+
+def _diary_write_locked(tool_diary_write, **kwargs) -> dict:
+    """File a diary entry while holding the MCP writer lease.
+
+    ``_apply_diary_checkpoint`` calls ``tool_diary_write`` in-process, not
+    through an MCP round trip, so nothing has promoted this process to writer.
+    On ``sqlite_exact``/``rust_exact`` ``_get_collection`` then opens the
+    palace read-only and the write fails with "attempt to write a readonly
+    database". Taking the same per-palace writer lease a real stdio MCP
+    server takes before mutating lets the collection open read/write.
+    """
+    from . import mcp_server as mcp
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+
+    already_owned = mcp._MCP_WRITER_LOCK_CM is not None
+    acquired, reason = mcp._acquire_mcp_writer_lock()
+    if not acquired:
+        if not mcp._MCP_WRITER_LOCK_FAILED:
+            return {
+                "success": False,
+                "error": reason,
+                "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            }
+        return {"success": False, "error": reason}
+    try:
+        result = tool_diary_write(**kwargs)
+    finally:
+        if not already_owned:
+            mcp._release_mcp_writer_lock()
+    return result if isinstance(result, dict) else {}
+
+
+def _diary_write_in_process(arguments: dict) -> dict:
+    """File a diary entry in this process, waiting out a briefly held lock."""
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .mcp_server import tool_diary_write
+
+    for delay in _DIARY_LOCK_RETRY_DELAYS + (None,):
+        result = _diary_write_locked(tool_diary_write, **arguments)
+        if (
+            result.get("success") is not False
+            or result.get("error_class") != LOCK_REFUSAL_ERROR_CLASS
+        ):
+            break
+        if delay is not None:
+            time.sleep(delay)
+    return result
 
 
 def _apply_diary_checkpoint(payload: dict) -> bool:
-    """File the checkpoint and write its ack. Only the child imports mcp_server."""
-    from .daemon import LOCK_REFUSAL_ERROR_CLASS
-    from .mcp_server import tool_diary_write
+    """File the checkpoint and write its ack.
+
+    A running ``mempalace serve`` hub holds the palace writer lease for its
+    whole lifetime, so an in-process write would be refused for as long as it
+    runs. The entry therefore goes to the hub when a writable one is serving
+    this palace, the same way the hook's transcript mine is forwarded, and is
+    written here only when none answers. Only that fallback imports mcp_server.
+    """
+    from .hub_client import forward_tool_call
 
     entry = payload.get("entry")
     if not isinstance(entry, str) or not entry:
         return False
-    for delay in _DIARY_LOCK_RETRY_DELAYS + (None,):
-        result = tool_diary_write(
-            agent_name=str(payload.get("agent_name") or "claude"),
-            entry=entry,
-            topic=str(payload.get("topic") or "checkpoint"),
-            wing=str(payload.get("wing") or ""),
-        )
-        if not isinstance(result, dict):
-            result = {}
-        if result.get("success") or result.get("error_class") != LOCK_REFUSAL_ERROR_CLASS:
-            break
-        if delay is not None:
-            time.sleep(delay)
-    if not result.get("success"):
+    arguments = {
+        "agent_name": str(payload.get("agent_name") or "claude"),
+        "entry": entry,
+        "topic": str(payload.get("topic") or "checkpoint"),
+        "wing": str(payload.get("wing") or ""),
+    }
+    handled, result = forward_tool_call(
+        MempalaceConfig().palace_path, "mempalace_diary_write", arguments
+    )
+    if handled and result is None:
+        # The hub took the request but gave no readable answer. The entry may
+        # already be filed, so it is not written again here; the save marker
+        # stays put and the next Stop files a fresh checkpoint.
+        _log("Diary checkpoint sent to the palace hub, which did not report back")
+        return False
+    if handled:
+        _log("Diary checkpoint forwarded to the palace hub")
+    else:
+        result = _diary_write_in_process(arguments)
+    if not isinstance(result, dict) or result.get("success") is not True:
         # The save marker stays put, so the next Stop files a fresh checkpoint.
-        _log(f"Diary checkpoint failed: {result.get('error', 'unknown')}")
+        error = result.get("error", "unknown") if isinstance(result, dict) else "invalid result"
+        _log(f"Diary checkpoint failed: {error}")
         return False
     _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
     messages_folded = int(payload.get("messages_folded") or 0)
@@ -1157,6 +1467,8 @@ def _save_diary_direct(
 
     try:
         if routing.use_daemon:
+            from .daemon import DaemonWaitTimeout
+
             try:
                 job = _submit_daemon_job(
                     "diary_write",
@@ -1170,12 +1482,23 @@ def _save_diary_direct(
                     wait=True,
                     timeout=30,
                 )
+            except DaemonWaitTimeout as exc:
+                # The daemon runs one job at a time, so a checkpoint submitted
+                # while a mine from an earlier Stop hook still runs waits behind
+                # it. It is filed once that mine ends: not a failure, and not a
+                # reason to write it here as well.
+                _log(f"Daemon diary checkpoint still {exc.state}: job {exc.job_id}")
+                return {"drawers_filed": 0, "messages_folded": 0}
             except Exception as exc:
                 # Daemon accepted context — don't fall back (would double-write).
                 _log(f"Daemon diary checkpoint failed: {exc}")
                 return {"drawers_filed": 0, "messages_folded": 0}
-            result = job.get("result") or {}
-            if job.get("state") == "succeeded" and result.get("success"):
+            result = job.get("result")
+            if (
+                job.get("state") == "succeeded"
+                and isinstance(result, dict)
+                and result.get("success") is True
+            ):
                 _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
                 try:
                     ack_file = STATE_DIR / "last_checkpoint"
@@ -1194,7 +1517,8 @@ def _save_diary_direct(
                 # to re-file it here -- that would duplicate verbatim content.
                 _log(f"Daemon diary checkpoint deferred: {_lock_deferral_reason(job)}")
                 return {"drawers_filed": 0, "messages_folded": 0}
-            _log(f"Daemon diary checkpoint failed: {result.get('error', job.get('error'))}")
+            error = result.get("error") if isinstance(result, dict) else None
+            _log(f"Daemon diary checkpoint failed: {error or job.get('error') or 'invalid result'}")
             return {"drawers_filed": 0, "messages_folded": 0}
 
         queued = _queue_diary_checkpoint(
@@ -1220,6 +1544,10 @@ def _save_diary_direct(
                 "themes": themes,
                 "checkpoint_queued": True,
             }
+        # Not queued and no error: an earlier checkpoint child for this
+        # session is still running. It mines the transcript after its diary
+        # write, so the caller need not start a second ingest.
+        return {"drawers_filed": 0, "messages_folded": 0, "checkpoint_in_flight": True}
     except Exception as e:
         _log(f"Diary checkpoint error: {type(e).__name__}")
     return {"drawers_filed": 0, "messages_folded": 0}
@@ -1258,7 +1586,7 @@ def _ingest_transcript(transcript_path: str):
                         "wing": wing,
                         "agent": "mempalace",
                     },
-                    dedupe_key=_daemon_mine_dedupe_key(str(path), "convos"),
+                    dedupe_key=_daemon_mine_dedupe_key(str(path), "convos", wing),
                     wait=False,
                 )
                 _log(f"Transcript ingest submitted to daemon: {path.name}")
@@ -1270,10 +1598,12 @@ def _ingest_transcript(transcript_path: str):
         # Route through ``_spawn_mine`` so the per-target PID guard kicks
         # in here too — repeated Stop/PreCompact fires for the same
         # transcript should not stack up parallel ingest mines.
-        _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing))
-        _log(f"Transcript ingest started: {path.name} -> {wing}")
-    except OSError:
-        pass
+        # ``_spawn_mine`` logs its own line when it skips a target that is
+        # already being mined, so "started" is only claimed for a real spawn.
+        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+            _log(f"Transcript ingest started: {path.name} -> {wing}")
+    except OSError as exc:
+        _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
     except Exception as exc:
         # Non-daemon ingest spawn path failed. Hooks must never crash the
         # user's shell — log and continue (not a daemon failure; the daemon
@@ -1303,10 +1633,14 @@ def _parse_harness_input(data: dict, harness: str) -> dict:
     if harness not in SUPPORTED_HARNESSES:
         print(f"Unknown harness: {harness}", file=sys.stderr)
         sys.exit(1)
+    raw_transcript_path = data.get("transcript_path", "")
+    transcript_path = "" if raw_transcript_path is None else str(raw_transcript_path)
+    raw_session_id = data.get("session_id", "unknown")
+    session_id = "unknown" if raw_session_id is None else str(raw_session_id)
     return {
-        "session_id": _sanitize_session_id(str(data.get("session_id", "unknown"))),
+        "session_id": _sanitize_session_id(session_id),
         "stop_hook_active": data.get("stop_hook_active", False),
-        "transcript_path": str(data.get("transcript_path", "")),
+        "transcript_path": transcript_path,
     }
 
 
@@ -1325,10 +1659,86 @@ _ENCODED_PARENT_PREFIXES = (
     "Documents-",
 )
 
+# Git worktree parents that belong to the enclosing project, not to the
+# ephemeral worktree: Claude Code's own ``.claude/worktrees/`` plus the common
+# hand-rolled ``<project>/.worktrees/`` layout. Encoded forms are how the same
+# paths look once Claude Code flattens ``/`` and ``.`` to ``-``.
+_WORKTREE_CWD_MARKERS = ("/.claude/worktrees/", "/.worktrees/")
+_WORKTREE_ENCODED_MARKERS = ("-claude-worktrees-", "--worktrees-")
+
 
 def _wing_slug(name: str) -> str:
     """The project wing for a directory name; ``sessions`` when nothing is left."""
     return normalize_wing_name(name) or "sessions"
+
+
+# Bounds for the linked-worktree lookup: how far up from the cwd to look for
+# ``.git``, and how much of each pointer file to read. Both keep the Stop hook
+# to a handful of small reads, with no ``git`` subprocess.
+_WORKTREE_MAX_DEPTH = 64
+_WORKTREE_POINTER_MAX_BYTES = 4096
+
+
+def _read_git_pointer(path: str) -> Optional[str]:
+    """The first line of a small git pointer file, stripped, or ``None``."""
+    with open(path, "r", encoding="utf-8", errors="strict") as f:
+        line = f.read(_WORKTREE_POINTER_MAX_BYTES).splitlines()
+    return line[0].strip() if line and line[0].strip() else None
+
+
+def _linked_worktree_project(cwd_norm: str) -> Optional[str]:
+    """The main checkout's directory when ``cwd_norm`` is in a linked git worktree.
+
+    Walks up from ``cwd_norm`` to the nearest ``.git``. A ``.git`` *file* marks
+    a linked worktree: its ``gitdir:`` line names ``<common>/worktrees/<name>``,
+    whose ``commondir`` file points back at the main repository's git dir. The
+    project is that dir's parent when it is a dot folder (``<project>/.git``,
+    or a bare ``<project>/.bare``), or else the dir itself minus a trailing
+    ``.git`` (a bare ``<project>.git``). Returns ``None`` (keep today's
+    derivation) for a normal checkout (``.git`` is a directory), a non-git or
+    deleted folder, a submodule (no ``commondir``), the home directory, or any
+    read error -- so the hook never fails because of this.
+    """
+    try:
+        if not os.path.isdir(cwd_norm):
+            return None
+        home = os.path.normcase(os.path.normpath(str(Path.home())))
+        current = os.path.normpath(cwd_norm)
+        for _ in range(_WORKTREE_MAX_DEPTH):
+            if os.path.normcase(current) == home:
+                return None
+            dot_git = os.path.join(current, ".git")
+            if os.path.isdir(dot_git):
+                return None
+            if os.path.isfile(dot_git):
+                pointer = _read_git_pointer(dot_git)
+                if not pointer or not pointer.startswith("gitdir:"):
+                    return None
+                gitdir = pointer[len("gitdir:") :].strip().replace("\\", "/")
+                gitdir = os.path.normpath(os.path.join(current, gitdir))
+                commondir = _read_git_pointer(os.path.join(gitdir, "commondir"))
+                if not commondir:
+                    return None
+                common = os.path.normpath(os.path.join(gitdir, commondir.replace("\\", "/")))
+                if not os.path.isdir(common):
+                    return None
+                name = os.path.basename(common)
+                if name.startswith("."):
+                    # "<project>/.git", or a bare repo kept in a dot folder
+                    # such as "<project>/.bare".
+                    project = os.path.dirname(common)
+                elif name.lower().endswith(".git"):
+                    project = os.path.join(os.path.dirname(common), name[: -len(".git")])
+                else:
+                    project = common
+                return project.replace("\\", "/").rstrip("/") or None
+            parent = os.path.dirname(current)
+            if parent == current:
+                return None
+            current = parent
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
@@ -1336,11 +1746,13 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
 
     Claude Code stores the absolute working directory on most message
     types (tool_use, tool_result, user/assistant turns), but not all
-    (e.g. queue-operation lines lack it). Scans up to 200 lines. Returns
-    the path with forward slashes and no trailing slash, with a git
-    worktree under ``<project>/.claude/worktrees/`` collapsed to
-    ``<project>``, or ``None`` if the file is unreadable, empty, or
-    records no cwd.
+    (e.g. queue-operation lines lack it). Codex rollouts store it as
+    ``payload.cwd`` on their ``session_meta`` line. Scans up to 200 lines. Returns
+    the path with forward slashes and no trailing slash, with a linked git
+    worktree resolved to its main checkout (or, when the worktree folder is
+    gone, one under ``<project>/.claude/worktrees/`` or
+    ``<project>/.worktrees/`` collapsed to ``<project>``), or ``None`` if
+    the file is unreadable, empty, or records no cwd.
     """
     try:
         path = Path(transcript_path).expanduser()
@@ -1358,17 +1770,30 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
                 except (json.JSONDecodeError, ValueError):
                     continue
                 cwd = data.get("cwd")
+                # Codex rollouts record it one level down, on the
+                # session_meta / turn_context payload.
+                if not cwd and isinstance(data.get("payload"), dict):
+                    cwd = data["payload"].get("cwd")
                 if not cwd or not isinstance(cwd, str):
                     continue
                 cwd_norm = cwd.replace("\\", "/").rstrip("/")
                 if not cwd_norm:
                     continue
-                # A cwd inside "<project>/.claude/worktrees/<wt>" (a git
-                # worktree) belongs to <project>, not the ephemeral worktree
-                # directory -- otherwise every worktree spawns its own wing.
-                _wt_marker = "/.claude/worktrees/"
-                if _wt_marker in cwd_norm:
-                    cwd_norm = cwd_norm.split(_wt_marker, 1)[0]
+                # A cwd inside a linked git worktree belongs to the main
+                # checkout's project, wherever the worktree lives (T3 Code,
+                # Herdr, Conductor, `git worktree add ../repo-branch`), not
+                # to the ephemeral worktree directory -- otherwise every
+                # worktree spawns its own wing.
+                main_project = _linked_worktree_project(cwd_norm)
+                if main_project:
+                    return main_project
+                # Once the worktree folder is gone, fall back to collapsing
+                # "<project>/.claude/worktrees/<wt>" and
+                # "<project>/.worktrees/<wt>" by name.
+                for _wt_marker in _WORKTREE_CWD_MARKERS:
+                    if _wt_marker in cwd_norm:
+                        cwd_norm = cwd_norm.split(_wt_marker, 1)[0]
+                        break
                 return cwd_norm
     except OSError:
         pass
@@ -1451,11 +1876,13 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
     if match:
         encoded = match.group(1)
         # "<project>/.claude/worktrees/<wt>" flattens to "-<project>--claude-worktrees-<wt>"
-        # here; collapse it to <project> like _wing_from_jsonl_cwd already does for cwd,
-        # or every worktree spawns its own wing.
-        _wt_marker = "-claude-worktrees-"
-        if _wt_marker in encoded:
-            encoded = encoded.split(_wt_marker, 1)[0]
+        # and "<project>/.worktrees/<wt>" to "-<project>--worktrees-<wt>" here; collapse
+        # both to <project> like _wing_from_jsonl_cwd already does for cwd, or every
+        # worktree spawns its own wing.
+        for _wt_marker in _WORKTREE_ENCODED_MARKERS:
+            if _wt_marker in encoded:
+                encoded = encoded.split(_wt_marker, 1)[0]
+                break
         # Strip platform user-home prefix so the wing isn't dominated by
         # /Users/<user>/ or /home/<user>/.
         m = re.match(r"(?:Users|home)-[^-]+-(.+)", encoded)
@@ -1561,7 +1988,15 @@ def hook_stop(data: dict, harness: str):
                         exchange_count=exchange_count,
                     )
                 queued = result.get("checkpoint_queued", False)
-                if not queued:
+                if result.get("checkpoint_in_flight"):
+                    # That child runs the transcript and project mines itself
+                    # once its diary write is done. A second ingest spawned
+                    # here would only contend with it for the palace lock.
+                    _log(
+                        "Transcript ingest left to the in-flight checkpoint: "
+                        f"{Path(transcript_path).name}"
+                    )
+                elif not queued:
                     if transcript_path:
                         _ingest_transcript(transcript_path)
                     _maybe_auto_ingest()
@@ -1676,6 +2111,7 @@ def hook_session_end(data: dict, harness: str):
     # Parse inside the try so a malformed payload (e.g. non-dict stdin that
     # makes _parse_harness_input raise) still runs the finally cleanup below.
     session_id = "unknown"
+    transcript_path = ""
     try:
         parsed = _parse_harness_input(data, harness)
         session_id = parsed["session_id"]
@@ -1746,6 +2182,7 @@ def hook_session_end(data: dict, harness: str):
         _output({})
     finally:
         _clear_session_last_save(session_id)
+        _clear_transcript_cursor(transcript_path)
 
 
 def hook_precompact(data: dict, harness: str):

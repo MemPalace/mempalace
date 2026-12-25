@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 
+import numpy as np
 import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite, make_minimal_sqlite_exact_sqlite
 
@@ -1881,6 +1882,104 @@ def test_sqlite_wing_source_counts_is_scoped_to_the_collection(tmp_path):
     assert sqlite_wing_source_counts(str(tmp_path / "missing"), "mempalace_drawers") is None
 
 
+@pytest.mark.parametrize("backend_name", ["sqlite_exact", "rust_exact"])
+def test_sqlite_and_rust_exact_iter_metadata_avoids_offset_paging(
+    tmp_path, monkeypatch, backend_name
+):
+    from mempalace.backends import get_backend
+    from mempalace.palace import (
+        CONVO_CHUNKER_VERSION,
+        NORMALIZE_VERSION,
+        _fast_collection_metadata,
+        prefetch_complete_mtimes,
+        prefetch_mined_set,
+    )
+
+    backend = type(get_backend(backend_name))()
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    try:
+        col = backend.get_collection(
+            palace=palace, collection_name="mempalace_drawers", create=True
+        )
+        col.add(
+            ids=["d1", "d2", "d3"],
+            documents=["doc1", "doc2", "doc3"],
+            metadatas=[
+                {
+                    "wing": "w1",
+                    "room": "r1",
+                    "entities": "Alice;Bob",
+                    "source_file": "/f1.md",
+                    "source_mtime": 100.0,
+                    "chunk_total": 1,
+                    "normalize_version": NORMALIZE_VERSION,
+                    "convo_chunker_version": CONVO_CHUNKER_VERSION,
+                    "extract_mode": "exchange",
+                    "content_hash": "h1",
+                },
+                {
+                    "wing": "w1",
+                    "room": "r2",
+                    "source_file": "/f2.md",
+                    "source_mtime": 200.0,
+                    "chunk_total": 1,
+                    "normalize_version": NORMALIZE_VERSION,
+                },
+                {},
+            ],
+            embeddings=[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+        )
+
+        # Ensure none of the fast metadata readers fall back to col.get()
+        monkeypatch.setattr(
+            col,
+            "get",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("should use iter_metadata instead of get()")
+            ),
+        )
+
+        stream = _fast_collection_metadata(
+            col,
+            ("wing", "entities"),
+            require_key="entities",
+            equals={"wing": "w1"},
+        )
+        assert stream is not None
+        assert list(stream) == [{"wing": "w1", "entities": "Alice;Bob"}]
+
+        assert col.get_all_metadata() == [
+            {
+                "wing": "w1",
+                "room": "r1",
+                "entities": "Alice;Bob",
+                "source_file": "/f1.md",
+                "source_mtime": 100.0,
+                "chunk_total": 1,
+                "normalize_version": NORMALIZE_VERSION,
+                "convo_chunker_version": CONVO_CHUNKER_VERSION,
+                "extract_mode": "exchange",
+                "content_hash": "h1",
+            },
+            {
+                "wing": "w1",
+                "room": "r2",
+                "source_file": "/f2.md",
+                "source_mtime": 200.0,
+                "chunk_total": 1,
+                "normalize_version": NORMALIZE_VERSION,
+            },
+            {},
+        ]
+        assert prefetch_mined_set(col, extract_mode="exchange") == {"/f1.md": 100.0}
+        assert prefetch_complete_mtimes(col, ["/f1.md", "/f2.md"]) == {
+            "/f1.md": (100.0,),
+            "/f2.md": (200.0,),
+        }
+    finally:
+        backend.close()
+
+
 def test_sqlite_exact_fts_rowid_sync_and_no_unindexed_delete(tmp_path):
     """Ensure docs_fts.rowid == documents.rowid and writes never scan UNINDEXED FTS columns."""
     backend, col = _collection(tmp_path)
@@ -2199,3 +2298,97 @@ def test_sqlite_exact_recency_indexes_are_additive_and_skipped_read_only(tmp_pat
             assert col.get_recent(limit=25, where=aliases).ids == expected["wing"]
         finally:
             backend.close_palace(palace)
+
+
+def _legacy_load_all_vectors(col, cur, collection_id, expected):
+    """Pre-streaming reference loader (fetchall + np.stack), kept to pin the streaming one."""
+    from mempalace.backends.sqlite_exact import _decode_array, _json_field_sql, decode_value
+
+    wing, room = (
+        _json_field_sql(k, locus_columns=col._handle.has_locus_columns) for k in ("wing", "room")
+    )
+    sql = (
+        f"SELECT id, embedding, {wing}, {room}, json_extract(metadata_json, '$.source_file') "
+        "FROM documents WHERE collection_id = ? ORDER BY rowid"
+    )
+    ids, vecs, metas = [], [], []
+    for doc_id, blob, w, r, sf in cur.execute(sql, (collection_id,)).fetchall():
+        vec = _decode_array(blob)
+        if vec is None or (expected is not None and vec.size != expected):
+            continue
+        ids.append(doc_id)
+        vecs.append(vec)
+        metas.append(
+            {
+                k: decode_value(v)
+                for k, v in (("wing", w), ("room", r), ("source_file", sf))
+                if v is not None
+            }
+        )
+    if not vecs:
+        return (
+            ids,
+            np.zeros((0, expected or 0), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            metas,
+        )
+    mat = np.stack(vecs)
+    return ids, mat, np.linalg.norm(mat, axis=1), metas
+
+
+@pytest.mark.parametrize("rows", [0, 1, 4095, 4096, 4097, 9000])
+@pytest.mark.parametrize("dim", [2, 384])
+def test_load_all_vectors_streaming_matches_legacy(tmp_path, rows, dim):
+    _, col = _collection(tmp_path)
+    rng = np.random.default_rng(7)
+    for start in range(0, rows, 2000):
+        n = min(2000, rows - start)
+        col.add(
+            ids=[f"d{start + i}" for i in range(n)],
+            documents=["x"] * n,
+            metadatas=[
+                {"wing": f"w{i % 3}", "room": "r", "source_file": f"/f{i}"} for i in range(n)
+            ],
+            embeddings=rng.standard_normal((n, dim)).astype("float32").tolist(),
+        )
+    with col._cursor() as cur:
+        cid = col._collection_id(cur)
+        expected = col._collection_dimension(cur, cid)
+        new = col._load_all_vectors(cur, cid, expected)
+        old = _legacy_load_all_vectors(col, cur, cid, expected)
+    assert new[0] == old[0] and new[3] == old[3]
+    assert np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
+    assert new[1].shape == (rows, dim if rows else expected or 0)
+
+
+def test_load_all_vectors_streaming_skips_odd_dims_and_rows_added_after_count(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sqlite_exact_module, "_LOAD_CHUNK_ROWS", 3)
+    _, col = _collection(tmp_path)
+    col.add(
+        ids=[f"d{i}" for i in range(10)],
+        documents=["x"] * 10,
+        metadatas=[{"wing": "w"}] * 10,
+        embeddings=[[float(i + 1), 1.0, 0.0, 2.0] for i in range(10)],
+    )
+    odd = np.ones(3, dtype=np.float32).tobytes()
+    col._handle.conn.execute("UPDATE documents SET embedding = ? WHERE id IN ('d2', 'd7')", (odd,))
+    col._handle.conn.commit()
+    with col._cursor() as cur:
+        cid = col._collection_id(cur)
+        old = _legacy_load_all_vectors(col, cur, cid, 4)
+        assert len(old[0]) == 8
+        assert all(np.array_equal(a, b) for a, b in zip(col._load_all_vectors(cur, cid, 4), old))
+
+        class UndercountingCursor:
+            """COUNT(*) reports 1 row, as if rows were inserted after the count."""
+
+            def execute(self, sql, *args):
+                result = cur.execute(sql, *args)
+                if sql.lstrip().startswith("SELECT COUNT"):
+                    return type("R", (), {"fetchone": staticmethod(lambda: (1,))})
+                return result
+
+        new = col._load_all_vectors(UndercountingCursor(), cid, 4)
+    assert new[0] == old[0] and np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
