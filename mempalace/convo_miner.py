@@ -322,8 +322,15 @@ def chunk_exchanges(
     quote_lines = sum(1 for line in lines if line.strip().startswith(">"))
 
     if quote_lines >= 3:
-        return _chunk_by_exchange(lines, chunk_size, min_chunk_size)
-    return _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+        chunks = _chunk_by_exchange(lines, chunk_size, min_chunk_size)
+    else:
+        chunks = _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+
+    # Splitting a long run of whitespace can leave a slice with no text in it.
+    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
+    for index, chunk in enumerate(chunks):
+        chunk["chunk_index"] = index
+    return chunks
 
 
 def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> list:
@@ -350,25 +357,20 @@ def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> lis
     gap = "\n" * (len(raw_preamble) - len(raw_preamble.rstrip("\n")) + 1)
 
     while i < len(lines):
-        user_turn = lines[i].strip()
+        # Lines are kept as-is: blank lines and indentation carry meaning
+        # (paragraph breaks, list/code structure) and must survive verbatim.
+        unit = [lines[i]]
         i += 1
-
-        ai_lines = []
         while i < len(lines) and not lines[i].strip().startswith(">"):
-            # Preserve the line as-is — blank lines and indentation carry meaning
-            # (paragraph breaks, list/code structure) and must survive verbatim.
-            ai_lines.append(lines[i])
+            unit.append(lines[i])
             i += 1
 
-        # Join on newline (not space) so line structure, blank lines, and
-        # indentation reach the drawer unchanged. Trim only trailing blank
-        # lines produced by the loop stopping at the next `>` turn.
-        raw_response = "\n".join(ai_lines)
-        ai_response = raw_response.rstrip("\n")
-        content = f"{user_turn}\n{ai_response}" if ai_response else user_turn
-
+        # Trim only the blank lines produced by the loop stopping at the next
+        # `>` turn; they become the separator to the next unit.
+        raw_unit = "\n".join(unit)
+        content = raw_unit.rstrip("\n")
         _emit_bounded(chunks, content, chunk_size, min_chunk_size, joiner=gap)
-        gap = "\n" * (len(raw_response) - len(ai_response) + 1)
+        gap = "\n" * (len(raw_unit) - len(content) + 1)
 
     return chunks
 
@@ -422,20 +424,35 @@ def _split_bounded(content: str, chunk_size: int) -> list:
 
 
 def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> list:
-    """Fallback: chunk by paragraph breaks."""
+    """Fallback: chunk by paragraph breaks.
+
+    Drawers are slices of ``content``: indentation and blank lines inside one
+    stay as written, and only blank lines between two drawers are left out.
+    """
     chunks = []
-    paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
+    body = content.strip("\n")
+    # Units at even positions, the newlines that separate them at odd ones.
+    parts = re.split(r"(\n{2,})", body)
 
     # If no paragraph breaks and long content, chunk by line groups
-    if len(paragraphs) <= 1 and content.count("\n") > _LINE_FALLBACK_MIN_NEWLINES:
-        lines = content.split("\n")
+    if (
+        sum(1 for part in parts if part.strip()) <= 1
+        and body.count("\n") > _LINE_FALLBACK_MIN_NEWLINES
+    ):
+        lines = body.split("\n")
+        parts = []
         for i in range(0, len(lines), _LINE_GROUP_SIZE):
-            group = "\n".join(lines[i : i + _LINE_GROUP_SIZE]).strip()
-            _emit_bounded(chunks, group, chunk_size, min_chunk_size)
-        return chunks
+            parts += ["\n".join(lines[i : i + _LINE_GROUP_SIZE]), "\n"]
 
-    for para in paragraphs:
-        _emit_bounded(chunks, para, chunk_size, min_chunk_size, joiner="\n\n")
+    # What stood between the last drawer and the next unit, so that a unit
+    # small enough to join that drawer is joined as it was written.
+    gap = ""
+    for part in parts:
+        if part.strip():
+            _emit_bounded(chunks, part, chunk_size, min_chunk_size, joiner=gap)
+            gap = ""
+        else:
+            gap += part
 
     return chunks
 

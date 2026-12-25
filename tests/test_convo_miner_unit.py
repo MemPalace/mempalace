@@ -2,9 +2,11 @@
 
 import contextlib
 import json
+import re
 import sys
 
 import pytest
+from hypothesis import assume, given, settings, strategies as st
 
 from mempalace.convo_miner import (
     CHUNK_SIZE,
@@ -16,6 +18,26 @@ from mempalace.convo_miner import (
     scan_convos,
 )
 from mempalace.palace import _source_file_delete_ids, file_already_mined
+
+
+def assert_verbatim_slices(content, chunks, chunk_size=CHUNK_SIZE):
+    """The drawers are slices of ``content`` in order, and only blank lines are
+    left out between them: every line that holds text is stored unchanged.
+    The one exception is trailing whitespace that did not fit in a full drawer.
+    """
+    end = 0
+    full = False
+    for chunk in chunks:
+        text = chunk["content"]
+        start = content.find(text, end)
+        assert start != -1, f"not a slice of the source: {text!r}"
+        skipped = content[end:start]
+        assert not skipped.strip()
+        assert start == 0 or not skipped or skipped.endswith("\n"), f"lost indent: {text!r}"
+        assert end == 0 or not skipped or skipped.startswith("\n") or full
+        end = start + len(text)
+        full = len(text) == chunk_size
+    assert not content[end:].strip()
 
 
 class TestChunkExchanges:
@@ -320,6 +342,88 @@ class TestChunkExchanges:
         assert "1. First step\n2. Second step\n3. Third step" in stored
         # Code fence survives intact, with indentation preserved.
         assert "```python\ndef hello():\n    return 'world'\n```" in stored
+
+    @pytest.mark.parametrize("prompts", [1, 2, 3])
+    def test_code_keeps_its_indentation_at_any_session_length(self, prompts):
+        """A session with one or two prompts takes the paragraph path, which
+        used to strip the first line of every paragraph."""
+        code = (
+            "class Cache:\n"
+            "    def get(self, key):\n"
+            "        return self.data[key]\n"
+            "\n"
+            "    def put(self, key, value):\n"
+            "        self.data[key] = value"
+        )
+        content = f"> write a cache class please\n{code}\n" + "\n> and then what?\nShip it.\n" * (
+            prompts - 1
+        )
+        stored = "\n\n".join(c["content"] for c in chunk_exchanges(content))
+        assert code in stored
+
+    def test_line_group_keeps_the_indentation_of_its_first_line(self):
+        lines = [f"    step_{i}()" for i in range(60)]
+        chunks = chunk_exchanges("\n".join(lines))
+        assert "\n".join(c["content"] for c in chunks) == "\n".join(lines)
+
+    def test_tiny_paragraph_keeps_the_blank_lines_before_it(self):
+        content = "A first paragraph of a useful length.\n\n\n\n    pass\n"
+        assert [c["content"] for c in chunk_exchanges(content)] == [content.rstrip("\n")]
+
+    def test_user_line_keeps_its_indentation(self):
+        """An indented quote inside a response starts a unit of its own."""
+        content = (
+            "> how do I install it?\n1. Run this in the project folder:\n\n"
+            "    > npm install --save-dev some-package\n\n2. Restart the server.\n"
+            "> and then?\nNothing else is needed.\n"
+        )
+        assert_verbatim_slices(content, chunk_exchanges(content))
+
+    @pytest.mark.parametrize("tail", [" " * 30, "\n\n" + " " * 2000, "\n\n \t\n\n"])
+    def test_whitespace_alone_is_never_a_drawer_of_a_short_session(self, tail):
+        content = "x" * (CHUNK_SIZE - 5) + tail
+        chunks = chunk_exchanges(content)
+        assert [c["content"].strip() for c in chunks] == ["x" * (CHUNK_SIZE - 5)]
+        assert chunk_exchanges(" \n\n" + " " * 2000) == []
+
+    @pytest.mark.parametrize("prompts", [1, 2, 3, 4])
+    def test_long_blank_run_in_an_answer_leaves_no_blank_drawer(self, prompts):
+        """Three or more prompts take the exchange path, which used to file the
+        slices of a long run of spaces as drawers with no text in them."""
+        answer = "Before the gap.\n" + " " * 3000 + "\nAfter the gap."
+        content = "\n\n".join(f"> question number {n}\n{answer}" for n in range(prompts))
+        chunks = chunk_exchanges(content)
+        assert all(c["content"].strip() for c in chunks)
+        assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
+        stored = "\n".join(c["content"] for c in chunks)
+        assert [line.strip() for line in stored.splitlines() if line.strip()] == [
+            line for line in content.splitlines() if line.strip()
+        ]
+
+    @settings(max_examples=300, deadline=None)
+    @given(
+        lines=st.lists(
+            st.one_of(
+                st.sampled_from(
+                    ["", "", "  ", "\t", "> ask", "  > quoted  ", "---", "    x = 1  "]
+                ),
+                st.text(alphabet="ab \t>é", max_size=60),
+            ),
+            max_size=70,
+        ),
+        chunk_size=st.integers(min_value=20, max_value=400),
+        min_chunk_size=st.integers(min_value=0, max_value=40),
+    )
+    def test_drawers_hold_every_line_unchanged_and_in_order(
+        self, lines, chunk_size, min_chunk_size
+    ):
+        content = "\n".join(lines)
+        # A run of whitespace longer than that can fill a drawer by itself.
+        assume(all(len(run) < chunk_size // 2 for run in re.findall(r"\s+", content)))
+        chunks = chunk_exchanges(content, chunk_size=chunk_size, min_chunk_size=min_chunk_size)
+        assert_verbatim_slices(content, chunks, chunk_size)
+        assert all(len(c["content"]) <= chunk_size for c in chunks)
+        assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
 
 
 class TestEmitBounded:
