@@ -1155,6 +1155,13 @@ def test_wing_from_transcript_path_windows_backslashes():
         ("D--Projects-app", "app"),
         ("D--work-Projects-app", "app"),
         ("C--Users-me-Documents-Projects-app", "app"),
+        # ... including a first word that is also a common parent name.
+        ("D--Projects-dev-tools", "dev_tools"),
+        ("C--Users-me-Projects-code-review", "code_review"),
+        ("D--work-Projects-src-lib", "src_lib"),
+        ("C--Users-Projects-git-hooks", "git_hooks"),
+        # A worktree under Projects belongs to its project.
+        ("D--Projects-dev-tools--claude-worktrees-fix-1", "dev_tools"),
         # Not a drive letter, or nothing after it.
         ("DD--foo", "sessions"),
         ("D--", "sessions"),

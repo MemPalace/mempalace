@@ -1884,14 +1884,18 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
             if _wt_marker in encoded:
                 encoded = encoded.split(_wt_marker, 1)[0]
                 break
+        if drive:
+            # Rule 3 below named these folders before drive letters were decoded
+            # here. Keep that name whole: in ``D--Projects-dev-tools`` the
+            # ``dev-`` belongs to the project, not to a parent folder.
+            project = f"-{encoded}".partition("-Projects-")[2]
+            if project:
+                return _wing_slug(project)
         # Strip platform user-home prefix so the wing isn't dominated by
         # /Users/<user>/ or /home/<user>/.
         m = re.match(r"(?:Users|home)-[^-]+-(.+)", encoded)
         if m:
             encoded = m.group(1)
-        if drive:
-            # Same name as rule 3 below, which has been naming these folders.
-            encoded = f"-{encoded}".partition("-Projects-")[2] or encoded
         # Strip one common parent-dir token if present, keeping the rest as
         # the project path. Hyphens become underscores to preserve
         # uniqueness for hyphenated project folder names. Windows paths ignore
