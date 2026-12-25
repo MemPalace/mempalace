@@ -181,6 +181,17 @@ HOOKS = [
 ]
 
 
+def _wait_for_log(path, text, timeout=5):
+    """Return the log once a background mine has written ``text`` to it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        log = path.read_text() if path.exists() else ""
+        if text in log:
+            return log
+        assert time.monotonic() < deadline, f"{text!r} not logged: {log}"
+        time.sleep(0.02)
+
+
 @POSIX_SHELL
 @pytest.mark.parametrize("hook", HOOKS)
 @pytest.mark.parametrize("selection", ["explicit", "installed", "explicit-no-cli"])
@@ -217,7 +228,8 @@ if "--version" in sys.argv:
     raise SystemExit(0)
 if len(sys.argv) < 2 or sys.argv[1] != "mine":
     raise SystemExit(91)
-deadline = time.monotonic() + 10
+started = time.monotonic()
+deadline = started + 10
 while not Path(os.environ["PROBE_GATE"]).exists():
     if time.monotonic() >= deadline:
         raise SystemExit(92)
@@ -228,6 +240,8 @@ record = {
     "argv": sys.argv[1:],
     "launcher": os.environ["PROBE_LAUNCHER"],
     "stdin_null": (st.st_dev, st.st_ino) == (null.st_dev, null.st_ino),
+    "started": started,
+    "finished": time.monotonic(),
 }
 path = Path(os.environ["PROBE_CALLS"]) / str(os.getpid())
 temp = path.with_suffix(".tmp")
@@ -287,9 +301,7 @@ raise SystemExit(int(os.environ["PROBE_EXIT"]))
     explicit = selection != "installed" or "antigravity" in hook
     if explicit:
         env["MEMPAL_PYTHON"] = str(bin_dir / "selected-python")
-    synchronous = "precompact" in hook
-    if synchronous:
-        gate.touch()
+    precompact = "precompact" in hook
     try:
         result = subprocess.run(
             ["/bin/bash", str(ROOT / "hooks" / hook)],
@@ -302,18 +314,18 @@ raise SystemExit(int(os.environ["PROBE_EXIT"]))
         )
         assert result.returncode == 0, result.stderr
         output = json.loads(result.stdout)
-        if synchronous:
-            assert len(list(calls.glob("*.json"))) == 2
+        # The hook must return while its mine is still waiting, without
+        # retaining the hook's output pipe: Cursor kills a hook that
+        # outlives its timeout, and the mine with it.
+        assert list(calls.glob("*.json")) == []
+        if precompact:
             assert "snapshotted" not in output["user_message"]
             if marker_failure:
                 assert "could not be queued" in output["user_message"]
                 assert "is queued" not in output["user_message"]
             else:
                 assert "is queued" in output["user_message"]
-        else:
-            # Stop must return while the child is still waiting, without
-            # retaining the hook's output pipe.
-            assert list(calls.glob("*.json")) == []
+                assert (state / "cursor_routing.pending").is_file()
     finally:
         gate.touch()
 
@@ -335,17 +347,19 @@ raise SystemExit(int(os.environ["PROBE_EXIT"]))
         assert argv.count("--hook-routing") == 1
         mode = argv[argv.index("--mode") + 1]
         assert str(transcript.parent if mode == "convos" else project) in argv
-        if not synchronous:
-            assert record["stdin_null"]
+        assert record["stdin_null"]
     assert {r["argv"][r["argv"].index("--mode") + 1] for r in records} == (
         {"convos"} if expected == 1 else {"convos", "projects"}
     )
     if expected == 1:
         assert "--wing" in records[0]["argv"]
-    if mine_exit and synchronous:
-        log = (state / log_name).read_text()
+    if precompact:
+        # One after the other: a mine that finds the palace locked gives up.
+        first, second = sorted(records, key=lambda r: r["started"])
+        assert second["started"] >= first["finished"]
+    if mine_exit and precompact:
+        log = _wait_for_log(state / log_name, "mine projects returned non-zero")
         assert "mine convos returned non-zero" in log
-        assert "mine projects returned non-zero" in log
     assert not list(project.glob("__pycache__"))
 
 
@@ -372,7 +386,7 @@ def test_shell_hook_mines(tmp_path, hook, override):
     calls = tmp_path / "calls"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Keep Stop blocked until its caller has received the hook response.
+    # Keep the mine blocked until the caller has received the hook response.
     shim = r"""#!/bin/sh
 case " $* " in
     *" mine "*)
@@ -413,8 +427,6 @@ exec REAL_PYTHON "$@"
     }
     hook_path = ROOT / "hooks" / hook
     gate = Path(env["PROBE_GATE"])
-    if "precompact" in hook:
-        gate.touch()
     try:
         result = subprocess.run(
             ["bash", str(hook_path)],
@@ -468,5 +480,5 @@ def test_precompact_does_not_claim_capture_when_blocked(tmp_path):
         timeout=30,
     )
     log = tmp_path / ".mempalace/hook_state/cursor_hook.log"
-    assert "no direct ChromaDB fallback" in log.read_text()
+    _wait_for_log(log, "no direct ChromaDB fallback", timeout=30)
     assert "snapshotted" not in json.loads(result.stdout)["user_message"]
