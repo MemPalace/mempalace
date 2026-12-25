@@ -407,6 +407,10 @@ def test_cursor_mines_with_the_cli_when_mempal_python_lacks_mempalace(tmp_path):
         check=True,
         timeout=30,
     )
+    # The hook may start the mine in the background.
+    deadline = time.monotonic() + 5
+    while not (calls.exists() and calls.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.02)
     assert calls.read_text().startswith("mine --hook-routing ")
 
 
