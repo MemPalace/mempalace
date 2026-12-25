@@ -32,6 +32,7 @@ from ..backends import (
     UnsupportedCapabilityError,
 )
 from ..backends._inproc_sqlite import open_reader as open_palace_reader
+from ..backends.chroma import REBUILD_FROM_SQLITE_COMMAND, HNSWReplayIncompleteError
 from ..backends.chroma_sqlite import (
     _decoded_rows,
     _filtered_candidate_rows,
