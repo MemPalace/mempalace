@@ -138,3 +138,20 @@ def test_spellcheck_user_text_reads_a_word_past_its_opening_punctuation(opening,
             text = f"{opening}Niamh{closing} {opening}mempalace{closing} {opening}knoe{closing}"
             result = spellcheck_user_text(text, known_names={"mempalace"})
             assert result == text.replace("knoe", "know")
+
+
+@pytest.mark.parametrize("word", ["schön", "mañana", "man\u0303ana"])
+def test_spellcheck_user_text_leaves_words_with_non_english_letters(word):
+    """An English speller reads the ASCII pieces around such a letter as words."""
+    fixes = {"sch": "such", "ana": "any", "knoe": "know"}
+
+    def speller(token):
+        return re.sub(r"[a-z]+", lambda m: fixes.get(m.group(0), m.group(0)), token)
+
+    with patch("mempalace.spellcheck._get_speller", return_value=speller):
+        with patch("mempalace.spellcheck._get_system_words", return_value=set()):
+            assert spellcheck_user_text(f"{word}, knoe", known_names=set()) == f"{word}, know"
+
+
+def test_should_skip_still_corrects_a_contraction_with_a_curly_apostrophe():
+    assert _should_skip("dosen\u2019t", set()) is False

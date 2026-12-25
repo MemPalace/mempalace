@@ -53,6 +53,7 @@ from .palace import (
     write_file_drawers,
 )
 from .source_identity import identity_metadata, source_directory_identity
+from .spellcheck import non_english_languages
 from .timeutil import parse_timestamp, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -1188,6 +1189,12 @@ def _mine_convos_impl(
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
     print(f"  Palace:  {palace_path}")
+    if spellcheck and (other_languages := non_english_languages(palace_config)):
+        spellcheck = False
+        print(
+            "  Spellcheck: off -- it only knows English, and lang or "
+            f"entity_languages names another language ({', '.join(other_languages)})"
+        )
     if dry_run:
         print("  DRY RUN -- nothing will be filed")
     print(f"{'-' * 55}\n")
