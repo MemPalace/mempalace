@@ -104,7 +104,7 @@ def _apply_server_flags(palace=None, backend=None, read_only=False) -> None:
             _STARTUP_DIST_STATE = _initial_dist_state()
             _STARTUP_DIST_VERSIONS, _STARTUP_DIST_ERRORS = _STARTUP_DIST_STATE
     if palace:
-        os.environ["MEMPALACE_PALACE_PATH"] = os.path.abspath(palace)
+        os.environ["MEMPALACE_PALACE_PATH"] = os.path.abspath(os.path.expanduser(palace))
         _palace_flag_given = True
     if read_only:
         _READ_ONLY = True

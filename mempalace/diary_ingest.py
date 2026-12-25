@@ -285,10 +285,11 @@ def ingest_diaries(
 
 if __name__ == "__main__":
     import argparse
+    import os
 
     parser = argparse.ArgumentParser(description="Ingest daily summaries into the palace")
     parser.add_argument("--dir", required=True, help="Path to daily_summaries directory")
-    parser.add_argument("--palace", default=paths.default_palace_path())
+    parser.add_argument("--palace", type=os.path.expanduser, default=paths.default_palace_path())
     parser.add_argument("--wing", default="diary")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
