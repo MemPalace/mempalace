@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- **pgvector searches no longer lose results once the HNSW index is built.**
+  The index picks its 40 nearest drawers before the wing filter applies, so a
+  search in one wing could come back short or empty, and a search with a
+  `limit` above 10 was cut off at 40 candidates. A short page is now read
+  again with the exact scan. Palaces without the index, the default, are not
+  affected.
+  ([#3320](https://github.com/MemPalace/mempalace/pull/3320))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
