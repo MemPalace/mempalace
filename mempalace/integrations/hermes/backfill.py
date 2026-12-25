@@ -2,21 +2,22 @@
 """
 backfill.py — Mine existing Hermes session history into MemPalace.
 
-Scans the Hermes session store for conversation files and files them
-into the palace using the same wing-classification logic as the live
-provider. Run this once after installing the MemPalace provider to
-seed your palace with historical context.
+Current Hermes keeps every conversation in ``$HERMES_HOME/state.db``. Export
+it first and pass the file in:
 
-Usage:
-    cd ~/.hermes/hermes-agent
-    venv/bin/python3 -m plugins.memory.mempalace.backfill
+    hermes sessions export ~/hermes-sessions.jsonl
+    python -m mempalace.integrations.hermes.backfill --export ~/hermes-sessions.jsonl
 
-    # Or with options:
-    venv/bin/python3 -m plugins.memory.mempalace.backfill \\
-        --sessions-dir ~/.hermes/sessions \\
-        --palace-path ~/.mempalace/palace \\
-        --limit 100 \\
-        --dry-run
+``mempalace hermes install`` runs that export for you. Older Hermes versions
+wrote one file per session under ``$HERMES_HOME/sessions/``; those are read
+too (``--sessions-dir``).
+
+Each session is filed the way the live provider files it: the same palace,
+collection and wing routing (``resolve_palace_target``), the same turn
+segmentation, and the same ``hermes-session:<id>`` source. Before filing, the
+session's stored drawers are scanned and only the exchanges none of them
+covers are written, so a re-run, an export that grew, or a session the live
+provider already filed adds only what is missing.
 """
 
 from __future__ import annotations
@@ -25,44 +26,146 @@ import argparse
 import json
 import logging
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
-logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("mempalace.backfill")
 
+# Waits for a palace lock held by a running mine before an exchange counts as
+# failed: about 30 seconds, like the live provider.
+LOCK_RETRY_DELAYS = (1, 2, 4, 8, 16)
+
+# Files in the sessions directory that are not conversations: the routing
+# mirror and API request dumps.
+_NOT_SESSIONS = ("sessions.json",)
+_NOT_SESSION_PREFIXES = ("request_dump_",)
+
+
+class Session:
+    """One conversation to backfill: where it files and its raw messages."""
+
+    def __init__(
+        self,
+        source_file: str,
+        messages: List[Dict[str, Any]],
+        *,
+        session_id: str = "",
+        authored_at: Optional[str] = None,
+        origin: str = "",
+    ) -> None:
+        self.source_file = source_file
+        self.messages = messages
+        self.session_id = session_id
+        self.authored_at = authored_at
+        self.origin = origin or source_file
+
+
+class BackfillResult:
+    """What a backfill did. ``failed`` exchanges were not written."""
+
+    def __init__(self) -> None:
+        self.sessions = 0
+        self.filed = 0
+        self.already_filed = 0
+        self.failed = 0
+        self.empty_sessions = 0
+
+    def __repr__(self) -> str:
+        return (
+            f"BackfillResult(sessions={self.sessions}, filed={self.filed}, "
+            f"already_filed={self.already_filed}, failed={self.failed}, "
+            f"empty_sessions={self.empty_sessions})"
+        )
+
 
 # ---------------------------------------------------------------------------
-# Session discovery
+# Reading sessions
 # ---------------------------------------------------------------------------
 
 
-def find_session_files(sessions_dir: Path) -> list[Path]:
+def _live_rows(messages: Any) -> List[Dict[str, Any]]:
+    """Message dicts, without the rows Hermes itself treats as undone.
+
+    ``hermes sessions export`` writes every stored row with ``active`` and
+    ``compacted`` flags: ``1/0`` is live context, ``0/1`` was archived by
+    compaction and is still real history, and ``0/0`` was removed by a rewind,
+    undo or edit (Hermes' own ``drop_undone_rows``). Rows without the flags
+    (older session files) are all kept. Compaction summary rows are dealt
+    with by ``_segment_turns``.
     """
-    Recursively find Hermes session files.
-    Supports .json, .jsonl, and .md conversation exports.
-    """
-    files: list[Path] = []
-    for ext in ("*.json", "*.jsonl", "*.md"):
-        files.extend(sessions_dir.rglob(ext))
-    return sorted(files)
+    rows = []
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict):
+            continue
+        if ("active" in msg or "compacted" in msg) and not (
+            msg.get("active") or msg.get("compacted")
+        ):
+            continue
+        rows.append(msg)
+    return rows
 
 
-def parse_session_file(path: Path) -> list[dict]:
-    """
-    Parse a session file into a list of {user, assistant} exchange dicts.
-    Handles JSON array, JSONL, and plain markdown conversation formats.
-    """
-    exchanges: list[dict] = []
+def _iso(value: Any) -> Optional[str]:
+    """An ISO timestamp from an epoch number or an ISO string, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _session_source(session_id: str) -> str:
+    # The live provider's source for the same session, so the dedup scan
+    # sees drawers either side filed.
+    return f"hermes-session:{session_id}"
+
+
+def read_export(path: Path) -> Iterator[Session]:
+    """Sessions from a ``hermes sessions export`` JSONL file, one per line."""
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            session_id = str(obj.get("id") or "")
+            messages = _live_rows(obj.get("messages", obj.get("turns", [])))
+            yield Session(
+                _session_source(session_id) if session_id else str(path),
+                messages,
+                session_id=session_id,
+                authored_at=_iso(obj.get("started_at")),
+                origin=f"{path.name}:{session_id or '?'}",
+            )
+
+
+def _session_id_from_name(path: Path) -> str:
+    stem = path.stem
+    return stem[len("session_") :] if stem.startswith("session_") else stem
+
+
+def _file_mtime_iso(path: Path) -> Optional[str]:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+    except OSError:
+        return None
+
+
+def _read_messages_file(path: Path) -> List[Dict[str, Any]]:
+    """Messages from a ``.json`` or ``.jsonl`` session file."""
     text = path.read_text(encoding="utf-8", errors="replace")
-
-    # --- JSONL: one SESSION object per line (`hermes sessions export`
-    # writes ``{**session, "messages": [...]}``) or one message per line
-    # (raw transcripts). Session objects get the same unwrap the .json
-    # dict branch applies — without it a real export file silently
-    # parses to zero exchanges.
     if path.suffix == ".jsonl":
-        messages = []
+        messages: List[Dict[str, Any]] = []
         for line in text.splitlines():
             line = line.strip()
             if not line:
@@ -74,124 +177,115 @@ def parse_session_file(path: Path) -> list[dict]:
             if not isinstance(obj, dict):
                 continue
             if "messages" in obj or "turns" in obj:
-                inner = obj.get("messages", obj.get("turns", []))
-                if isinstance(inner, list):
-                    messages.extend(inner)
+                messages.extend(_live_rows(obj.get("messages", obj.get("turns", []))))
             else:
-                messages.append(obj)
-        exchanges = _messages_to_exchanges(messages)
-
-    # --- JSON: array of messages or {"messages": [...]} ---
-    elif path.suffix == ".json":
-        try:
-            data = json.loads(text)
-            if isinstance(data, list):
-                exchanges = _messages_to_exchanges(data)
-            elif isinstance(data, dict):
-                messages = data.get("messages", data.get("turns", []))
-                exchanges = _messages_to_exchanges(messages)
-        except json.JSONDecodeError:
-            pass
-
-    # --- Markdown: "User:" / "Assistant:" block format ---
-    elif path.suffix == ".md":
-        exchanges = _parse_markdown_session(text)
-
-    return exchanges
+                messages.extend(_live_rows([obj]))
+        return messages
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = data.get("messages", data.get("turns", []))
+    return _live_rows(data)
 
 
-def _messages_to_exchanges(messages: list[dict]) -> list[dict]:
-    """Segment raw messages into exchange dicts.
+_MD_ROLES = {
+    "user": "user",
+    "**user**": "user",
+    "assistant": "assistant",
+    "**assistant**": "assistant",
+}
 
-    Delegates to the live provider's ``_segment_turns`` — the same
-    anchoring the runtime safety net uses: a turn spans one real user
-    message plus everything (tool_use, tool results, the FINAL answer)
-    up to the next real user message, all normalized by
-    ``_normalize_content``. A hand-rolled pairing that grabs only the
-    immediately-following assistant message takes the tool_use stub as
-    "the" answer and drops the real one — and tool-using turns are the
-    COMMON case for a coding agent, so that quietly violated verbatim
-    for most of a palace's history. One segmentation implementation,
-    not two kept in sync by hand (same rule as ``classify_wing``).
+
+def _markdown_messages(text: str) -> List[Dict[str, Any]]:
+    """Messages from ``User:`` / ``Assistant:`` blocks.
+
+    Every block becomes a message in order, and the live segmentation turns
+    them into exchanges, so two user blocks in a row, a last user block
+    without a reply, and an assistant block before the first user block are
+    all kept. Lines before the first heading (a title, say) belong to no
+    speaker and are left out.
     """
-    from mempalace.integrations.hermes import _segment_turns
+    messages: List[Dict[str, Any]] = []
+    role: Optional[str] = None
+    lines: List[str] = []
 
-    return [
-        {"user": seg["user"], "assistant": seg["assistant"]} for seg in _segment_turns(messages)
-    ]
-
-
-def _parse_markdown_session(text: str) -> list[dict]:
-    """Parse a markdown session with 'User:' / 'Assistant:' headings."""
-    exchanges: list[dict] = []
-    current_role = None
-    current_lines: list[str] = []
-    pending_user = ""
+    def flush() -> None:
+        if role is not None:
+            content = "\n".join(lines).strip()
+            if content:
+                messages.append({"role": role, "content": content})
 
     for line in text.splitlines():
-        if line.lower().startswith("user:") or line.lower().startswith("**user**"):
-            if current_role == "assistant" and pending_user:
-                exchanges.append(
-                    {"user": pending_user, "assistant": "\n".join(current_lines).strip()}
-                )
-                pending_user = ""
-                current_lines = []
-            elif current_role == "user":
-                pending_user = "\n".join(current_lines).strip()
-                current_lines = []
-            current_role = "user"
-            rest = line.split(":", 1)[1].strip() if ":" in line else ""
-            if rest:
-                current_lines.append(rest)
-        elif line.lower().startswith("assistant:") or line.lower().startswith("**assistant**"):
-            if current_role == "user":
-                pending_user = "\n".join(current_lines).strip()
-                current_lines = []
-            current_role = "assistant"
-            rest = line.split(":", 1)[1].strip() if ":" in line else ""
-            if rest:
-                current_lines.append(rest)
+        head, sep, rest = line.partition(":")
+        key = head.strip().lower()
+        heading = _MD_ROLES.get(key) if sep else None
+        if heading is None:
+            for marker, mapped in (("**user**", "user"), ("**assistant**", "assistant")):
+                if line.lower().startswith(marker):
+                    heading, rest = mapped, line[len(marker) :].lstrip(" :")
+                    break
+        if heading is not None:
+            flush()
+            role, lines = heading, []
+            if rest.strip():
+                lines.append(rest.strip())
         else:
-            current_lines.append(line)
-
-    # Flush last block
-    if current_role == "assistant" and pending_user:
-        exchanges.append({"user": pending_user, "assistant": "\n".join(current_lines).strip()})
-
-    return exchanges
+            lines.append(line)
+    flush()
+    return messages
 
 
-# ---------------------------------------------------------------------------
-# Wing classification
-# ---------------------------------------------------------------------------
+def find_session_files(sessions_dir: Path) -> List[Path]:
+    """Conversation files under ``sessions_dir``: ``.json``, ``.jsonl``, ``.md``."""
+    files: List[Path] = []
+    for pattern in ("*.json", "*.jsonl", "*.md"):
+        for path in sessions_dir.rglob(pattern):
+            if path.name in _NOT_SESSIONS or path.name.startswith(_NOT_SESSION_PREFIXES):
+                continue
+            files.append(path)
+    return sorted(files)
 
 
-def load_wing_config(palace_path: Path) -> dict:
-    """Load wing_config.json if present, else return empty dict."""
-    wing_config_path = palace_path.parent / "wing_config.json"
-    if wing_config_path.exists():
-        try:
-            with open(wing_config_path) as f:
-                return json.load(f).get("wings", {})
-        except Exception as exc:
-            logger.warning("Could not load wing_config.json: %s", exc)
-    return {}
+def read_sessions_dir(sessions_dir: Path) -> Iterator[Session]:
+    """Sessions from an older Hermes' per-session files.
 
-
-def classify_wing(text: str, wing_config: dict) -> str:
-    """Return the best matching wing name, or 'wing_general'.
-
-    Delegates to the live provider's ``_match_wing_by_keywords`` — one
-    implementation instead of two copies kept in sync by hand, so
-    backfilled drawers route to exactly the same wings as live writes.
-    The absolute import works even though this file is loaded via
-    ``spec_from_file_location``: the install flow pip-installs mempalace
-    into the Hermes venv before backfill ever runs (filing already
-    imports ``mempalace.backends.chroma`` the same way).
+    ``<id>.jsonl``, ``<id>.json`` and ``session_<id>.json`` can all exist for
+    one session and share turns, so one file is read per session id: the one
+    with the most messages. Markdown exports carry no id and file under
+    their own path.
     """
-    from mempalace.integrations.hermes import _match_wing_by_keywords
+    by_id: Dict[str, tuple] = {}
+    for path in find_session_files(sessions_dir):
+        if path.suffix == ".md":
+            messages = _markdown_messages(path.read_text(encoding="utf-8", errors="replace"))
+            yield Session(str(path), messages, authored_at=_file_mtime_iso(path))
+            continue
+        messages = _read_messages_file(path)
+        session_id = _session_id_from_name(path)
+        best = by_id.get(session_id)
+        if best is None or len(messages) > len(best[1]):
+            by_id[session_id] = (path, messages)
+    for session_id, (path, messages) in sorted(by_id.items()):
+        yield Session(
+            _session_source(session_id),
+            messages,
+            session_id=session_id,
+            authored_at=_file_mtime_iso(path),
+            origin=str(path),
+        )
 
-    return _match_wing_by_keywords(text, wing_config)
+
+def parse_session_file(path: Path) -> List[Dict[str, str]]:
+    """The exchanges in one session file, as the live provider segments them."""
+    from mempalace.integrations.hermes import _segment_turns
+
+    if path.suffix == ".md":
+        messages = _markdown_messages(path.read_text(encoding="utf-8", errors="replace"))
+    else:
+        messages = _read_messages_file(path)
+    return _segment_turns(messages)
 
 
 # ---------------------------------------------------------------------------
@@ -199,190 +293,122 @@ def classify_wing(text: str, wing_config: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def file_exchange(
-    exchange: dict,
-    wing: str,
-    source_file: str,
+def _file_one(collection, seg: Dict[str, str], session: Session, target) -> bool:
+    """Write one exchange, waiting out a mine's palace lock. True when stored."""
+    from mempalace.convo_miner import file_conversation_exchange
+    from mempalace.integrations.hermes import _compose_exchange_text
+    from mempalace.palace import MineAlreadyRunning
+
+    text = _compose_exchange_text(seg["user"], seg["assistant"])
+    extra: Dict[str, Any] = {"source": "hermes_backfill"}
+    if session.session_id:
+        extra["session_id"] = session.session_id
+    if seg.get("turn_fp"):
+        extra["turn_fp"] = seg["turn_fp"]
+    delays = iter(LOCK_RETRY_DELAYS)
+    while True:
+        try:
+            drawer_id = file_conversation_exchange(
+                collection,
+                wing=target.classify_wing(text),
+                room="conversations",
+                text=text,
+                source_file=session.source_file,
+                agent="hermes",
+                authored_at=session.authored_at,
+                extra_metadata=extra,
+            )
+            return drawer_id is not None
+        except MineAlreadyRunning as exc:
+            delay = next(delays, None)
+            if delay is None:
+                logger.warning("  %s: palace lock still held, exchange not filed", session.origin)
+                logger.debug("lock error: %s", exc)
+                return False
+            time.sleep(delay)
+        except Exception as exc:
+            logger.warning("  %s: exchange not filed (%s)", session.origin, type(exc).__name__)
+            return False
+
+
+def backfill_sessions(
+    sessions: Iterator[Session],
+    target,
     *,
     collection=None,
-    dry_run: bool = False,
-) -> bool:
-    """File a single exchange into the palace. Returns True on success.
-
-    Routes through ``convo_miner.file_conversation_exchange`` — the same
-    canonical write path the live provider's ``_file_turn`` uses — so
-    routing, normalization, and metadata conventions stay identical
-    between historical and live ingest.
-
-    ``collection`` is a ChromaDB collection produced once by ``backfill()`` via
-    ``mempalace.backends.chroma.ChromaBackend.get_or_create_collection`` — the
-    same construction path the runtime provider uses. Pre-built so we don't
-    spin up a fresh ``PersistentClient`` per exchange, and so the canonical
-    embedding function is bound (avoiding the dim-mismatch bug that broke the
-    prior in-tree Hermes-side PRs on existing palaces).
-    """
-    user_msg = exchange.get("user", "").strip()
-    assistant_msg = exchange.get("assistant", "").strip()
-    # Only both-empty is unfillable. Assistant-only exchanges (anchorless
-    # preamble segments from a transcript starting mid-turn) are verbatim
-    # history too.
-    if not user_msg and not assistant_msg:
-        return False
-
-    from mempalace.integrations.hermes import _compose_exchange_text
-
-    # The live provider's composition, verbatim — the dedup safety net's
-    # exact-text matching compares against precisely this string.
-    text = _compose_exchange_text(user_msg, assistant_msg)
-
-    if dry_run:
-        preview = text[:120].replace("\n", " ")
-        logger.info("  [dry-run] [%s] %s...", wing, preview)
-        return True
-
-    if collection is None:
-        logger.debug("file_exchange: collection is None — skipping write")
-        return False
-
-    try:
-        from mempalace.convo_miner import file_conversation_exchange
-
-        # Session files are historical — stamp authored_at from the file's
-        # mtime so date filters reflect when the conversation happened,
-        # not when the backfill ran.
-        authored_at = None
-        try:
-            authored_at = datetime.fromtimestamp(Path(source_file).stat().st_mtime).isoformat()
-        except OSError:
-            pass
-        drawer_id = file_conversation_exchange(
-            collection,
-            wing=wing,
-            room="conversations",
-            text=text,
-            source_file=source_file,
-            agent="hermes",
-            authored_at=authored_at,
-            extra_metadata={"source": "hermes_backfill"},
-        )
-        return drawer_id is not None
-    except Exception as exc:
-        logger.debug("Error filing exchange: %s", exc)
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Main backfill routine
-# ---------------------------------------------------------------------------
-
-
-def backfill(
-    sessions_dir: Path,
-    palace_path: str,
     limit: int = 0,
     dry_run: bool = False,
     verbose: bool = False,
-) -> int:
-    """
-    Scan sessions_dir, parse each session file, and file exchanges into
-    the palace. Returns the number of exchanges successfully filed.
-    """
-    if not sessions_dir.exists():
-        logger.error("Sessions directory not found: %s", sessions_dir)
-        return 0
+) -> BackfillResult:
+    """File the exchanges of ``sessions`` that the palace does not have yet."""
+    from mempalace.integrations.hermes import (
+        _scan_filed_pairs,
+        _segment_turns,
+        _uncovered_segments,
+    )
 
-    wing_config = load_wing_config(Path(palace_path))
-    if wing_config:
-        logger.info("Wing config loaded: %d wings", len(wing_config))
-    else:
-        logger.info("No wing config — all sessions will go to wing_general")
-
-    session_files = find_session_files(sessions_dir)
-    if not session_files:
-        logger.info("No session files found in %s", sessions_dir)
-        return 0
-
-    logger.info("Found %d session files", len(session_files))
-    if limit:
-        session_files = session_files[:limit]
-        logger.info("Processing first %d files (--limit)", limit)
-
-    # Open the collection once via ChromaBackend so the canonical embedding
-    # function is bound and we don't recreate a PersistentClient per exchange.
-    collection = None
-    if not dry_run:
-        try:
-            from mempalace.backends.chroma import ChromaBackend
-
-            backend = ChromaBackend()
-            collection = backend.get_or_create_collection(palace_path, "mempalace_drawers")
-        except Exception as exc:
-            logger.error("Could not open palace collection at %s: %s", palace_path, exc)
-            return 0
-
-    total_filed = 0
-    total_skipped = 0
-
-    for i, session_file in enumerate(session_files, 1):
-        # Exchange drawer ids are salted with filed_at, so re-filing the
-        # same session mints fresh ids instead of overwriting — without
-        # this guard a re-run of ``mempalace hermes install`` duplicates
-        # every exchange. Same per-source idempotency check the convo
-        # miner uses; extract_mode scoping matches the drawers
-        # ``file_conversation_exchange`` writes.
-        if collection is not None:
-            from mempalace.palace import file_already_mined
-
-            if file_already_mined(collection, str(session_file), extract_mode="exchange"):
-                if verbose:
-                    logger.info(
-                        "  [%d/%d] %s — already backfilled",
-                        i,
-                        len(session_files),
-                        session_file.name,
-                    )
-                continue
-
-        exchanges = parse_session_file(session_file)
-        if not exchanges:
+    result = BackfillResult()
+    for session in sessions:
+        if limit and result.sessions >= limit:
+            break
+        result.sessions += 1
+        segments = _segment_turns(session.messages)
+        if not segments:
+            result.empty_sessions += 1
             if verbose:
-                logger.info("  [%d/%d] %s — no exchanges", i, len(session_files), session_file.name)
+                logger.info("  %s — no exchanges", session.origin)
             continue
-
-        filed_in_file = 0
-        wing = "skipped"  # last-filed wing, shown in the verbose summary line
-        for exchange in exchanges:
-            combined = (exchange.get("user", "") + " " + exchange.get("assistant", "")).strip()
-            wing = classify_wing(combined, wing_config)
-            ok = file_exchange(
-                exchange,
-                wing=wing,
-                source_file=str(session_file),
-                collection=collection,
-                dry_run=dry_run,
+        if dry_run or collection is None:
+            to_file = segments
+        else:
+            to_file = _uncovered_segments(
+                segments, _scan_filed_pairs(collection, [session.source_file])
             )
-            if ok:
-                filed_in_file += 1
+        result.already_filed += len(segments) - len(to_file)
+        filed_here = 0
+        for seg in to_file:
+            if dry_run:
+                filed_here += 1
+                continue
+            if _file_one(collection, seg, session, target):
+                filed_here += 1
             else:
-                total_skipped += 1
-
-        total_filed += filed_in_file
+                result.failed += 1
+        result.filed += filed_here
         if verbose or dry_run:
             logger.info(
-                "  [%d/%d] %s — %d exchanges → %s",
-                i,
-                len(session_files),
-                session_file.name,
-                filed_in_file,
-                wing if filed_in_file else "skipped",
+                "  %s — %d new, %d already filed",
+                session.origin,
+                filed_here,
+                len(segments) - len(to_file),
             )
+    return result
 
+
+def open_target_collection(target):
+    """The provider's collection, opened through the configured backend."""
+    from mempalace.palace import get_collection
+
+    return get_collection(target.palace_path, collection_name=target.collection_name, create=True)
+
+
+def report(result: BackfillResult, *, dry_run: bool = False) -> None:
     action = "Would file" if dry_run else "Filed"
-    logger.info("\n%s %d exchanges from %d session files", action, total_filed, len(session_files))
-    if total_skipped:
-        logger.info("Skipped %d (empty or unparseable)", total_skipped)
-
-    return total_filed
+    logger.info(
+        "%s %d exchanges from %d sessions (%d already in the palace)",
+        action,
+        result.filed,
+        result.sessions,
+        result.already_filed,
+    )
+    if result.empty_sessions:
+        logger.info("%d sessions had no exchanges", result.empty_sessions)
+    if result.failed:
+        logger.warning(
+            "%d exchanges could not be filed. Run the backfill again to retry them: "
+            "exchanges already filed are skipped.",
+            result.failed,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -390,66 +416,64 @@ def backfill(
 # ---------------------------------------------------------------------------
 
 
-def main():
+def main(argv: Optional[List[str]] = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(
         description="Backfill existing Hermes sessions into MemPalace.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
     parser.add_argument(
+        "--export",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="A `hermes sessions export` JSONL file (repeatable)",
+    )
+    parser.add_argument(
         "--sessions-dir",
         default=None,
-        help="Path to Hermes sessions directory (default: ~/.hermes/sessions)",
+        help="An older Hermes' per-session files (e.g. ~/.hermes/sessions)",
     )
     parser.add_argument(
-        "--palace-path",
+        "--hermes-home",
         default=None,
-        help="Path to MemPalace palace directory (default: ~/.mempalace/palace)",
+        help="Hermes home whose mempalace.json picks the palace [default: $HERMES_HOME or ~/.hermes]",
     )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=0,
-        help="Max session files to process (0 = all)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be filed without writing anything",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Print per-file progress",
-    )
+    parser.add_argument("--limit", type=int, default=0, help="Max sessions to process (0 = all)")
+    parser.add_argument("--dry-run", action="store_true", help="Show what would be filed")
+    parser.add_argument("--verbose", action="store_true", help="Print per-session progress")
+    args = parser.parse_args(argv)
 
-    args = parser.parse_args()
+    import os
 
-    sessions_dir = (
-        Path(args.sessions_dir).expanduser()
-        if args.sessions_dir
-        else Path.home() / ".hermes" / "sessions"
-    )
-    palace_path = (
-        str(Path(args.palace_path).expanduser())
-        if args.palace_path
-        else str(Path.home() / ".mempalace" / "palace")
-    )
+    from mempalace.integrations.hermes import resolve_palace_target
 
-    if args.dry_run:
-        logger.info("(dry run — nothing will be written)")
+    if not args.export and not args.sessions_dir:
+        parser.error("pass --export FILE (from `hermes sessions export`) or --sessions-dir DIR")
 
-    n = backfill(
-        sessions_dir=sessions_dir,
-        palace_path=palace_path,
+    hermes_home = args.hermes_home or os.environ.get("HERMES_HOME") or str(Path("~/.hermes"))
+    target = resolve_palace_target(str(Path(hermes_home).expanduser()))
+    logger.info("Palace: %s (collection %s)", target.palace_path, target.collection_name)
+
+    def sessions() -> Iterator[Session]:
+        for export in args.export:
+            yield from read_export(Path(export).expanduser())
+        if args.sessions_dir:
+            yield from read_sessions_dir(Path(args.sessions_dir).expanduser())
+
+    collection = None if args.dry_run else open_target_collection(target)
+    result = backfill_sessions(
+        sessions(),
+        target,
+        collection=collection,
         limit=args.limit,
         dry_run=args.dry_run,
         verbose=args.verbose,
     )
-
-    if n == 0 and not args.dry_run:
-        sys.exit(1)
+    report(result, dry_run=args.dry_run)
+    return 1 if result.failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,14 +1,16 @@
 """Tests for the ``mempalace hermes install`` CLI command helpers.
 
-The end-to-end install flow shells out to ``pip`` and writes into the user's
-Hermes home — out of scope for unit tests. These tests cover the pure helpers
-that resolve paths and edit ``config.yaml``, since those carried the riskiest
-review findings on PR #1684 (palace_path divergence, YAML edit brittleness,
-Windows path).
+The end-to-end install flow runs Hermes' own commands and writes into the
+user's Hermes home, so these tests drive its pieces: the Hermes home and
+dependency layout, the ``config.yaml`` edit, and the backfill.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import stat
+import sys
 import types
 from pathlib import Path
 
@@ -17,9 +19,9 @@ import yaml
 
 from mempalace.cli import (
     _atomic_write_text,
+    _hermes_dependency_layout,
+    _install_dependencies,
     _resolve_hermes_home,
-    _resolve_install_palace_path,
-    _resolve_install_python,
     _update_hermes_config_yaml,
 )
 
@@ -62,62 +64,6 @@ def test_resolve_hermes_home_refuses_root(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         _resolve_hermes_home(_args("/"))
     assert excinfo.value.code == 2
-
-
-# ---------------------------------------------------------------------------
-# _resolve_install_python
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_install_python_prefers_posix_venv(tmp_path):
-    venv_python = tmp_path / "hermes-agent" / "venv" / "bin" / "python3"
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_text("#!/bin/sh\n")
-    assert _resolve_install_python(tmp_path) == str(venv_python)
-
-
-def test_resolve_install_python_falls_back_to_python_no_3(tmp_path):
-    # Some venvs only ship `python` not `python3` (Windows-style scaffolds).
-    p = tmp_path / "hermes-agent" / "venv" / "bin" / "python"
-    p.parent.mkdir(parents=True)
-    p.write_text("#!/bin/sh\n")
-    assert _resolve_install_python(tmp_path) == str(p)
-
-
-def test_resolve_install_python_finds_windows_layout(tmp_path):
-    p = tmp_path / "hermes-agent" / "venv" / "Scripts" / "python.exe"
-    p.parent.mkdir(parents=True)
-    p.write_text("#!/bin/sh\n")
-    assert _resolve_install_python(tmp_path) == str(p)
-
-
-def test_resolve_install_python_falls_back_to_sys_executable(tmp_path):
-    import sys
-
-    # No venv anywhere under hermes_home → fall back gracefully.
-    assert _resolve_install_python(tmp_path) == sys.executable
-
-
-# ---------------------------------------------------------------------------
-# _resolve_install_palace_path
-# ---------------------------------------------------------------------------
-
-
-def test_palace_path_honors_env_var(tmp_path, monkeypatch):
-    target = tmp_path / "user-chosen-palace"
-    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(target))
-    assert _resolve_install_palace_path() == target
-
-
-def test_palace_path_default_when_env_unset(monkeypatch):
-    monkeypatch.delenv("MEMPALACE_PALACE_PATH", raising=False)
-    assert _resolve_install_palace_path() == Path("~/.mempalace/palace").expanduser()
-
-
-def test_palace_path_ignores_empty_env_var(monkeypatch):
-    # ``export MEMPALACE_PALACE_PATH=`` is intent to unset, not to use "".
-    monkeypatch.setenv("MEMPALACE_PALACE_PATH", "")
-    assert _resolve_install_palace_path() == Path("~/.mempalace/palace").expanduser()
 
 
 # ---------------------------------------------------------------------------
@@ -228,199 +174,504 @@ def test_yaml_update_is_atomic(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Backfill / live-provider routing parity.
+# Permissions and backups
 # ---------------------------------------------------------------------------
 
 
-def _load_backfill_module():
-    """Load backfill.py by path — the same way the install command does.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_atomic_write_text_keeps_the_existing_mode_and_starts_new_files_private(tmp_path):
+    existing = tmp_path / "config.yaml"
+    existing.write_text("a: 1\n")
+    existing.chmod(0o640)
+    _atomic_write_text(existing, "a: 2\n")
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640
 
-    Tests must use this loading mode (not a package import) so they catch
-    anything that only breaks under ``spec_from_file_location``.
-    """
-    import importlib.util
+    fresh = tmp_path / "new.yaml"
+    _atomic_write_text(fresh, "b: 1\n")
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
-    backfill_path = (
-        Path(__file__).resolve().parent.parent
-        / "mempalace"
-        / "integrations"
-        / "hermes"
-        / "backfill.py"
+
+def test_yaml_update_backs_up_the_file_it_rewrites(tmp_path):
+    config = tmp_path / "config.yaml"
+    original = "# my comment\nmodel: x  # inline\n"
+    config.write_text(original)
+    status, msg = _update_hermes_config_yaml(config, "mempalace")
+    assert status == "updated"
+    backups = list(tmp_path.glob("config.yaml.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text() == original
+    assert str(backups[0]) in msg
+
+
+def test_yaml_update_makes_no_backup_without_a_change_or_a_file(tmp_path):
+    config = tmp_path / "config.yaml"
+    _update_hermes_config_yaml(config, "mempalace")  # creates it
+    _update_hermes_config_yaml(config, "mempalace")  # noop
+    assert not list(tmp_path.glob("config.yaml.bak-*"))
+
+
+# ---------------------------------------------------------------------------
+# Where mempalace gets installed
+# ---------------------------------------------------------------------------
+
+
+def _managed(home):
+    facts = home / "installs" / "abc123" / "facts.json"
+    facts.parent.mkdir(parents=True)
+    env = home / "installs" / "abc123" / "environments" / "gen1"
+    facts.write_text(json.dumps({"packages": {"venv": {"environment": str(env)}}}))
+
+
+def _legacy(home):
+    python = home / "hermes-agent" / "venv" / "bin" / "python3"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    return python
+
+
+def test_layout_is_managed_even_with_a_leftover_legacy_venv(tmp_path):
+    _legacy(tmp_path)
+    _managed(tmp_path)
+    assert _hermes_dependency_layout(tmp_path) == ("managed", None)
+
+
+def test_layout_is_legacy_with_only_the_old_venv(tmp_path):
+    python = _legacy(tmp_path)
+    assert _hermes_dependency_layout(tmp_path) == ("legacy", str(python))
+
+
+def test_layout_is_none_without_hermes(tmp_path):
+    assert _hermes_dependency_layout(tmp_path) == ("none", None)
+
+
+def test_managed_install_runs_pm_repair_against_that_home(tmp_path, monkeypatch):
+    _managed(tmp_path)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("env", {}).get("HERMES_HOME")))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    ok, _ = _install_dependencies(tmp_path, "mempalace>=1")
+    assert ok is True
+    assert calls == [(["/usr/bin/hermes", "pm", "repair"], str(tmp_path))]
+
+
+def test_managed_install_never_pip_installs(tmp_path, monkeypatch):
+    _managed(tmp_path)
+    _legacy(tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "subprocess.run", lambda *a, **k: pytest.fail("nothing should run without hermes")
     )
-    spec = importlib.util.spec_from_file_location("hermes_backfill", backfill_path)
-    assert spec is not None and spec.loader is not None
-    backfill = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(backfill)
-    return backfill
+    ok, message = _install_dependencies(tmp_path, "mempalace>=1")
+    assert ok is False
+    assert "hermes pm repair" in message
 
 
-def test_backfill_classify_wing_delegates_to_live_provider():
-    """Backfill must route wings exactly like live writes.
-
-    ``classify_wing`` delegates to the provider's
-    ``_match_wing_by_keywords`` — checks the delegation survives the
-    by-path loading mode, so nobody reintroduces a drifting copy.
-    """
-    backfill = _load_backfill_module()
-
-    wing_config = {"wing_ai": {"keywords": ["ai"]}}
-    # Word-boundary matching: substring matching would route "said" /
-    # "available" into the ai wing.
-    assert backfill.classify_wing("She said rain is available", wing_config) == "wing_general"
-    assert backfill.classify_wing("write some ai bindings", wing_config) == "wing_ai"
+def test_legacy_install_pip_installs_into_the_venv(tmp_path, monkeypatch):
+    python = _legacy(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(returncode=0),
+    )
+    ok, _ = _install_dependencies(tmp_path, "mempalace>=1.2")
+    assert ok is True
+    assert calls == [
+        [str(python), "-m", "pip", "install", "--quiet", "--upgrade", "mempalace>=1.2"]
+    ]
 
 
-def test_backfill_rerun_does_not_duplicate(tmp_path):
-    """Re-running backfill over the same sessions must not re-file drawers.
+def test_no_hermes_installs_nothing_and_never_uses_this_python(tmp_path, monkeypatch):
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: pytest.fail("must not install"))
+    ok, message = _install_dependencies(tmp_path, "mempalace>=1")
+    assert ok is None
+    assert sys.executable not in message
 
-    Exchange drawer ids are salted with ``filed_at``, so without the
-    ``file_already_mined`` guard every re-run of ``mempalace hermes
-    install`` would re-file every exchange under fresh ids — the exact
-    duplicated-dedup failure flagged in the PR #1684 review.
-    """
-    import json
 
-    backfill = _load_backfill_module()
+# ---------------------------------------------------------------------------
+# One palace, collection and wing for the provider, installer and backfill
+# ---------------------------------------------------------------------------
 
-    sessions = tmp_path / "sessions"
-    sessions.mkdir()
-    (sessions / "sess1.json").write_text(
+
+def test_palace_target_follows_the_provider_precedence(tmp_path, monkeypatch):
+    from mempalace.config import MempalaceConfig
+    from mempalace.integrations.hermes import resolve_palace_target
+
+    monkeypatch.delenv("MEMPALACE_PALACE_PATH", raising=False)
+    monkeypatch.delenv("MEMPALACE_WING", raising=False)
+    default = resolve_palace_target(str(tmp_path))
+    assert default.palace_path == str(Path(MempalaceConfig().palace_path).expanduser())
+    assert default.collection_name == MempalaceConfig().collection_name
+    assert default.wing == ""
+
+    (tmp_path / "mempalace.json").write_text(
+        json.dumps({"palace_path": str(tmp_path / "from-json"), "wing": "wing_hermes"})
+    )
+    from_json = resolve_palace_target(str(tmp_path))
+    assert from_json.palace_path == str(tmp_path / "from-json")
+    assert from_json.classify_wing("pytest everything") == "wing_hermes"
+
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(tmp_path / "from-env"))
+    assert resolve_palace_target(str(tmp_path)).palace_path == str(tmp_path / "from-env")
+
+
+def test_palace_target_routes_wings_like_the_live_provider(provider_module=None):
+    from mempalace.integrations.hermes import PalaceTarget
+
+    wing_config = {
+        "wing_rain": {"keywords": ["rain"]},
+        "wing_ai": {"keywords": ["ai"]},
+    }
+    target = PalaceTarget("/p", "c", wing_config=wing_config)
+    # Whole-word matching: "said" must not route to wing_ai.
+    assert target.classify_wing("She said rain is available") == "wing_rain"
+    assert target.classify_wing("write some ai bindings") == "wing_ai"
+    assert target.classify_wing("nothing matches") == "wing_general"
+
+
+# ---------------------------------------------------------------------------
+# Backfill
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def palace(tmp_path):
+    from mempalace.integrations.hermes import PalaceTarget, backfill as hb
+
+    target = PalaceTarget(str(tmp_path / "palace"), "mempalace_drawers")
+    return target, hb.open_target_collection(target)
+
+
+def _docs(collection, source):
+    return collection.get(where={"source_file": source}, include=["documents"])["documents"]
+
+
+def _export(path, sessions):
+    path.write_text("\n".join(json.dumps(s) for s in sessions) + "\n")
+    return path
+
+
+def _turns(*pairs):
+    messages = []
+    for user, assistant in pairs:
+        messages.append({"role": "user", "content": user, "active": 1, "compacted": 0})
+        messages.append({"role": "assistant", "content": assistant, "active": 1, "compacted": 0})
+    return messages
+
+
+def test_backfill_retries_a_failed_exchange_on_the_next_run(tmp_path, palace, monkeypatch):
+    from mempalace import convo_miner
+    from mempalace.integrations.hermes import backfill as hb
+
+    target, col = palace
+    export = _export(
+        tmp_path / "e.jsonl",
+        [{"id": "s1", "messages": _turns(("q1", "a1"), ("q2", "a2"), ("q3", "a3"))}],
+    )
+    real = convo_miner.file_conversation_exchange
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("disk hiccup")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(convo_miner, "file_conversation_exchange", fail_second)
+    first = hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    assert (first.filed, first.failed) == (2, 1)
+
+    monkeypatch.setattr(convo_miner, "file_conversation_exchange", real)
+    second = hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    assert (second.filed, second.already_filed, second.failed) == (1, 2, 0)
+    docs = _docs(col, "hermes-session:s1")
+    assert sorted(d.split("\n")[0] for d in docs) == ["User: q1", "User: q2", "User: q3"]
+
+
+def test_backfill_waits_out_a_mine_holding_the_palace_lock(tmp_path, palace, monkeypatch):
+    from mempalace import convo_miner
+    from mempalace.integrations.hermes import backfill as hb
+    from mempalace.palace import MineAlreadyRunning
+
+    target, col = palace
+    export = _export(tmp_path / "e.jsonl", [{"id": "s1", "messages": _turns(("q", "a"))}])
+    real = convo_miner.file_conversation_exchange
+    refused = []
+
+    def busy_once(*args, **kwargs):
+        if not refused:
+            refused.append(1)
+            raise MineAlreadyRunning("mine in progress")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(convo_miner, "file_conversation_exchange", busy_once)
+    monkeypatch.setattr(hb, "LOCK_RETRY_DELAYS", (0,))
+    result = hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    assert refused and (result.filed, result.failed) == (1, 0)
+
+
+def test_backfill_files_only_the_sessions_an_export_gained(tmp_path, palace):
+    from mempalace.integrations.hermes import backfill as hb
+
+    target, col = palace
+    path = tmp_path / "e.jsonl"
+    _export(path, [{"id": "s1", "messages": _turns(("q1", "a1"))}])
+    assert hb.backfill_sessions(hb.read_export(path), target, collection=col).filed == 1
+    _export(
+        path,
+        [
+            {"id": "s1", "messages": _turns(("q1", "a1"), ("q1b", "a1b"))},
+            {"id": "s2", "messages": _turns(("q2", "a2"))},
+        ],
+    )
+    again = hb.backfill_sessions(hb.read_export(path), target, collection=col)
+    assert (again.filed, again.already_filed) == (2, 1)
+
+
+def test_backfill_skips_turns_the_live_provider_already_filed(tmp_path, palace):
+    """Live drawers and backfilled ones share ``hermes-session:<id>``, and
+    the live drawer's fingerprint covers the raw turn despite tool traffic."""
+    from mempalace.convo_miner import file_conversation_exchange
+    from mempalace.integrations.hermes import (
+        _compose_exchange_text,
+        backfill as hb,
+        make_turn_fingerprint,
+    )
+
+    target, col = palace
+    file_conversation_exchange(
+        col,
+        wing="wing_general",
+        room="conversations",
+        text=_compose_exchange_text("check the weather", "Bring an umbrella."),
+        source_file="hermes-session:live1",
+        agent="hermes",
+        extra_metadata={"turn_fp": make_turn_fingerprint("check the weather")},
+    )
+    messages = [
+        {"role": "user", "content": "check the weather", "active": 1, "compacted": 0},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "1", "name": "w", "input": {}}],
+        },
+        {"role": "tool", "content": "rainy", "active": 1, "compacted": 0},
+        {"role": "assistant", "content": "Bring an umbrella.", "active": 1, "compacted": 0},
+    ]
+    export = _export(tmp_path / "e.jsonl", [{"id": "live1", "messages": messages}])
+    result = hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    assert (result.filed, result.already_filed) == (0, 1)
+    assert len(_docs(col, "hermes-session:live1")) == 1
+
+
+def test_export_rows_follow_hermes_flags_and_summaries_are_never_filed(tmp_path, palace):
+    from mempalace.integrations.hermes import backfill as hb
+
+    target, col = palace
+    messages = [
+        # Archived by compaction: still history.
+        {"role": "user", "content": "archived question", "active": 0, "compacted": 1},
+        {"role": "assistant", "content": "archived answer", "active": 0, "compacted": 1},
+        # Removed by a rewind.
+        {"role": "user", "content": "REWOUND question", "active": 0, "compacted": 0},
+        {"role": "assistant", "content": "REWOUND answer", "active": 0, "compacted": 0},
+        # The compaction summary Hermes generated.
+        {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION — REFERENCE ONLY] GENERATED_SUMMARY",
+            "active": 1,
+            "compacted": 0,
+            "_compressed_summary": True,
+            "display_kind": "hidden",
+        },
+        {"role": "user", "content": "live question", "active": 1, "compacted": 0},
+        {"role": "assistant", "content": "live answer", "active": 1, "compacted": 0},
+    ]
+    export = _export(tmp_path / "e.jsonl", [{"id": "s1", "messages": messages}])
+    hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    text = "\n".join(_docs(col, "hermes-session:s1"))
+    assert "archived answer" in text and "live answer" in text
+    assert "REWOUND" not in text
+    assert "GENERATED_SUMMARY" not in text
+
+
+def test_sessions_dir_reads_one_file_per_session_and_skips_non_sessions(tmp_path):
+    from mempalace.integrations.hermes import backfill as hb
+
+    d = tmp_path / "sessions"
+    d.mkdir()
+    shared = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    (d / "abc.jsonl").write_text("\n".join(json.dumps(m) for m in shared))
+    (d / "session_abc.json").write_text(
+        json.dumps({"messages": shared + [{"role": "user", "content": "q2"}]})
+    )
+    (d / "sessions.json").write_text(json.dumps({"abc": {"role": "user", "content": "x"}}))
+    (d / "request_dump_abc_1.json").write_text(json.dumps([{"role": "user", "content": "dump"}]))
+
+    sessions = list(hb.read_sessions_dir(d))
+    assert [s.source_file for s in sessions] == ["hermes-session:abc"]
+    assert len(sessions[0].messages) == 3  # the fuller of the two files
+
+
+def test_backfill_keeps_the_final_answer_of_a_tool_turn(tmp_path):
+    from mempalace.integrations.hermes import backfill as hb
+
+    f = tmp_path / "s.json"
+    f.write_text(
         json.dumps(
             [
-                {"role": "user", "content": "let's plan the Q3 roadmap in detail"},
-                {"role": "assistant", "content": "here is the detailed plan"},
+                {"role": "user", "content": "check the weather and tell me if I need an umbrella"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "1", "name": "get_weather", "input": {}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "1", "content": "rainy"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Yes, bring an umbrella."}],
+                },
             ]
         )
     )
-    palace = tmp_path / "palace"
-    palace.mkdir()
-
-    assert backfill.backfill(sessions, str(palace)) == 1
-
-    from mempalace.backends.chroma import ChromaBackend
-
-    col = ChromaBackend().get_or_create_collection(str(palace), "mempalace_drawers")
-    count_after_first = col.count()
-    assert count_after_first == 1
-
-    assert backfill.backfill(sessions, str(palace)) == 0
-    assert col.count() == count_after_first
-
-
-def test_messages_to_exchanges_keeps_final_answer_on_tool_turns():
-    """A tool-calling turn is user → assistant(tool_use) → user(tool_result)
-    → assistant(final text). Pairing user with the immediately-next
-    assistant message grabbed the tool_use stub and DROPPED the real
-    answer — the common case for a coding agent, and a verbatim
-    violation. Segmentation must fold everything up to the next real
-    user message into the assistant side (via the live provider's
-    _segment_turns — one implementation, not two).
-    """
-    backfill = _load_backfill_module()
-
-    exchanges = backfill._messages_to_exchanges(
-        [
-            {"role": "user", "content": "check the weather and tell me if I need an umbrella"},
-            {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "1", "name": "get_weather", "input": {}}],
-            },
-            {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "1", "content": "rainy"}],
-            },
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Yes, bring an umbrella - it's rainy."}],
-            },
-        ]
-    )
+    exchanges = hb.parse_session_file(f)
     assert len(exchanges) == 1
-    assert exchanges[0]["user"] == "check the weather and tell me if I need an umbrella"
-    assert "Yes, bring an umbrella - it's rainy." in exchanges[0]["assistant"]
-    # Tool traffic is verbatim history too — the markers must survive.
-    assert "[tool_use: get_weather]" in exchanges[0]["assistant"]
-    assert "rainy" in exchanges[0]["assistant"]
+    assert "Yes, bring an umbrella." in exchanges[0]["assistant"]
 
 
-def test_parse_session_file_unwraps_hermes_export_jsonl(tmp_path):
-    """`hermes sessions export` writes one SESSION object per line
-    ({**session, "messages": [...]}); treating each line as a message
-    silently produced zero exchanges. The .json dict branch already
-    unwraps this shape — .jsonl must too.
-    """
-    import json
+def test_backfill_reads_message_per_line_and_session_per_line_jsonl(tmp_path):
+    from mempalace.integrations.hermes import backfill as hb
 
-    backfill = _load_backfill_module()
-
-    f = tmp_path / "export.jsonl"
-    f.write_text(
-        json.dumps(
-            {
-                "id": "sess-123",
-                "messages": [
-                    {"role": "user", "content": "let's plan the Q3 roadmap"},
-                    {"role": "assistant", "content": "here is the plan"},
-                ],
-            }
-        )
+    per_message = tmp_path / "a.jsonl"
+    per_message.write_text(
+        json.dumps({"role": "user", "content": "hi"})
         + "\n"
-        + json.dumps(
-            {
-                "id": "sess-124",
-                "messages": [
-                    {"role": "user", "content": "and the Q4 one"},
-                    {"role": "assistant", "content": "here too"},
-                ],
-            }
-        )
-        + "\n"
+        + json.dumps({"role": "assistant", "content": "hello"})
     )
-    exchanges = backfill.parse_session_file(f)
-    assert len(exchanges) == 2
-    assert exchanges[0]["user"] == "let's plan the Q3 roadmap"
-    assert exchanges[1]["assistant"] == "here too"
-
-
-def test_parse_session_file_still_reads_message_per_line_jsonl(tmp_path):
-    import json
-
-    backfill = _load_backfill_module()
-
-    f = tmp_path / "raw.jsonl"
-    f.write_text(
-        json.dumps({"role": "user", "content": "plain question"})
-        + "\n"
-        + json.dumps({"role": "assistant", "content": "plain answer"})
-        + "\n"
+    per_session = tmp_path / "b.jsonl"
+    per_session.write_text(
+        json.dumps({"id": "b", "messages": [{"role": "user", "content": "plan Q3"}]})
     )
-    exchanges = backfill.parse_session_file(f)
-    assert exchanges == [{"user": "plain question", "assistant": "plain answer"}]
+    assert [e["user"] for e in hb.parse_session_file(per_message)] == ["hi"]
+    assert [e["user"] for e in hb.parse_session_file(per_session)] == ["plan Q3"]
 
 
-def test_file_exchange_files_assistant_only_preamble_with_live_composition(tmp_path):
-    """Anchorless preamble segments (a transcript starting mid-turn) carry
-    assistant-side content only; dropping them violates verbatim. The
-    guard rejects only both-empty exchanges, and the drawer text must be
-    composed by the live provider's _compose_exchange_text — the exact
-    composition the dedup safety net compares against.
-    """
-    backfill = _load_backfill_module()
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        (
+            "User: first\nUser: second\nAssistant: answer\n",
+            [("first", ""), ("second", "answer")],
+        ),
+        ("User: q\nAssistant: a\nUser: unanswered\n", [("q", "a"), ("unanswered", "")]),
+        ("Assistant: opening\nUser: q\nAssistant: a\n", [("", "opening"), ("q", "a")]),
+        ("**User**: bold q\n**Assistant**: bold a\nmore a\n", [("bold q", "bold a\nmore a")]),
+    ],
+)
+def test_markdown_sessions_keep_every_block(tmp_path, markdown, expected):
+    from mempalace.integrations.hermes import backfill as hb
 
-    from mempalace.backends.chroma import ChromaBackend
-    from mempalace.integrations.hermes import _compose_exchange_text
+    f = tmp_path / "s.md"
+    f.write_text(markdown)
+    assert [(e["user"], e["assistant"]) for e in hb.parse_session_file(f)] == expected
 
+
+def test_backfill_script_exits_non_zero_when_an_exchange_fails(tmp_path, monkeypatch):
+    from mempalace import convo_miner
+    from mempalace.integrations.hermes import backfill as hb
+
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(tmp_path / "palace"))
+    export = _export(tmp_path / "e.jsonl", [{"id": "s1", "messages": _turns(("q", "a"))}])
+
+    def boom(*a, **k):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(convo_miner, "file_conversation_exchange", boom)
+    assert hb.main(["--export", str(export), "--hermes-home", str(tmp_path)]) == 1
+
+
+def test_copied_backfill_script_loads_standalone():
+    """The installer copies backfill.py into the plugin directory; it has to
+    load by path, outside the package."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "mempalace/integrations/hermes/backfill.py"
+    spec = importlib.util.spec_from_file_location("hermes_backfill", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert callable(module.main)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake hermes is a POSIX script")
+def test_install_end_to_end_with_a_managed_hermes(tmp_path, monkeypatch, capsys):
+    """A managed Hermes: no pip, `hermes pm repair` for the dependency,
+    state.db history read through `hermes sessions export`, filed into the
+    palace the provider resolves."""
+    from mempalace.cli import cmd_hermes_install
+    from mempalace.palace import get_collection
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    _managed(home)
+    (home / "state.db").touch()
+    (home / "config.yaml").write_text("# keep me\nmodel: x\n")
     palace = tmp_path / "palace"
-    palace.mkdir()
-    col = ChromaBackend().get_or_create_collection(str(palace), "mempalace_drawers")
-    src = tmp_path / "sess.json"
-    src.write_text("[]")
-    ok = backfill.file_exchange(
-        {"user": "", "assistant": "orphaned assistant text"},
-        "wing_general",
-        str(src),
-        collection=col,
+    (home / "mempalace.json").write_text(json.dumps({"palace_path": str(palace)}))
+    monkeypatch.delenv("MEMPALACE_PALACE_PATH", raising=False)
+
+    log = tmp_path / "hermes-calls.txt"
+    session = {
+        "id": "e2e",
+        "messages": [
+            {"role": "user", "content": "end to end question", "active": 1, "compacted": 0},
+            {"role": "assistant", "content": "end to end answer", "active": 1, "compacted": 0},
+        ],
+    }
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "hermes"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '|' + os.environ['HERMES_HOME'] + '\\n')\n"
+        "if sys.argv[1:3] == ['sessions', 'export']:\n"
+        f"    open(sys.argv[3], 'w').write(json.dumps({session!r}) + '\\n')\n"
     )
-    assert ok is True
-    docs = col.get(include=["documents"]).get("documents") or []
-    assert docs == [_compose_exchange_text("", "orphaned assistant text")]
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(
+        "subprocess.run",
+        _guard_pip(__import__("subprocess").run),
+    )
+
+    args = types.SimpleNamespace(hermes_home=str(home), skip_backfill=False, yes=True)
+    cmd_hermes_install(args)  # no SystemExit: everything succeeded
+
+    calls = log.read_text().splitlines()
+    assert calls[0] == f"pm repair|{home}"
+    assert calls[1].startswith("sessions export ") and calls[1].endswith(f"|{home}")
+    assert yaml.safe_load((home / "config.yaml").read_text())["memory"]["provider"] == "mempalace"
+    assert list(home.glob("config.yaml.bak-*"))
+    manifest = yaml.safe_load((home / "plugins" / "mempalace" / "plugin.yaml").read_text())
+    assert manifest["pip_dependencies"][0].startswith("mempalace>=")
+    docs = get_collection(str(palace), create=False).get(
+        where={"source_file": "hermes-session:e2e"}, include=["documents"]
+    )["documents"]
+    assert len(docs) == 1 and "end to end answer" in docs[0]
+    assert "1 exchanges filed from 1 sessions" in capsys.readouterr().out
+
+
+def _guard_pip(real_run):
+    def run(cmd, *args, **kwargs):
+        assert "pip" not in cmd, f"managed Hermes must not be pip-installed into: {cmd}"
+        return real_run(cmd, *args, **kwargs)
+
+    return run
