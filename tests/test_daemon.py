@@ -10,7 +10,7 @@ import time
 import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
-from mempalace import daemon, service
+from mempalace import daemon, daemon_queue, service
 from tests._daemon_fakes import DaemonListener
 
 _LOCK_CONTENDER = """
@@ -178,7 +178,7 @@ def test_submit_job_uses_client_and_waits(monkeypatch, tmp_path):
         def __init__(self):
             self.submitted = None
 
-        def submit(self, kind, payload, dedupe_key=None, priority=0):
+        def submit(self, kind, payload, dedupe_key=None, priority=0, **_debounce):
             self.submitted = (kind, payload, dedupe_key, priority)
             return {"id": "job-1", "state": "queued"}
 
@@ -883,7 +883,7 @@ def test_defer_scoped_to_a_stale_claim_is_a_no_op(tmp_path, monkeypatch):
     # the assertions exercise the guard, not the clock.
     real_now = daemon._now
     stamps = iter(range(10_000))
-    monkeypatch.setattr(daemon, "_now", lambda: f"{real_now()}#{next(stamps):04d}")
+    monkeypatch.setattr(daemon_queue, "_now", lambda: f"{real_now()}#{next(stamps):04d}")
 
     stale = store.claim_next()  # the claim that got the refusal
     deferred = store.defer(job.id, claimed_started_at=stale.started_at)
@@ -1029,7 +1029,7 @@ def test_submit_job_forwards_stop_on_lock_deferral_to_wait(monkeypatch):
     seen = {}
 
     class _Client:
-        def submit(self, kind, payload, dedupe_key=None, priority=0):
+        def submit(self, kind, payload, dedupe_key=None, priority=0, **_debounce):
             return {"id": "job-1", "state": "queued"}
 
         def wait(self, job_id, *, timeout=None, stop_on_lock_deferral=False):
@@ -2258,6 +2258,68 @@ def test_an_endpoint_without_a_listener_key_is_not_trusted(tmp_path, monkeypatch
     finally:
         catcher.stop()
     assert catcher.caught == []
+
+
+@pytest.mark.parametrize(
+    "catcher_kwargs",
+    [
+        {},  # gives no proof at all
+        {"proof_key": "a-key-the-daemon-never-had"},  # proves the wrong key
+    ],
+    ids=["no-proof", "wrong-key"],
+)
+def test_the_hook_probe_never_sends_the_token_to_an_unproven_listener(
+    tmp_path, monkeypatch, catcher_kwargs
+):
+    """The stdlib hook probe holds to the same rule as ``DaemonClient``."""
+    catcher = DaemonListener(**catcher_kwargs)
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key="k" * 43)
+        assert daemon_queue.probe_daemon(str(palace), timeout=2.0) is None
+    finally:
+        catcher.stop()
+    assert catcher.caught, "the probe never reached the listener"
+    assert all(auth is None for auth in catcher.tokens), catcher.caught
+
+
+def test_the_hook_probe_skips_an_endpoint_without_a_listener_key(tmp_path, monkeypatch):
+    catcher = DaemonListener()
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port)
+        assert daemon_queue.probe_daemon(str(palace), timeout=2.0) is None
+    finally:
+        catcher.stop()
+    assert catcher.caught == []
+
+
+def test_the_hook_probe_returns_the_health_of_a_proven_daemon(tmp_path, monkeypatch):
+    key = "k" * 43
+    catcher = DaemonListener(proof_key=key, get_payload={"ok": True, "queue_schema": 2})
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
+        health = daemon_queue.probe_daemon(str(palace), timeout=2.0)
+    finally:
+        catcher.stop()
+    assert health == {"ok": True, "queue_schema": 2}
+    (proof_from, proof_auth), (request_from, request_auth) = catcher.caught
+    assert proof_auth is None
+    assert request_auth == f"Bearer {daemon.read_token(str(palace))}"
+    assert request_from == proof_from
+
+
+def test_daemon_health_advertises_the_queue_schema_hooks_write(tmp_path, monkeypatch):
+    """Hooks queue straight into the daemon's file only when its /health names
+    their schema; a daemon from before that change names none."""
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda k, p: {"success": True}
+    )
+    try:
+        health = daemon_queue.probe_daemon(str(palace), timeout=5.0)
+    finally:
+        _stop_server(client, thread, holders)
+    assert health is not None
+    assert health["queue_schema"] == daemon_queue.QUEUE_SCHEMA_VERSION
+    assert daemon_queue.hook_queue_compatible(health) is True
 
 
 def test_start_and_stop_name_a_daemon_an_older_version_started(tmp_path, monkeypatch):

@@ -1,0 +1,687 @@
+"""The daemon as the palace's single writer, under the failures real use brings.
+
+Each test drives one hazard deterministically -- an injected clock, a
+monkeypatched seam, or a child crash placed at an exact storage call -- rather
+than sleeping and hoping a race lines up:
+
+* a queue written by an older daemon, migrated with a crashed run still in it;
+* hooks in separate processes enqueuing at the same moment;
+* a run cut short while newer events for its source arrive.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from mempalace import daemon, daemon_queue
+
+
+class _Clock:
+    def __init__(self, t: float = 1_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    monkeypatch.setenv(daemon_queue.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    return str(palace)
+
+
+def _wait_for(predicate, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("condition not met in time")
+
+
+# --- Queue migration ---------------------------------------------------------
+
+# The queue schema exactly as develop's daemon creates it (WAL, the
+# ``idx_jobs_dedupe_active`` index over queued *and* running rows).
+_DEVELOP_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        state TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        dedupe_key TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        result_json TEXT,
+        error_json TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, priority);
+    CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(dedupe_key, state);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedupe_active
+        ON jobs(dedupe_key) WHERE state IN ('queued', 'running');
+"""
+
+
+def _develop_queue(path: Path, rows: list[tuple]) -> None:
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(_DEVELOP_SCHEMA)
+    conn.executemany(
+        "INSERT INTO jobs (id, kind, payload_json, state, priority, dedupe_key, created_at,"
+        " started_at, attempts) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_develop_queue_with_a_crashed_run_migrates_and_runs_the_latest_payload_once(tmp_path):
+    """A develop daemon died mid-mine of K, leaving K ``running``. After the
+    upgrade a hook's event for K must queue beside it (develop's index forbade
+    that), the stale run must give way to it, and K's newest payload must run
+    exactly once -- with every other row kept."""
+    path = tmp_path / "queue.sqlite3"
+    _develop_queue(
+        path,
+        [
+            (
+                "crashed",
+                "mine",
+                '{"rev": 1}',
+                "running",
+                "K",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:01",
+                1,
+            ),
+            ("waiting", "mine", '{"other": 1}', "queued", "O", "2026-01-01T00:00:02", None, 0),
+            (
+                "plain",
+                "diary_write",
+                '{"entry": "x"}',
+                "queued",
+                None,
+                "2026-01-01T00:00:03",
+                None,
+                0,
+            ),
+        ],
+    )
+    clock = _Clock()
+    hook = daemon.QueueStore(path, clock=clock, timeout=0.3)  # migrates
+    assert {j.id: j.state for j in hook.list(10)} == {
+        "crashed": "running",
+        "waiting": "queued",
+        "plain": "queued",
+    }
+    first = hook.enqueue("mine", {"rev": 2}, dedupe_key="K", settle_seconds=5, max_wait_seconds=60)
+    latest = hook.enqueue("mine", {"rev": 3}, dedupe_key="K", settle_seconds=5, max_wait_seconds=60)
+    assert latest.id == first.id != "crashed"
+
+    daemon_store = daemon.QueueStore(path, clock=clock)
+    # While the crashed row still counts as running, the rerun of K waits.
+    clock.t += 10
+    claimed = [daemon_store.claim_next().id, daemon_store.claim_next().id]
+    assert set(claimed) == {"waiting", "plain"}
+    assert daemon_store.claim_next() is None
+    for job_id in claimed:
+        daemon_store.finish(job_id, state="succeeded", result={"success": True})
+
+    # A daemon start recovers the crashed run: the queued rerun supersedes it.
+    assert daemon_store.recover_running() == 0
+    crashed = daemon_store.get("crashed")
+    assert crashed.state == "cancelled"
+    assert crashed.error["error_class"] == daemon.SUPERSEDED_ERROR_CLASS
+
+    rerun = daemon_store.claim_next()
+    assert (rerun.id, rerun.payload) == (latest.id, {"rev": 3})
+    daemon_store.finish(rerun.id, state="succeeded", result={"success": True})
+    assert daemon_store.claim_next() is None
+    assert len(daemon_store.list(10)) == 4, "no row was dropped"
+
+
+def test_develop_queue_crashed_run_alone_is_requeued_not_lost(tmp_path):
+    path = tmp_path / "queue.sqlite3"
+    _develop_queue(
+        path,
+        [
+            (
+                "crashed",
+                "mine",
+                '{"rev": 1}',
+                "running",
+                "K",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:01",
+                1,
+            )
+        ],
+    )
+    store = daemon.QueueStore(path)
+    assert store.recover_running() == 1
+    job = store.claim_next()
+    assert (job.id, job.payload, job.attempts) == ("crashed", {"rev": 1}, 2)
+
+
+# --- Cross-process enqueue races ----------------------------------------------
+
+_HOOK_PROCESS = textwrap.dedent(
+    """
+    import os, sys, types
+    from mempalace import daemon_queue, hooks_cli
+    # A real daemon would start here; record the spawn instead.
+    def fake_popen(cmd, **kwargs):
+        with open(os.environ["SPAWN_LOG"], "a") as fh:
+            fh.write(f"{os.getpid()}\\n")
+        # The pid of a process that stays up, as a starting daemon would.
+        return types.SimpleNamespace(pid=int(os.environ["DAEMON_STANDIN_PID"]))
+    daemon_queue.subprocess.Popen = fake_popen
+    print("ready", flush=True)
+    sys.stdin.readline()
+    with hooks_cli._hook_trigger("stop"), hooks_cli._hook_write_routing_context():
+        job = hooks_cli._submit_daemon_job(
+            "mine", {"source": "/t", "mode": "convos", "rev": int(sys.argv[1])}, dedupe_key="K"
+        )
+    print(job["id"], flush=True)
+    """
+)
+
+
+@pytest.mark.parametrize("schema", ["fresh", "develop"])
+def test_hooks_in_separate_processes_enqueue_one_job_and_spawn_one_daemon(tmp_path, state, schema):
+    """Eight Stop hooks released at once, against a queue that does not exist
+    yet or one develop wrote: every hook succeeds inside its busy timeout,
+    they share one queued job holding the last payload written, and none
+    starts a daemon."""
+    qpath = daemon_queue.queue_path(state)
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    if schema == "develop":
+        _develop_queue(qpath, [])
+    spawn_log = tmp_path / "spawns.log"
+    standin = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    env = {
+        **os.environ,
+        "MEMPALACE_PALACE_PATH": state,
+        "MEMPALACE_HOOK_WRITE_ROUTING": "require",
+        "SPAWN_LOG": str(spawn_log),
+        "DAEMON_STANDIN_PID": str(standin.pid),
+    }
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _HOOK_PROCESS, str(i)],
+            env=env,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for i in range(8)
+    ]
+    try:
+        for proc in procs:
+            assert proc.stdout.readline().strip() == "ready", proc.stderr.read()
+        for proc in procs:
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+        outs = [proc.communicate(timeout=60) for proc in procs]
+    finally:
+        for proc in [*procs, standin]:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    assert all(proc.returncode == 0 for proc in procs), [err for _, err in outs]
+    ids = {out.strip() for out, _ in outs}
+    assert len(ids) == 1, ids
+    store = daemon_queue.QueueStore(qpath)
+    queued = store.list(10)
+    assert [j.state for j in queued] == ["queued"]
+    assert queued[0].payload["rev"] in range(8)
+    assert not spawn_log.exists(), "a hook started a daemon"
+
+
+def test_hook_firing_while_the_queue_is_created_does_not_wait_on_that_setup(tmp_path, monkeypatch):
+    """A hook that fires while another process is still creating the queue
+    file finds either no file or a finished one, never one half set up.
+
+    Created in place, the file is there before it is in WAL mode or has a
+    table, and the hook queues behind the creator's setup until its busy
+    budget runs out. The hook here fires from inside the creator's setup, so
+    that setup cannot finish before the hook does."""
+    path = tmp_path / "queue.sqlite3"
+    real_migrate = daemon_queue.QueueStore._migrate
+    hook_jobs = []
+
+    def migrate_with_a_hook_firing(conn):
+        if not hook_jobs:
+            hook_jobs.append(None)
+            hook = daemon_queue.QueueStore(path, timeout=0.15, wall_clock_busy=True)
+            hook_jobs[0] = hook.enqueue("mine", {"rev": 1}, dedupe_key="K")
+        real_migrate(conn)
+
+    with monkeypatch.context() as m:
+        m.setattr(daemon_queue.QueueStore, "_migrate", staticmethod(migrate_with_a_hook_firing))
+        creator = daemon_queue.QueueStore(path)
+
+    # The creator lost the race to the hook and kept the hook's queue.
+    assert [j.id for j in creator.list(10)] == [hook_jobs[0].id]
+    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".new")]
+    with contextlib.closing(sqlite3.connect(str(path))) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == daemon.QUEUE_SCHEMA_VERSION
+
+
+def test_queue_is_set_up_in_place_where_hard_links_are_refused(tmp_path, monkeypatch):
+    path = tmp_path / "queue.sqlite3"
+
+    def refuse(src, dst):
+        raise PermissionError(errno.EPERM, "hard links not supported", str(dst))
+
+    monkeypatch.setattr(daemon_queue.os, "link", refuse)
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    job = store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    assert [j.id for j in store.list(10)] == [job.id]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["queue.sqlite3"]
+
+
+def test_waiting_hook_keeps_a_finishing_writer_from_checkpointing(tmp_path, monkeypatch):
+    """A writer that commits and closes while a hook waits on it must not run
+    SQLite's close-time checkpoint.
+
+    The last connection to close on a WAL database checkpoints the WAL into
+    the main file and deletes it, holding an exclusive lock through the
+    fsyncs; every other process's tries fail as busy meanwhile, and on a
+    loaded disk that outlasts the hook's budget. Between two tries the hook
+    has no connection of its own open, so the writer it waits on would close
+    last, unless the hook keeps the file open across its retries."""
+    import types
+
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    wal = path.with_name(path.name + "-wal")
+    writer = sqlite3.connect(str(path))
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute(
+        "INSERT INTO jobs (id, kind, payload_json, state, created_at)"
+        " VALUES ('w', 'mine', '{}', 'succeeded', '2026-01-01T00:00:00')"
+    )
+    hook = daemon_queue.QueueStore(path, timeout=5.0, wall_clock_busy=True)
+    wal_after_writer_closed = []
+
+    def sleep(seconds):
+        if not wal_after_writer_closed:
+            writer.commit()
+            writer.close()
+            wal_after_writer_closed.append(wal.exists())
+
+    fake_time = types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep, time=time.time)
+    monkeypatch.setattr(daemon_queue, "time", fake_time)
+    job = hook.enqueue("mine", {"rev": 1}, dedupe_key="K")
+
+    assert wal_after_writer_closed == [True], "the writer checkpointed while the hook waited"
+    assert {j.id for j in daemon_queue.QueueStore(path).list(10)} == {"w", job.id}
+
+
+def test_hook_enqueue_syncs_the_wal_after_releasing_the_write_lock(tmp_path, monkeypatch):
+    """A burst of hooks must not queue behind one another's fsyncs: each
+    commit releases the write lock first, then its hook syncs the WAL and its
+    directory, so the job is still on disk before the hook returns. Windows
+    hooks keep synchronous=FULL and sync nothing themselves."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    real_fsync = os.fsync
+    lock_free_during_sync = []
+    one_probe = threading.Lock()  # the WAL and directory syncs run side by side
+
+    def fsync(fd):
+        with one_probe:
+            probe = sqlite3.connect(str(path), timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                lock_free_during_sync.append(True)
+                probe.rollback()
+            except sqlite3.OperationalError:
+                lock_free_during_sync.append(False)
+            finally:
+                probe.close()
+        real_fsync(fd)
+
+    monkeypatch.setattr(daemon_queue.os, "fsync", fsync)
+    job = daemon_queue.QueueStore(path, wall_clock_busy=True).enqueue("mine", {"rev": 1})
+
+    expected = [] if os.name == "nt" else [True, True]  # WAL, then its directory
+    assert lock_free_during_sync == expected
+    assert [j.id for j in daemon_queue.QueueStore(path).list(10)] == [job.id]
+
+
+# --- Running job plus one pending rerun ----------------------------------------
+
+
+def test_rerun_keeps_the_latest_payload_through_retry_and_supersede(tmp_path):
+    """A source mined while new events arrive: the run in flight and its one
+    pending rerun never lose the newest payload, whether the run succeeds,
+    is cut short and retried, or is interrupted by a shutdown."""
+    clock = _Clock()
+    store = daemon.QueueStore(tmp_path / "q.sqlite3", clock=clock)
+    store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    running = store.claim_next()
+
+    # A cut-short run with no rerun waiting is retried later, payload intact.
+    assert store.retry(running.id, claimed_started_at=running.started_at, delay_seconds=30)
+    assert store.claim_next() is None, "held back by the retry delay"
+    clock.t += 30
+    running = store.claim_next()
+    assert (running.payload, running.attempts) == ({"rev": 1}, 2)
+
+    # Events during the run coalesce into one rerun with the newest payload.
+    for rev in (2, 3, 4):
+        store.enqueue("mine", {"rev": rev}, dedupe_key="K")
+    assert store.claim_next() is None, "the rerun waits for its running sibling"
+
+    # The run is cut short: the queued rerun supersedes it instead of a retry.
+    assert not store.retry(running.id, claimed_started_at=running.started_at, delay_seconds=30)
+    assert store.get(running.id).error["error_class"] == daemon.SUPERSEDED_ERROR_CLASS
+    rerun = store.claim_next()
+    assert rerun.payload == {"rev": 4}
+
+    # A late retry from an older claim cannot touch the newer claim.
+    assert not store.retry(rerun.id, claimed_started_at="1999-01-01", delay_seconds=0)
+    assert store.get(rerun.id).state == "running"
+    store.finish(rerun.id, state="succeeded", result={"success": True})
+    assert store.counts() == {"cancelled": 1, "succeeded": 1}
+
+
+# --- Hook commits at synchronous=OFF -------------------------------------------
+
+
+class _Traced:
+    """A sqlite3 connection that logs its SQL and its close to ``log``, and
+    can fail one statement."""
+
+    def __init__(self, conn, log, fail_on=None):
+        conn.set_trace_callback(log.append)
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_log", log)
+        object.__setattr__(self, "_fail_on", fail_on)
+
+    def execute(self, sql, *args):
+        if sql == self._fail_on:
+            raise sqlite3.OperationalError("injected failure")
+        return self._conn.execute(sql, *args)
+
+    def close(self):
+        self._log.append("CLOSE")
+        self._conn.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._conn, name, value)
+
+
+def _trace_connections(monkeypatch, fail_on=None):
+    """Patch the queue's ``sqlite3.connect``; one SQL log per connection."""
+    logs = []
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        logs.append([])
+        return _Traced(real_connect(*args, **kwargs), logs[-1], fail_on)
+
+    monkeypatch.setattr(daemon_queue.sqlite3, "connect", connect)
+    return logs
+
+
+def _hook_log(logs):
+    (log,) = [log for log in logs if "PRAGMA synchronous=OFF" in log]
+    return log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commits_never_checkpoint(tmp_path):
+    """A hook may commit with synchronous=OFF, so it must never checkpoint: a
+    checkpoint at OFF copies frames into the queue file without syncing it,
+    and a later WAL restart overwrites the only durable copy. Hooks that
+    commit at NORMAL leave checkpoints to the daemon too."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # no close-time checkpoint meanwhile
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        for i in range(80):  # about 1200 WAL frames, past the autocheckpoint
+            store.enqueue("mine", {"pad": "x" * 60000, "i": i}, dedupe_key=f"k{i}")
+        # Frames in the WAL since its last restart. A hook that checkpointed
+        # past 1000 frames would have let the next commit restart the WAL.
+        _, frames, _ = holder.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    finally:
+        holder.close()
+    assert frames > 1000
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_connection_closes_at_full_sync(tmp_path, monkeypatch):
+    """Autocheckpoint goes off before the hook's connection can commit at
+    OFF, and FULL comes back before its close, whose checkpoint (when it is
+    the last connection) must sync -- also when the enqueue fails."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+
+    store.enqueue("mine", {"rev": 1})
+    log = _hook_log(logs)
+    off = log.index("PRAGMA synchronous=OFF")
+    assert "PRAGMA wal_autocheckpoint=0" in log[:off]
+    assert "PRAGMA cache_spill=OFF" in log[:off]
+    assert "COMMIT" in log[off:]
+    assert log[off:].index("PRAGMA synchronous=FULL") < log[off:].index("CLOSE")
+    assert log[-1] == "CLOSE"
+
+    def broken_coalesce(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(broken_coalesce))
+    logs.clear()
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        store.enqueue("mine", {"rev": 2}, dedupe_key="K")
+    log = _hook_log(logs)
+    assert "COMMIT" not in log
+    assert log[-2:] == ["PRAGMA synchronous=FULL", "CLOSE"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_restore_failure_still_closes(tmp_path, monkeypatch):
+    """A failed restore to FULL is reported, and the connection still closes."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch, fail_on="PRAGMA synchronous=FULL")
+
+    with pytest.raises(sqlite3.OperationalError, match="injected failure"):
+        store.enqueue("mine", {"rev": 1})
+    log = _hook_log(logs)
+    assert log[-1] == "CLOSE"
+    assert all(c[-1] == "CLOSE" for c in logs), "a connection was left open"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_interrupted_in_its_transaction_rolls_back_before_the_restore(tmp_path, monkeypatch):
+    """A KeyboardInterrupt inside the transaction must roll it back, so the
+    restore to FULL runs (it cannot inside a transaction) and the interrupt,
+    not the restore's error, reaches the caller."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+    real_coalesce = daemon_queue.QueueStore._coalesce
+
+    def interrupted(*args, **kwargs):
+        real_coalesce(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    log = _hook_log(logs)
+    assert "COMMIT" not in log
+    assert log[-3:] == ["ROLLBACK", "PRAGMA synchronous=FULL", "CLOSE"]
+
+
+def _committed_log(logs):
+    (log,) = [log for log in logs if "COMMIT" in log]
+    return log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commit_at_off_needs_an_empty_wal_with_the_write_lock_held(tmp_path, monkeypatch):
+    """The WAL was empty when the hook connected, but another commit got into
+    it before the hook took the write lock: the hook must not commit at OFF
+    over frames it could restart, so it rolls back and commits at NORMAL."""
+    path = tmp_path / "queue.sqlite3"
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+    real_coalesce = daemon_queue.QueueStore._coalesce
+    raced = []
+
+    def racing(*args, **kwargs):
+        if not raced:
+            raced.append(daemon_queue.QueueStore(path).enqueue("mine", {"other": 1}))
+        return real_coalesce(*args, **kwargs)
+
+    monkeypatch.setattr(daemon_queue.QueueStore, "_coalesce", staticmethod(racing))
+    job = store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+
+    off_log = _hook_log(logs)
+    assert "COMMIT" not in off_log
+    assert "ROLLBACK" in off_log
+    hook_logs = [log for log in logs if "PRAGMA wal_autocheckpoint=0" in log]
+    assert len(hook_logs) == 2
+    assert "PRAGMA synchronous=NORMAL" in hook_logs[1]
+    assert "COMMIT" in hook_logs[1]
+    jobs = daemon_queue.QueueStore(path).list(10)
+    assert sorted(j.id for j in jobs) == sorted([job.id, raced[0].id])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_commit_on_a_queue_out_of_wal_mode_is_synced(tmp_path, monkeypatch):
+    """No WAL file under the write lock means no WAL mode: the hook's commit
+    goes to the rollback journal, which only a synced commit makes durable."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    conn = sqlite3.connect(str(path))
+    assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    conn.close()
+    store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+    logs = _trace_connections(monkeypatch)
+
+    store.enqueue("mine", {"rev": 1}, dedupe_key="K")
+    assert "COMMIT" not in _hook_log(logs)
+    assert "PRAGMA synchronous=NORMAL" in _committed_log(logs)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_hook_syncs_the_wals_directory_after_every_commit(tmp_path, monkeypatch):
+    """A hook appending to a WAL with frames makes no sync in the lock, so
+    SQLite syncs no directory for it, and the hook that created the WAL at
+    OFF may have died before its own directory sync: every hook syncs the
+    WAL's directory, not just one that committed at OFF."""
+    path = tmp_path / "queue.sqlite3"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # keeps the WAL between the hooks
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    synced_dirs = []
+    monkeypatch.setattr(daemon_queue, "fsync_directory", synced_dirs.append)
+    logs = _trace_connections(monkeypatch)
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        # The first hook's directory sync never happens (it died first).
+        monkeypatch.setattr(store, "_sync_wal", lambda: None)
+        store.enqueue("mine", {"rev": 1}, dedupe_key="a")  # empty WAL: OFF
+        assert "PRAGMA synchronous=OFF" in _committed_log(logs)
+        logs.clear()
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        store.enqueue("mine", {"rev": 1}, dedupe_key="b")  # WAL with frames
+        assert "PRAGMA synchronous=NORMAL" in _committed_log(logs)
+    finally:
+        holder.close()
+    assert synced_dirs == [path.parent]
+
+
+def _wal_layout(wal: bytes):
+    """Frame size and the indexes of the commit frames of a WAL file."""
+    page_size = int.from_bytes(wal[8:12], "big")
+    frame = 24 + page_size
+    count = (len(wal) - 32) // frame
+    commits = [
+        i
+        for i in range(count)
+        if int.from_bytes(wal[32 + i * frame + 4 : 32 + i * frame + 8], "big")
+    ]
+    return frame, commits
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hooks keep synchronous=FULL on Windows")
+def test_power_loss_in_a_hook_commit_that_restarts_the_wal_keeps_acked_jobs(tmp_path, monkeypatch):
+    """A hook commit that restarts a fully checkpointed WAL writes a new
+    header and new frames over the old ones. Unless the header is synced
+    first, a power loss can keep new frames past an old commit frame while
+    the old header and the frames before it survive: recovery then replays
+    the old frames over a database file that holds newer pages, and an
+    acknowledged job is gone. Builds the worst on-disk state the commit's
+    synchronous level allows and checks that both earlier jobs survive."""
+    path = tmp_path / "queue.sqlite3"
+    wal = tmp_path / "queue.sqlite3-wal"
+    daemon_queue.QueueStore(path)
+    holder = sqlite3.connect(str(path))  # keeps the WAL file across the hooks
+    holder.execute("SELECT count(*) FROM jobs").fetchone()
+    try:
+        store = daemon_queue.QueueStore(path, wall_clock_busy=True)
+        for key in ("kA", "kB"):  # both acknowledged: each hook synced the WAL
+            store.enqueue("mine", {"pad": key * 1500}, dedupe_key=key)
+        busy, frames, backfilled = holder.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert busy == 0 and frames == backfilled > 0  # the next commit restarts
+        # On disk: the checkpoint synced the database file, the hooks the WAL.
+        durable_db, durable_wal = path.read_bytes(), wal.read_bytes()
+        logs = _trace_connections(monkeypatch)
+        store.enqueue("mine", {"pad": "c" * 40000}, dedupe_key="kC")
+        new_wal = wal.read_bytes()
+    finally:
+        holder.close()
+
+    frame, commits = _wal_layout(durable_wal)
+    assert len(commits) == 2  # kA's commit frame, then kB's
+    cut = 32 + (commits[0] + 1) * frame  # just past kA's commit frame
+    assert new_wal[16:24] != durable_wal[16:24]  # new salts: the WAL restarted
+    assert len(new_wal) > len(durable_wal)  # kC's frames reach past kB's
+    header_synced_first = "PRAGMA synchronous=OFF" not in _committed_log(logs)
+
+    image = bytearray(durable_wal)
+    if header_synced_first:
+        image[:32] = new_wal[:32]
+    image[cut:] = new_wal[cut:]  # kC's frames past kA's commit, nothing before
+    crash = tmp_path / "crash"
+    crash.mkdir()
+    (crash / "queue.sqlite3").write_bytes(durable_db)
+    (crash / "queue.sqlite3-wal").write_bytes(bytes(image))
+    conn = sqlite3.connect(str(crash / "queue.sqlite3"))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        keys = {row[0] for row in conn.execute("SELECT dedupe_key FROM jobs")}
+    finally:
+        conn.close()
+    assert {"kA", "kB"} <= keys

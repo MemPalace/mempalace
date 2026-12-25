@@ -8,6 +8,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Restart the palace daemon after upgrading.** Hooks now write their jobs
+  straight into the daemon's queue file, and the daemon files a queued diary
+  checkpoint and then moves the session's save marker itself. A daemon still
+  running from before the upgrade does neither. Until it restarts, hooks
+  recognize it by its `/health` reply, which names no `queue_schema`, and
+  submit to it over HTTP as before, waiting up to 30 s for each checkpoint, so
+  no checkpoint is filed twice. Restart it with `mempalace daemon stop` and
+  `mempalace daemon start`.
+- **Downgrading after this daemon has run needs a fresh queue file.** The
+  daemon migrates `queue.sqlite3` in place: the unique index on a job's dedupe
+  key now covers queued jobs only, so a source that is being mined can have
+  one rerun queued. An older MemPalace rebuilds its wider index on that file.
+  It cannot open the queue while a source has both a running and a queued
+  job. The next time this version opens the file it drops that index again,
+  so running an older `mempalace daemon jobs` alongside does no lasting harm.
+  Before downgrading, wait until `mempalace daemon status` shows no queued
+  or running job, stop the daemon, and delete
+  `queue.sqlite3` and its `-wal` and `-shm` files from the palace's daemon
+  state directory (`daemon/<palace key>/` in the MemPalace state directory, or
+  under `MEMPALACE_DAEMON_STATE_ROOT`). The older version creates a new one.
+- **On the daemon route, PreCompact no longer waits for the mine.** The hook
+  queues the job and returns; the daemon runs it at once.
+- **A Stop-triggered daemon mine lands 2 to 15 minutes later.** Stop jobs wait
+  for 120 s without a new Stop for the same source, and never longer than
+  15 minutes after the first one (`daemon.debounce.stop`). PreCompact and
+  SessionEnd still run at once.
+- **Repeated checkpoints for one session are coalesced while queued.** A
+  newer checkpoint for a session replaces the one still waiting in the queue
+  (latest wins; it covers the most messages). The same holds for repeated
+  mines of one source.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
