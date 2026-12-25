@@ -648,6 +648,7 @@ List events with structured filters. `writer` filters by who wrote an event. `fr
 | `since_created_at` | string | No | Only events at/after this time (inclusive) |
 | `order` | string | No | `desc` (newest first) when `since_event_id` is omitted; `asc` (oldest first) when resuming from `since_event_id`. Explicit `order` always overrides |
 | `limit` | integer | No | Max events (default 50, cap 500) |
+| `slim` | boolean | No | Leave out `metadata`, `seq`, `origin_replica`, `origin_seq`, `hlc` and empty fields. Repeat the call without `slim` for whole events (default false) |
 
 **Returns:** `{ events: [...], count }`
 
