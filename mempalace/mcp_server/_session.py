@@ -28,13 +28,18 @@ def _restamp_palace_db() -> None:
     every call. Same fix as ``ChromaBackend._restamp``: record the
     stat after our own writes, so a later difference is someone else's. A
     write from another process that lands during our own operation is absorbed
-    the same way there and picked up on the next change.
+    the same way there and picked up on the next change. A replaced file is
+    not: the open client still uses the old one, so the old stat is kept for
+    ``_get_client`` to see the swap.
     """
     global _palace_db_inode, _palace_db_mtime
     if _client_cache is None:
         return
-    _palace_db_inode, _palace_db_mtime = _stat_palace_db()
-    _note_own_db_stamp(_config.palace_path, (_palace_db_inode, _palace_db_mtime))
+    stamp = _stat_palace_db()
+    if _palace_db_inode != 0 and stamp[0] != _palace_db_inode:
+        return
+    _palace_db_inode, _palace_db_mtime = stamp
+    _note_own_db_stamp(_config.palace_path, stamp)
 
 
 def _drop_session_client_for_system_reset() -> None:

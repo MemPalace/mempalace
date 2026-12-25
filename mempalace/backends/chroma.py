@@ -4112,12 +4112,23 @@ class ChromaBackend(BaseBackend):
         own connection is foreign to a probe connection, so our own opens would
         register as external there too.
 
+        A replaced file is never absorbed. Our own writes keep the inode, so a
+        different one means the palace was swapped out under the open client,
+        which still reads and writes the old file. Nothing it does later would
+        touch the new one, so recording the new inode here would hide the swap
+        for good. The old stat stays and the next ``_client()`` call reopens.
+
         No-ops when the path has no cached client, so an eviction that races
         the operation (``close_palace``) is not resurrected as a stale stamp.
         """
-        if palace_path in self._freshness:
-            self._freshness[palace_path] = self._db_stat(palace_path)
-            _note_own_db_stamp(palace_path, self._freshness[palace_path])
+        recorded = self._freshness.get(palace_path)
+        if recorded is None:
+            return
+        stamp = self._db_stat(palace_path)
+        if recorded[0] != 0 and stamp[0] != recorded[0]:
+            return
+        self._freshness[palace_path] = stamp
+        _note_own_db_stamp(palace_path, stamp)
 
     # ------------------------------------------------------------------
     # Public static helpers (legacy; prefer :meth:`get_collection`)
