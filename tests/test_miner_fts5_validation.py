@@ -3,8 +3,10 @@
 mempalace mine must not print "Done." and exit 0 on a palace whose
 chroma.sqlite3 left FTS5 in a malformed state. The validation hook in
 ``palace._validate_palace_fts5_after_mine`` runs PRAGMA quick_check at
-the end of every non-dry-run mine and raises ``MineValidationError`` so
-``cmd_mine`` can surface the same recovery banner ``cmd_repair`` prints.
+the end of every non-dry-run mine that wrote to the palace (#2684), scoped
+to the rows the mine wrote unless a full check is due (see
+``mempalace.integrity_check``), and raises ``MineValidationError`` so ``cmd_mine`` can surface the same
+recovery banner ``cmd_repair`` prints.
 """
 
 from __future__ import annotations
@@ -19,7 +21,6 @@ from mempalace.palace import (
     MineValidationError,
     _validate_palace_fts5_after_mine,
 )
-
 
 # ── Helpers ─────────────────────────────────────────────────────────
 
@@ -87,10 +88,18 @@ def _corrupt_fts5_segment(sqlite_path: Path) -> None:
             pytest.skip("FTS5 segments empty: cannot fabricate FTS5-only corruption")
         target = next((r for r in rows if r[0] > 10), rows[0])
         garbage = b"\xde\xad\xbe\xef" * (len(target[1]) // 4)
-        conn.execute(
-            "UPDATE embedding_fulltext_search_data SET block=? WHERE id=?",
-            (garbage, target[0]),
-        )
+        try:
+            conn.execute(
+                "UPDATE embedding_fulltext_search_data SET block=? WHERE id=?",
+                (garbage, target[0]),
+            )
+        except sqlite3.OperationalError as exc:
+            if "may not be modified" in str(exc):
+                pytest.skip(
+                    "this SQLite build refuses direct FTS5 shadow-table writes; "
+                    "cannot fabricate FTS5-only corruption"
+                )
+            raise
         conn.commit()
 
 
@@ -111,6 +120,31 @@ def _mine_args(
         extract="exchange",
         redetect_origin=False,
     )
+
+
+def _script_probe(monkeypatch, full_errors) -> list:
+    """Make the post-mine check's child report ``full_errors`` (#2684).
+
+    The check runs in a child process, so in-process patches of the repair
+    primitives never reach it; :func:`mempalace.integrity_check.run_probe` is
+    the one seam between the mining process and the child. Returns the list
+    of palace paths probed.
+    """
+    import os
+
+    from mempalace import integrity_check as ic
+
+    calls: list = []
+
+    def _probe(db_path, *, ids, full, scan_all=False):
+        calls.append(os.path.dirname(db_path))
+        return ic.ProbeResult(
+            scoped=None if ids is None else (),
+            full=tuple(full_errors) if full else None,
+        )
+
+    monkeypatch.setattr(ic, "run_probe", _probe)
+    return calls
 
 
 # ── 1. Helper returns silently on a clean palace ────────────────────
@@ -142,17 +176,36 @@ def test_helper_raises_on_page_mangled_sqlite(tmp_path):
     assert "malformed" in combined or "quick_check failed" in combined
 
 
-def test_helper_raises_on_fts5_segment_corruption(tmp_path):
-    """The reporter-shaped failure: FTS5 inverted index malformed, main pages OK."""
+def test_helper_auto_heals_fts5_segment_corruption(tmp_path, monkeypatch):
+    """The reporter-shaped failure: FTS5 inverted index malformed, main pages
+    OK. This is exactly the isolated-FTS5 condition
+    ``maybe_autoheal_fts5_index`` (#1926/#1928) rebuilds in place, so the
+    validator must return silently (healed) rather than raise.
+    """
+    import sqlite3
+    from contextlib import closing
+
     palace = tmp_path / "palace"
     _build_palace_with_drawer(palace)
     _corrupt_fts5_segment(palace / "chroma.sqlite3")
 
-    with pytest.raises(MineValidationError) as exc_info:
-        _validate_palace_fts5_after_mine(str(palace))
+    from mempalace.palace import resolve_backend_name
 
-    err = exc_info.value
-    assert "fts5" in " ".join(err.errors).lower()
+    assert resolve_backend_name(str(palace)) == "chroma"
+    real_connect = sqlite3.connect
+
+    def parent_connect(database, *args, **kwargs):
+        assert "chroma.sqlite3" not in str(database), "heal opened the palace in the parent"
+        return real_connect(database, *args, **kwargs)
+
+    # Must not raise: isolated FTS5 corruption is auto-healed before the
+    # validator would otherwise raise MineValidationError.
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", parent_connect)
+        assert _validate_palace_fts5_after_mine(str(palace)) is None
+
+    with closing(sqlite3.connect(str(palace / "chroma.sqlite3"))) as conn:
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
 
 
 # ── 3. cmd_mine surfaces MineValidationError as exit-1 + banner ─────
@@ -217,7 +270,7 @@ def test_validate_skipped_on_dry_run(tmp_path, monkeypatch):
 
     calls = []
 
-    def _spy(palace_path):
+    def _spy(palace_path, **_kwargs):
         calls.append(palace_path)
 
     monkeypatch.setattr(miner, "_validate_palace_fts5_after_mine", _spy)
@@ -238,14 +291,27 @@ def test_validate_skipped_on_dry_run(tmp_path, monkeypatch):
 
 
 def test_full_chain_raises_through_mine_impl(tmp_path, monkeypatch):
-    """Run a real mine, corrupt FTS5 mid-process, re-mine. The validator
-    inside _mine_impl must raise MineValidationError as the explicit source
-    (spy verifies). The new `except MineValidationError: raise` clause in
-    miner._mine_impl bypasses the partial-progress "Mine aborted" banner so
-    cmd_mine prints the single, authoritative recovery message.
+    """Run a real mine, then force the validator to raise on the re-mine.
+    The validator inside _mine_impl must raise MineValidationError as the
+    explicit source (spy verifies). The new `except MineValidationError:
+    raise` clause in miner._mine_impl bypasses the partial-progress "Mine
+    aborted" banner so cmd_mine prints the single, authoritative recovery
+    message.
+
+    The validator is monkeypatched to raise directly rather than corrupting
+    the real sqlite file: page-level (non-isolated) corruption severe
+    enough to make quick_check report non-FTS5 errors is also severe enough
+    that ChromaDB's own Rust bindings panic just opening the file for the
+    re-mine's ``get_collection()`` call -- before this test's own validator
+    ever runs. That's a real, useful thing to know (native panic rather
+    than a catchable Python exception, on a sufficiently corrupted file),
+    but it's a different failure mode than what this test is about: proving
+    _mine_impl's exception-passthrough logic runs cleanly when the
+    validator raises. Isolated FTS5-only corruption is covered separately
+    by test_full_chain_auto_heals_isolated_fts5_corruption below, and would
+    never reach this raise path at all now that it's auto-healed.
     """
-    from mempalace import miner as miner_mod
-    from mempalace import palace as palace_mod
+    from mempalace import miner as miner_mod, palace as palace_mod
 
     palace = tmp_path / "palace"
     src = tmp_path / "src"
@@ -261,17 +327,20 @@ def test_full_chain_raises_through_mine_impl(tmp_path, monkeypatch):
         dry_run=False,
     )
 
-    _corrupt_fts5_segment(palace / "chroma.sqlite3")
+    # Second mine needs new content to process, else file_already_mined's
+    # mtime check short-circuits before the validator ever runs.
+    (src / "big.md").write_text("lorem ipsum dolor " * 200)
 
     # Spy on the validator so we can prove IT was the raise-source, not
     # some other exception masquerading as MineValidationError.
     called = []
-    real_validator = palace_mod._validate_palace_fts5_after_mine
+    real_errors = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
 
-    def _validator_spy(path):
+    def _validator_spy(path, **_kwargs):
         called.append(path)
-        return real_validator(path)
+        raise MineValidationError(path, real_errors)
 
+    monkeypatch.setattr(palace_mod, "_validate_palace_fts5_after_mine", _validator_spy)
     monkeypatch.setattr(miner_mod, "_validate_palace_fts5_after_mine", _validator_spy)
 
     with pytest.raises(MineValidationError) as exc_info:
@@ -285,15 +354,15 @@ def test_full_chain_raises_through_mine_impl(tmp_path, monkeypatch):
         )
 
     assert called == [str(palace)], f"validator must be the raise-source; spy recorded: {called}"
-    assert "fts5" in " ".join(exc_info.value.errors).lower()
+    assert list(exc_info.value.errors) == real_errors
     assert exc_info.value.palace_path == str(palace)
 
 
-def test_mine_impl_does_not_print_partial_summary_on_validation_error(tmp_path, capsys):
-    """When _validate_palace_fts5_after_mine raises, miner._mine_impl must
-    NOT print the "Mine aborted by exception" partial-progress banner that
-    `except Exception` adds. That banner is reserved for true mid-loop
-    failures and would double-up with cmd_mine's recovery banner.
+def test_full_chain_auto_heals_isolated_fts5_corruption(tmp_path):
+    """Run a real mine, corrupt only the FTS5 index (main pages intact),
+    re-mine. The full _mine_impl chain must auto-heal and succeed silently
+    -- not raise -- since this is exactly the isolated condition
+    maybe_autoheal_fts5_index rebuilds in place (#1926/#1928).
     """
     from mempalace import miner as miner_mod
 
@@ -310,7 +379,219 @@ def test_mine_impl_does_not_print_partial_summary_on_validation_error(tmp_path, 
         limit=0,
         dry_run=False,
     )
+
     _corrupt_fts5_segment(palace / "chroma.sqlite3")
+
+    # Editing big.md so the re-mine has new content to process (otherwise
+    # file_already_mined's mtime check would short-circuit before the
+    # validator ever runs).
+    (src / "big.md").write_text("lorem ipsum dolor " * 200)
+
+    # Must not raise: the corruption is healed before mine_impl returns.
+    miner_mod.mine(
+        project_dir=str(src),
+        palace_path=str(palace),
+        wing_override=None,
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+    )
+
+
+def test_validator_suppresses_raise_when_autoheal_clears(tmp_path, monkeypatch):
+    """Build-independent companion to test_full_chain_auto_heals_isolated_fts5_corruption.
+
+    _corrupt_fts5_segment pytest.skips on SQLite builds that refuse direct
+    FTS5 shadow-table writes, so on those builds the auto-heal wiring is
+    never actually exercised. Scripting the child's verdict and stubbing
+    maybe_autoheal_fts5_index directly (rather than fabricating real
+    corruption) proves the wiring in _validate_palace_fts5_after_mine itself,
+    deterministically, on every build.
+    """
+    from mempalace import repair as repair_mod
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+
+    fts_error = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+    heal_calls = []
+
+    _script_probe(monkeypatch, fts_error)
+
+    def _fake_heal(palace_path, errors, **_kwargs):
+        heal_calls.append((palace_path, tuple(errors)))
+        return []  # healed: no remaining errors
+
+    monkeypatch.setattr(repair_mod, "maybe_autoheal_fts5_index", _fake_heal)
+
+    _validate_palace_fts5_after_mine(str(palace))  # must not raise
+
+    assert heal_calls == [(str(palace), tuple(fts_error))]
+
+
+def test_validator_passes_logger_progress_not_print_to_autoheal(tmp_path, monkeypatch, capsys):
+    """The actual review-comment fix (gemini-code-assist, PR #1928): this
+    validator runs inside the MCP server process too (mcp_server.tool_mine ->
+    miner.mine), where stdout is the JSON-RPC transport. maybe_autoheal_fts5_index
+    defaults to progress=print, so _validate_palace_fts5_after_mine must
+    override it with a logging call instead -- otherwise a healed mine would
+    print raw progress text onto the transport stream mid-response.
+
+    The two tests above only prove the suppress/raise wiring and would pass
+    even if this line still defaulted to print (they mock
+    maybe_autoheal_fts5_index entirely, discarding whatever kwargs it's
+    called with). This test instead captures the actual kwargs passed and
+    invokes the captured progress callable, asserting nothing lands on stdout.
+
+    Deliberately not pinned to one level method here: the bug this guards was
+    "raw print() to stdout", not "wrong log level". The separate floor on the
+    level -- it has to be one the default configuration does not discard -- is
+    pinned by the test below instead.
+    """
+    from mempalace import repair as repair_mod
+    from mempalace.palace import logger as palace_logger
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+
+    fts_error = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+    captured_kwargs = {}
+
+    _script_probe(monkeypatch, fts_error)
+
+    def _fake_heal(palace_path, errors, **kwargs):
+        captured_kwargs.update(kwargs)
+        kwargs.get("progress", print)("probe progress message")
+        return []
+
+    monkeypatch.setattr(repair_mod, "maybe_autoheal_fts5_index", _fake_heal)
+
+    _validate_palace_fts5_after_mine(str(palace))
+
+    progress = captured_kwargs.get("progress")
+    assert progress is not None
+    assert progress is not print
+    # Any severity is fine; what matters is that it's a bound method of this
+    # module's own logger (routed through logging), not the raw print builtin.
+    assert getattr(progress, "__self__", None) is palace_logger
+    out, _ = capsys.readouterr()
+    assert out == ""
+
+
+def test_validator_progress_level_survives_the_default_logging_config(tmp_path, monkeypatch):
+    """A message the operator never sees closes nothing (#2240).
+
+    Nothing configures logging on the ``mempalace mine`` path, so
+    ``mempalace.palace`` inherits the root logger's WARNING and INFO records
+    are discarded before any handler runs. Everything this call can report --
+    a rebuild attempted against the operator's data, refused, or completed --
+    describes a palace whose quick_check already failed, so it has to be
+    emitted at a level that survives that default.
+
+    The level is read off an actual record rather than compared to a bound
+    method, so any level at or above the floor passes.
+    """
+    import logging
+
+    from mempalace import repair as repair_mod
+    from mempalace.palace import logger as palace_logger
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+
+    captured = {}
+    _script_probe(
+        monkeypatch, ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+    )
+
+    def _fake_heal(palace_path, errors, **kwargs):
+        captured["progress"] = kwargs.get("progress")
+        return []
+
+    monkeypatch.setattr(repair_mod, "maybe_autoheal_fts5_index", _fake_heal)
+
+    _validate_palace_fts5_after_mine(str(palace))
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Capture(level=logging.NOTSET)
+    palace_logger.addHandler(handler)
+    previous = palace_logger.level
+    palace_logger.setLevel(logging.NOTSET)
+    try:
+        captured["progress"]("declined for a reason the operator must read")
+    finally:
+        palace_logger.setLevel(previous)
+        palace_logger.removeHandler(handler)
+
+    assert records, "progress produced no log record at all"
+    assert records[-1].levelno >= logging.WARNING, (
+        f"emitted at {records[-1].levelname}; the default root level is "
+        f"{logging.getLevelName(logging.WARNING)}, so it would be discarded"
+    )
+
+
+def test_validator_still_raises_when_autoheal_cannot_clear(tmp_path, monkeypatch):
+    """Auto-heal is a best-effort first attempt, not a reason to swallow real
+    corruption: when maybe_autoheal_fts5_index can't clear the condition
+    (broader corruption, lock contention, rebuild failure), the validator
+    must still raise. Same build-independence rationale as the test above.
+    """
+    from mempalace import repair as repair_mod
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+
+    errors = ["database disk image is malformed"]
+    _script_probe(monkeypatch, errors)
+    monkeypatch.setattr(
+        repair_mod, "maybe_autoheal_fts5_index", lambda palace_path, errs, **_kwargs: errs
+    )
+
+    with pytest.raises(MineValidationError):
+        _validate_palace_fts5_after_mine(str(palace))
+
+
+def test_mine_impl_does_not_print_partial_summary_on_validation_error(
+    tmp_path, capsys, monkeypatch
+):
+    """When _validate_palace_fts5_after_mine raises, miner._mine_impl must
+    NOT print the "Mine aborted by exception" partial-progress banner that
+    `except Exception` adds. That banner is reserved for true mid-loop
+    failures and would double-up with cmd_mine's recovery banner.
+
+    The validator is monkeypatched to raise directly rather than corrupting
+    the real sqlite file -- see test_full_chain_raises_through_mine_impl's
+    docstring for why real non-isolated corruption isn't usable here
+    (ChromaDB's own Rust bindings panic opening a sufficiently corrupted
+    file, before this test's validator would ever run).
+    """
+    from mempalace import miner as miner_mod, palace as palace_mod
+
+    palace = tmp_path / "palace"
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "big.md").write_text("lorem ipsum " * 200)
+
+    miner_mod.mine(
+        project_dir=str(src),
+        palace_path=str(palace),
+        wing_override=None,
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+    )
+    (src / "big.md").write_text("lorem ipsum dolor " * 200)
+
+    def _raise(path, **_kwargs):
+        raise MineValidationError(path, ["malformed inverted index for FTS5 table"])
+
+    monkeypatch.setattr(palace_mod, "_validate_palace_fts5_after_mine", _raise)
+    monkeypatch.setattr(miner_mod, "_validate_palace_fts5_after_mine", _raise)
 
     with pytest.raises(MineValidationError):
         miner_mod.mine(
@@ -334,6 +615,17 @@ def test_mine_validation_error_rejects_empty_errors():
         MineValidationError("/tmp/x", [])
     with pytest.raises(ValueError, match="non-empty palace_path"):
         MineValidationError("", ["err"])
+
+
+def test_mine_validation_error_names_the_sqlite_build():
+    """#2240 names the post-mine check. The CLI handler renders the banner,
+    which carries the version; the MCP and HTTP handlers render this message
+    instead, so it carries the version too."""
+    import sqlite3
+
+    exc = MineValidationError("/palace", ["malformed inverted index for FTS5 table main.x"])
+    assert sqlite3.sqlite_version in str(exc)
+    assert exc.errors == ("malformed inverted index for FTS5 table main.x",)
 
 
 def test_mine_validation_error_errors_attribute_is_immutable():
@@ -365,7 +657,7 @@ def test_convo_miner_dry_run_skips_validator(tmp_path, monkeypatch):
 
     calls = []
 
-    def _spy(palace_path):
+    def _spy(palace_path, **_kwargs):
         calls.append(palace_path)
 
     monkeypatch.setattr(convo_mod, "_validate_palace_fts5_after_mine", _spy)
@@ -382,11 +674,15 @@ def test_convo_miner_dry_run_skips_validator(tmp_path, monkeypatch):
     assert calls == [], f"convo_miner must not validate in dry-run, got: {calls}"
 
 
-# ── 6. Helper closes ChromaDB handles before re-opening read-only ───
+# ── 6. Handles are closed only before a heal, which writes in a child ──
 
 
-def test_close_handles_called_before_quick_check(tmp_path, monkeypatch):
-    """Windows guard: ChromaDB mmap handles must be released before the read-only re-open."""
+def test_close_handles_called_before_heal_and_not_on_a_clean_check(tmp_path, monkeypatch):
+    """The check reads in a child, so a clean mine keeps the writer's client.
+
+    The heal updates the index in a child process, so ChromaDB's
+    handles (mmap'd on Windows) must be released before it, and only then.
+    """
     palace = tmp_path / "palace"
     _build_palace_with_drawer(palace)
 
@@ -394,25 +690,24 @@ def test_close_handles_called_before_quick_check(tmp_path, monkeypatch):
 
     from mempalace import repair as repair_mod
 
-    real_close = repair_mod._close_chroma_handles
-    real_errors = repair_mod.sqlite_integrity_errors
-
     def _close_spy(palace_path, *args, **kwargs):
         order.append("close")
-        return real_close(palace_path, *args, **kwargs)
 
-    def _errors_spy(palace_path, *args, **kwargs):
-        order.append("quick_check")
-        return real_errors(palace_path, *args, **kwargs)
+    def _heal_spy(palace_path, errors, **kwargs):
+        order.append("heal")
+        return []
 
     monkeypatch.setattr(repair_mod, "_close_chroma_handles", _close_spy)
-    monkeypatch.setattr(repair_mod, "sqlite_integrity_errors", _errors_spy)
+    monkeypatch.setattr(repair_mod, "maybe_autoheal_fts5_index", _heal_spy)
 
     _validate_palace_fts5_after_mine(str(palace))
+    assert order == [], f"a clean check closed or healed: {order}"
 
-    assert order == ["close", "quick_check"], (
-        f"_close_chroma_handles must run before sqlite_integrity_errors, got: {order}"
-    )
+    # The clean check above is cached for the unchanged database; forget it.
+    (palace / ".mempalace" / "integrity.json").unlink()
+    _script_probe(monkeypatch, ["malformed inverted index for FTS5 table x"])
+    _validate_palace_fts5_after_mine(str(palace))
+    assert order == ["close", "heal"]
 
 
 # ── 7. --mode extract / mine_formats coverage (post-#1555 gap close) ──
@@ -459,7 +754,7 @@ def test_mine_formats_dry_run_skips_validator(tmp_path, monkeypatch):
 
     calls = []
 
-    def _spy(palace_path):
+    def _spy(palace_path, **_kwargs):
         calls.append(palace_path)
 
     monkeypatch.setattr(format_mod, "_validate_palace_fts5_after_mine", _spy)
@@ -477,11 +772,11 @@ def test_mine_formats_dry_run_skips_validator(tmp_path, monkeypatch):
 
 
 def test_mine_formats_keyboard_interrupt_skips_validator(tmp_path, monkeypatch):
-    """KeyboardInterrupt mid-mine routes through the outer `except
-    KeyboardInterrupt` branch, NOT the `else` branch where validation
-    sits, so a Ctrl-C abort must not trigger end-of-mine FTS5 validation.
-    The per-file `except Exception` does not catch BaseException, so the
-    interrupt propagates up to the outer handler as required.
+    """Ctrl-C propagates and does not run the end-of-mine FTS5 check.
+
+    The per-file ``except Exception`` does not catch ``KeyboardInterrupt``.
+    The outer handler prints the summary and re-raises, so the process
+    does not exit 0.
     """
     from mempalace import format_miner as format_mod
 
@@ -494,7 +789,7 @@ def test_mine_formats_keyboard_interrupt_skips_validator(tmp_path, monkeypatch):
 
     calls = []
 
-    def _spy(palace_path):
+    def _spy(palace_path, **_kwargs):
         calls.append(palace_path)
 
     def _interrupt(*_args, **_kwargs):
@@ -504,41 +799,61 @@ def test_mine_formats_keyboard_interrupt_skips_validator(tmp_path, monkeypatch):
     monkeypatch.setattr(format_mod, "scan_formats", lambda *_a, **_k: [fake_doc])
     monkeypatch.setattr(format_mod, "extract_text", _interrupt)
 
-    format_mod.mine_formats(
-        format_dir=str(src),
-        palace_path=str(palace),
-        wing="testwing",
-        agent="mempalace",
-        limit=0,
-        dry_run=False,
-    )
+    with pytest.raises(KeyboardInterrupt):
+        format_mod.mine_formats(
+            format_dir=str(src),
+            palace_path=str(palace),
+            wing="testwing",
+            agent="mempalace",
+            limit=0,
+            dry_run=False,
+        )
 
     assert calls == [], f"mine_formats must not validate on KeyboardInterrupt, got: {calls}"
 
 
+def _one_extracted_document(monkeypatch, src: Path) -> None:
+    """Make mine_formats find one document that extracts to fileable text,
+    so the mine writes and the post-mine validation runs (#2684)."""
+    from mempalace import format_miner as format_mod
+
+    doc = src / "notes.docx"
+    doc.write_bytes(b"PK\x03\x04stub")
+    text = "The quarterly review covers memory palace retention. " * 20
+    monkeypatch.setattr(format_mod, "scan_formats", lambda *_a, **_k: [doc])
+    monkeypatch.setattr(
+        format_mod, "extract_text", lambda *_a, **_k: (text, format_mod.ExtractionStatus.OK)
+    )
+
+
 def test_mine_formats_full_chain_raises_when_fts5_corrupt(tmp_path, monkeypatch):
-    """End-to-end: a palace with corrupted FTS5 + real mine_formats call
-    must propagate MineValidationError from `_validate_palace_fts5_after_mine`.
-    Mirrors `test_full_chain_raises_through_mine_impl` for the extract path.
-    Empty source dir is sufficient: the for-loop iterates zero times, the
-    `else` branch runs, validation fires on the pre-corrupted sqlite.
+    """End-to-end: mine_formats must propagate MineValidationError from
+    `_validate_palace_fts5_after_mine`. Mirrors
+    `test_full_chain_raises_through_mine_impl` for the extract path.
+    One extracted document is enough: the mine files it, the `else`
+    branch runs, validation fires on the (mock-corrupted) sqlite.
+
+    The validator is monkeypatched to raise directly rather than corrupting
+    the real sqlite file -- see test_full_chain_raises_through_mine_impl's
+    docstring for why real non-isolated corruption isn't usable here
+    (ChromaDB's own Rust bindings panic opening a sufficiently corrupted
+    file, before this test's validator would ever run).
     """
     from mempalace import format_miner as format_mod
-    from mempalace import palace as palace_mod
 
     palace = tmp_path / "palace"
     _build_palace_with_drawer(palace)
-    _corrupt_fts5_segment(palace / "chroma.sqlite3")
 
     src = tmp_path / "docs"
     src.mkdir()
+    _one_extracted_document(monkeypatch, src)
 
     called = []
-    real_validator = palace_mod._validate_palace_fts5_after_mine
+    real_errors = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
 
-    def _validator_spy(path):
+    def _validator_spy(path, **_kwargs):
         called.append(path)
-        return real_validator(path)
+        raise MineValidationError(path, real_errors)
 
     monkeypatch.setattr(format_mod, "_validate_palace_fts5_after_mine", _validator_spy)
 
@@ -553,5 +868,163 @@ def test_mine_formats_full_chain_raises_when_fts5_corrupt(tmp_path, monkeypatch)
         )
 
     assert called == [str(palace)], f"validator must be the raise-source; spy recorded: {called}"
-    assert "fts5" in " ".join(exc_info.value.errors).lower()
+    assert list(exc_info.value.errors) == real_errors
     assert exc_info.value.palace_path == str(palace)
+
+
+def test_mine_formats_full_chain_auto_heals_isolated_fts5_corruption(tmp_path, monkeypatch):
+    """End-to-end for the extract path: isolated FTS5-only corruption must
+    be auto-healed by `_validate_palace_fts5_after_mine`, not raise.
+    Mirrors `test_full_chain_auto_heals_isolated_fts5_corruption` for the
+    project-miner path (#1926/#1928).
+    """
+    from mempalace import format_miner as format_mod
+    from mempalace.repair import sqlite_integrity_errors
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+    _corrupt_fts5_segment(palace / "chroma.sqlite3")
+
+    src = tmp_path / "docs"
+    src.mkdir()
+    _one_extracted_document(monkeypatch, src)
+
+    # Must not raise: the corruption is healed before mine_formats returns.
+    format_mod.mine_formats(
+        format_dir=str(src),
+        palace_path=str(palace),
+        wing="testwing",
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+    )
+    assert sqlite_integrity_errors(str(palace)) == []
+
+
+# ── 8. A mine that wrote nothing skips the check (#2684) ───────────
+
+
+def _record_quick_checks(monkeypatch) -> list:
+    return _script_probe(monkeypatch, [])
+
+
+def test_validator_skips_only_when_nothing_was_written_since(tmp_path, monkeypatch):
+    from mempalace.backends.chroma import ChromaBackend
+    from mempalace.palace import palace_write_serial
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+    checks = _record_quick_checks(monkeypatch)
+
+    before = palace_write_serial()
+    _validate_palace_fts5_after_mine(str(palace), writes_since=before)
+    assert checks == []
+
+    _validate_palace_fts5_after_mine(str(palace))
+    assert checks == [str(palace)], "writes_since=None must always check"
+
+    backend = ChromaBackend()
+    try:
+        col = backend.get_collection(str(palace), "mempalace_drawers")
+        col.upsert(ids=["d2"], documents=["another phrase"], metadatas=[{"wing": "w"}])
+    finally:
+        backend.close()
+    _validate_palace_fts5_after_mine(str(palace), writes_since=before)
+    assert checks == [str(palace), str(palace)]
+
+
+def test_project_mine_checks_only_when_it_wrote(tmp_path, monkeypatch):
+    """A re-mine of unchanged files writes nothing and must not pay for a
+    full quick_check; one that re-files an edited file still runs it."""
+    palace = tmp_path / "palace"
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "big.md").write_text("lorem ipsum " * 200)
+    checks = _record_quick_checks(monkeypatch)
+
+    def _mine():
+        miner.mine(project_dir=str(src), palace_path=str(palace), wing_override="w")
+
+    _mine()
+    assert checks == [str(palace)]
+
+    checks.clear()
+    _mine()
+    assert checks == [], "a mine that filed nothing ran the full quick_check"
+
+    (src / "big.md").write_text("lorem ipsum dolor " * 200)
+    _mine()
+    assert checks == [str(palace)]
+
+
+def test_convo_mine_checks_only_when_it_wrote(tmp_path, monkeypatch):
+    palace = tmp_path / "palace"
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    (convos / "chat.txt").write_text(
+        "> What is memory?\nMemory is persistence.\n\n"
+        "> Why does it matter?\nIt enables continuity.\n\n"
+        "> How do we build it?\nWith structured storage.\n"
+    )
+    checks = _record_quick_checks(monkeypatch)
+
+    convo_miner.mine_convos(str(convos), str(palace), wing="w")
+    assert checks == [str(palace)]
+
+    checks.clear()
+    convo_miner.mine_convos(str(convos), str(palace), wing="w")
+    assert checks == [], "a mine that filed nothing ran the full quick_check"
+
+
+def test_format_mine_checks_only_when_it_wrote(tmp_path, monkeypatch):
+    from mempalace import format_miner as format_mod
+
+    palace = tmp_path / "palace"
+    _build_palace_with_drawer(palace)
+    src = tmp_path / "docs"
+    src.mkdir()
+    checks = _record_quick_checks(monkeypatch)
+
+    def _mine():
+        format_mod.mine_formats(format_dir=str(src), palace_path=str(palace), wing="w")
+
+    _mine()
+    assert checks == [], "a mine with nothing to file ran the full quick_check"
+
+    _one_extracted_document(monkeypatch, src)
+    _mine()
+    assert checks == [str(palace)]
+
+
+def test_write_serial_counts_every_chroma_write_even_a_failed_one(tmp_path, monkeypatch):
+    from mempalace.backends.chroma import ChromaBackend
+    from mempalace.palace import palace_write_serial
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    backend = ChromaBackend()
+    try:
+        col = backend.create_collection(str(palace), "mempalace_drawers")
+        before = palace_write_serial()
+        col.upsert(ids=["d1"], documents=["hello"], metadatas=[{"wing": "w"}])
+        col.update(ids=["d1"], metadatas=[{"wing": "w", "room": "r"}])
+        col.delete(ids=["d1"])
+        assert palace_write_serial() == before + 3
+
+        # Reads do not count.
+        col.get(include=["metadatas"])
+        assert palace_write_serial() == before + 3
+
+        # A write that fails partway may still have touched the database.
+        class Boom(RuntimeError):
+            pass
+
+        def _fail(**_kwargs):
+            raise Boom
+
+        monkeypatch.setattr(col._collection, "upsert", _fail)
+        with pytest.raises(Boom):
+            col.upsert(ids=["d2"], documents=["x"], metadatas=[{"wing": "w"}])
+        assert palace_write_serial() == before + 4
+    finally:
+        backend.close()
