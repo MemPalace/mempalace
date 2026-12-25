@@ -20,8 +20,8 @@ import time
 import pytest
 
 from mempalace.backends import PalaceRef, _inproc_sqlite
-from mempalace.backends.chroma import (
-    ChromaBackend,
+from mempalace.backends.chroma import ChromaBackend
+from mempalace.backends.chroma_sqlite import (
     _sqlite_embedding_count,
     _sqlite_wing_room_counts,
     sqlite_room_wing_hall_counts,
@@ -72,6 +72,29 @@ print(conn.execute("select count(*) from embeddings").fetchone()[0])
 conn.close()
 """
 
+_EXTERNAL_SQLITE_WRITE = """
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=0.2)
+conn.execute("PRAGMA busy_timeout=200")
+conn.execute("INSERT INTO t VALUES (?)", (int(sys.argv[2]),))
+conn.commit()
+result = {
+    "journal_mode": conn.execute("PRAGMA journal_mode").fetchone()[0],
+    "rows": conn.execute("SELECT count(*) FROM t").fetchone()[0],
+}
+if len(sys.argv) > 3:
+    result["checkpoint_busy"] = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+conn.close()
+print(json.dumps(result))
+"""
+
+_EXTERNAL_WAL_SWITCH = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=0.2)
+print(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+conn.close()
+"""
+
 
 def _run(script: str, *args) -> str:
     return subprocess.run(
@@ -79,7 +102,25 @@ def _run(script: str, *args) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=5,
     ).stdout.strip()
+
+
+def _stop_process(proc) -> None:
+    if proc.stdin is not None and not proc.stdin.closed:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
 
 
 def _held(path: str, start: int, size: int) -> bool:
@@ -359,7 +400,7 @@ def test_a_busy_anchor_stays_open(tmp_path, monkeypatch):
     assert anchor.primed is False
 
 
-def test_lock_holder_blocks_a_wal_checkpoint_until_released(tmp_path):
+def test_lock_holder_allows_checkpoints_without_replacing_sidecars(tmp_path):
     db = tmp_path / "chroma.sqlite3"
     _make_db(db, rows=1)
     with contextlib.closing(sqlite3.connect(db)) as conn:
@@ -382,14 +423,17 @@ def test_lock_holder_blocks_a_wal_checkpoint_until_released(tmp_path):
     )
     assert proc.stdout is not None
     try:
-        assert proc.stdout.readline().strip() == "ready"
-        # The insert creates a WAL frame while the holder is a reader. Truncate
-        # has to reset -shm, which it cannot do until that reader exits.
-        assert _run(checkpoint, db) == "busy"
+        assert _inproc_sqlite._read_holder_line(proc) == "ready"
+        # An idle WAL connection retains the lifetime locks, without a read
+        # snapshot preventing checkpoint progress. Truncating/reusing WAL
+        # files is safe; removing/recreating the mapped sidecars is not.
+        sidecars = _sidecar_inodes(str(db))
+        assert _run(checkpoint, db) == "done"
+        assert _sidecar_inodes(str(db)) == sidecars
+        _run(_EXTERNAL_CLOSE, db)
+        assert _sidecar_inodes(str(db)) == sidecars
     finally:
-        if proc.stdin is not None:
-            proc.stdin.close()
-        proc.wait(timeout=5)
+        _stop_process(proc)
 
     assert proc.returncode == 0
     assert _run(checkpoint, db) == "done"
@@ -398,16 +442,107 @@ def test_lock_holder_blocks_a_wal_checkpoint_until_released(tmp_path):
 def test_open_reader_keeps_a_holder_until_release(tmp_path, monkeypatch):
     monkeypatch.setattr(_inproc_sqlite, "_HOLD_LOCKS", True)
     monkeypatch.setattr(_inproc_sqlite, "_ANCHORED", False)
+    monkeypatch.setattr(_inproc_sqlite, "_F_OFD_SETLK", None)
     db = tmp_path / "chroma.sqlite3"
     _make_db(db, rows=1)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
 
-    reader = _inproc_sqlite.open_reader(db)
-    reader.close()
-    holder = _inproc_sqlite._holders[_inproc_sqlite._key(str(db))]
-    assert holder.ready
-    assert holder.alive()
-
-    _inproc_sqlite.release(db)
+    try:
+        with contextlib.closing(_inproc_sqlite.open_reader(db)) as reader:
+            assert reader.execute("SELECT count(*) FROM t").fetchone() == (1,)
+        holder = _inproc_sqlite._holders[_inproc_sqlite._key(str(db))]
+        assert holder.ready
+        assert holder.alive()
+    finally:
+        _inproc_sqlite.release(db)
 
     assert _inproc_sqlite._key(str(db)) not in _inproc_sqlite._holders
     assert not holder.alive()
+
+
+def test_idle_rollback_holder_allows_external_commits_and_fresh_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(_inproc_sqlite, "_HOLD_LOCKS", True)
+    monkeypatch.setattr(_inproc_sqlite, "_ANCHORED", False)
+    monkeypatch.setattr(_inproc_sqlite, "_F_OFD_SETLK", None)
+    db = tmp_path / "chroma.sqlite3"
+    _make_db(db, rows=1)
+    key = _inproc_sqlite._key(str(db))
+
+    reader = _inproc_sqlite.open_reader(db)
+    try:
+        assert reader.execute("SELECT count(*) FROM t").fetchone() == (1,)
+        assert not reader.in_transaction
+        # The idle frontend reader and retained helper must not prevent a
+        # different process from taking EXCLUSIVE for a rollback-journal commit.
+        first = json.loads(_run(_EXTERNAL_SQLITE_WRITE, db, 1))
+        assert first == {"journal_mode": "delete", "rows": 2}
+        holder = _inproc_sqlite._holders[key]
+        assert holder.alive()
+        assert not holder.ready
+        assert key not in _inproc_sqlite._anchors
+        reader.close()
+
+        second = json.loads(_run(_EXTERNAL_SQLITE_WRITE, db, 2))
+        assert second == {"journal_mode": "delete", "rows": 3}
+        with contextlib.closing(_inproc_sqlite.open_reader(db)) as fresh:
+            assert fresh.execute("SELECT count(*) FROM t").fetchone() == (3,)
+            assert fresh.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert _inproc_sqlite._holders[key] is holder
+        assert holder.alive()
+        assert not holder.ready
+    finally:
+        reader.close()
+        _inproc_sqlite.release(db)
+
+    assert key not in _inproc_sqlite._holders
+    assert not holder.alive()
+
+
+def test_idle_holder_detects_delete_to_wal_and_retains_sidecar_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(_inproc_sqlite, "_HOLD_LOCKS", True)
+    monkeypatch.setattr(_inproc_sqlite, "_ANCHORED", False)
+    monkeypatch.setattr(_inproc_sqlite, "_F_OFD_SETLK", None)
+    db = tmp_path / "chroma.sqlite3"
+    _make_db(db, rows=1)
+    key = _inproc_sqlite._key(str(db))
+
+    try:
+        with contextlib.closing(_inproc_sqlite.open_reader(db)) as reader:
+            assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        holder = _inproc_sqlite._holders[key]
+        assert holder.alive()
+        assert not holder.ready
+
+        assert _run(_EXTERNAL_WAL_SWITCH, db) == "wal"
+        with contextlib.closing(_inproc_sqlite.open_reader(db)) as reader:
+            assert reader.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert _inproc_sqlite._holders[key] is holder
+        assert holder.ready
+        assert holder.alive()
+
+        # The helper retains sidecar ownership while permitting both the
+        # writer's commit and a checkpoint after its transaction ends.
+        sidecars = _sidecar_inodes(str(db))
+        during = json.loads(_run(_EXTERNAL_SQLITE_WRITE, db, 1, "checkpoint"))
+        assert during == {"journal_mode": "wal", "rows": 2, "checkpoint_busy": 0}
+        assert _sidecar_inodes(str(db)) == sidecars
+    finally:
+        _inproc_sqlite.release(db)
+
+    assert not holder.alive()
+    assert key not in _inproc_sqlite._holders
+    after = json.loads(_run(_EXTERNAL_SQLITE_WRITE, db, 2, "checkpoint"))
+    assert after == {"journal_mode": "wal", "rows": 3, "checkpoint_busy": 0}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="OFD locks are Linux-only")
+def test_linux_uses_ofd_locks_even_when_fcntl_does_not_export_the_constant():
+    """Some CPython builds (uv's 3.12.14) have no fcntl.F_OFD_SETLK, but Linux still has the lock (37 on every
+    architecture). Without a fallback such an interpreter takes the helper path, and Chroma's next write hangs."""
+    import fcntl
+
+    from mempalace.backends import _inproc_sqlite as M
+
+    assert M._F_OFD_SETLK == getattr(fcntl, "F_OFD_SETLK", 37) == 37
+    assert M._ANCHORED is True and M._HOLD_LOCKS is False

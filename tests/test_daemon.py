@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -7,11 +8,10 @@ import threading
 import time
 
 import pytest
-
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
-from mempalace import daemon
-from mempalace import service
+from mempalace import daemon, service
+from tests._daemon_fakes import DaemonListener
 
 _LOCK_CONTENDER = """
 from mempalace.palace import MineAlreadyRunning, mine_palace_lock
@@ -311,6 +311,198 @@ def _start_server(tmp_path, monkeypatch, execute_fn):
     return client, thread, palace, holders
 
 
+def _reset_lifecycle_logging(monkeypatch) -> None:
+    """Give each lifecycle-logging test a fresh handler set.
+
+    ``_ensure_lifecycle_logging`` attaches stdout/stderr StreamHandlers once
+    and guards on a module-level ``_lifecycle_logging_ready`` flag.  Tests
+    that want a deterministic baseline must:
+
+    1. Clear any existing handlers on the daemon logger (if it exists — on
+       pre-fix HEAD this logger does not yet exist).
+    2. Flip the ready flag back to False so the next call to
+       ``_ensure_lifecycle_logging`` from ``run_server`` re-attaches.
+
+    Uses ``raising=False`` for the monkeypatch so the reset works whether or
+    not the post-fix attributes are present (RED vs GREEN).
+    """
+    logger = getattr(daemon, "_LIFECYCLE_LOGGER", None)
+    if logger is not None:
+        logger.handlers = []
+    monkeypatch.setattr(daemon, "_lifecycle_logging_ready", False, raising=False)
+
+
+def test_run_server_routes_lifecycle_and_access_to_stdout(monkeypatch, tmp_path, capsys):
+    """#2475 regression — a foreground/serve daemon must emit lifecycle and
+    HTTP access lines to stdout, so a supervisor capturing stdout (launchd
+    ``StandardOutPath``) actually sees the log.
+
+    RED on current HEAD: ``_Handler.log_message`` was a deliberate no-op and
+    ``run_server`` had no startup log call at all, so ``capsys.readouterr()``
+    returns empty stdout for the daemon's own records.
+    GREEN after the fix: both the startup line and the HTTP access line arrive.
+
+    Background/launchd daemon-start semantics are unchanged — this exercises
+    the same code path, but the daemon logs to *its* stdout (which
+    ``_detached_kwargs`` already redirects to ``per-daemon.log``) rather than
+    to a new destination.
+    """
+    _reset_lifecycle_logging(monkeypatch)
+
+    def _noop(_ctx, *a, **k):
+        return None
+
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    monkeypatch.setattr(service, "execute_job", _noop)
+    holders = _capture_httpd(monkeypatch)
+
+    thread = threading.Thread(
+        target=lambda: daemon.run_server(palace_path=str(palace), port=0),
+        name="test-daemon-server",
+        daemon=True,
+    )
+    thread.start()
+    client = None
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        client = daemon.get_client_if_running(str(palace))
+        if client is not None:
+            break
+        time.sleep(0.05)
+    assert client is not None, "daemon did not come up in 30s"
+
+    # One authenticated request so the handler's ``log_message`` fires.
+    client.health()
+
+    out, err = capsys.readouterr()
+
+    # Startup lifecycle INFO — must land on stdout so launchd StandardOutPath
+    # has the line. This is the primary acceptance line from the task.
+    assert "daemon listening on" in out, (
+        f"expected 'daemon listening on' on stdout; got:\nstdout={out!r}\nstderr={err!r}"
+    )
+
+    # HTTP access line (log_message) — was a no-op before the fix, so this is
+    # the strongest RED→GREEN signal: it only shows up now that log_message
+    # routes to the daemon's own logger.
+    assert '"GET /health' in out, (
+        f"expected the /health access line on stdout; got:\nstdout={out!r}\nstderr={err!r}"
+    )
+
+    # Shutdown lifecycle INFO — the run_server finally emits it; it must be on
+    # stdout as well.
+    out_after, err_after = capsys.readouterr()
+    _stop_server(client, thread, holders)
+    out_final, err_final = capsys.readouterr()
+    assert "daemon shutting down" in (out_after + out_final), (
+        f"expected 'daemon shutting down' on stdout after stop; got:\n"
+        f"out={out_final!r}\nstderr={err_final!r}"
+    )
+
+
+def test_lifecycle_error_routes_to_stderr(monkeypatch, capsys):
+    """#2475 — ERROR-level daemon records must land on stderr, so launchd
+    ``StandardErrorPath`` captures them. (Routing complement to the stdout
+    test above: INFO→stdout, ERROR→stderr.)
+
+    Exercised by calling the daemon logger directly after ``_ensure_lifecycle_
+    logging`` has attached its handlers.
+
+    Extended after igorls's CHANGES_REQUESTED review: ``Handler.setLevel`` is
+    a *floor*, not a range, so the ERROR record also passed the stdout
+    handler's INFO floor and was emitted on BOTH streams — here and (in the
+    detached path) twice into the merged daemon.log. The ERROR text must be
+    absent from the captured stdout, not merely present on stderr.
+    """
+    _reset_lifecycle_logging(monkeypatch)
+    daemon._ensure_lifecycle_logging()
+
+    daemon._LIFECYCLE_LOGGER.info("info should not appear on stderr")
+    daemon._LIFECYCLE_LOGGER.error("error line for stderr capture")
+
+    _out, err = capsys.readouterr()
+
+    # The ERROR line routes to the stderr handler.
+    assert "error line for stderr capture" in err, (
+        f"expected the ERROR record on stderr; got:\nstderr={err!r}"
+    )
+
+    # AND the ERROR line must NOT land on stdout (level-floor leak).
+    assert "error line for stderr capture" not in _out, (
+        f"ERROR record leaked to stdout:\nstdout={_out!r}"
+    )
+
+    # And the INFO record must NOT land on stderr.
+    assert "info should not appear on stderr" not in err, (
+        f"INFO record leaked to stderr:\nstderr={err!r}"
+    )
+
+
+def test_lifecycle_stdout_handler_rejects_error(monkeypatch):
+    """#2475 (igorls review) — the stdout handler must carry an upper-bound
+    filter, not just a level floor: it rejects ERROR/CRITICAL records and
+    admits INFO/WARNING. Unit-level check of the handler filter itself,
+    independent of the end-to-end stream assertions above.
+
+    A handler filter that rejects ERROR and CRITICAL but accepts INFO will
+    correctly enforce the "stdout must never contain ERROR" contract.
+    """
+    _reset_lifecycle_logging(monkeypatch)
+    daemon._ensure_lifecycle_logging()
+
+    stdout_handler = daemon._LIFECYCLE_LOGGER.handlers[0]
+    stderr_handler = daemon._LIFECYCLE_LOGGER.handlers[1]
+
+    # ``Handler.filters`` may hold ``logging.Filter`` subclasses or plain
+    # callables — handle both uniformly.
+    def _accepts(f, record) -> bool:
+        return bool(f(record) if callable(f) else f.filter(record))
+
+    # Helper to build a log record at a given level
+    def _mk(level: int) -> logging.LogRecord:
+        return logging.LogRecord(
+            name=daemon._LIFECYCLE_LOGGER.name,
+            level=level,
+            pathname=__file__,
+            lineno=1,
+            msg="probe",
+            args=(),
+            exc_info=None,
+        )
+
+    # The stdout handler must explicitly reject ERROR and CRITICAL via a filter
+    assert not all(_accepts(f, _mk(logging.ERROR)) for f in stdout_handler.filters), (
+        "stdout handler must reject ERROR-level records via a filter"
+    )
+    assert not all(_accepts(f, _mk(logging.CRITICAL)) for f in stdout_handler.filters), (
+        "stdout handler must reject CRITICAL-level records via a filter"
+    )
+
+    # ...while admitting INFO and WARNING (the level floor still applies).
+    assert stdout_handler.level <= logging.INFO, (
+        f"stdout handler floor should be INFO, is {logging.getLevelName(stdout_handler.level)}"
+    )
+    assert stderr_handler.level >= logging.ERROR
+    assert all(
+        _accepts(f, _mk(logging.INFO)) and _accepts(f, _mk(logging.WARNING))
+        for f in stdout_handler.filters
+    ), "stdout handler must admit INFO and WARNING records"
+
+
+def test_reset_is_idempotent(monkeypatch):
+    """Re-attaching must not stack duplicate handlers (re-init after a test
+    reset shouldn't log the same record twice)."""
+    _reset_lifecycle_logging(monkeypatch)
+    daemon._ensure_lifecycle_logging()
+    n_first = len(daemon._LIFECYCLE_LOGGER.handlers)
+    _reset_lifecycle_logging(monkeypatch)
+    daemon._ensure_lifecycle_logging()
+    n_second = len(daemon._LIFECYCLE_LOGGER.handlers)
+    assert n_first == n_second == 2
+
+
 # --- ship-blocker regressions ---
 
 
@@ -520,6 +712,43 @@ def test_wait_returns_a_lock_deferred_job_instead_of_waiting_out_the_holder(tmp_
         with pytest.raises(daemon.DaemonError):
             client.wait(job["id"], timeout=0.5)
     finally:
+        _stop_server(client, thread, holders)
+
+
+def test_wait_timeout_names_the_job_it_gave_up_on_and_its_state(tmp_path, monkeypatch):
+    """A wait that runs out does not end the job: the daemon keeps it and runs it
+    in turn. The timeout says which job it gave up on and where that job was, so
+    a hook can report a checkpoint queued behind a running mine as pending
+    instead of failed (#2757). It is still a DaemonError for every other caller."""
+    release = threading.Event()
+
+    def fake_execute(kind, payload):
+        release.wait(30)
+        return {"success": True, "exit_code": 0}
+
+    client, thread, palace, holders = _start_server(tmp_path, monkeypatch, fake_execute)
+    try:
+        mine = client.submit("mine", {"source": "src"})
+        deadline = time.monotonic() + 5
+        while client.get_job(mine["id"])["state"] != "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        checkpoint = client.submit("diary_write", {"entry": "e"}, priority=10)
+
+        with pytest.raises(daemon.DaemonWaitTimeout) as queued:
+            client.wait(checkpoint["id"], timeout=0.3)
+        assert isinstance(queued.value, daemon.DaemonError)
+        assert queued.value.job_id == checkpoint["id"]
+        assert queued.value.state == "queued"
+        assert str(queued.value) == f"timed out waiting for job {checkpoint['id']}"
+
+        with pytest.raises(daemon.DaemonWaitTimeout) as running:
+            client.wait(mine["id"], timeout=0.3)
+        assert running.value.state == "running"
+
+        release.set()
+        assert client.wait(checkpoint["id"], timeout=10)["state"] == "succeeded"
+    finally:
+        release.set()
         _stop_server(client, thread, holders)
 
 
@@ -956,8 +1185,7 @@ def test_token_file_is_owner_only(tmp_path, monkeypatch):
 
 
 def test_health_rejects_missing_and_wrong_token(tmp_path, monkeypatch):
-    from urllib import error as urlerror
-    from urllib import request as urlrequest
+    from urllib import error as urlerror, request as urlrequest
 
     client, thread, palace, holders = _start_server(
         tmp_path, monkeypatch, lambda k, p: {"success": True}
@@ -1210,6 +1438,9 @@ def test_run_mine_source_adapter_dispatches_through_adapter_runner(tmp_path, mon
         "source_path": "/source",
         "palace_path": str(palace.resolve()),
         "dry_run": True,
+        "project": None,
+        "related_drawer_id": None,
+        "explicit_palace": False,
     }
     assert out == {
         "success": True,
@@ -1220,6 +1451,34 @@ def test_run_mine_source_adapter_dispatches_through_adapter_runner(tmp_path, mon
     }
 
 
+def test_run_mine_source_adapter_keeps_the_cli_options(tmp_path, monkeypatch):
+    """A daemon adapter mine passes --palace, --wing and --related-drawer-id on.
+
+    Without the --palace flag the adapter resolves the knowledge graph as if no
+    palace was named, and can write facts into the home graph instead of the
+    named palace's own.
+    """
+    from mempalace import cli, service
+
+    received = {}
+    monkeypatch.setattr(cli, "mine_source_adapter", lambda **kwargs: received.update(kwargs))
+    palace = tmp_path / "palace"
+    service.run_mine(
+        {
+            "palace_path": str(palace),
+            "source": "/source",
+            "source_adapter": "media",
+            "wing": "photos",
+            "related_drawer_id": "drawer_x",
+            "explicit_palace": True,
+        }
+    )
+
+    assert received["explicit_palace"] is True
+    assert received["project"] == "photos"
+    assert received["related_drawer_id"] == "drawer_x"
+
+
 def test_run_mcp_tool_rejects_non_dict_arguments():
     from mempalace import service
 
@@ -1227,6 +1486,94 @@ def test_run_mcp_tool_rejects_non_dict_arguments():
     assert out["success"] is False
     assert "must be an object" in out["error"]
     assert out["exit_code"] == 2
+
+
+def test_run_mcp_tool_refuses_a_write_when_the_server_is_read_only(monkeypatch):
+    """mcp_tool jobs go through the dispatcher, so read-only mode refuses writes."""
+    import mempalace.mcp_server as mcp
+    from mempalace import service
+
+    called = {"n": 0}
+
+    def handler(**_arguments):
+        called["n"] += 1
+        return {"success": True}
+
+    real = mcp.TOOLS["mempalace_add_drawer"]
+    monkeypatch.setitem(
+        mcp.TOOLS,
+        "mempalace_add_drawer",
+        {**real, "handler": handler},
+    )
+    monkeypatch.setattr(mcp, "_READ_ONLY", True)
+
+    out = service.run_mcp_tool(
+        {
+            "name": "mempalace_add_drawer",
+            "arguments": {"wing": "w", "room": "r", "content": "must not be filed"},
+        }
+    )
+
+    assert called["n"] == 0
+    assert out["success"] is False
+    assert out["exit_code"] == 1
+    assert out["jsonrpc_code"] == -32003
+    assert "read-only" in out["error"]
+    assert out["tool"] == "mempalace_add_drawer"
+
+
+def test_run_mcp_tool_keeps_the_tool_exception_detail(monkeypatch):
+    import mempalace.mcp_server as mcp
+    from mempalace import service
+
+    def handler(**_arguments):
+        raise ValueError("disk full")
+
+    monkeypatch.setattr(
+        mcp,
+        "TOOLS",
+        {"mempalace_add_drawer": {"handler": handler, "input_schema": {"properties": {}}}},
+    )
+    out = service.run_mcp_tool({"name": "mempalace_add_drawer", "arguments": {}})
+
+    assert out["success"] is False
+    assert out["jsonrpc_code"] == -32000
+    assert out["error_class"] == "ValueError"
+    assert out["error"] == "disk full"
+
+
+def test_run_mcp_tool_defers_when_a_peer_writer_holds_the_palace(monkeypatch):
+    import mempalace.mcp_server as mcp
+    from mempalace import service
+    from mempalace.daemon import LOCK_REFUSAL_ERROR_CLASS
+
+    monkeypatch.setattr(
+        mcp,
+        "TOOLS",
+        {
+            "mempalace_add_drawer": {
+                "handler": lambda **kw: {"success": True},
+                "input_schema": {"properties": {}},
+            }
+        },
+    )
+    monkeypatch.setattr(
+        mcp,
+        "_mcp_tool_preflight_refusal",
+        lambda req_id, tool_name: {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32001,
+                "message": "Peer MCP writer active",
+                "data": {"tool": tool_name, "failure_kind": "peer_contention"},
+            },
+        },
+    )
+    out = service.run_mcp_tool({"name": "mempalace_add_drawer", "arguments": {}})
+
+    assert out["success"] is False
+    assert out["error_class"] == LOCK_REFUSAL_ERROR_CLASS
 
 
 def test_run_mcp_tool_dispatches_write_tool(monkeypatch):
@@ -1239,7 +1586,16 @@ def test_run_mcp_tool_dispatches_write_tool(monkeypatch):
         captured["arguments"] = arguments
         return {"success": True, "written": True}
 
-    monkeypatch.setattr(mcp, "TOOLS", {"mempalace_add_drawer": {"handler": fake_handler}})
+    monkeypatch.setattr(
+        mcp,
+        "TOOLS",
+        {
+            "mempalace_add_drawer": {
+                "handler": fake_handler,
+                "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+            }
+        },
+    )
     out = service.run_mcp_tool({"name": "mempalace_add_drawer", "arguments": {"x": 1}})
     assert out["success"] is True
     assert out["written"] is True
@@ -1252,6 +1608,7 @@ def test_mcp_tool_knowledge_graph_writes_land_beside_the_daemons_palace(monkeypa
     tool it runs writes beside that palace, as a server started with
     ``--palace`` does, and not into the per-user default graph."""
     from _mcp_server_helpers import _keep_server_command_line_state
+
     import mempalace.mcp_server as mcp
     from mempalace import service
 
@@ -1314,7 +1671,14 @@ def test_execute_job_dispatches_diary_write_mcp_tool_and_unknown(monkeypatch):
 
     monkeypatch.setattr(mcp, "tool_diary_write", lambda **kw: {"success": True})
     monkeypatch.setattr(
-        mcp, "TOOLS", {"mempalace_add_drawer": {"handler": lambda **kw: {"success": True}}}
+        mcp,
+        "TOOLS",
+        {
+            "mempalace_add_drawer": {
+                "handler": lambda **kw: {"success": True},
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        },
     )
     assert service.execute_job("diary_write", {"entry": "x"})["success"] is True
     assert (
@@ -1478,7 +1842,12 @@ def test_run_mcp_tool_marks_bare_error_dict_as_failure(monkeypatch):
     monkeypatch.setattr(
         mcp,
         "TOOLS",
-        {"mempalace_create_tunnel": {"handler": lambda **kw: {"error": "bad endpoint"}}},
+        {
+            "mempalace_create_tunnel": {
+                "handler": lambda **kw: {"error": "bad endpoint"},
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        },
     )
     out = service.run_mcp_tool({"name": "mempalace_create_tunnel", "arguments": {}})
     assert out["success"] is False
@@ -1487,7 +1856,14 @@ def test_run_mcp_tool_marks_bare_error_dict_as_failure(monkeypatch):
 
     # A result with neither an explicit success flag nor an error is a success.
     monkeypatch.setattr(
-        mcp, "TOOLS", {"mempalace_create_tunnel": {"handler": lambda **kw: {"tunnel_id": "t1"}}}
+        mcp,
+        "TOOLS",
+        {
+            "mempalace_create_tunnel": {
+                "handler": lambda **kw: {"tunnel_id": "t1"},
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        },
     )
     out = service.run_mcp_tool({"name": "mempalace_create_tunnel", "arguments": {}})
     assert out["success"] is True
@@ -1509,10 +1885,51 @@ def test_get_client_if_running_uses_short_probe_timeout(monkeypatch):
 
     monkeypatch.setattr(daemon, "DaemonClient", _FakeClient)
 
-    assert daemon.HOOK_PROBE_TIMEOUT <= 0.5
+    assert daemon.HOOK_PROBE_TIMEOUT <= 0.15
     client = daemon.get_client_if_running("/p", health_timeout=daemon.HOOK_PROBE_TIMEOUT)
     assert client is not None
     assert captured["timeout"] == daemon.HOOK_PROBE_TIMEOUT
+
+
+def test_wedged_daemon_probe_stays_under_hook_budget(tmp_path, monkeypatch):
+    """A socket that accepts and never answers must not burn the 500ms budget."""
+    import socket
+
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def _hang():
+        try:
+            conn, _addr = server.accept()
+            time.sleep(2)
+            conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=_hang, daemon=True).start()
+    try:
+        daemon.ensure_token(str(palace))
+        endpoint = daemon.state_dir(str(palace)) / "endpoint.json"
+        endpoint.write_text(
+            json.dumps({"host": "127.0.0.1", "port": port, "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+        started = time.perf_counter()
+        client = daemon.get_client_if_running(str(palace), health_timeout=daemon.HOOK_PROBE_TIMEOUT)
+        elapsed = time.perf_counter() - started
+    finally:
+        server.close()
+
+    assert client is None
+    assert daemon.HOOK_PROBE_TIMEOUT <= 0.15
+    assert elapsed < 0.5, f"probe used {elapsed:.3f}s of the 500ms hook budget"
+    # The timeout is the bound; allow a little scheduler slack, not 500ms.
+    assert elapsed < daemon.HOOK_PROBE_TIMEOUT + 0.2
 
 
 # --- _detached_kwargs ---
@@ -1573,7 +1990,8 @@ def _fake_registration(tmp_path, monkeypatch, pid):
     sd = daemon.state_dir(str(palace))
     sd.mkdir(parents=True, exist_ok=True)
     daemon.endpoint_path(str(palace)).write_text(
-        json.dumps({"host": "127.0.0.1", "port": 1, "pid": pid}), encoding="utf-8"
+        json.dumps({"host": "127.0.0.1", "port": 1, "pid": pid, "listener_key": "k" * 43}),
+        encoding="utf-8",
     )
     daemon.pid_path(str(palace)).write_text(f"{pid}\n", encoding="utf-8")
     # The registered daemon is busy: the health probe times out.
@@ -1759,3 +2177,157 @@ def test_start_daemon_replaces_a_dead_registration(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="stop here"):
         daemon.start_daemon(str(palace), timeout=0.05)
     assert spawned
+
+
+# --- The client sends the token only to the daemon that registered ---
+
+
+def _register(tmp_path, monkeypatch, port, **extra):
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir(exist_ok=True)
+    daemon.ensure_token(str(palace))
+    record = {"host": "127.0.0.1", "port": port, "pid": os.getpid(), **extra}
+    daemon.endpoint_path(str(palace)).write_text(json.dumps(record), encoding="utf-8")
+    return palace
+
+
+@pytest.mark.parametrize(
+    "catcher_kwargs",
+    [
+        {},  # gives no proof at all
+        {"proof_key": "a-key-the-daemon-never-had"},  # proves the wrong key
+    ],
+    ids=["no-proof", "wrong-key"],
+)
+def test_a_process_on_the_daemons_port_is_never_sent_the_token(
+    tmp_path, monkeypatch, catcher_kwargs
+):
+    """A stale endpoint whose pid looks alive: the port now belongs to someone else."""
+    catcher = DaemonListener(**catcher_kwargs)
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key="k" * 43)
+        assert daemon.get_client_if_running(str(palace)) is None
+        client = daemon.DaemonClient(str(palace))
+        with pytest.raises(daemon.DaemonError, match="did not prove"):
+            client.submit("mcp_tool", {"tool": "mempalace_diary_write"})
+    finally:
+        catcher.stop()
+    assert all(auth is None for auth in catcher.tokens), catcher.caught
+
+
+def test_a_hub_proof_never_stands_in_for_a_daemon_proof(tmp_path, monkeypatch):
+    """The same key under the hub's context proves nothing to a daemon client."""
+    from mempalace import server_registry
+
+    key = "k" * 43
+    catcher = DaemonListener(proof_key=key, context=b"mempalace-hub-listener-proof-v1")
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
+        with pytest.raises(daemon.DaemonError, match="did not prove"):
+            daemon.DaemonClient(str(palace)).health()
+    finally:
+        catcher.stop()
+    assert server_registry.DAEMON_PROOF_CONTEXT != b"mempalace-hub-listener-proof-v1"
+    assert all(auth is None for auth in catcher.tokens)
+
+
+def test_the_client_sends_the_token_on_the_connection_that_proved_itself(tmp_path, monkeypatch):
+    key = "k" * 43
+    catcher = DaemonListener(proof_key=key)
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port, listener_key=key)
+        assert daemon.DaemonClient(str(palace)).health()["ok"] is True
+    finally:
+        catcher.stop()
+    (proof_from, proof_auth), (request_from, request_auth) = catcher.caught
+    # The proof request carries no credential; the request after it does,
+    # from the very socket whose listener just proved the key.
+    assert proof_auth is None
+    assert request_auth == f"Bearer {daemon.read_token(str(palace))}"
+    assert request_from == proof_from
+
+
+def test_an_endpoint_without_a_listener_key_is_not_trusted(tmp_path, monkeypatch):
+    catcher = DaemonListener()
+    try:
+        palace = _register(tmp_path, monkeypatch, catcher.port)
+        with pytest.raises(daemon.DaemonError, match="older MemPalace"):
+            daemon.DaemonClient(str(palace))
+        assert daemon.get_client_if_running(str(palace)) is None
+    finally:
+        catcher.stop()
+    assert catcher.caught == []
+
+
+def test_start_and_stop_name_a_daemon_an_older_version_started(tmp_path, monkeypatch):
+    """Not "busy or wedged": it answers, but clients can no longer verify it."""
+    palace = _register(tmp_path, monkeypatch, 1)
+    daemon.pid_path(str(palace)).write_text(f"{os.getpid()}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        daemon.subprocess,
+        "Popen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not spawn")),
+    )
+    with pytest.raises(daemon.DaemonError, match="started by an older MemPalace"):
+        daemon.stop_daemon(str(palace))
+    with pytest.raises(daemon.DaemonError, match="started by an older MemPalace"):
+        daemon.start_daemon(str(palace), timeout=0.05)
+    assert daemon.endpoint_path(str(palace)).exists()
+
+
+def test_daemon_registers_a_listener_key_and_owns_its_port(tmp_path, monkeypatch):
+    """The real daemon proves its key, and no second socket can share its port."""
+    import socket
+
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda k, p: {"success": True}
+    )
+    try:
+        record = json.loads(daemon.endpoint_path(str(palace)).read_text(encoding="utf-8"))
+        assert len(record["listener_key"]) >= 32
+        assert client.listener_key == record["listener_key"]
+        assert client.health()["ok"] is True
+        intruder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            intruder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError):
+                intruder.bind(("127.0.0.1", client.port))
+        finally:
+            intruder.close()
+    finally:
+        _stop_server(client, thread, holders)
+
+
+@pytest.mark.parametrize(
+    "path, authorized, status",
+    [("/jobs", False, 401), ("/nowhere", True, 404)],
+    ids=["unauthorized", "not-found"],
+)
+def test_daemon_answers_a_post_only_after_reading_its_body(
+    tmp_path, monkeypatch, path, authorized, status
+):
+    """A reply sent before the body is read can be overtaken by a connection reset."""
+    import socket
+
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda k, p: {"success": True}
+    )
+    try:
+        token = daemon.read_token(str(palace)) if authorized else "wrong"
+        body = b'{"kind": "mcp_tool", "payload": {}}'
+        head = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", client.port), timeout=5) as sock:
+            sock.sendall(head.encode("ascii"))
+            sock.settimeout(0.5)
+            with pytest.raises(socket.timeout):
+                sock.recv(1)
+            sock.settimeout(5)
+            sock.sendall(body)
+            status_line = sock.makefile("rb").readline().decode("ascii")
+        assert f" {status} " in status_line
+    finally:
+        _stop_server(client, thread, holders)
