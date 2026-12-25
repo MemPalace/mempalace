@@ -96,9 +96,7 @@ def test_unmine_entire_source_cleans_summaries_and_revisions(palace_path):
     assert report["deleted"] == 3
     assert report["closets_deleted"] == 3
     assert report["revisions_deleted"] == 4
-    assert _remaining(palace_path) == (
-        {"unrelated"}, {"c-unrelated"}, {"unrelated"}, {"unrelated"}
-    )
+    assert _remaining(palace_path) == ({"unrelated"}, {"c-unrelated"}, {"unrelated"}, {"unrelated"})
 
 
 def test_raw_source_wins_over_resolved_fallback(palace_path, tmp_path):

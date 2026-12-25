@@ -260,7 +260,9 @@ def print_unmine_report(report):
         "(a re-mine will not restore conversation, diary or manual memory)"
     )
     if report["by_class"]["unknown"]:
-        print(f"  Unknown retention class: {report['by_class']['unknown']} (may not be recoverable)")
+        print(
+            f"  Unknown retention class: {report['by_class']['unknown']} (may not be recoverable)"
+        )
     print(f"  Affected wings: {', '.join(report['affected_wings']) or 'none'}")
     if report.get("wing"):
         print("  Wing-scoped removal keeps re-mine history.")

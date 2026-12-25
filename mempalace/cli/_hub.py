@@ -501,9 +501,7 @@ def _forward_unmine_to_hub(palace_path: str, arguments: dict) -> bool:
         # Old servers silently filter unknown tool parameters. An old hub
         # ignoring wing would erase the whole source, so check the schema
         # before issuing any call, including previews.
-        listed = hub.post(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-        )
+        listed = hub.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tool = next(
             (
                 item
@@ -515,7 +513,8 @@ def _forward_unmine_to_hub(palace_path: str, arguments: dict) -> bool:
         properties = tool.get("inputSchema", {}).get("properties", {})
         if not {"wing", "fallback_source_file"} <= set(properties):
             print(
-                "mempalace: restart the hub with a version supporting scoped unmine", file=sys.stderr
+                "mempalace: restart the hub with a version supporting scoped unmine",
+                file=sys.stderr,
             )
             sys.exit(1)
         params = {key: value for key, value in arguments.items() if value is not None}
