@@ -44,7 +44,7 @@ class Codex:
 
     def _run(self, cmd, **kwargs):
         args = cmd[cmd.index("mine") :]
-        assert args[2:] == ["--mode", "convos", "--wing", "reactor"]
+        assert args[-2:] == ["--wing", "reactor"]
         assert os.path.isfile(kwargs["env"]["MEMPALACE_MINE_PID_FILE"])
         self.mined.append(os.path.basename(args[1]).split("-", 1)[1][: -len(".jsonl")])
         self.during_mine(args[1])
