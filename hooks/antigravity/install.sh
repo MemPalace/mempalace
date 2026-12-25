@@ -20,7 +20,7 @@
 #
 # Re-running the installer produces a byte-identical install dir.
 # Files are only written when their content differs from what is
-# already on disk (cmp gate). The user's ~/.gemini/config/plugins/
+# already on disk (same_content gate). The user's ~/.gemini/config/plugins/
 # directory is never touched outside the mempalace/ subdirectory.
 #
 # === Uninstall safety ===
@@ -172,11 +172,24 @@ run() {
     "$@"
 }
 
+# ── Content comparison ───────────────────────────────────────────────
+#
+# True iff both files hold the same bytes. Uses python3, which rendering
+# needs anyway, instead of `cmp`: minimal images ship without diffutils,
+# and a missing `cmp` reads as "differs" for every file.
+same_content() {
+    python3 -c '
+import sys
+with open(sys.argv[1], "rb") as a, open(sys.argv[2], "rb") as b:
+    sys.exit(a.read() != b.read())
+' "$1" "$2"
+}
+
 # ── Render template ──────────────────────────────────────────────────
 #
 # Substitutes __PLUGIN_DIR__ in $src into $dst with $INSTALL_DIR.
 # Emits the rendered file to a temp path first, then promotes it iff
-# the content differs from what's already at $dst. The cmp gate is
+# the content differs from what's already at $dst. The same_content gate is
 # what makes the installer idempotent: a no-op re-run produces no
 # disk writes (and the test suite asserts byte-equality).
 render_template() {
@@ -201,7 +214,7 @@ body = body.replace('__PLUGIN_DIR__', install_dir)
 with open(dst, 'w') as f:
     f.write(body)
 " "$src" "$tmp" "$INSTALL_DIR"
-    if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then
+    if [ -f "$dst" ] && same_content "$tmp" "$dst"; then
         rm -f "$tmp"
         log debug "unchanged: $dst"
         return 0
@@ -215,7 +228,7 @@ with open(dst, 'w') as f:
     log info "wrote: $dst"
 }
 
-# ── copy_file: cmp-gated copy that preserves mode ────────────────────
+# ── copy_file: same_content-gated copy that preserves mode ────────────────────
 copy_file() {
     local src="$1"
     local dst="$2"
@@ -223,7 +236,7 @@ copy_file() {
         log error "missing source file: $src"
         return 1
     fi
-    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    if [ -f "$dst" ] && same_content "$src" "$dst"; then
         log debug "unchanged: $dst"
         return 0
     fi
