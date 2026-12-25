@@ -18,6 +18,7 @@ Located at `~/.mempalace/config.json`:
 | `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
+| `chunk_overlap` | `100` | Characters that neighbouring drawers of one file share when `mempalace mine` splits it (projects mode and `--mode extract`; conversation drawers do not overlap). `0` turns the overlap off. A value over half of `chunk_size` (default `800`) is reduced. Files already mined keep their drawers until they change. Set in `config.json` only |
 | `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` (the ranking search has always used) or reciprocal-rank fusion (`rrf`, k=60). Any other value makes search fail with an error naming the setting and the accepted values |
 | `hybrid_rank_vector_weight` | `0.6` | Vector-similarity weight for `weighted_linear`; ignored by `rrf` |
 | `hybrid_rank_bm25_weight` | `0.4` | BM25 weight for `weighted_linear`; ignored by `rrf` |
