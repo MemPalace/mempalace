@@ -41,10 +41,12 @@ def _fake_match_condition(point, condition):
     actual = _get_payload_value(point.get("payload") or {}, key)
     if "match" in condition:
         match = condition["match"]
+        # Qdrant matches a list payload when any of its elements matches.
+        values = actual if isinstance(actual, list) else [actual]
         if "value" in match:
-            return actual == match["value"]
+            return match["value"] in values
         if "any" in match:
-            return actual in set(match["any"] or [])
+            return any(value in (match["any"] or []) for value in values)
         if "text_any" in match:
             haystack = str(actual or "").lower()
             return any(token in haystack for token in str(match["text_any"]).lower().split())

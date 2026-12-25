@@ -49,7 +49,7 @@ from ..lexical import bm25_scores
 from ..secret_env import read_secret_env
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
-from ._filters import matches_where, matches_where_document, validate_where
+from ._filters import candidate_where, matches_where, matches_where_document, validate_where
 from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -160,6 +160,19 @@ def _requires_local_filter(where: Optional[dict], where_document: Optional[dict]
             elif isinstance(value, list):
                 stack.extend(item for item in value if isinstance(item, dict))
     return False
+
+
+def _candidate_where(where: Optional[dict]) -> Optional[dict]:
+    """The part of a locally evaluated ``where`` SQL can narrow a read with.
+
+    JSONB compares numbers by value, so ``1`` and ``1.0`` are already equal.
+    """
+    return candidate_where(where, lambda key, number: {key: number})
+
+
+def _pushdown_where(where: Optional[dict], where_document: Optional[dict] = None):
+    """The ``where`` to send with a read whose rows are re-checked locally."""
+    return _candidate_where(where) if _requires_local_filter(where, where_document) else where
 
 
 def _vector_distance(query: np.ndarray, vector: list[float] | None) -> Optional[float]:
@@ -360,7 +373,8 @@ def _where_to_sql(where: Optional[dict], params: list) -> str:
     """Translate the pushdown filter subset to a JSONB SQL predicate.
 
     Appends bound parameters to ``params`` and returns a boolean SQL string.
-    Only operators allowed past :func:`_requires_local_filter` reach here.
+    Only operators allowed past :func:`_requires_local_filter`, or an ``$or``
+    from :func:`_candidate_where`, reach here.
     """
     if not where:
         return "TRUE"
@@ -369,6 +383,10 @@ def _where_to_sql(where: Optional[dict], params: list) -> str:
         if key == "$and":
             for clause in expected or []:
                 clauses.append(f"({_where_to_sql(clause, params)})")
+            continue
+        if key == "$or":
+            branches = [f"({_where_to_sql(clause, params)})" for clause in expected or []]
+            clauses.append("(" + (" OR ".join(branches) if branches else "FALSE") + ")")
             continue
         if key.startswith("$"):  # pragma: no cover - guarded upstream
             raise UnsupportedFilterError(f"operator {key!r} not pushed down by pgvector")
@@ -972,8 +990,7 @@ class PgVectorCollection(BaseCollection):
         win to filtered callers as well.
         """
         validate_where(where)
-        pushdown = None if _requires_local_filter(where) else where
-        rows = self._scroll(where=pushdown, with_document=False)
+        rows = self._scroll(where=_pushdown_where(where), with_document=False)
         if where is None:
             return [row["metadata"] for row in rows]
         return [row["metadata"] for row in rows if matches_where(row["metadata"], where)]
@@ -989,10 +1006,11 @@ class PgVectorCollection(BaseCollection):
         validate_where(where)
         validate_where(where_document)
         # ``id`` is the primary key. Push it as ``id = ANY(%s)`` so add/update
-        # do not read the rest of the table. A where that SQL cannot express
-        # stays a local filter on that already-narrow result.
-        pushdown = None if _requires_local_filter(where, where_document) else where
-        rows = self._scroll(where=pushdown, ids=ids, with_embedding=with_embedding)
+        # do not read the rest of the table. Whatever part of a where SQL
+        # cannot express is decided by the local filter on that narrow result.
+        rows = self._scroll(
+            where=_pushdown_where(where, where_document), ids=ids, with_embedding=with_embedding
+        )
         return [
             row
             for row in rows
@@ -1039,8 +1057,7 @@ class PgVectorCollection(BaseCollection):
         self, *, query_embeddings, n_results, where, where_document, include
     ) -> QueryResult:
         spec = _IncludeSpec.resolve(include, default_distances=True)
-        pushdown = None if _requires_local_filter(where, where_document) else where
-        rows = self._scroll(where=pushdown, with_embedding=True)
+        rows = self._scroll(where=_pushdown_where(where, where_document), with_embedding=True)
         rows = [
             row
             for row in rows
@@ -1401,8 +1418,7 @@ class PgVectorCollection(BaseCollection):
 
     def lexical_search(self, *, query: str, n_results: int = 10, where: Optional[dict] = None):
         validate_where(where)
-        pushdown = None if _requires_local_filter(where) else where
-        rows = self._scroll(where=pushdown, with_embedding=False)
+        rows = self._scroll(where=_pushdown_where(where), with_embedding=False)
         rows = [row for row in rows if matches_where(row["metadata"], where)]
         scores = bm25_scores(query, [row["document"] for row in rows])
         hits = [
