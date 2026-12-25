@@ -356,10 +356,13 @@ def test_legacy_upgrade_in_another_wing_keeps_original_drawers(tmp_path, monkeyp
     collection = get_collection(str(palace))
     assert collection.get(where={"wing": "alpha"}, include=["documents", "metadatas"]) == before
     beta_after = collection.get(where={"wing": "beta"}, include=["documents", "metadatas"])
-    assert len(beta_after["ids"]) == 1
-    assert "shorter replacement" in beta_after["documents"][0]
+    beta_texts = [doc for doc in beta_after["documents"] if not doc.startswith("[registry]")]
+    assert len(beta_texts) == 1
+    assert "shorter replacement" in beta_texts[0]
     journal = load_drawer_revisions(str(palace))
-    assert {row["drawer_id"] for row in journal} == set(beta["ids"])
+    assert {row["drawer_id"] for row in journal} == {
+        drawer_id for drawer_id in beta["ids"] if not drawer_id.startswith("_reg_")
+    }
     assert all(row["metadata"]["wing"] == "beta" for row in journal)
 
 

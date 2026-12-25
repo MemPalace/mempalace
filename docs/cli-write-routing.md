@@ -60,6 +60,10 @@ restart it before retrying. It does not drop the override, submit the mine, or
 attempt a competing local write. With no live hub, the existing local mining
 behavior remains available.
 
+`--keep-wing`, which the save hooks pass, is the exception: a hub that does not
+advertise `mine_keep_wing` still gets the mine, without the flag, so no session
+goes unsaved. The CLI says so on stderr.
+
 Other flags the hub cannot express, such as `--no-gitignore`, still use the
 local path. An uncertain hub submission is never replayed locally.
 
