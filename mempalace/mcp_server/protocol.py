@@ -1374,7 +1374,7 @@ def _start_write_stall_watchdog() -> None:
                     "%s has been inside the palace write path for %.0fs and has not "
                     "returned. chromadb writes have no timeout: this server now answers "
                     "nothing else and holds the writer lease, so peer sessions are "
-                    "read-only. Check `mempalace repair --dry-run` for HNSW divergence; "
+                    "read-only. Check `mempalace repair-status` for HNSW divergence; "
                     "restarting this MCP server releases the locks.",
                     tool,
                     elapsed,
@@ -1383,8 +1383,9 @@ def _start_write_stall_watchdog() -> None:
                 logger.error(
                     "%s stalled in the palace write path for %.0fs (limit %s=%.0fs); "
                     "exiting so the palace locks are released and the client can "
-                    "reconnect. The stalled write is lost — rebuild the index before "
-                    "retrying it.",
+                    "reconnect. The stalled write is probably not stored: check "
+                    "before you send it again, and if it stalls again compare the "
+                    "index with `mempalace repair-status`.",
                     tool,
                     elapsed,
                     _WRITE_STALL_EXIT_ENV,

@@ -347,3 +347,7 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |
 | `MEMPALACE_MCP_WRITER_WAIT_SECONDS` | Seconds a writable HTTP server waits at startup for another process to release the palace writer lease before exiting with status `2` (default `120`; `0` refuses immediately). See [Remote server](/guide/remote-server#operating-notes) |
 | `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |
+| `MEMPALACE_MCP_WRITE_STALL_WARN_SECS` | Seconds a drawer write may run before the MCP server logs a warning (default `60`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |
+| `MEMPALACE_MCP_WRITE_STALL_EXIT_SECS` | Seconds a drawer write, a whole mine included, may run before the MCP server exits with status `75` (default `0`, never). Set it only where a service manager restarts the server, and above your longest mine. See [Remote server](/guide/remote-server#operating-notes) |
+| `MEMPALACE_SLOW_CALL_WARN_SECS` | Seconds after which the HTTP server logs a finished palace call as `SLOW CALL` (default `20`; `0` disables) |
+| `MEMPALACE_LOG_FILE` | File the MCP server appends its log to, besides stderr. Give each server process its own file |
