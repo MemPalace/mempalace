@@ -1175,6 +1175,25 @@ def main():
         help="Storage backend (default: config/env/detected/chroma)",
     )
 
+    # Suppress the subcommand default so an explicit global --palace survives.
+    # When both positions are used, the subcommand value takes precedence.
+    for subparser in (
+        p_mine,
+        p_sweep,
+        p_sync,
+        p_search,
+        p_compress,
+        p_wakeup,
+        p_mcp,
+        p_status,
+        p_migrate,
+    ):
+        subparser.add_argument(
+            "--palace",
+            default=argparse.SUPPRESS,
+            help="Palace path (overrides config/env); may be passed before or after the subcommand",
+        )
+
     args = parser.parse_args()
     _apply_backend_arg(args)
 
