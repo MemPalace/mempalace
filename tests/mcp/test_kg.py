@@ -110,6 +110,29 @@ class TestKGTools:
             ("2010-01-01", "2012-12-31")
         ]
 
+    def test_kg_add_reports_a_repeat_under_another_spelling(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add
+
+        first = tool_kg_add(subject="Dax Rider", predicate="visits", object="Tea Shop")
+        repeat = tool_kg_add(subject="dax rider", predicate="visits", object="tea shop")
+        assert "reason" not in first
+        assert repeat["reason"] == "already_exists"
+        assert repeat["triple_id"] == first["triple_id"]
+
+    def test_kg_add_after_invalidate_is_a_new_fact(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_add, tool_kg_invalidate
+
+        fact = dict(subject="Dax", predicate="likes", object="tea")
+        first = tool_kg_add(**fact)
+        assert tool_kg_invalidate(**fact, ended="2026-08-15")["success"]
+        again = tool_kg_add(**fact, valid_from="2026-08-16")
+        assert "reason" not in again
+        assert again["triple_id"] != first["triple_id"]
+
     def test_kg_add_with_blank_optional_fields_repeats_the_open_fact(
         self, monkeypatch, config, palace_path, kg
     ):
