@@ -41,8 +41,10 @@ from .hub_client import (  # noqa: E402
     HubClient,
     proxy_error_response,
     search_settings_overridden,
+    sent_nothing,
     tool_result,
 )
+from .mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS  # noqa: E402
 from .query_parser import (  # noqa: E402
     QueryParseError,
     parse_coordinate_input,
@@ -57,6 +59,11 @@ from .tool_capabilities import (  # noqa: E402
     TOOL_CAPABILITIES,
 )
 from .version import __version__  # noqa: E402
+
+# Drawer tools name the writer 'added_by'; the shared-brain rules used to say
+# 'from_agent/created_by' (the event and artifact spellings). Declared here
+# rather than imported from mcp_server so the light server stays light.
+_IDENTITY_ALIAS_KEYS = ("created_by", "from_agent")
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _STDOUT_RESTORED = False
@@ -450,7 +457,10 @@ LIGHT_TOOLS = {
                 "query": {
                     "type": "string",
                     "maxLength": 250,
-                    "description": "PQL query DSL string (e.g. 'FIND auth IN backend/auth LIMIT 5' or 'STATUS')",
+                    "description": (
+                        "Literal search text with target='search', or a PQL command such as "
+                        "'FIND auth IN backend/auth LIMIT 5' or 'STATUS' without a target."
+                    ),
                 },
                 "target": {
                     "type": "string",
@@ -549,6 +559,13 @@ LIGHT_TOOLS = {
                 "content": {
                     "type": "string",
                     "description": "Verbatim content to store/update (optional; also accepted for diary_write)",
+                },
+                "added_by": {
+                    "type": "string",
+                    "description": (
+                        "Who is filing the drawers or checkpoint items (optional). "
+                        "Defaults to the diary agent_name, else 'mcp'/'checkpoint'."
+                    ),
                 },
                 "agent_name": {
                     "type": "string",
@@ -922,6 +939,7 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mempalace-light", "version": __version__},
+                "instructions": LIGHT_MCP_SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":
@@ -935,11 +953,17 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for name, tool_def in LIGHT_TOOLS.items():
             if read_only and name in ("palace_exec", "palace_coordinate"):
                 continue
+            # Same annotation rules as the full catalog: a closed world, and
+            # only palace_query (the one tool read-only mode keeps) is a read.
+            annotations = {"openWorldHint": False}
+            if name == "palace_query":
+                annotations["readOnlyHint"] = True
             tools_list.append(
                 {
                     "name": name,
                     "description": tool_def["description"],
                     "inputSchema": tool_def["input_schema"],
+                    "annotations": annotations,
                 }
             )
         return {
@@ -1033,6 +1057,14 @@ def _alias_args_for_names(
         mapped["project_dir"] = mapped.pop("project")
     if "valid_to" in mapped and "ended" in names and "ended" not in mapped:
         mapped["ended"] = mapped.pop("valid_to")
+    # Drawer tools name the writer 'added_by'; the shared-brain rules used to
+    # say 'from_agent/created_by'. Accept both the same way tools/call does.
+    if "added_by" in names:
+        for alias in _IDENTITY_ALIAS_KEYS:
+            if alias in mapped:
+                value = mapped.pop(alias)
+                if "added_by" not in mapped or mapped["added_by"] is None:
+                    mapped["added_by"] = value
     if "old" in mapped and "old_object" in names and "old_object" not in mapped:
         mapped["old_object"] = mapped.pop("old")
     if "new" in mapped and "new_object" in names and "new_object" not in mapped:
@@ -1374,15 +1406,19 @@ class _LightHubProxy:
             )
         except FORWARD_ERRORS as exc:
             failed_url = self.base_url
+            failed_key = self.hub.info.get("listener_key") if self.hub is not None else None
             if isinstance(exc, urllib.error.HTTPError):
                 return proxy_error_response(request, failed_url, exc)
             self.hub = None
             self._tool_schemas = None
             self._wings_cache = None
-            if underlying in READ_ONLY_REFUSED_TOOLS:
+            if underlying in READ_ONLY_REFUSED_TOOLS and not sent_nothing(exc):
                 return proxy_error_response(request, failed_url, exc)
             restarted = HubClient.discover(self.palace_path) if self.palace_path else None
-            if restarted is not None and restarted.base_url != failed_url:
+            # A hub restarted on the same port writes a new listener key.
+            if restarted is not None and (
+                restarted.base_url != failed_url or restarted.info.get("listener_key") != failed_key
+            ):
                 self._set_hub(restarted)
                 try:
                     forwarded, taxonomy_wing, resp = self._dispatch_to_hub(

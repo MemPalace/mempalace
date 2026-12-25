@@ -165,6 +165,23 @@ def test_initialize_reports_server_info(http_server):
     assert json.loads(body)["result"]["serverInfo"]["name"] == "mempalace"
 
 
+def test_initialize_instructions_follow_the_endpoint_catalog(http_server):
+    """/mcp/light serves the three-tool catalog, so its initialize must not
+    point the model at ``mempalace_status``, which only /mcp exposes."""
+    from mempalace.mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS, MCP_SERVER_INSTRUCTIONS
+
+    port, _ = http_server
+    request = {"jsonrpc": "2.0", "id": 7, "method": "initialize"}
+    status, body = _post(port, "/mcp", request)
+    assert status == 200
+    assert json.loads(body)["result"]["instructions"] == MCP_SERVER_INSTRUCTIONS
+    status, body = _post(port, "/mcp/light", request)
+    assert status == 200
+    light = json.loads(body)["result"]["instructions"]
+    assert light == LIGHT_MCP_SERVER_INSTRUCTIONS
+    assert "mempalace_status" not in light
+
+
 def test_light_endpoint_reuses_http_auth_and_exposes_three_tools(http_server):
     port, hub = http_server
     hub.auth_token = "test-light-token"
@@ -1093,6 +1110,60 @@ def test_healthz_ok(http_server):
     assert body == b"ok\n"
 
 
+def test_healthz_proves_the_listener_on_a_connection_it_keeps_open(http_server):
+    """A local client checks the proof, then sends its request on the same socket."""
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    nonce = "n" * 32
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", f"/healthz?nonce={nonce}")
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        proof = response.getheader(server_registry.LISTENER_PROOF_HEADER)
+        assert proof == server_registry.listener_proof(
+            httpd.listener_key, nonce, conn.sock.getpeername()
+        )
+        assert not response.will_close
+        conn.request("GET", "/healthz")
+        assert conn.getresponse().read() == b"ok\n"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("query", ["", "?nonce=", "?nonce=short", "?nonce=" + "x" * 200])
+def test_healthz_gives_no_proof_without_a_valid_nonce(http_server, query):
+    from mempalace import server_registry
+
+    port, httpd = http_server
+    httpd.listener_key = "unit-test-listener-key-0123456789"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz" + query)
+        response = conn.getresponse()
+        assert response.read() == b"ok\n"
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+        assert response.will_close
+    finally:
+        conn.close()
+
+
+def test_healthz_gives_no_proof_without_a_listener_key(http_server):
+    from mempalace import server_registry
+
+    port, _httpd = http_server
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/healthz?nonce=" + "n" * 32)
+        response = conn.getresponse()
+        response.read()
+        assert response.getheader(server_registry.LISTENER_PROOF_HEADER) is None
+    finally:
+        conn.close()
+
+
 def test_statusz_ok_distinguishes_absent_verdict_from_failed_one(http_server, monkeypatch):
     """`ok: null` means no integrity verdict exists, not that one came back bad.
 
@@ -1412,10 +1483,14 @@ def test_bearer_token_enforced_when_configured(monkeypatch):
         thread.join(timeout=5)
 
 
-def _tokenless_loopback_hub(monkeypatch, tmp_path):
+def _tokenless_loopback_hub(monkeypatch, tmp_path, *, opted_out=True):
+    """A loopback hub, opted out of the token (``serve --no-token``) by default."""
     from types import SimpleNamespace
 
-    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
+    if opted_out:
+        monkeypatch.setenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", "1")
+    else:
+        monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", raising=False)
     monkeypatch.delenv("MEMPALACE_MCP_HTTP_TOKEN", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -1429,18 +1504,44 @@ def _tokenless_loopback_hub(monkeypatch, tmp_path):
     return httpd, palace
 
 
-def test_loopback_hub_needs_no_token_by_default(monkeypatch, tmp_path):
-    """A loopback hub serves local clients with no token and mints no token file."""
+def test_loopback_hub_requires_the_stored_token_by_default(monkeypatch, tmp_path):
+    """Another process or OS user can reach a loopback port, so loopback needs the token.
+
+    The hub reuses or mints the palace's stored 0600 token, the one local
+    clients read, and every route but /healthz refuses a request without it.
+    """
+    from mempalace import server_registry
+
+    httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path, opted_out=False)
+    port = httpd.server_address[1]
+    try:
+        token = server_registry.load_server_tokens(palace)[0]
+        assert token and httpd.auth_token == token
+        assert not httpd.local_only_tokenless
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert _post(port, "/mcp", ping)[0] == 401
+        assert _post(port, "/mcp/light", ping)[0] == 401
+        for path in ("/statusz", "/logstream/stream", "/sync/version_vector"):
+            assert _get(port, path)[0] == 401, path
+        assert _post(port, "/mcp", ping, headers={"Authorization": f"Bearer {token}"})[0] == 200
+        assert _get(port, "/healthz")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_loopback_hub_opted_out_serves_without_a_token(monkeypatch, tmp_path):
+    """``serve --no-token`` keeps a tokenless loopback hub, and mints no token file."""
     from mempalace import server_registry
 
     httpd, palace = _tokenless_loopback_hub(monkeypatch, tmp_path)
     port = httpd.server_address[1]
     try:
         assert httpd.auth_token == ""
+        assert httpd.local_only_tokenless
         assert not server_registry.server_token_path(palace).exists()
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         assert _post(port, "/mcp", ping)[0] == 200
-        assert _get(port, "/healthz")[0] == 200
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -2337,3 +2438,111 @@ def test_misconfigured_token_file_fails_before_bind(monkeypatch, tmp_path, both_
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN_FILE", str(token_file))
     with pytest.raises(ValueError, match="MEMPALACE_MCP_HTTP_TOKEN_FILE"):
         mcp._build_http_server("127.0.0.1", 0)
+
+
+def test_server_discover_skips_the_palace_request_lock():
+    """MCP 2026-07-28 clients probe server/discover before falling back to
+    initialize. While a palace write holds the exclusive request lock the probe
+    must still answer at once; it used to queue until client startup timeouts."""
+    mcp._HTTP_REQUEST_LOCK.acquire_write()
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(
+            mcp._http_dispatch({"jsonrpc": "2.0", "id": 1, "method": "server/discover"})
+        )
+    )
+    try:
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive(), "server/discover queued behind the palace write lock"
+    finally:
+        mcp._HTTP_REQUEST_LOCK.release_write()
+        worker.join(timeout=5)
+    assert result["error"]["code"] == -32601
+
+
+def _refusal_waits_for_the_body(port, request_line, headers, body):
+    """Send the head, check nothing comes back yet, then send the body.
+
+    Returns the status line of the reply that follows the body. A server that
+    refused before reading the body would answer while the body is still
+    unsent, and on close that unread body resets the connection.
+    """
+    import socket
+
+    headers = {"Host": f"127.0.0.1:{port}", **headers}
+    head = request_line + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    head += f"Content-Length: {len(body)}\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode("ascii"))
+        sock.settimeout(0.5)
+        with pytest.raises(socket.timeout):
+            sock.recv(1)
+        sock.settimeout(5)
+        sock.sendall(body)
+        return sock.makefile("rb").readline().decode("ascii")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/json"},  # no token: 401
+        {"Content-Type": "application/json", "Authorization": "Bearer wrong"},
+    ],
+    ids=["no-token", "wrong-token"],
+)
+def test_a_refused_post_is_answered_after_its_body_is_read(http_server, headers):
+    """Otherwise the close can reset the connection ahead of the 401 (seen on Windows)."""
+    port, hub = http_server
+    hub.auth_token = "the-right-token"
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    status_line = _refusal_waits_for_the_body(port, "POST /mcp HTTP/1.1\r\n", headers, body)
+    assert " 401 " in status_line
+
+
+@pytest.mark.parametrize(
+    "path, content_type, status",
+    [("/elsewhere", "application/json", 404), ("/mcp", "text/plain", 415)],
+)
+def test_other_refused_posts_are_answered_after_the_body_too(
+    http_server, path, content_type, status
+):
+    port, _ = http_server
+    status_line = _refusal_waits_for_the_body(
+        port, f"POST {path} HTTP/1.1\r\n", {"Content-Type": content_type}, b'{"x": 1}'
+    )
+    assert f" {status} " in status_line
+
+
+@pytest.mark.parametrize(
+    "authorization, status",
+    [("Bearer the-right-token", 413), ("Bearer wrong", 401)],
+    ids=["too-large", "too-large-and-unauthorized"],
+)
+def test_a_body_too_large_to_read_first_is_drained_after_the_refusal(
+    http_server, authorization, status
+):
+    """The hub keeps reading after it refuses, so the client's bytes end in a clean close."""
+    import socket
+
+    port, hub = http_server
+    hub.auth_token = "the-right-token"
+    head = (
+        f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: {authorization}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {mcp._HTTP_MAX_REQUEST_BYTES + 1}\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode("ascii") + b"x" * 4096)
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            chunk = sock.recv(4096)
+            assert chunk, "the hub closed without a reply"
+            reply += chunk
+        assert reply.split(b"\r\n", 1)[0].split()[1] == str(status).encode()
+        time.sleep(0.2)
+        # Still being read: more of the body neither fails nor draws a reset.
+        sock.sendall(b"x" * 65536)
+        sock.settimeout(3)
+        while sock.recv(65536):
+            pass

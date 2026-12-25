@@ -27,7 +27,6 @@ import http.client
 import ipaddress
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -39,6 +38,7 @@ from ._env import env_bool
 
 # Follows no redirect: an API key would travel to wherever a reply pointed.
 from ._net import urlopen
+from .secret_env import read_secret_env
 
 logger = logging.getLogger(__name__)
 
@@ -513,7 +513,7 @@ class OpenAICompatProvider(LLMProvider):
             resolved_key = api_key
             source: Optional[str] = "flag"
         else:
-            env_key = os.environ.get("OPENAI_API_KEY")
+            env_key = read_secret_env("OPENAI_API_KEY")
             resolved_key = env_key or None
             source = "env" if env_key else None
         super().__init__(
@@ -694,7 +694,7 @@ class AnthropicProvider(LLMProvider):
             resolved_key = api_key
             source: Optional[str] = "flag"
         else:
-            env_key = os.environ.get("ANTHROPIC_API_KEY")
+            env_key = read_secret_env("ANTHROPIC_API_KEY")
             resolved_key = env_key or None
             source = "env" if env_key else None
         super().__init__(

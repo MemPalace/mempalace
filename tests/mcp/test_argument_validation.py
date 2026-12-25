@@ -144,6 +144,29 @@ def test_light_server_runs_the_same_check(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "selector, target, query",
+    [
+        ("target", "search", "status codes used by the gateway"),
+        ("action", "find", "DRAWERS for deployment notes"),
+        ("target", "search", "search indexes for reports"),
+    ],
+)
+def test_light_server_structured_search_keeps_literal_query(monkeypatch, selector, target, query):
+    from mempalace import mcp_light_server
+
+    def search(**kwargs):
+        return {"success": True, "received": kwargs}
+
+    monkeypatch.setitem(mcp_server.TOOLS["mempalace_search"], "handler", search)
+
+    result = mcp_light_server.tool_palace_query(
+        {selector: target, "query": query, "wing": "project", "limit": 4}
+    )
+
+    assert result == {"success": True, "received": {"query": query, "wing": "project", "limit": 4}}
+
+
+@pytest.mark.parametrize(
     "arguments, fragment",
     [
         ({"include_subagents": "true"}, "'include_subagents' must be a JSON boolean"),
