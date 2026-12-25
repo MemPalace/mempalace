@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from mempalace import split_mega_files as smf
 
 # ── Config loading ─────────────────────────────────────────────────────
@@ -71,7 +73,16 @@ def test_extract_people_no_crash_on_regex_metacharacters(monkeypatch):
 
     # Should not raise re.error — just run without crashing
     result = smf.extract_people(["Some text with C++ mentioned\n"])
-    assert isinstance(result, list)
+    assert result == ["C++"]
+
+
+@pytest.mark.parametrize("name", ["C++", "Mary (Smith)", "[Admin]", "A*B", "*x"])
+def test_extract_people_finds_names_that_contain_punctuation(monkeypatch, name):
+    """A name is found as a whole word, also when it starts or ends in punctuation."""
+    monkeypatch.setattr(smf, "KNOWN_PEOPLE", [name])
+    assert smf.extract_people([f"> {name}: talked about plans\n"]) == [name]
+    assert smf.extract_people([f"> talked with {name}, then left\n"]) == [name]
+    assert smf.extract_people([f"> x{name}y is another word\n"]) == []
 
 
 def test_extract_people_empty_when_no_config(monkeypatch):
