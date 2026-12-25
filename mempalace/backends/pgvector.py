@@ -661,11 +661,18 @@ class _PgVectorClient:
         params.append(int(limit))
         # SQL text order — distance %s::vector, then WHERE params, then LIMIT %s
         # — already matches positional binding order in ``params``.
-        sql = (
-            f"SELECT {cols}, embedding <=> %s::vector AS distance "
-            f"FROM {qi} WHERE {where_sql} ORDER BY distance ASC LIMIT %s"
-        )
-        rows = self._execute(sql, params, fetch=True)
+        matches = f"SELECT {cols}, embedding <=> %s::vector AS distance FROM {qi} WHERE {where_sql}"
+        rows = self._execute(f"{matches} ORDER BY distance ASC LIMIT %s", params, fetch=True)
+        if len(rows or []) < int(limit) and self.has_vector_index(table):
+            # An HNSW scan takes the ``hnsw.ef_search`` nearest rows (40 by default)
+            # and applies WHERE afterwards, so its page can be short or empty while
+            # matching rows exist. The index cannot serve ``distance + 0``, which
+            # makes this second read exact.
+            rows = self._execute(
+                f"SELECT * FROM ({matches}) AS matches ORDER BY distance + 0 LIMIT %s",
+                params,
+                fetch=True,
+            )
         return [
             self._row(record, with_embedding=with_embedding, with_distance=True)
             for record in rows or []
