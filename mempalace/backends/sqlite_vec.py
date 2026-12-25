@@ -1439,25 +1439,37 @@ class SQLiteVecBackend(BaseBackend):
             return handle
 
     # Two one-sided LEFT JOIN probes; count equality plus both directions
-    # fixes the 1:1 alias docs_fts.rowid == documents.seq.
+    # fixes the 1:1 alias docs_fts.rowid == documents.seq. The second probe
+    # also compares the stored (collection_id, doc_id) against the document
+    # that owns the rowid (IRIS n4838 B3): a permuted fts row passes pure
+    # existence pairing and then deletes or updates the WRONG row through
+    # any rowid-targeted statement.
     _FTS_PROBE_SQL = (
         "SELECT 1 FROM documents d LEFT JOIN docs_fts f ON f.rowid = d.seq "
         "WHERE f.rowid IS NULL LIMIT 1",
         "SELECT 1 FROM docs_fts f LEFT JOIN documents d ON d.seq = f.rowid "
-        "WHERE d.seq IS NULL LIMIT 1",
+        "WHERE d.seq IS NULL OR f.doc_id != d.id "
+        "OR CAST(f.collection_id AS INTEGER) != d.collection_id LIMIT 1",
     )
 
     @classmethod
     def _fts_rowid_drift(cls, conn: sqlite3.Connection) -> bool:
-        """True when docs_fts no longer aliases documents.seq one-to-one.
+        """True when docs_fts no longer aliases documents.seq one-to-one,
+        including a wrong (collection_id, doc_id) stored on the fts row.
 
         Named limit (IRIS n4834 finding B, recorded not fixed): the probe
-        watches existence and rowid pairing, not CONTENT. An out-of-band
-        UPDATE of documents.document through a raw connection leaves stale
-        fts text undetected until the row is rewritten - acceptable because
-        fts text is derived by index_text() in Python and no in-house path
-        updates documents.document without writing docs_fts in the same
-        transaction.
+        watches existence, rowid pairing and id mapping, not CONTENT. An
+        out-of-band UPDATE of documents.document through a raw connection
+        leaves stale fts text undetected until the row is rewritten -
+        acceptable because fts text is derived by index_text() in Python
+        and no in-house path updates documents.document without writing
+        docs_fts in the same transaction.
+
+        Named limit (IRIS n4838 B1): on the cached-open path a contended
+        palace lease DEFERS the repair to the next lease-free open, so a
+        handle can serve known drift for that window. Writes always take
+        the lease themselves and keep the rowid pairing they extend, so no
+        NEW drift can land while the repair waits.
         """
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'fts5_available'").fetchone()
@@ -1628,6 +1640,19 @@ class SQLiteVecBackend(BaseBackend):
             # makes the OLD shape the state that survives every failure.
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # A stray documents_pre_seq from a crashed or hand-made
+                # earlier upgrade would make the rename below fail and
+                # brick every open of the palace. IRIS n4838 B4 proposed
+                # DROP; this renames it aside instead - the stray may hold
+                # real rows, and the deletion law says bytes are never
+                # silently destroyed. The upgrade proceeds either way.
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents_pre_seq'"
+                ).fetchone():
+                    orphan = "documents_pre_seq_orphan_" + datetime.now(timezone.utc).strftime(
+                        "%Y%m%dT%H%M%S%fZ"
+                    )
+                    conn.execute(f'ALTER TABLE documents_pre_seq RENAME TO "{orphan}"')
                 conn.execute("ALTER TABLE documents RENAME TO documents_pre_seq")
                 conn.execute("DROP INDEX IF EXISTS idx_documents_collection")
                 conn.execute(documents_ddl)

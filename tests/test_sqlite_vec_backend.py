@@ -1173,3 +1173,106 @@ def test_fts_write_shares_the_document_transaction(tmp_path):
     assert col.get(ids=["r2"])["ids"] == []
     assert col.count() == 1
     backend.close()
+
+
+def test_fts_probe_catches_permuted_doc_ids(tmp_path):
+    """IRIS n4838 B3: the two existence probes fix the rowid ALIAS, but an
+    out-of-band swap of docs_fts.doc_id keeps every rowid paired while pointing
+    each fts row at the WRONG document - a later rowid-targeted delete would
+    remove the wrong text. The probe now also compares the stored id mapping,
+    and a writable open repairs it. The blind spot is proven in-test: the OLD
+    two probes alone report the permuted table clean."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["alpha river"], ids=["d1"], metadatas=[{"m": 1}], embeddings=[_vec(0.1)])
+    col.add(documents=["beta forest"], ids=["d2"], metadatas=[{"m": 2}], embeddings=[_vec(0.9)])
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    backend.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE docs_fts SET doc_id = CASE rowid WHEN 1 THEN 'd2' ELSE 'd1' END")
+    conn.commit()
+    old_probes = (
+        "SELECT 1 FROM documents d LEFT JOIN docs_fts f ON f.rowid = d.seq "
+        "WHERE f.rowid IS NULL LIMIT 1",
+        "SELECT 1 FROM docs_fts f LEFT JOIN documents d ON d.seq = f.rowid "
+        "WHERE d.seq IS NULL LIMIT 1",
+    )
+    assert all(conn.execute(sql).fetchone() is None for sql in old_probes), (
+        "premise broken: the existence probes now see the permutation"
+    )
+    assert conn.execute(SQLiteVecBackend._FTS_PROBE_SQL[1]).fetchone() is not None, (
+        "id-mapping clause failed to catch permuted doc_ids"
+    )
+    conn.close()
+
+    backend2, col2 = _collection(tmp_path, create=False)
+    conn = sqlite3.connect(db)
+    try:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM docs_fts f JOIN documents d ON d.seq = f.rowid "
+                "WHERE f.doc_id != d.id OR CAST(f.collection_id AS INTEGER) != d.collection_id"
+            ).fetchone()
+            is None
+        ), "reopen did not repair the permuted mapping"
+    finally:
+        conn.close()
+    assert col2.get(ids=["d1"])["documents"] == ["alpha river"]
+    backend2.close()
+
+
+def test_stray_pre_seq_table_does_not_brick_legacy_upgrade(tmp_path):
+    """IRIS n4838 B4: a stray documents_pre_seq (from a crashed hand-made
+    upgrade) made the legacy ALTER TABLE ... RENAME TO documents_pre_seq fail,
+    and with it EVERY later open of the palace - the whole collection was
+    unreachable through an error, with its rows fine underneath. The upgrade
+    now renames the stray aside under an orphan name (bytes preserved per the
+    deletion law) and proceeds."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["alpha one"], ids=["a1"], metadatas=[{"m": 1}], embeddings=[_vec(0.1)])
+    db = str(tmp_path / "sqlite_vec.sqlite3")
+    backend.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE legacy_documents ("
+        "collection_id INTEGER NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,"
+        "metadata_json TEXT NOT NULL, embedding BLOB NOT NULL, dim INTEGER NOT NULL,"
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        "PRIMARY KEY (collection_id, id))"
+    )
+    conn.execute(
+        "INSERT INTO legacy_documents (collection_id, id, document, metadata_json, "
+        "embedding, dim, created_at, updated_at) SELECT collection_id, id, document, "
+        "metadata_json, embedding, dim, created_at, updated_at FROM documents"
+    )
+    conn.execute("DROP TABLE documents")
+    conn.execute("ALTER TABLE legacy_documents RENAME TO documents")
+    conn.execute("CREATE TABLE documents_pre_seq (collection_id INTEGER, id TEXT, document TEXT)")
+    conn.execute("INSERT INTO documents_pre_seq VALUES (9, 'stray', 'kept-bytes')")
+    conn.commit()
+    conn.close()
+
+    backend2, col2 = _collection(tmp_path, create=False)
+    assert col2.count() == 1
+    assert col2.get(ids=["a1"])["documents"] == ["alpha one"]
+
+    conn = sqlite3.connect(db)
+    try:
+        orphans = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'documents_pre_seq_orphan_%'"
+            )
+        ]
+        assert len(orphans) == 1, f"stray table not renamed aside: {orphans}"
+        assert conn.execute(f'SELECT id, document FROM "{orphans[0]}"').fetchall() == [
+            ("stray", "kept-bytes")
+        ], "stray bytes were not preserved"
+        assert (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'documents_pre_seq'").fetchone()
+            is None
+        )
+    finally:
+        conn.close()
+    backend2.close()

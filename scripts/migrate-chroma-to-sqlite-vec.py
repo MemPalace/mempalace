@@ -109,7 +109,11 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
 
     identity = _source_identity(chroma_path, name)
     if identity is not None and identity.model_name:
-        dim = int(identity.dimension or 0) or (len(all_embs[0]) if all_embs else 0)
+        # A failed probe records dimension 0 (…_sidecar.py), and the first row
+        # may carry no embedding at all - len(None) then raised TypeError at
+        # the foot of a long migration (IRIS n4838 B2). Take the length of the
+        # first REAL embedding instead.
+        dim = int(identity.dimension or 0) or next((len(e) for e in all_embs if e), 0)
         dst.set_embedder_identity(EmbedderIdentity(model_name=identity.model_name, dimension=dim))
         print(f"   embedder identity copied: {identity.model_name} (dim {dim})")
     else:
@@ -171,6 +175,60 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
         "backend_count": count,
         "verified": verified,
     }
+
+
+def _preserve_and_swap(staging_db: str, final_db: str) -> list[str]:
+    """Move the new database onto the destination WITHOUT ever leaving the
+    destination path without an active database.
+
+    COPY, not move: the old trio is duplicated to .bak-<stamp> names while the
+    originals stay live, and only then does os.replace put the staged database
+    in place. Moving the old trio aside first meant a final os.replace that
+    raised (PermissionError on Windows while a reader still holds the
+    destination, disk full, a crash between the two steps) left the destination
+    path with NO active database - the house's data stranded across .bak +
+    staging (IRIS n4838 A1). With copy, every failure leaves the original
+    destination exactly where and how it was. Returns the preserved basenames.
+    """
+    # Microseconds: two runs in the same second cannot silently overwrite the
+    # previous .bak set.
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    preserved: list[str] = []
+    copies: list[str] = []
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            old = final_db + suffix
+            if os.path.exists(old):
+                # Keep the sqlite sidecar trio naming (…sqlite3.bak-<ts>, plus
+                # the literal -wal/-shm suffixes) so the preserved database
+                # sits with ITS OWN wal/shm files and is readable as a set with
+                # no manual rename; "…sqlite3-wal.bak-<ts>" stranded
+                # uncheckpointed committed transactions.
+                target = final_db + ".bak-" + stamp + suffix
+                shutil.copy2(old, target)
+                copies.append(target)
+                preserved.append(os.path.basename(target))
+        os.replace(staging_db, final_db)
+    except BaseException:
+        # The destination was never moved aside: retract our own partial .bak
+        # copies so a failed run leaves a clean destination and an intact
+        # staging palace to retry from.
+        for made in copies:
+            try:
+                os.remove(made)
+            except OSError:
+                pass
+        raise
+    # The new database owns final_db now; the displaced database's -wal/-shm
+    # belong to a db whose bytes are preserved in the .bak trio above, so drop
+    # the stranded originals rather than let sqlite meet foreign sidecars.
+    for suffix in ("-wal", "-shm"):
+        try:
+            if os.path.exists(final_db + suffix):
+                os.remove(final_db + suffix)
+        except OSError:
+            pass
+    return preserved
 
 
 def main(argv=None) -> None:
@@ -324,24 +382,9 @@ def main(argv=None) -> None:
         os.chmod(args.vec_path, 0o700)
     except (OSError, NotImplementedError):
         pass
-    # Microseconds: two runs in the same second cannot silently overwrite the
-    # previous .bak set.
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    preserved = []
-    for suffix in ("", "-wal", "-shm"):
-        old = final_db + suffix
-        if os.path.exists(old):
-            # Keep the sqlite sidecar trio naming (…sqlite3.bak-<ts>, plus the
-            # literal -wal/-shm suffixes) so the preserved database sits with
-            # ITS OWN wal/shm files and is readable as a set with no manual
-            # rename; "…sqlite3-wal.bak-<ts>" stranded uncheckpointed
-            # committed transactions.
-            target = final_db + ".bak-" + stamp + suffix
-            os.replace(old, target)
-            preserved.append(os.path.basename(target))
+    preserved = _preserve_and_swap(staging_db, final_db)
     if preserved:
         print(f"   Previous destination preserved: {', '.join(preserved)}")
-    os.replace(staging_db, final_db)
     shutil.rmtree(staging_path, ignore_errors=True)
 
     size_mb = os.path.getsize(final_db) / 1024 / 1024

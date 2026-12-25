@@ -285,3 +285,104 @@ def test_staging_handle_survives_argv_spelling(tmp_path, monkeypatch, capsys):
         assert col.count() == 3
     finally:
         backend.close()
+
+
+def test_failed_final_swap_keeps_destination_live(tmp_path, monkeypatch):
+    """IRIS n4838 A1: the old trio used to be MOVED to .bak before the final
+    os.replace(staging -> destination). A raise on that last step - the exact
+    PermissionError class Windows prints when a reader still holds the palace
+    open - left the destination path with NO active database. Now the old trio
+    is COPIED aside and the destination loses its bytes at no point; on failure
+    the run leaves the original destination live, the staging palace intact, and
+    no half-made .bak set behind."""
+    import os as _os
+
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3})
+    dst.mkdir(parents=True)
+    final_db = dst / "sqlite_vec.sqlite3"
+    sentinel = b"ORIGINAL-PALACE-BYTES-DO-NOT-LOSE"
+    final_db.write_bytes(sentinel)
+
+    script = _load_script()
+    real_replace = _os.replace
+
+    def explode_on_final_swap(a, b, *args, **kwargs):
+        if str(b) == str(final_db):
+            raise PermissionError("simulated: reader still holds the destination")
+        return real_replace(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(script.os, "replace", explode_on_final_swap)
+    with pytest.raises(PermissionError):
+        script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+
+    assert final_db.read_bytes() == sentinel, "failed swap destroyed the destination"
+    assert not list(dst.glob("sqlite_vec.sqlite3.bak-*")), "failed swap left partial .bak copies"
+    # Staging survives for a retry, and a fixed second run migrates cleanly.
+    from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+    staging = Path(SQLiteVecBackend._palace_identity(str(dst) + ".tmp"))
+    assert (staging / "sqlite_vec.sqlite3").exists(), "staging was not kept for retry"
+    monkeypatch.undo()
+    _load_script().main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    backend, col = _open_vec_collection(dst, "mempalace_drawers")
+    try:
+        assert col.count() == 3
+    finally:
+        backend.close()
+    assert final_db.read_bytes() != sentinel
+
+
+def test_dimension_zero_sidecar_falls_back_to_real_embedding(tmp_path, monkeypatch, capsys):
+    """IRIS n4838 B2: a source whose sidecar probe FAILED records dimension 0,
+    and read_chroma may hand back a first row with NO embedding (the copy loop
+    skips None rows only later). The old fallback len(all_embs[0]) then died
+    with TypeError at the foot of the migration - after every row had already
+    been read. The dim must come from the first REAL embedding instead."""
+    from mempalace.backends.base import EmbedderIdentity
+
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3})
+
+    script = _load_script()
+    monkeypatch.setattr(
+        script,
+        "_source_identity",
+        lambda path, name: EmbedderIdentity(model_name="embeddinggemma", dimension=0),
+    )
+    real_read = script.read_chroma
+
+    def headless(col, name):
+        ids, docs, metas, embs = real_read(col, name)
+        embs = list(embs)
+        embs[0] = None
+        return ids, docs, metas, embs
+
+    monkeypatch.setattr(script, "read_chroma", headless)
+    # The row-less-embedding collection is honestly INCOMPLETE (item 4: the
+    # destination stays untouched, exit 1) - what B2 pinning means is that the
+    # run REACHES that verdict instead of dying with TypeError on all_embs[0].
+    with pytest.raises(SystemExit) as caught:
+        script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    assert caught.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "embeddinggemma (dim 8)" in out, "dimension 0 sidecar did not fall back to row width"
+    assert "MIGRATION INCOMPLETE" in out
+    assert not (dst / "sqlite_vec.sqlite3").exists(), "destination written despite incomplete copy"
+
+    # The preserved staging build carries the recorded truth: model + width 8.
+    from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+    staging = Path(SQLiteVecBackend._palace_identity(str(dst) + ".tmp"))
+    backend, col = _open_vec_collection(staging, "mempalace_drawers")
+    try:
+        assert col.count() == 2
+        identity = col.get_stored_embedder_identity()
+        assert identity is not None
+        assert identity.model_name == "embeddinggemma"
+        assert identity.dimension == 8, "staged identity kept the zero, not the fallback width"
+    finally:
+        backend.close()
