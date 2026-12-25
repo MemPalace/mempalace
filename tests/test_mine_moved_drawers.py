@@ -355,13 +355,13 @@ def test_a_bulk_conversation_mine_works_after_a_wing_split(sessions, monkeypatch
 def test_a_grown_exchange_whose_room_changes_is_not_filed_twice(sessions):
     """The room is part of the id, so the grown exchange has another id."""
     sessions.split()
-    before = _find(sessions.palace, "Question 3:")
+    wing = _find(sessions.palace, "Question 3:")[1]
     text = sessions.alpha.read_text(encoding="utf-8").rstrip("\n")
     _write(sessions.alpha, text + "\nerror bug crash failed broken fix issue debug workaround\n")
     sessions.mine()
 
     sessions.assert_whole()
-    assert _find(sessions.palace, "workaround") == before
+    assert _find(sessions.palace, "workaround")[1] == wing
 
 
 @pytest.mark.parametrize("where", [{"wing": "decisions"}, {"room": "decisions"}])
