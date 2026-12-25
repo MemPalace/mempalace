@@ -54,8 +54,8 @@ def _mcp_read_only_refusal(req_id, tool_name: str):
 def _mcp_diverged_index_refusal(req_id, tool_name: str):
     """Refuse vector writes while the HNSW segment is known to be diverged.
 
-    The capacity probe already routes *reads* around a diverged index:
-    ``search`` and ``check_duplicate`` fall back to BM25-only sqlite. Writes had
+    The capacity probe already routes *reads* around a diverged index: ``search``
+    falls back to BM25-only sqlite, ``check_duplicate`` reports an error. Writes had
     no such gate — they went straight to chromadb, where an upsert into that same
     index can never come back. Observed on a 3.7.0 palace whose flushed segment
     held 803 of 820 embeddings: three of five freshly generated vectors blocked
@@ -737,7 +737,9 @@ def _tool_catalog_entry(name: str, tool: dict) -> dict:
     """
     annotations = {"openWorldHint": False}
     if _tool_capabilities.classify_tool(name) == "read":
-        annotations["readOnlyHint"] = True
+        # A read-only server never records use, so there the hint holds.
+        if _READ_ONLY or name not in _tool_capabilities.USE_RECORDING_TOOLS:
+            annotations["readOnlyHint"] = True
     elif name in _tool_capabilities.ADDITIVE_TOOLS:
         annotations["destructiveHint"] = False
     return {

@@ -2105,7 +2105,9 @@ def searchable_coverage(
     Not called from :func:`hnsw_capacity_status`: that probe runs ahead of
     every search, duplicate check and status call, and reading three id
     sets is far past its budget. This is for ``repair-status``, where an
-    operator has asked a question and the answer is worth the read.
+    operator has asked a question and the answer is worth the read, and for
+    ``mempalace_check_duplicate``, which asks only before it answers "not a
+    duplicate" and only when the flushed index leaves drawers unaccounted for.
 
     Reads live ids first, then the queue, then the pickle. A drawer written
     during the measurement lands outside the live set and is ignored; one

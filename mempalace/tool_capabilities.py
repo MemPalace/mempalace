@@ -20,6 +20,10 @@ Each tool is ``read``, ``write``, or ``maintenance``, plus flags:
   database or no palace state); a five-minute event_wait must not hold it.
 * ``embedding_release``: HTTP drops the request lock around its one embedding call.
 * ``yielding``: HTTP lets queued requests run between its steps (a mine between files).
+* ``records_use``: a read that also counts its own use (``follow_tunnels`` bumps
+  ``access_count`` in tunnels.json). It takes the locks of a read and stays
+  available in read-only mode, where it counts nothing; only there does
+  ``tools/list`` advertise ``readOnlyHint`` for it.
 * ``additive``: never overwrites or deletes anything it did not just create (an
   existing id is reported, not replaced), so ``tools/list`` advertises
   ``destructiveHint: false``. Every other non-read tool keeps the MCP default,
@@ -53,7 +57,7 @@ TOOL_CAPABILITIES = {
     "mempalace_delete_tunnel": ("write", "mutating"),
     "mempalace_list_hallways": ("read", ""),
     "mempalace_delete_hallway": ("write", "mutating"),
-    "mempalace_follow_tunnels": ("read", ""),
+    "mempalace_follow_tunnels": ("read", "records_use"),
     "mempalace_search": ("read", "embedding_release"),
     "mempalace_check_duplicate": ("read", "embedding_release"),
     "mempalace_add_drawer": ("write", "mutating vector_write additive"),
@@ -100,6 +104,7 @@ _KNOWN_FLAGS = {
     "lock_free",
     "embedding_release",
     "yielding",
+    "records_use",
     "additive",
 }
 _FLAGS = {name: frozenset(flags.split()) for name, (_, flags) in TOOL_CAPABILITIES.items()}
@@ -139,6 +144,7 @@ SQLITE_INTEGRITY_ALLOWED_TOOLS = _tools(flag="integrity_allowed")
 HTTP_LOCK_FREE_TOOLS = _tools(flag="lock_free")
 HTTP_EMBEDDING_RELEASE_TOOLS = _tools(flag="embedding_release")
 HTTP_YIELDING_TOOLS = _tools(flag="yielding")
+USE_RECORDING_TOOLS = _tools(flag="records_use")
 ADDITIVE_TOOLS = _tools(flag="additive")
 
 

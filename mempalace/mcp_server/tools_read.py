@@ -779,22 +779,55 @@ def tool_search(
     return result
 
 
+def _duplicate_check_unavailable(**why) -> dict:
+    hint = "The content may already be filed."
+    if _is_chroma_backend():
+        hint += (
+            " To restore the vector index, stop the MemPalace MCP servers, run "
+            "`mempalace repair --mode from-sqlite --archive-existing`, then call "
+            "mempalace_reconnect."
+        )
+    return {"error": "Duplicate check unavailable", "hint": hint, **why}
+
+
+def _index_loss_reason(col, returned: int) -> str:
+    """Why a query that found no near-copy proves nothing, or ``""`` if it does.
+
+    Chroma reopens an index that lost its vectors as an empty one and carries
+    on: the next write is indexed and answers queries while the older drawers
+    stay unreachable. The capacity probe cannot tell that from an index not yet
+    flushed, so the drawers it leaves unaccounted for are looked up here. That
+    reads every drawer id, so it is skipped when the flushed index alone holds
+    enough entries for all but the margin the lookup itself allows.
+    """
+    if _is_chroma_backend():
+        from ..backends.chroma import _SEARCHABLE_COVERAGE_ALERT, searchable_coverage
+
+        capacity = _vector_capacity_status or {}
+        flushed, stored = capacity.get("hnsw_count"), capacity.get("sqlite_count")
+        if None in (flushed, stored) or flushed < stored * _SEARCHABLE_COVERAGE_ALERT:
+            coverage = searchable_coverage(_config.palace_path, _config.collection_name)
+            if coverage["degraded"]:
+                return coverage["message"]
+    # The nearest rows come back whatever their distance, so no row at all from
+    # a palace that holds some is an index that did not answer.
+    if not returned and (stored := col.count()):
+        return f"The vector index returned none of the {stored} stored rows."
+    return ""
+
+
 def tool_check_duplicate(content: str, threshold: float = 0.9):
+    """Look for near-copies of ``content`` among the stored drawers.
+
+    ``is_duplicate`` is only present when the vector index could answer. An
+    index known to be damaged is an error, not "not a duplicate": the caller
+    would file a second copy of what the palace already holds.
+    """
     _refresh_vector_disabled_flag()
     if _vector_disabled:
-        # Without a usable HNSW we can't compute cosine similarity for
-        # near-duplicate detection. Report the limitation rather than
-        # silently returning "not a duplicate" — false negatives here
-        # would let the AI re-file content the palace already holds.
-        return {
-            "is_duplicate": False,
-            "matches": [],
-            "vector_disabled": True,
-            "vector_disabled_reason": _vector_disabled_reason,
-            "hint": (
-                "duplicate detection requires vector search; run `mempalace repair` to restore"
-            ),
-        }
+        return _duplicate_check_unavailable(
+            vector_disabled=True, vector_disabled_reason=_vector_disabled_reason
+        )
     col = _get_collection()
     if not col:
         return _collection_error_or_no_palace()
@@ -825,6 +858,10 @@ def tool_check_duplicate(content: str, threshold: float = 0.9):
                             "content": doc[:200] + "..." if len(doc) > 200 else doc,
                         }
                     )
+        if not duplicates:
+            reason = _index_loss_reason(col, len(results["ids"][0]) if results["ids"] else 0)
+            if reason:
+                return _duplicate_check_unavailable(details=reason)
         return {
             "is_duplicate": len(duplicates) > 0,
             "matches": duplicates,

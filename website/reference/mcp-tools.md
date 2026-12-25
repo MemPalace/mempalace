@@ -103,7 +103,7 @@ Check if content already exists in the palace before filing.
 | `content` | string | **Yes** | Content to check |
 | `threshold` | number | No | Similarity threshold 0–1 (default: 0.85–0.87) |
 
-**Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`
+**Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`. When the vector index cannot answer, the result is `{ error, hint, ... }` without `is_duplicate`: the content may already be filed.
 
 ---
 
@@ -501,6 +501,8 @@ Follow tunnels from a room to see what it connects to in other wings. Returns co
 | `room` | string | **Yes** | Room to follow tunnels from |
 
 **Returns:** `[{ wing, room, label, previews }]`
+
+Each call also counts the crossing in the tunnel file (`access_count`, `strength`), which `mempalace audit` reports, so the tool advertises MCP's `readOnlyHint` only on a `--read-only` server, where nothing is recorded.
 
 ---
 
