@@ -157,6 +157,8 @@ def test_palace_left_in_the_current_folder_is_reported_once(tmp_path, monkeypatc
     assert MempalaceConfig(config_dir=str(config_dir)).palace_path == str(config_dir / "mypalace")
     captured = capsys.readouterr()
     assert captured.out == ""
+    # Also shown while --palace has that palace open, so not "is not being used".
+    assert f"no longer points to the palace at {here / 'mypalace'}:" in captured.err
     assert json.dumps(str(here / "mypalace"), ensure_ascii=False) in captured.err
     assert str(config_dir / "mypalace") in captured.err
 
@@ -179,6 +181,25 @@ def test_report_for_a_remote_backend_does_not_advise_the_full_path(
     assert str(here / "mypalace") in err
     assert 'mempalace --palace "mypalace"' in err
     assert json.dumps(str(here / "mypalace"), ensure_ascii=False) not in err
+
+
+@pytest.mark.parametrize(
+    ("value", "argument"),
+    [("data\\mypalace", '"data\\mypalace"'), ("data\\", '"data\\\\"')],
+    ids=["inside", "at-the-end"],
+)
+def test_reported_command_passes_the_value_as_configured(
+    tmp_path, monkeypatch, capsys, value, argument
+):
+    """Windows shells do not undo a doubled backslash, and a server backend
+    refuses the palace under any other spelling. Only one right before the
+    closing quote has to be doubled, or it would escape that quote."""
+    config_dir, here = _relative_config(tmp_path, monkeypatch, value)
+    (here / value).mkdir(parents=True)
+    (here / value / "qdrant_backend.json").write_text("{}", encoding="utf-8")
+
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    assert f"with mempalace --palace {argument}, run from" in capsys.readouterr().err
 
 
 def test_no_report_when_the_new_location_holds_a_palace(tmp_path, monkeypatch, capsys):

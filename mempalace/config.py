@@ -561,13 +561,16 @@ def _report_palace_in_current_folder(config_file: Path, configured: str, palace_
     backends = detect_backends_for_path(previous)
     if not backends or detect_backends_for_path(palace_path):
         return
-    command = f"mempalace --palace {json.dumps(configured, ensure_ascii=False)}"
+    # The value as written: Windows shells pass a doubled backslash on as two.
+    # Only those right before the closing quote are doubled, so as not to escape it.
+    trailing = configured[len(configured.rstrip("\\")) :]
+    command = f'mempalace --palace "{configured}{trailing}"'
     if any("server_mode" in get_backend_class(name).capabilities for name in backends):
-        # Server backends hash the path as written into their table names, and
-        # refuse the same folder under its full path.
+        # Server backends record a hash of the path as written in their marker,
+        # and refuse the same folder under its full path.
         remedy = (
             f"The old palace still opens with {command}, run from this folder. Its "
-            f"{'/'.join(backends)} data is stored under the relative path, so setting "
+            f"{'/'.join(backends)} marker was written for the relative path, so setting "
             "palace_path to the full path does not open it."
         )
     else:
@@ -577,9 +580,9 @@ def _report_palace_in_current_folder(config_file: Path, configured: str, palace_
             f"with {command}."
         )
     print(
-        f"  ! The palace at {previous} is not being used. palace_path in {config_file} is "
-        f"relative, and it now means {palace_path} from every folder instead of depending on "
-        f"the current one. {remedy}",
+        f"  ! palace_path in {config_file} no longer points to the palace at {previous}: it is "
+        f"relative, and now means {palace_path} from every folder instead of depending on the "
+        f"current one. {remedy}",
         file=sys.stderr,
     )
 
