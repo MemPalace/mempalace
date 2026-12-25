@@ -225,6 +225,43 @@ available.
 | `MEMPALACE_PGVECTOR_NAMESPACE` | _(none)_ | Schema namespace (tenant isolation) |
 | `MEMPALACE_PGVECTOR_SHARED_NAMESPACE` | _(none)_ | Shared table namespace for one palace spanning several machines |
 
+#### Preparing an existing palace for faster lexical search
+
+Lexical search lets Postgres leave out the rows that cannot match. A table
+needs token counts and a trigram index for that. New tables have both where the
+server allows them. For a table that an older version made, run this once per
+collection:
+
+```python
+from mempalace.palace import get_collection
+
+collection = get_collection("/path/to/palace", create=False)
+print(collection.run_maintenance("lexical"))
+```
+
+- Until then a search reads the whole table, with the same results.
+- Adding the columns makes Postgres write the whole table anew. That waits for
+  running queries on the table, blocks reads and writes until it is done, and
+  needs free disk space for a second copy. Building the index blocks writes.
+  Searches and writes go on while the rows are counted.
+- It needs PostgreSQL 12 or later, for a generated column, and a server that
+  allows `md5`. Where one is missing the maintenance reports the error, and
+  searches and writes work as before.
+- The index needs the `pg_trgm` extension. Without it the filter still works,
+  but the server reads the table for each search. It also does so for tokens of
+  one or two characters, and on a database with the `C` locale for words with
+  letters outside ASCII.
+- A stored token count is used only while the checksum of the text it was made
+  from equals the checksum of the present text. Rows without such a count, for
+  one those that an older client wrote, are fetched and counted by each search
+  until the maintenance runs again. `maintenance_state()` shows their number as
+  `lexical_uncounted_rows`. Texts from 100 MB on are fetched by each search.
+- Counts also belong to the Unicode version of the Python that made them
+  (`unicodedata.unidata_version`). Clients that share a table get correct
+  results with different versions, but each fetches the rows the other counted.
+- A metadata filter with a number, a boolean, null, a list, `$or`, a comparison
+  or `$contains` does not use the lexical filter.
+
 #### Sharing one palace across machines
 
 Table names normally include a hash of the palace's **local** path, so two
