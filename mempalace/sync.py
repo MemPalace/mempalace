@@ -1,5 +1,5 @@
 """
-sync.py — Gitignore-aware drawer prune (#1252).
+sync.py — Gitignore-aware drawer prune.
 
 Removes drawers whose source files are now gitignored, deleted, or moved
 out of the project. Reuses the same GitignoreMatcher infrastructure that
@@ -18,15 +18,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Callable, Final, Literal, Optional, TypedDict
 
+from .metadata_types import is_bookkeeping
 from .miner import is_gitignored, load_gitignore_matcher
 from .palace import (
     MineAlreadyRunning,
+    drawers_removed,
     get_closets_collection,
     get_collection,
     mine_palace_lock,
 )
+from .retention import is_preserved
 from .source_identity import directory_identity
-
 
 logger = logging.getLogger(__name__)
 _BATCH = 1000
@@ -40,11 +42,13 @@ class SyncReport(TypedDict):
     unresolved: int
     no_source: int
     out_of_scope: int
+    preserved: int
     removed_drawers: int
     removed_closets: int
     dry_run: bool
     by_source: dict[str, int]
     unresolved_by_source: dict[str, int]
+    preserved_by_source: dict[str, int]
 
 
 def _resolve_project_root(source_file: Path, project_roots: list) -> Optional[Path]:
@@ -121,13 +125,16 @@ def _is_registry_row(meta: dict, drawer_id: str) -> bool:
     Deleting a `_reg_*` sentinel makes the next mine pass re-chunk and re-embed
     the entire transcript even though its content has not changed.
     """
-    if (meta or {}).get("room") == "_registry":
-        return True
-    if (meta or {}).get("ingest_mode") == "registry":
+    meta = meta or {}
+    if meta.get("ingest_mode") == "registry":
         return True
     if drawer_id and drawer_id.startswith("_reg_"):
         return True
-    return False
+    # A project can name a real room "_registry"; its drawers have a chunk
+    # index and a drawer_ id, and are pruned like any other.
+    return meta.get("room") == "_registry" and (
+        "chunk_index" not in meta or not str(drawer_id or "").startswith("drawer_")
+    )
 
 
 # ``Final`` keeps these literal types rather than widening them to ``str``,
@@ -154,8 +161,7 @@ _SURVIVOR_PROBE_LIMIT: Final = 8
 # 32,763 raises ``too many SQL variables``. That ceiling is the backend's,
 # not the one the SQLite reachable from Python reports, which is 250,000.
 # ``closet_llm`` works around the same number from the other side,
-# paginating a fetch whose returned rows would bind past it (#802, #850,
-# #1073). 500 sits sixty-five times under it, which leaves room for the
+# paginating a fetch whose returned rows would bind past it. 500 sits sixty-five times under it, which leaves room for the
 # matching rows a survivor probe also asks the metadata of, since those bind
 # a variable each as well; a batch the backend still refuses is halved rather
 # than assumed to fit.
@@ -394,9 +400,14 @@ def _classify_under_identity(
 
 
 def _iter_drawer_metadata(col, wing: Optional[str]):
-    """Yield (id, metadata) tuples from the drawers collection in batches."""
+    """Yield (id, metadata) tuples from the drawers collection in batches.
+
+    A wing reads every spelling its project was filed under.
+    """
+    from .search_util import build_where_filter
+
     offset = 0
-    where = {"wing": wing} if wing else None
+    where = build_where_filter(wing, col=col) or None
     while True:
         kwargs = {"include": ["metadatas"], "limit": _BATCH, "offset": offset}
         if where:
@@ -510,11 +521,7 @@ def _is_bookkeeping_row(meta: dict, drawer_id: str) -> bool:
     a real file and goes when the file does. Widening it would keep those
     sentinels for good instead.
     """
-    if _is_registry_row(meta, drawer_id):
-        return True
-    if (meta or {}).get("is_sentinel"):
-        return True
-    return bool(drawer_id) and drawer_id.startswith("sentinel_")
+    return is_bookkeeping(meta, drawer_id) or _is_registry_row(meta, drawer_id)
 
 
 def _source_holds_nothing(col, source) -> bool:
@@ -709,7 +716,10 @@ def sync_palace(
     Returns a SyncReport with bucket counts. Dry-run by default; pass
     dry_run=False to actually delete drawers and matching closets.
 
-    Only ``gitignored`` and ``missing`` are removed. A source file this
+    Only ``gitignored`` and ``missing`` are removed, and only drawers that
+    index a file. A conversation, sweep, diary or manual drawer is memory the
+    palace is the only copy of (:mod:`mempalace.retention`): when its source
+    is ignored or gone it is counted as ``preserved`` and kept. A source file this
     could not establish as deleted, or as ignored by a rule of the directory
     it was mined from, lands in ``unresolved`` and is counted, printed and
     kept: an unmounted volume must not be read as a deletion, and a volume's
@@ -799,8 +809,10 @@ def sync_palace(
         "unresolved": 0,
         "no_source": 0,
         "out_of_scope": 0,
+        "preserved": 0,
     }
     by_source: dict = defaultdict(int)
+    preserved_by_source: dict = defaultdict(int)
     unresolved_by_source: dict = defaultdict(int)
     removable_ids: list = []
     removable_sources: set = set()
@@ -851,7 +863,9 @@ def sync_palace(
                     classification_cache[source_file] = (bucket, verdict_identity)
 
             if bucket == "absent":
-                not_there.append((drawer_id, source_file, meta.get("source_dir_ino")))
+                not_there.append(
+                    (drawer_id, source_file, meta.get("source_dir_ino"), is_preserved(meta))
+                )
                 continue
 
             # A registry row is kept without the file being looked at, so it
@@ -870,6 +884,11 @@ def sync_palace(
                 meta.get("source_dir_ino"), verdict_identity
             ):
                 bucket = "unresolved"
+            # A conversation, diary or manual drawer is memory, not an index
+            # of the file: an ignore rule is no reason to forget it.
+            if bucket == "gitignored" and is_preserved(meta):
+                bucket = "preserved"
+                preserved_by_source[source_file] += 1
 
             counts[bucket] += 1
             if bucket == "unresolved":
@@ -905,7 +924,7 @@ def sync_palace(
         # that flaps between them is not covered by anything here.
         settled: dict = {}
         identity_now: dict = {}
-        for drawer_id, source_file, source_dir_ino in not_there:
+        for drawer_id, source_file, source_dir_ino, preserved in not_there:
             # ``absent`` is only reachable through a source_file that is a
             # non-empty absolute path, so nothing here guards against a
             # missing one, the same way the removal below does not.
@@ -941,6 +960,11 @@ def sync_palace(
             established = settled[source_file] and _mined_directory_still_answers(
                 source_dir_ino, identity_now[source_file]
             )
+            if established and preserved:
+                # The transcript or diary file is gone; what was said is not.
+                counts["preserved"] += 1
+                preserved_by_source[source_file] += 1
+                continue
             counts["missing" if established else "unresolved"] += 1
             if established:
                 removable_ids.append(drawer_id)
@@ -956,12 +980,14 @@ def sync_palace(
             "dry_run": dry_run,
             "by_source": dict(by_source),
             "unresolved_by_source": dict(unresolved_by_source),
+            "preserved_by_source": dict(preserved_by_source),
         }
 
         if dry_run or not removable_ids:
             return report
 
         report["removed_drawers"] = _delete_in_batches(col, removable_ids, batch_size, wal_log)
+        drawers_removed(palace_path, aaak_ids=removable_ids)
 
         closets_removed = 0
         try:

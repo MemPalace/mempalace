@@ -12,6 +12,7 @@ def _print_search_results_bm25_only(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    max_distance=None,
 ) -> None:
     """CLI fallback printer for when HNSW divergence fences off vector search.
 
@@ -29,6 +30,9 @@ def _print_search_results_bm25_only(
     reader, which post-filters on it. A diverged index degrades the
     ranking; it must never widen the result set past the window the
     caller asked for.
+
+    BM25-only hits carry no vector distance, so a ``max_distance`` cutoff
+    cannot apply; a notice says so instead of dropping it silently.
     """
     result = _bm25_only_via_sqlite(
         query=query,
@@ -47,6 +51,8 @@ def _print_search_results_bm25_only(
         "          Showing BM25-only results. Run `mempalace repair` to restore "
         "vector search.\n"
     )
+    if _has_distance_cutoff(max_distance):
+        print("  NOTICE: --max-distance is ignored: BM25-only results have no vector distance.\n")
     print(f"{'=' * 60}")
     print(f'  Results for: "{query}"')
     if wing:
@@ -107,10 +113,11 @@ def _print_also_in(hit: dict) -> None:
 def _cli_ranked_hits(
     col, query, *, fetch, n_results, where, wing, room, window, metric, stop_words
 ):
-    """``(hits, fetched)``: the top ``fetch`` drawers, re-ranked and folded.
+    """``(hits, fetched, skipped)``: the top ``fetch`` drawers, re-ranked and
+    folded, and how many bookkeeping rows the fetch held.
 
     ``hits`` is not cut to ``n_results``; the caller widens ``fetch`` when
-    folded copies leave it short.
+    folded copies or skipped rows leave it short.
     """
     try:
         kwargs = {
@@ -159,17 +166,45 @@ def _cli_ranked_hits(
     hits = [
         {"text": doc or "", "distance": float(dist), "metadata": meta or {}}
         for doc, meta, dist in zip(docs, metas, dists)
+        if not is_bookkeeping(meta)
     ]
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    # Bookkeeping rows held slots in the fetch, so the caller widens for them too.
+    skipped = len(docs) - len(hits)
+    try:
+        vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    except InvalidHybridRankFusionError as e:
+        import sys
+
+        print(f"mempalace: {e}", file=sys.stderr)
+        raise SearchError(str(e)) from e
     hits = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=metric,
         stop_words=stop_words,
     )
-    return _fold_copies_across_sources(hits, _cli_hit_source, _cli_hit_ref), fetched
+    return _fold_copies_across_sources(hits, _cli_hit_source, _cli_hit_ref), fetched, skipped
+
+
+def _cli_distance_cutoff(hits, max_distance, metric):
+    """``(kept, dropped)``: ``hits`` without those past ``max_distance``."""
+    if not _has_distance_cutoff(max_distance):
+        return hits, 0
+    kept = [h for h in hits if not _beyond_max_distance(h["distance"], max_distance, metric)]
+    return kept, len(hits) - len(kept)
+
+
+def _print_no_cli_results(query, max_distance, dropped) -> None:
+    if dropped:
+        print(
+            f'\n  No results within --max-distance {max_distance} for: "{query}" '
+            f"({dropped} weaker match(es) dropped)"
+        )
+    else:
+        print(f'\n  No results found for: "{query}"')
 
 
 def search(
@@ -183,12 +218,18 @@ def search(
     collection=None,
     include_media: bool = False,
     query_task: str = "search",
+    max_distance: float = None,
 ):
     """
     Search the palace. Returns verbatim drawer content.
     Optionally filter by wing (project) or room (aspect), and/or narrow to
     drawers whose ``filed_at`` falls in the ``[since, before)`` window —
-    same semantics as ``search_memories``/``list_drawers`` (#1128/#463).
+    same semantics as ``search_memories``/``list_drawers``.
+
+    ``max_distance`` drops hits further than it on the cosine scale, the
+    same cutoff ``search_memories`` applies; ``None``, ``0`` or a negative
+    value applies none. The BM25-only fallback has no vector distance, so
+    it ignores the cutoff and says so.
     """
     if include_media or query_task != "search":
         result = search_memories(
@@ -201,6 +242,7 @@ def search(
             before=before,
             include_media=include_media,
             query_task=query_task,
+            max_distance=max_distance,
         )
         if result.get("error"):
             if result.get("error_class"):
@@ -224,7 +266,7 @@ def search(
                 print(hit["text"])
         if not result["results"]:
             print("No results found.")
-        return
+        return None
     # Resolved before the fence below: both exits from this function rank by
     # BM25, so the filter has to be in hand on either branch.
     stop_words = _resolve_stop_words(None)
@@ -265,6 +307,7 @@ def search(
                 stop_words=stop_words,
                 since_dt=since_dt,
                 before_dt=before_dt,
+                max_distance=max_distance,
             )
 
         col = _open_collection_or_explain(palace_path, opener=get_collection, read_only=True)
@@ -277,12 +320,12 @@ def search(
     # creation — their similarity scores will be junk until they run repair.
     _warn_if_legacy_metric(col)
 
-    where = build_where_filter(wing, room)
+    where = build_where_filter(wing, room, col=col)
 
     metric = _metric_for_collection(col)
     fetch = _candidate_pool_size(n_results, date_window_active)
     while True:
-        hits, fetched = _cli_ranked_hits(
+        hits, fetched, skipped = _cli_ranked_hits(
             col,
             query,
             fetch=fetch,
@@ -294,20 +337,24 @@ def search(
             metric=metric,
             stop_words=stop_words,
         )
-        # Folded copies can leave the page short while the fetch came back
-        # full, so more candidates exist: widen, as search_memories does.
+        # Folded copies or skipped bookkeeping rows can leave the page short
+        # while the fetch came back full, so more candidates exist: widen, as
+        # search_memories does.
         if (
             len(hits) >= n_results
             or fetched < fetch
             or fetch >= _MAX_FOLD_POOL
-            or not any(hit.get("also_in") for hit in hits)
+            or not (skipped or any(hit.get("also_in") for hit in hits))
         ):
             break
         fetch = min(fetch * 4, _MAX_FOLD_POOL)
+    # Cut before the display limit so a weak match never takes a slot. The
+    # pool is nearest-first, so widening it could only add hits past the cutoff.
+    hits, dropped = _cli_distance_cutoff(hits, max_distance, metric)
     hits = hits[:n_results]
     if not hits:
-        print(f'\n  No results found for: "{query}"')
-        return
+        _print_no_cli_results(query, max_distance, dropped)
+        return None
 
     print(f"\n{'=' * 60}")
     print(f'  Results for: "{query}"')
@@ -319,6 +366,8 @@ def search(
         print(f"  Since: {since}")
     if before:
         print(f"  Before: {before}")
+    if dropped:
+        print(f"  Max distance: {max_distance} ({dropped} weaker match(es) dropped)")
     print(f"{'=' * 60}\n")
 
     for i, hit in enumerate(hits, 1):

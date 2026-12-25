@@ -11,21 +11,21 @@ Run with:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-
-from mempalace.format_miner import (  # noqa: E402
+from mempalace.format_miner import (
     DEFAULT_MAX_FILE_SIZE,
     SUPPORTED_FORMATS,
     ExtractionStatus,
-    decode_robust,
     extract_text,
     is_icloud_dataless,
     scan_formats,
 )
+from mempalace.palace import MineFileErrors
 
 
 def _make_symlink_or_skip(link: Path, target: Path) -> None:
@@ -235,34 +235,6 @@ def test_fringe_icloud_skip_extraction(tmp_path: Path):
     assert text is None
     assert status == ExtractionStatus.SKIP_CLOUD_ONLY
     mocked.assert_not_called()
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Fringe Case 8 — encoding fallback (utf-8 → cp1252 → utf-8-replace)
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def test_decode_robust_clean_utf8():
-    assert decode_robust(b"hello \xe2\x9c\xa8 world") == "hello ✨ world"
-
-
-def test_decode_robust_cp1252_fallback():
-    # 0x91 = U+2018 left single quote in cp1252; invalid as standalone utf-8
-    raw = b"hello \x91world\x92"
-    result = decode_robust(raw)
-    assert isinstance(result, str)
-    assert "world" in result
-
-
-def test_decode_robust_never_raises():
-    raw = b"\xff\xfe\xfd\xfc" + b"some text"
-    result = decode_robust(raw)
-    assert isinstance(result, str)
-    assert "some text" in result
-
-
-def test_decode_robust_empty():
-    assert decode_robust(b"") == ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -530,6 +502,19 @@ def test_scan_formats_skips_hidden_dirs(tmp_path: Path):
     assert "hidden.pdf" not in found
 
 
+def test_scan_formats_decides_python_environments_by_contents(tmp_path: Path):
+    """Same rule as the project miner: env/ without a virtualenv is mined."""
+    (tmp_path / "env" / "prod").mkdir(parents=True)
+    (tmp_path / "env" / "prod" / "runbook.pdf").write_bytes(b"pdf")
+    (tmp_path / "env2").mkdir()
+    (tmp_path / "env2" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (tmp_path / "env2" / "share" / "doc").mkdir(parents=True)
+    (tmp_path / "env2" / "share" / "doc" / "vendored.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert "runbook.pdf" in found
+    assert "vendored.pdf" not in found
+
+
 def test_scan_formats_skips_ds_store(tmp_path: Path):
     (tmp_path / ".DS_Store").write_bytes(b"")
     (tmp_path / "real.pdf").write_bytes(b"pdf")
@@ -542,21 +527,6 @@ def test_scan_formats_returns_empty_for_missing_dir(tmp_path: Path):
     """scan_formats handles a path that doesn't exist (no crash, empty list)."""
     missing = tmp_path / "does-not-exist"
     assert scan_formats(missing) == []
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# decode_robust — exercise the cp1252 path explicitly
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def test_decode_robust_pure_cp1252():
-    """Bytes that are invalid UTF-8 but valid CP1252 → second-attempt success."""
-    raw = b"\x91hello\x92"
-    result = decode_robust(raw)
-    assert isinstance(result, str)
-    assert "hello" in result
-    # 0x91 / 0x92 are CP1252 smart quotes that decode without error
-    assert "�" not in result, "CP1252 path should not need the replace fallback"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -656,12 +626,13 @@ def _mine_formats_mocks(tmp_path: Path):
       - file_already_mined : False (file not yet mined)
       - _extract_via_striprtf / _extract_via_markitdown : mocked at test level
     """
-    from unittest.mock import MagicMock, patch
     from contextlib import contextmanager
+    from unittest.mock import MagicMock, patch
 
     collection = MagicMock()
     collection.delete = MagicMock()
     collection.upsert = MagicMock()
+    collection.get.return_value = {"ids": [], "metadatas": []}
 
     @contextmanager
     def _fake_lock(source_file):
@@ -670,6 +641,7 @@ def _mine_formats_mocks(tmp_path: Path):
     with (
         patch("mempalace.format_miner.get_collection", return_value=collection) as p_coll,
         patch("mempalace.format_miner.mine_lock", side_effect=_fake_lock) as p_lock,
+        patch("mempalace.format_miner.mine_palace_lock", side_effect=_fake_lock),
         patch("mempalace.format_miner.file_already_mined", return_value=False) as p_mined,
     ):
         yield {
@@ -684,6 +656,7 @@ def _mine_formats_mocks(tmp_path: Path):
 def test_mine_formats_walks_directory(_mine_formats_mocks):
     """mine_formats must use scan_formats to discover supported files."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -699,6 +672,7 @@ def test_mine_formats_walks_directory(_mine_formats_mocks):
 def test_mine_formats_skips_already_mined_files(_mine_formats_mocks):
     """If file_already_mined returns True, extract_text should not be called."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -721,6 +695,7 @@ def test_mine_formats_skips_extraction_failures(_mine_formats_mocks):
     from a content drawer.
     """
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -746,6 +721,7 @@ def test_mine_formats_skips_extraction_failures(_mine_formats_mocks):
 def test_mine_formats_files_drawers_for_ok_extractions(_mine_formats_mocks):
     """When extract_text returns OK + text, mine_formats chunks and upserts drawers."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -764,6 +740,7 @@ def test_mine_formats_files_drawers_for_ok_extractions(_mine_formats_mocks):
 def test_mine_formats_dry_run_does_not_open_collection(_mine_formats_mocks):
     """dry_run=True must not call get_collection or upsert any drawers."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -782,6 +759,7 @@ def test_mine_formats_dry_run_does_not_open_collection(_mine_formats_mocks):
 def test_mine_formats_respects_limit(_mine_formats_mocks):
     """limit=N should restrict processing to the first N files."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -804,6 +782,7 @@ def test_mine_formats_respects_limit(_mine_formats_mocks):
 def test_mine_formats_limit_skips_already_mined(_mine_formats_mocks):
     """--limit N counts only new work, not already-mined skips (#1535)."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -834,6 +813,7 @@ def test_mine_formats_limit_skips_already_mined(_mine_formats_mocks):
 def test_mine_formats_wing_defaults_from_directory_name(_mine_formats_mocks):
     """When wing=None, the directory's basename becomes the wing."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -856,6 +836,7 @@ def test_mine_formats_wing_defaults_from_directory_name(_mine_formats_mocks):
 def test_mine_formats_wing_override(_mine_formats_mocks):
     """Explicit wing= param overrides the directory-name default."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -880,6 +861,7 @@ def test_mine_formats_ingest_mode_metadata_is_extract(_mine_formats_mocks):
     """Drawers from mine_formats must carry ingest_mode='extract' so they're
     distinguishable from project / convo drawers in the palace."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -921,6 +903,7 @@ def test_mine_formats_uses_check_mtime_true(_mine_formats_mocks):
     """mine_formats must call file_already_mined with check_mtime=True so
     updated documents get re-mined (matches miner.py semantics)."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -944,6 +927,7 @@ def test_mine_formats_records_source_mtime_in_drawer_metadata(_mine_formats_mock
     """Each drawer must carry source_mtime so file_already_mined(check_mtime=True)
     can detect updates on re-mine."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -971,6 +955,7 @@ def test_mine_formats_records_source_mtime_in_drawer_metadata(_mine_formats_mock
 def test_mine_formats_records_hall_in_drawer_metadata(_mine_formats_mocks):
     """Each drawer must carry a 'hall' tag — matches miner.py drawer quality."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -997,6 +982,7 @@ def test_mine_formats_records_hall_in_drawer_metadata(_mine_formats_mocks):
 def test_mine_formats_continues_after_per_file_error(_mine_formats_mocks):
     """One bad file must not crash the whole mine — the loop continues."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1022,9 +1008,11 @@ def test_mine_formats_continues_after_per_file_error(_mine_formats_mocks):
         # ``mempalace.miner.chunk_text`` no longer works because
         # format_miner now binds chunk_text at its own module scope.
         patch("mempalace.format_miner.chunk_text", side_effect=chunk_text_first_fails),
+        pytest.raises(MineFileErrors) as exc_info,
     ):
-        # Must not raise
         mine_formats(format_dir=str(tmp), palace_path=str(tmp / "palace"))
+
+    assert list(exc_info.value.failed_files) == [str(bad)]
 
     # The second file should still have produced an upsert
     upsert_calls = _mine_formats_mocks["collection"].upsert.call_args_list
@@ -1052,6 +1040,7 @@ def test_mine_formats_calls_load_config_for_rooms(_mine_formats_mocks):
     rooms list — same as miner.py:1154. Without this, drawers fall back to
     a single 'documents' room."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1075,6 +1064,7 @@ def test_mine_formats_calls_detect_room_per_file(_mine_formats_mocks):
     for each file — same as miner.py:904. Hardcoding room='documents' is the
     bug; this test fails until detect_room is wired in."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1092,9 +1082,8 @@ def test_mine_formats_calls_detect_room_per_file(_mine_formats_mocks):
     ):
         mine_formats(format_dir=str(tmp), palace_path=str(tmp / "palace"))
     p_room.assert_called_once()
-    # First positional arg should be the file Path; last arg should be project_path
+    # detect_room takes the file path, its content, the rooms and the project path.
     call_args = p_room.call_args
-    # detect_room(filepath, content, rooms, project_path)
     assert len(call_args.args) == 4 or "filepath" in call_args.kwargs
 
 
@@ -1103,6 +1092,7 @@ def test_mine_formats_uses_detected_room_in_drawer_metadata(_mine_formats_mocks)
     returned, NOT the hardcoded 'documents'. This is the visible bug from
     the 2026-05-19 mine: every drawer landed in room='documents'."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1141,6 +1131,7 @@ def test_mine_formats_calls_compute_topic_tunnels_after_loop(_mine_formats_mocks
     Without this, cross-wing topic tunnels never materialize for format-mined
     wings (audit confirmed 0 tunnels in the 2026-05-19 v6 mine)."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1168,6 +1159,7 @@ def test_mine_formats_tunnel_failure_does_not_crash_mine(_mine_formats_mocks):
     complete (summary still prints, no exception propagates). Mirrors the
     try/except wrap at miner.py:1244-1249."""
     from unittest.mock import patch
+
     from mempalace.format_miner import mine_formats
 
     tmp = _mine_formats_mocks["tmp_path"]
@@ -1450,17 +1442,9 @@ def test_mine_formats_does_not_write_sentinel_for_skip_missing_format_deps(
     )
 
 
-def test_mine_formats_catches_unexpected_exception_and_prints_summary(
-    monkeypatch, tmp_path: Path, capsys
-):
-    """If an unexpected error happens during mining (something the
-    per-file try/except doesn't catch — e.g., the topic-tunnel block
-    blowing up in a way the inner handler misses), mine_formats must
-    catch it at the outer level, print a partial-progress summary, and
-    clean up the PID file. Not crash with a traceback to the user.
-
-    Per PR #1555 review (Gemini #5).
-    """
+def test_mine_formats_propagates_an_outer_loop_error(monkeypatch, tmp_path: Path):
+    """An error outside the per-file handler is not swallowed: a mine that
+    never reached its files must not exit 0."""
     from mempalace.format_miner import mine_formats
 
     tmp = tmp_path / "src"
@@ -1473,18 +1457,14 @@ def test_mine_formats_catches_unexpected_exception_and_prints_summary(
         "rooms": [{"name": "documents", "keywords": ["documents"]}],
     }
 
-    # Patch the file enumeration step to raise something unexpected —
-    # this fires OUTSIDE the per-file try/except. Without an outer
-    # ``except Exception`` clause, the traceback propagates and the
-    # summary block never prints.
     def angry_enumerate(*args, **kwargs):
         raise RuntimeError("simulated outer-loop explosion")
 
     with (
         patch("mempalace.format_miner.scan_formats", side_effect=angry_enumerate),
         patch("mempalace.format_miner.load_config", return_value=fake_config),
+        pytest.raises(RuntimeError, match="outer-loop explosion"),
     ):
-        # Must NOT raise — outer except Exception should catch.
         mine_formats(format_dir=str(tmp), palace_path=str(tmp / "palace"), wing="wing_test")
 
 
@@ -1579,6 +1559,9 @@ def test_file_chunks_locked_stamps_the_source_filesystem_identity(monkeypatch, t
         def upsert(self, documents, ids, metadatas):
             self.metadatas.extend(metadatas)
 
+        def update(self, ids, metadatas):
+            pass
+
     col = FakeCol()
     monkeypatch.setattr(
         format_miner, "file_already_mined", lambda collection, source_file, **kwargs: False
@@ -1610,8 +1593,7 @@ def test_file_chunks_locked_stamps_the_source_filesystem_identity(monkeypatch, t
 def test_mine_formats_passes_the_directory_it_read_from(tmp_path, monkeypatch):
     """The storing half is covered above; this covers the wiring, so removing
     the call in ``mine_formats`` cannot pass unnoticed (#2320)."""
-    from mempalace import format_miner
-    from mempalace import source_identity as si
+    from mempalace import format_miner, source_identity as si
 
     docs = tmp_path / "docs"
     docs.mkdir()
@@ -1636,3 +1618,236 @@ def test_mine_formats_passes_the_directory_it_read_from(tmp_path, monkeypatch):
     format_miner.mine_formats(str(docs), str(tmp_path / "palace"))
 
     assert seen.get("source_dir_ino") == si.directory_identity(docs)
+
+
+_SHORT_TEXT = "SHORT_VERSION_MARKER is all that is left of this document."
+_LONG_TEXT = "LONG_VERSION_MARKER " + "The quick brown fox jumps over the lazy dog. " * 120
+
+
+class _RealPalace:
+    """One document mined into a real palace, with a switchable extractor."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        from mempalace import format_miner
+
+        self.fm = format_miner
+        self.src = (tmp_path / "docs").resolve()
+        self.src.mkdir()
+        self.doc = self.src / "notes.docx"
+        self.doc.write_bytes(b"PK stub")
+        self.palace = str(tmp_path / "palace")
+        self.text = _LONG_TEXT
+        self.status = format_miner.ExtractionStatus.OK
+        self.extracted = 0
+
+        def extract(path, max_file_size=format_miner.DEFAULT_MAX_FILE_SIZE):
+            self.extracted += 1
+            ok = self.status == format_miner.ExtractionStatus.OK
+            return (self.text if ok else None), self.status
+
+        monkeypatch.setattr(format_miner, "extract_text", extract)
+
+    def mine(self):
+        self.fm.mine_formats(str(self.src), self.palace, wing="w")
+
+    def touch(self):
+        st = self.doc.stat()
+        os.utime(self.doc, (st.st_atime, st.st_mtime + 10))
+
+    def rows(self):
+        from mempalace.palace import get_collection
+
+        got = get_collection(self.palace).get(
+            where={"source_file": str(self.doc)}, include=["documents", "metadatas"]
+        )
+        return list(zip(got["documents"], got["metadatas"]))
+
+
+def test_remine_of_a_shorter_file_leaves_only_its_new_drawers(tmp_path, monkeypatch):
+    palace = _RealPalace(tmp_path, monkeypatch)
+    palace.mine()
+    assert len(palace.rows()) > 1
+
+    palace.text = _SHORT_TEXT
+    palace.touch()
+    palace.mine()
+
+    rows = palace.rows()
+    assert [doc for doc, _ in rows] == [palace.text]
+    assert rows[0][1]["chunk_total"] == 1
+
+
+def test_a_failed_extraction_keeps_the_previous_drawers(tmp_path, monkeypatch):
+    palace = _RealPalace(tmp_path, monkeypatch)
+    palace.mine()
+    before = sorted(doc for doc, _ in palace.rows())
+
+    palace.status = palace.fm.ExtractionStatus.SKIP_EXTRACTION_ERROR
+    palace.touch()
+    palace.mine()
+
+    after = sorted(doc for doc, meta in palace.rows() if not meta.get("is_sentinel"))
+    assert after == before
+
+
+def test_an_emptied_file_drops_its_drawers_and_is_not_reextracted(tmp_path, monkeypatch):
+    palace = _RealPalace(tmp_path, monkeypatch)
+    palace.mine()
+
+    palace.text = ""
+    palace.touch()
+    palace.mine()
+    rows = palace.rows()
+    assert [meta.get("is_sentinel") for _, meta in rows] == [True]
+    assert rows[0][1]["source_mtime"] == pytest.approx(palace.doc.stat().st_mtime, abs=1e-3)
+
+    extracted = palace.extracted
+    palace.mine()
+    assert palace.extracted == extracted
+
+
+def test_a_crash_before_the_stale_delete_reads_as_unfinished(tmp_path, monkeypatch):
+    from mempalace.palace import file_already_mined, get_collection
+
+    palace = _RealPalace(tmp_path, monkeypatch)
+    palace.mine()
+    palace.text = _SHORT_TEXT
+    palace.touch()
+
+    real_delete = type(get_collection(palace.palace)).delete
+
+    def crash(self, *args, **kwargs):
+        raise RuntimeError("killed before the stale delete")
+
+    monkeypatch.setattr(type(get_collection(palace.palace)), "delete", crash)
+    with pytest.raises(MineFileErrors):
+        palace.mine()
+    col = get_collection(palace.palace)
+    assert not file_already_mined(col, str(palace.doc), check_mtime=True, extract_mode="format")
+
+    monkeypatch.setattr(type(col), "delete", real_delete)
+    palace.mine()
+    assert [doc for doc, _ in palace.rows()] == [palace.text]
+
+
+def test_format_remine_leaves_other_modes_for_the_same_file(tmp_path, monkeypatch):
+    from mempalace.palace import get_collection
+
+    palace = _RealPalace(tmp_path, monkeypatch)
+    col = get_collection(palace.palace, create=True)
+    col.upsert(
+        ids=["project_row"],
+        documents=["PROJECT_ROW_MARKER"],
+        metadatas=[{"source_file": str(palace.doc), "wing": "w", "room": "r"}],
+    )
+    palace.mine()
+    palace.text = _SHORT_TEXT
+    palace.touch()
+    palace.mine()
+
+    assert "PROJECT_ROW_MARKER" in [doc for doc, _ in palace.rows()]
+
+
+def test_mine_formats_holds_the_palace_lock_only_for_a_real_mine(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from mempalace import format_miner
+
+    held = []
+
+    @contextmanager
+    def lock(path):
+        held.append(path)
+        yield
+
+    monkeypatch.setattr(format_miner, "mine_palace_lock", lock)
+    monkeypatch.setattr(format_miner, "scan_formats", lambda *a, **k: [])
+    format_miner.mine_formats(str(tmp_path), str(tmp_path / "palace"), dry_run=True)
+    assert held == []
+    format_miner.mine_formats(str(tmp_path), str(tmp_path / "palace"))
+    assert held == [str(tmp_path / "palace")]
+
+
+def test_an_unreadable_mined_set_aborts_the_format_mine(tmp_path, monkeypatch):
+    from mempalace.palace import MinedSetUnavailable, get_collection
+
+    palace = _RealPalace(tmp_path, monkeypatch)
+    palace.mine()
+    before = palace.rows()
+    extracted = palace.extracted
+
+    col_type = type(get_collection(palace.palace))
+    real_get = col_type.get
+
+    def failing_get(self, *args, **kwargs):
+        if "source_file" in (kwargs.get("where") or {}):
+            raise RuntimeError("palace read failed")
+        return real_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(col_type, "get", failing_get)
+    with pytest.raises(MinedSetUnavailable):
+        palace.mine()
+    monkeypatch.setattr(col_type, "get", real_get)
+
+    assert palace.extracted == extracted
+    assert palace.rows() == before
+
+
+def test_scan_formats_skips_legacy_virtualenvs(tmp_path: Path):
+    """virtualenv < 20 has no pyvenv.cfg; activate + site-packages marks it."""
+    legacy = tmp_path / "py27env"
+    (legacy / "bin").mkdir(parents=True)
+    (legacy / "bin" / "activate").write_text("# activate\n")
+    (legacy / "lib" / "python2.7" / "site-packages").mkdir(parents=True)
+    (legacy / "share" / "doc").mkdir(parents=True)
+    (legacy / "share" / "doc" / "manual.pdf").write_bytes(b"pdf")
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert found == {"notes.pdf"}
+
+
+def test_scan_formats_mines_a_folder_holding_an_in_place_virtualenv(tmp_path: Path):
+    """``virtualenv .`` inside a source folder prunes only the env internals."""
+    backend = tmp_path / "backend"
+    (backend / "bin").mkdir(parents=True)
+    (backend / "bin" / "activate").write_text("# activate\n")
+    (backend / "lib" / "python2.7" / "site-packages").mkdir(parents=True)
+    (backend / "lib" / "python2.7" / "site-packages" / "vendored.pdf").write_bytes(b"pdf")
+    (backend / "design.pdf").write_bytes(b"pdf")
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    found = {f.relative_to(tmp_path).as_posix() for f in scan_formats(tmp_path)}
+    assert found == {"backend/design.pdf", "notes.pdf"}
+
+
+def test_scan_formats_survives_a_directory_it_cannot_inspect(tmp_path: Path, monkeypatch):
+    """A PermissionError while probing for a Python environment must not abort."""
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    locked = tmp_path / "locked"
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert found == {"notes.pdf"}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_formats_skips_an_unreadable_directory(tmp_path: Path):
+    """A mode-000 folder (another user's volume, lost+found) is walked past."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    locked.chmod(0)
+    try:
+        found = {f.name for f in scan_formats(tmp_path)}
+    finally:
+        locked.chmod(0o700)
+    assert found == {"notes.pdf"}
