@@ -236,8 +236,8 @@ class _LocalServer:
                 mcp_server._restore_stdout()
                 if hasattr(sys.stdout, "reconfigure"):
                     try:
-                        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-                    except (AttributeError, OSError):
+                        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+                    except (AttributeError, OSError, TypeError):
                         pass
 
                 # This path never runs the server's main(), so apply the flags main()
@@ -358,8 +358,8 @@ def _run_proxy_loop(palace_path, backend=None) -> None:
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except (AttributeError, OSError):
+                stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+            except (AttributeError, OSError, TypeError):
                 pass
 
     local = _LocalServer()
