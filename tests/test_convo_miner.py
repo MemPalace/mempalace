@@ -2188,3 +2188,41 @@ def test_hook_style_mine_reads_tool_output_from_the_config_file(tmp_path, monkey
     assert any("port 8080" in d for d in docs)
     assert not any("TOOL_RESULT_MARKER" in d for d in docs)
     assert all(m["convo_tool_output"] == "omit" for m in metas)
+
+
+@pytest.mark.parametrize(("first", "second"), [("capped", "omit"), ("omit", "capped")])
+def test_interrupted_tool_output_switch_is_re_mined_on_switching_back(
+    tmp_path, capsys, first, second
+):
+    """A switch interrupted after the drawers are rewritten but before the
+    registry row is leaves a row that still names the old setting. Switching
+    back must not trust that row over the drawers it no longer describes."""
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    session = convos / "session.jsonl"
+    _claude_code_session(session)
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(convos), palace_path, wing="test", tool_output=first)
+    col = palace.get_collection(palace_path)
+    before = col.get(where={"ingest_mode": "registry"}, include=["documents", "metadatas"])
+    assert len(before["ids"]) == 1
+
+    # The switch files every drawer, then is cut off before its registry row.
+    mine_convos(str(convos), palace_path, wing="test", tool_output=second)
+    col.delete(ids=before["ids"])
+    col.upsert(ids=before["ids"], documents=before["documents"], metadatas=before["metadatas"])
+    capsys.readouterr()
+
+    kwargs = dict(extract_mode="exchange", check_source_fingerprint=True, wing="test")
+    assert not file_already_mined(col, str(session), tool_output=first, **kwargs)
+    assert str(session) not in prefetch_mined_set(
+        col, "exchange", tool_output=first, wing="test", source_fingerprints=True
+    )
+
+    mine_convos(str(convos), palace_path, wing="test", tool_output=first)
+    assert "Files skipped (already filed): 0" in capsys.readouterr().out
+    docs, metas = _stored(palace_path)
+    assert ("TOOL_RESULT_MARKER" in "\n".join(docs)) == (first == "capped")
+    expected = None if first == "capped" else first
+    assert {m.get("convo_tool_output") for m in metas} == {expected}

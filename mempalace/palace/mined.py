@@ -73,6 +73,23 @@ def _is_comparable(meta: dict, extract_mode: Optional[str] = None) -> bool:
     return all(meta.get(key) is None or _is_plain_number(meta[key]) for key in keys)
 
 
+def _tool_output_conflicts(meta: dict, tool_output: Optional[str]) -> bool:
+    """True for a convo drawer filed under a ``tool_output`` other than ``tool_output``.
+
+    A completed re-file rewrites every drawer whose stamp changed (the stamp
+    is not one of ``write_file_drawers``' re-file state keys), so once the
+    registry row is written the file's drawers all carry its setting. A
+    drawer that disagrees is left by a switch cut off before that row: the
+    row still names the old setting and would otherwise vouch for drawers it
+    no longer describes, so the source counts as not mined.
+    """
+    return (
+        tool_output is not None
+        and meta.get("ingest_mode") == "convos"
+        and meta.get(CONVO_TOOL_OUTPUT_KEY, DEFAULT_TOOL_OUTPUT) != tool_output
+    )
+
+
 # Every metadata key the mined-set checks below read.
 _MINED_SCAN_KEYS = (
     "source_file",
@@ -273,7 +290,7 @@ def file_already_mined(
                 continue
             if owner is not None and not owns(owner, meta):
                 continue
-            if not _is_comparable(meta, extract_mode):
+            if not _is_comparable(meta, extract_mode) or _tool_output_conflicts(meta, tool_output):
                 unprovable = True
                 continue
             if not _meta_is_current(meta, extract_mode, tool_output):
@@ -382,7 +399,7 @@ def prefetch_mined_set(
             return
         if not _metadata_matches_extract_mode(meta, extract_mode):
             return
-        if not _is_comparable(meta, extract_mode):
+        if not _is_comparable(meta, extract_mode) or _tool_output_conflicts(meta, tool_output):
             unprovable.add(src)
             return
         if not _meta_is_current(meta, extract_mode, tool_output):

@@ -93,6 +93,14 @@ Changing the setting re-mines transcripts that were filed under the other one
 on the next run, so an existing palace switches over without a manual purge.
 Transcripts in other formats are re-mined once too, with the same result.
 
+Because a switch re-mines, a one-off `--tool-output omit` without the config
+key or the environment variable doesn't stick: the next hook mine runs under
+`capped` and files the transcript's tool output again. To keep tool output
+out, set the config key.
+
+`mempalace sweep` has its own parser and files tool calls and results
+whatever this setting says.
+
 ### General Extraction
 
 Auto-classifies conversation content into five memory types:
