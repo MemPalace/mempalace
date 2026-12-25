@@ -30,7 +30,9 @@ from ..backends import (
     CollectionNotInitializedError,
     PalaceNotFoundError,
     UnsupportedCapabilityError,
+    chroma_sqlite,
 )
+from ..backends._filters import matches_where
 from ..backends._inproc_sqlite import open_reader as open_palace_reader
 from ..backends.chroma_sqlite import (
     _decoded_rows,
@@ -69,6 +71,7 @@ from ..search_util import (
     _metric_scale_distance,
     build_where_filter,
     chroma_known_wings,
+    metadata_filter_clauses,
     palace_wing_aliases,
 )
 from ..stored_text import decode_record, encode_filter

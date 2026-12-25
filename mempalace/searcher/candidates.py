@@ -268,6 +268,7 @@ def _apply_candidate_strategy(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    metadata_filter: Optional[dict] = None,
 ) -> None:
     """Dispatch to the registered merger for ``strategy``.
 
@@ -291,6 +292,7 @@ def _apply_candidate_strategy(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            metadata_filter=metadata_filter,
         )
 
 
@@ -310,6 +312,7 @@ def _finalize_candidate_hits(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    metadata_filter: Optional[dict] = None,
 ) -> tuple:
     try:
         _apply_candidate_strategy(
@@ -326,6 +329,7 @@ def _finalize_candidate_hits(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            metadata_filter=metadata_filter,
         )
     except UnsupportedCapabilityError:
         return [], _search_error_result(
@@ -414,6 +418,7 @@ def _search_result_envelope(
     date_window_active: bool,
     stats: dict = None,
     distance_metric: str = None,
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """Assemble the ``search_memories`` response dict.
 
@@ -437,6 +442,8 @@ def _search_result_envelope(
         "total_before_filter": candidates_fetched,
         "results": hits,
     }
+    if metadata_filter:
+        result["filters"]["metadata_filter"] = metadata_filter
     if distance_metric:
         result["distance_metric"] = distance_metric
     if date_window_active and candidates_fetched >= pool_size:
@@ -459,6 +466,7 @@ def _window_and_fallback_gate(
     collection_name,
     source_file,
     stop_words: frozenset = frozenset(),
+    metadata_filter: Optional[dict] = None,
 ):
     """Front gate for ``search_memories``: parse the window, route the fallback.
 
@@ -492,6 +500,7 @@ def _window_and_fallback_gate(
                 since_dt=since_dt,
                 before_dt=before_dt,
                 stop_words=stop_words,
+                metadata_filter=metadata_filter,
             ),
         )
     return since_dt, before_dt, active, None
@@ -541,6 +550,7 @@ def _vector_disabled_with_window(
     since_dt,
     before_dt,
     stop_words: frozenset = frozenset(),
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     """Run the BM25-only route and echo the raw window strings.
 
@@ -559,6 +569,7 @@ def _vector_disabled_with_window(
         since_dt=since_dt,
         before_dt=before_dt,
         stop_words=stop_words,
+        metadata_filter=metadata_filter,
     )
     if "filters" in result:
         result["filters"]["since"] = since
@@ -578,6 +589,7 @@ def _vector_disabled_search(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    metadata_filter: Optional[dict] = None,
 ) -> dict:
     try:
         backend_name = resolve_backend_name(palace_path)
@@ -603,4 +615,5 @@ def _vector_disabled_search(
         stop_words=stop_words,
         since_dt=since_dt,
         before_dt=before_dt,
+        metadata_filter=metadata_filter,
     )

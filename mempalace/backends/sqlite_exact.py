@@ -178,7 +178,8 @@ def _equality_where_sql(
     """Push equality, ``$eq`` / ``$in`` and ``$and`` of them into SQL, else ``None``.
 
     ``None`` means the filter needs the Python ``matches_where`` path
-    (``$or``, comparisons, ``$contains``, ``None`` operands, non-identifier keys).
+    (``$or``, comparisons, ``$contains``, ``None`` or fractional operands,
+    non-identifier keys).
     """
     if not where:
         return "1=1", []
@@ -208,8 +209,9 @@ def _equality_where_sql(
         if not isinstance(expected, dict):
             if not _pushable_scalar(expected):
                 return None
-            clauses.append(f"{expr} = ?")
-            params.append(encode_filter(expected))
+            sql, values = _scalar_match_sql(key, expr, [expected])
+            clauses.append(sql)
+            params.extend(values)
             continue
         # ``$eq`` / ``$in`` of scalars push down; ``None`` stays in Python,
         # where it also matches a missing key.
@@ -217,8 +219,9 @@ def _equality_where_sql(
             return None
         ((op, operand),) = expected.items()
         if op == "$eq" and _pushable_scalar(operand):
-            clauses.append(f"{expr} = ?")
-            params.append(encode_filter(expected)["$eq"])
+            sql, values = _scalar_match_sql(key, expr, [operand])
+            clauses.append(sql)
+            params.extend(values)
         elif (
             op == "$in"
             and isinstance(operand, (list, tuple))
@@ -228,8 +231,9 @@ def _equality_where_sql(
             if not operand:
                 clauses.append("0=1")
                 continue
-            clauses.append(f"{expr} IN ({','.join('?' for _ in operand)})")
-            params.extend(encode_filter(expected)["$in"])
+            sql, values = _scalar_match_sql(key, expr, operand)
+            clauses.append(sql)
+            params.extend(values)
         else:
             return None
     return (" AND ".join(clauses) if clauses else "1=1"), params
@@ -249,9 +253,40 @@ def _text_equality_operand(value) -> bool:
 
 
 def _pushable_scalar(value) -> bool:
-    return isinstance(value, (str, int, float)) and not (
-        isinstance(value, float) and value != value
-    )
+    """Whether SQL compares ``value`` the way ``matches_where`` does."""
+    if isinstance(value, float):
+        # A fraction is truncated against a stored integer but not against a
+        # stored float, which one SQL comparison cannot express.
+        return value.is_integer()
+    if isinstance(value, int):
+        return -(2**63) <= value < 2**63  # what SQLite can bind
+    return isinstance(value, str)
+
+
+def _scalar_match_sql(key: str, expr: str, values) -> tuple[str, list]:
+    """SQL for "the value at ``key`` equals one of ``values``", all pushable.
+
+    ``json_extract`` reads JSON booleans as 1 and 0, so a comparison with a
+    boolean, 1 or 0 also tests the stored JSON type. The plain comparison
+    stays next to it, where an index on ``expr`` can still serve it.
+    """
+    json_type = f"json_type(metadata_json, '$.{key}')"
+    flags = [int(value) for value in values if isinstance(value, bool)]
+    others = [value for value in values if not isinstance(value, bool)]
+    arms = []
+    for group, type_test in (
+        (flags, f" AND {json_type} IN ('true', 'false')"),
+        (others, f" AND {json_type} NOT IN ('true', 'false')"),
+    ):
+        if not group:
+            continue
+        marks = ",".join("?" for _ in group)
+        sql = f"{expr} = ?" if len(group) == 1 else f"{expr} IN ({marks})"
+        if any(value in (0, 1) for value in group):
+            sql += type_test
+        arms.append(sql)
+    sql = arms[0] if len(arms) == 1 else "(" + " OR ".join(f"({arm})" for arm in arms) + ")"
+    return sql, [*flags, *(encode_filter(value) for value in others)]
 
 
 def _get_where_sql(where, *, collection_id, locus_columns):
