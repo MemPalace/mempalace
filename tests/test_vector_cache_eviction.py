@@ -1,4 +1,4 @@
-"""Regression tests for per-collection vector-cache eviction (#2907).
+"""Regression tests for per-collection vector-cache eviction.
 
 ``sqlite_exact`` keeps each collection's embedding matrix warm in
 ``_vector_cache`` (keyed by collection id). A write through a collection's

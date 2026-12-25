@@ -432,6 +432,103 @@ class TestDetectConvoRoom:
         content = "Hello, how are you doing today? The weather is nice."
         assert detect_convo_room(content) == "general"
 
+    def test_empty_content_returns_general(self):
+        assert detect_convo_room("") == "general"
+
+    def test_word_boundaries_prevent_substring_false_positives(self):
+        # Substrings like ca[pit]al/c[api]tal, di[git], ex[plan]ation, la[test], en[code]
+        # must not trigger 'api', 'git', 'plan', 'test', or 'code'.
+        assert detect_convo_room("Can you explain the capital city digit?") == "general"
+        assert detect_convo_room("Let's check the latest contest on the planet.") == "general"
+        assert detect_convo_room("We can encode unicode characters cleanly.") == "general"
+
+    def test_single_weak_coding_token_falls_back_to_general(self):
+        assert detect_convo_room("What is the dress code for dinner tonight?") == "general"
+        assert detect_convo_room("Let's test the waters tomorrow morning.") == "general"
+
+    def test_multiple_weak_coding_tokens_route_to_technical(self):
+        assert detect_convo_room("Push the code to git and run the api test.") == "technical"
+
+    def test_specific_rooms_win_over_background_coding_tokens(self):
+        assert (
+            detect_convo_room(
+                "How should we design the module architecture for our Python API code in git?"
+            )
+            == "architecture"
+        )
+        assert (
+            detect_convo_room("What is our sprint roadmap to test and deploy the server?")
+            == "planning"
+        )
+        assert (
+            detect_convo_room(
+                "We decided to switch our git code and chose a new API deploy approach."
+            )
+            == "decisions"
+        )
+        assert (
+            detect_convo_room("The server deploy failed and left the build broken in git code.")
+            == "problems"
+        )
+        assert (
+            detect_convo_room(
+                "Let's write the README documentation and tutorial guide for the Python API."
+            )
+            == "documentation"
+        )
+
+    def test_single_specific_keyword_beats_weak_technical_tokens(self):
+        assert detect_convo_room("Should we update the roadmap for this API git deploy?") == (
+            "planning"
+        )
+
+    def test_terminal_ansi_ls_and_deploy_noise_route_to_logs(self):
+        ansi_dump = "\x1b[32mPASS\x1b[0m src/api.py\n\x1b[31mFAIL\x1b[0m tests/test_code.py"
+        assert detect_convo_room(ansi_dump) == "logs"
+
+        ls_dump = (
+            "total 48\n"
+            "-rw-r--r--  1 dev staff  4096 Nov 11 10:00 code.py\n"
+            "drwxr-xr-x  5 dev staff   160 Nov 11 10:00 tests\n"
+        )
+        assert detect_convo_room(ls_dump) == "logs"
+
+        deploy_dump = "Deploy ID: 0Af8c000001\nDeploying Metadata...\n[==========          ] 50%\n"
+        assert detect_convo_room(deploy_dump) == "logs"
+
+    def test_single_colored_phrase_does_not_misroute_discussion_to_logs(self):
+        colored = (
+            "Let's review the \x1b[32marchitecture\x1b[0m and schema design for the module.\n"
+            "We want a clean component interface across the service layer."
+        )
+        assert detect_convo_room(colored) == "architecture"
+
+    def test_hyphenated_compounds_match_component_keywords_and_trade_off(self):
+        assert (
+            detect_convo_room("Discuss architecture-level design-pattern and module-interface.")
+            == "architecture"
+        )
+        assert detect_convo_room("We weighed the trade-off before making this call.") == "decisions"
+
+    def test_multiword_custom_keyword_uses_word_boundaries(self, monkeypatch):
+        import mempalace.convo_miner as cm
+
+        custom = dict(cm.TOPIC_KEYWORDS, release_ops=["canary rollout"])
+        monkeypatch.setitem(cm.__dict__, "TOPIC_KEYWORDS", custom)
+        assert detect_convo_room("Let's start the canary rollout now.") == "release_ops"
+
+    def test_detect_convo_room_always_returns_valid_room_slug(self):
+        from hypothesis import given, strategies as st
+
+        from mempalace.config import sanitize_name
+
+        @given(st.text(min_size=0, max_size=500))
+        def _check(text: str):
+            room = detect_convo_room(text)
+            assert sanitize_name(room, "room") == room
+
+        _check()
+
 
 class TestScanConvos:
     def test_scan_finds_txt_and_md(self, tmp_path):
@@ -487,6 +584,20 @@ class TestScanConvos:
         (nested / "old-chat.md").write_text("> q\na\n> q2\na2\n> q3\na3", encoding="utf-8")
         files = scan_convos(str(tmp_path))
         assert [f.name for f in files] == ["old-chat.md"]
+
+    def test_scan_skips_claude_code_session_artifacts(self, tmp_path):
+        # Workflow run state and classifier debug dumps sit beside session JSONL
+        # but are not conversations; a user's own "workflows" folder still scans.
+        session_dir = tmp_path / "1234-5678-session"
+        (session_dir / "workflows").mkdir(parents=True)
+        (session_dir / "workflows" / "wf_3af02285-4b0.json").write_text("{}", encoding="utf-8")
+        (session_dir / "auto-mode-classifier-error.txt").write_text("dump", encoding="utf-8")
+        (tmp_path / "workflows").mkdir()
+        (tmp_path / "workflows" / "chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
+        (tmp_path / "workflows" / "wf_chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
+        (tmp_path / "session.jsonl").write_text('{"type": "user"}', encoding="utf-8")
+        files = scan_convos(str(tmp_path))
+        assert sorted(f.name for f in files) == ["chat.md", "session.jsonl", "wf_chat.md"]
 
     @pytest.mark.skipif(
         sys.platform == "win32",
@@ -744,7 +855,9 @@ class TestFileChunksLocked:
         assert drawers == 5
         assert dict(room_counts) == {}
         assert skipped is False
-        assert col.batch_sizes == [2, 2, 1]
+        # The drawers in bounded batches, then the registry row that marks
+        # the transcript filed.
+        assert col.batch_sizes == [2, 2, 1, 1]
 
     def test_populates_entities_metadata(self, monkeypatch):
         import mempalace.convo_miner as convo_miner
@@ -826,8 +939,11 @@ class TestFileChunksLocked:
         assert col.update_called is False, "the new drawers were marked finished"
 
     def test_stamps_chunk_total_for_completion_check(self, monkeypatch):
-        """Every convo drawer of one pass must carry chunk_total (#2183),
-        written one too high and then set to the real count."""
+        """Every convo drawer of one pass must carry chunk_total (#2183).
+
+        With nothing to prune it is the real count, and the registry row,
+        written last, is what marks the pass complete: a mid-file crash
+        leaves fewer drawers of the new state than their chunk_total."""
         import mempalace.convo_miner as convo_miner
 
         class FakeCol:
@@ -858,12 +974,15 @@ class TestFileChunksLocked:
 
         _file_chunks_locked(col, "chat.txt", chunks, "wing", "general", "agent", "exchange")
 
-        assert len(col.metas) == 5
-        assert all(m.get("chunk_total") == 6 for m in col.metas), (
-            "not every convo chunk was written marked unfinished — a mid-file "
-            "crash would leave mtime-stamped partials that skip forever (#2183)"
+        assert len(col.metas) == 6
+        drawers, registry = col.metas[:5], col.metas[5]
+        assert all(m.get("chunk_total") == 5 for m in drawers), (
+            "not every convo chunk carries chunk_total — a mid-file crash "
+            "would leave mtime-stamped partials that skip forever (#2183)"
         )
-        assert [m["chunk_total"] for m in col.updated] == [5] * 5
+        assert registry["ingest_mode"] == "registry"
+        assert "chunk_total" not in registry
+        assert col.updated == [], "a re-file with nothing to prune takes one pass"
 
     def test_a_failed_batch_leaves_its_drawers_marked_unfinished(self, monkeypatch, tmp_path):
         """A failed later batch leaves what it wrote marked unfinished, so the
@@ -931,7 +1050,9 @@ class TestFileChunksLocked:
         with pytest.raises(RuntimeError, match="second-batch failure"):
             _file_chunks_locked(col, str(source), chunks, "wing", "general", "agent", "exchange")
 
-        assert [r["metadata"]["chunk_total"] for r in col.records] == [4, 4]
+        # Two of three drawers and no registry row: unfinished.
+        assert [r["metadata"]["chunk_total"] for r in col.records] == [3, 3]
+        assert not any(r["id"].startswith("_reg_") for r in col.records)
         assert col.deleted_ids == []
         assert not file_already_mined(col, str(source), check_mtime=True, extract_mode="exchange")
 

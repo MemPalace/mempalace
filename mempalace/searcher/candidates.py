@@ -3,24 +3,11 @@ if __name__ != "mempalace.searcher":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.searcher")
 
 
-_MIN_RERANK_POOL = 50
-"""Floor for the rerank pool, independent of the requested limit.
-
-A pool that scales only with ``n_results`` starves at small limits: on a
-corpus with many near-duplicate machine-text chunks, those chunks fill a
-15-candidate pool (``n_results=5``) before a more distinctive drawer is
-retrieved, so the re-ranker never sees the best match and the result set
-becomes a function of the caller's ``limit``. See #2175.
-"""
-
-
 def _candidate_pool_size(n_results: int, date_window_active: bool) -> int:
     """Rerank-pool size for the drawer vector query.
 
     Without a date window this is the historical ``n_results * 3``
-    over-fetch, floored at ``_MIN_RERANK_POOL`` so that a small ``n_results``
-    cannot shrink the pool below the depth the re-ranker needs to reach past
-    near-duplicate chunks. With a date window, the window filters the pool AFTER retrieval
+    over-fetch. With one, the window filters the pool AFTER retrieval
     (ChromaDB rejects string operands for ``$gte``/``$lt``, so ``filed_at``
     can't be range-filtered server-side), and a narrow window over a large
     palace would starve a 3x pool even though matching drawers exist —
@@ -32,7 +19,7 @@ def _candidate_pool_size(n_results: int, date_window_active: bool) -> int:
     capped result is never silent.
     """
     if not date_window_active:
-        return max(n_results * 3, _MIN_RERANK_POOL)
+        return n_results * 3
     return max(min(n_results * 15, 500), n_results)
 
 
@@ -250,6 +237,7 @@ def _search_hit_ref(hit: dict) -> dict:
 _CANDIDATE_MERGERS = {
     "vector": None,  # default no-op
     "union": _merge_bm25_union_candidates,
+    "lexical": None,  # FTS5/BM25 lexical-only path; handled before vector query
 }
 
 
@@ -348,12 +336,16 @@ def _finalize_candidate_hits(
             ),
         )
 
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    try:
+        vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    except InvalidHybridRankFusionError as exc:
+        return [], _invalid_fusion_result(exc)
     ranked = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=_metric_for_collection(drawers_col),
         stop_words=stop_words,
     )
@@ -380,6 +372,16 @@ def _search_error_result(error: str, **extra) -> dict:
     out = {"error": error, "results": []}
     out.update(extra)
     return out
+
+
+def _invalid_fusion_result(error: InvalidHybridRankFusionError) -> dict:
+    return _search_error_result(
+        str(error),
+        hint=(
+            "Set MEMPALACE_HYBRID_FUSION or hybrid_rank_fusion in config.json "
+            "to weighted_linear (the default) or rrf, or remove it."
+        ),
+    )
 
 
 def _backend_mismatch_result(error: BackendMismatchError) -> dict:

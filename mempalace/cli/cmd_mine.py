@@ -65,6 +65,7 @@ def cmd_mine(args):
     from ..embedding import (
         EmbeddingAPIError,
         EmbeddingFunctionUnavailableError,
+        EmbeddingModelDownloadError,
         UnknownEmbeddingModelError,
     )
     from ..media import MediaAssetError, MediaAssetSetupError
@@ -107,7 +108,7 @@ def cmd_mine(args):
         except MineAlreadyRunning as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
-        except (*model_errors, EmbeddingAPIError) as exc:
+        except (*model_errors, EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
         suffix = " would be written" if args.dry_run else " written"
@@ -124,6 +125,16 @@ def cmd_mine(args):
     ):
         return
 
+    # Only convos takes a single file; the other modes walk a tree, so a file
+    # would mine nothing and still report "Done". tool_mine rejects it the same way.
+    if mode != "convos" and os.path.isfile(os.path.expanduser(args.dir)):
+        print(
+            f"mempalace: {mode} mode mines directories; {args.dir!r} is a file — "
+            "pass its directory, or use --mode convos for a single conversation file",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # --redetect-origin re-runs corpus_origin on the current corpus state
     # and overwrites <palace>/.mempalace/origin.json before mining proceeds.
     # Heuristic-only by design — full LLM detection lives on `mempalace init`.
@@ -134,7 +145,14 @@ def cmd_mine(args):
             llm_provider=None,
         )
 
+    lock_stack = contextlib.ExitStack()
     try:
+        if not args.dry_run:
+            # A mine spawned by a hook waits a bounded time for a held palace
+            # lock instead of failing fast; a manual mine is unaffected.
+            from ..hooks_cli import hold_palace_lock_for_hook_mine
+
+            hold_palace_lock_for_hook_mine(lock_stack, palace_path, args.dir, mode)
         if mode == "convos":
             from ..convo_miner import mine_convos
 
@@ -191,14 +209,20 @@ def cmd_mine(args):
         # instead of a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
-    except EmbeddingAPIError as exc:
+    except (EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
         # The openai-compat endpoint refused the connection, failed, or sent
-        # something other than embeddings. The miner has already printed its
+        # something other than embeddings; or the first embed of an offline
+        # machine could not fetch MiniLM. The miner has already printed its
         # "Mine aborted" summary (drawers filed so far are kept, and a re-run
         # resumes); the cause needs one line, not a traceback.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except MineValidationError as exc:
+        if exc.unverified:
+            # The check never ran; the recovery banner below would send the
+            # operator to back up and recover a palace nothing found broken.
+            print(f"\n  mempalace: {exc}", file=sys.stderr)
+            sys.exit(1)
         # PRAGMA quick_check on chroma.sqlite3 returned errors at end of mine.
         # The corruption may pre-date the mine; we surface it here so automation
         # cannot proceed against a half-broken palace. Reuse cmd_repair's
@@ -216,6 +240,8 @@ def cmd_mine(args):
             file=sys.stderr,
         )
         sys.exit(1)
+    finally:
+        lock_stack.close()
 
 
 class UnknownSourceAdapterError(ValueError):

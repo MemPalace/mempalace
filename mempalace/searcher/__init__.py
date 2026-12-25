@@ -39,7 +39,15 @@ from ..backends.chroma_sqlite import (
     _match_sql,
     _newest_row_ids,
 )
-from ..config import MempalaceConfig, wing_aliases
+from ..config import (
+    _HYBRID_RANK_FUSIONS,
+    DEFAULT_HYBRID_BM25_WEIGHT,
+    DEFAULT_HYBRID_RANK_FUSION,
+    DEFAULT_HYBRID_VECTOR_WEIGHT,
+    InvalidHybridRankFusionError,
+    MempalaceConfig,
+    wing_aliases,
+)
 from ..date_window import filed_at_in_window, parse_window
 from ..embedding import UnknownEmbeddingModelError, _model_error_class, model_error_result
 from ..i18n import _canonical_lang, get_stopwords
@@ -89,9 +97,9 @@ _FRAGMENTS = (
 
 
 def _exec_fragment(filename: str) -> None:
-    path = _FRAGMENT_DIR / filename
-    source = path.read_text(encoding="utf-8")
-    exec(compile(source, str(path), "exec"), globals())
+    from .._fragments import fragment_code
+
+    exec(fragment_code(__name__, _FRAGMENT_DIR / filename), globals())
 
 
 for _fragment in _FRAGMENTS:
