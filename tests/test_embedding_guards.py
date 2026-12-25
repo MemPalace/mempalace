@@ -30,6 +30,8 @@ def test_as_text_batch_treats_a_bare_string_as_one_document(value, expected):
 
 
 def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
     seen = []
 
     def fake_forward(ef, documents, batch_size=32):
@@ -38,6 +40,8 @@ def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
         seen.append(list(documents))
         return np.zeros((len(documents), 384), dtype=np.float32)
 
+    # This batch-shape unit test replaces inference, so no model files are needed.
+    monkeypatch.setattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists", lambda self: None)
     monkeypatch.setattr(embedding, "_minilm_forward", fake_forward)
     ef = embedding._build_ef_class()()
 

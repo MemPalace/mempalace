@@ -27,6 +27,19 @@ class MetadataRecoveryPending(sqlite3.OperationalError):
     """The persisted metadata projection needs the normal Chroma recovery path."""
 
 
+class CollectionIdentityChanged(RuntimeError):
+    """A held collection cannot read a replacement or unknown identity."""
+
+
+def _require_collection_identity(conn, collection_name, expected_collection_id):
+    """Check identity inside the transaction that supplies the returned rows."""
+    if expected_collection_id is None:
+        return  # Standalone readers have no held native identity.
+    rows = conn.execute("SELECT id FROM collections WHERE name = ?", (collection_name,)).fetchall()
+    if len(rows) != 1 or str(rows[0][0]) != str(expected_collection_id):
+        raise CollectionIdentityChanged("collection identity changed or is unavailable")
+
+
 class RecentReadUnavailable(sqlite3.OperationalError):
     """``chroma.sqlite3`` alone cannot answer this recent read; open the collection."""
 
@@ -531,44 +544,85 @@ def _small_collection_matches(
     return picked if limit is None else picked[:limit]
 
 
-def sqlite_lexical_rows(
+def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], limit: int):
+    """Decode recency candidates in batches, applying scope before any cap.
+
+    Short terms and unavailable FTS still need the entire scoped corpus for
+    exact BM25 statistics. Unscoped fallback retains its historical limit.
+    Use the caller's transaction for both scoring passes and keep the existing
+    timestamp order (or id order on older schemas), including stable score ties.
+    """
+    limit_sql = "" if where else "LIMIT ?"
+    params = (collection_name,) + (() if where else (limit,))
+
+    def newest(order):
+        return conn.execute(
+            f"""
+            SELECT e.id
+            FROM embeddings e
+            JOIN segments s ON e.segment_id = s.id
+            JOIN collections c ON s.collection = c.id
+            WHERE c.name = ?
+            ORDER BY {order}
+            {limit_sql}
+            """,
+            params,
+        )
+
+    try:
+        cursor = newest("e.created_at DESC")
+    except sqlite3.Error:
+        cursor = newest("e.id DESC")
+    try:
+        while batch := cursor.fetchmany(256):
+            yield from _decoded_rows(conn, [row[0] for row in batch], where)
+    finally:
+        cursor.close()
+
+
+@contextlib.contextmanager
+def _sqlite_lexical_stream(
     palace_path: str,
     collection_name: str,
     query: str,
     *,
     where: Optional[dict],
     limit: int,
-) -> list[tuple]:
-    """Decoded ``(drawer_id, document, metadata)`` worth BM25-ranking for ``query``.
+    expected_collection_id: Optional[str] = None,
+):
+    """Yield a repeatable decoded-row iterator factory on one read snapshot.
 
-    The best ``limit`` full-text matches by FTS rank, or every match under a
-    ``where``, which is applied to the stored metadata afterwards: a cap
-    before filtering could fill with wrong-scope rows. The newest ``limit``
-    rows stand in when no query term is three characters long or the
-    full-text query fails; a clean miss stays empty. A small collection is
-    matched from its own text (:func:`_small_collection_matches`), so the
-    lookup costs what that collection holds, not what the palace holds.
-    ``[]`` when the database is missing or unreadable.
+    Preserve the historical candidate population and order. Scoped searches
+    must consider every match, but need not keep all documents/metadata in
+    memory. Each pass decodes at most256 rows at a time. The small-collection
+    selector remains bounded by ``_LEXICAL_DIRECT_MAX``.
     """
+    db_path = _db_file(palace_path)
+    if db_path is None:
+        if expected_collection_id is not None:
+            raise CollectionIdentityChanged("collection identity is unavailable")
+        yield None
+        return
+    try:
+        conn = open_palace_reader(db_path)
+    except sqlite3.Error as exc:
+        if expected_collection_id is not None:
+            raise CollectionIdentityChanged("collection identity is unavailable") from exc
+        raise
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
-    def read(conn):
-        row_ids: list[int] = []
+    def rows():
+        row_ids = None
         recency = not tokens
-        direct = None
         if tokens:
-            direct = _small_collection_matches(
+            row_ids = _small_collection_matches(
                 conn, collection_name, tokens, None if where else limit
             )
-        if direct is not None:
-            row_ids = direct
-        elif tokens:
+        if row_ids is None and tokens:
             limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
             try:
-                row_ids = [
-                    row[0]
-                    for row in conn.execute(
-                        f"""
+                cursor = conn.execute(
+                    f"""
                         SELECT e.id
                         FROM embedding_fulltext_search
                         JOIN embeddings e ON e.id = embedding_fulltext_search.rowid
@@ -578,16 +632,67 @@ def sqlite_lexical_rows(
                           AND c.name = ?
                         {limit_sql}
                         """,
-                        (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
-                    )
-                ]
+                    (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
+                )
             except sqlite3.Error:
                 recency = True
-        if not row_ids and recency:
-            row_ids = _newest_row_ids(conn, collection_name, limit)
-        return _decoded_rows(conn, row_ids, where)
+            else:
+                try:
+                    while batch := cursor.fetchmany(256):
+                        yield from _decoded_rows(conn, [row[0] for row in batch], where)
+                finally:
+                    cursor.close()
+                return  # A clean FTS miss must not select unrelated recent rows.
+        if recency:
+            yield from _lexical_recency_rows(conn, collection_name, where, limit)
+            return
+        for start in range(0, len(row_ids or []), 256):
+            yield from _decoded_rows(conn, row_ids[start : start + 256], where)
 
-    return _read_db(palace_path, read) or []
+    try:
+        # Both BM25 passes must see the same corpus even if a peer commits
+        # between them. This is a fresh reader, never the writer's connection.
+        # The identity SELECT establishes the same snapshot used by both
+        # scoring passes, before even an empty query can skip iteration.
+        try:
+            conn.execute("BEGIN")
+            _require_collection_identity(conn, collection_name, expected_collection_id)
+        except sqlite3.Error as exc:
+            if expected_collection_id is not None:
+                raise CollectionIdentityChanged("collection identity is unavailable") from exc
+            raise
+        yield rows
+    finally:
+        conn.close()
+
+
+def sqlite_lexical_rows(
+    palace_path: str,
+    collection_name: str,
+    query: str,
+    *,
+    where: Optional[dict],
+    limit: int,
+    expected_collection_id: Optional[str] = None,
+) -> list[tuple]:
+    """Materialized lexical candidates for callers requiring the legacy list.
+
+    Scoped candidates remain uncapped; Chroma's top-k scorer instead consumes
+    ``_sqlite_lexical_stream`` directly, without retaining the entire corpus.
+    Missing/unreadable databases still return an empty list.
+    """
+    try:
+        with _sqlite_lexical_stream(
+            palace_path,
+            collection_name,
+            query,
+            where=where,
+            limit=limit,
+            expected_collection_id=expected_collection_id,
+        ) as rows:
+            return list(rows()) if rows is not None else []
+    except sqlite3.Error:
+        return []
 
 
 def _sqlite_embedding_count(palace_path: str, collection_name: str) -> Optional[int]:
@@ -808,6 +913,7 @@ def _sqlite_recent_records(
     order_field: str,
     ids_only: bool = False,
     metadata_keys: Optional[Iterable[str]] = None,
+    expected_collection_id: Optional[str] = None,
 ) -> Optional[list[tuple[str, str, Optional[dict]]]]:
     """Decoded ``(id, document, metadata)`` for the newest ``limit`` records.
 
@@ -822,6 +928,8 @@ def _sqlite_recent_records(
     filter_sql, filter_params = _match_sql(equalities, "e.id")
 
     def read(conn):
+        conn.execute("BEGIN")
+        _require_collection_identity(conn, collection_name, expected_collection_id)
         # Walking the order_field index and testing the filter on each row
         # finds `limit` matches fast when the filter is dense, but reads the
         # whole collection for a sparse one (a ten-drawer wing). Size the
@@ -1198,6 +1306,8 @@ def sqlite_iter_metadata(
     keys: Optional[Iterable[str]] = None,
     require_key: Optional[str] = None,
     equals: Optional[dict] = None,
+    *,
+    expected_collection_id: Optional[str] = None,
 ) -> Optional[Iterator[Optional[dict]]]:
     """Decoded :func:`_sqlite_iter_metadata` in its own read transaction.
 
@@ -1213,6 +1323,7 @@ def sqlite_iter_metadata(
         conn = open_palace_reader(db_path)
         try:
             conn.execute("BEGIN")
+            _require_collection_identity(conn, collection_name, expected_collection_id)
             if _sqlite_ready_metadata_segment(conn, collection_name) is None:
                 raise MetadataRecoveryPending("metadata recovery pending; use collection reader")
             for meta in _sqlite_iter_metadata(conn, collection_name, keys, require_key, equals):
