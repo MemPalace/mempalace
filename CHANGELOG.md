@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **Concurrent first use no longer lets one palace split across replica identities.** Two processes could both observe a missing `replica.json`, share the same fixed temp file, and overwrite the canonical identity, allowing a caller to stamp operations with an ID different from the file left on disk or fail with `FileNotFoundError`. First-mint candidates now use private sibling temps and atomic no-clobber publication; losers adopt the persisted winner and failed publication leaves no partial identity. Filesystems without hard-link support fail closed with an actionable explanation instead of silently falling back to an unsafe overwrite. (#2274)
+
 - **`mempalace-native` finds the palace of an XDG install.** `stats`, `bench`
   and `search` defaulted `--db` to `~/.mempalace/palace/sqlite_exact.sqlite3`,
   so on an install whose config lives under `$XDG_CONFIG_HOME/mempalace` the
