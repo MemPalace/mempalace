@@ -7,13 +7,11 @@ every auto-save hook that filed anything paid for the whole wing.
 stored hallways; ``hallways --rebuild`` stays uncapped.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace import hallways as hallways_mod
-
+from mempalace import hallways as hallways_mod
 from tests.test_hallways_pagination import (
     _chroma_fixture_palace,
     _collection_that_counts_fetched_rows,

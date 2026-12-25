@@ -14,12 +14,9 @@ no-warning, palace_path-follows behavior).
 
 import logging
 import os
-from unittest.mock import MagicMock, patch
 
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace import hallways as hallways_mod
-    from mempalace.config import MempalaceConfig
-
+from mempalace import hallways as hallways_mod
+from mempalace.config import MempalaceConfig
 
 # =============================================================================
 # Resolving the hallway file through MempalaceConfig and _get_hallway_file
