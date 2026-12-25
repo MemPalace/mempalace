@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-Detailed parameter schemas for all 47 MCP tools.
+Detailed parameter schemas for all 51 MCP tools.
 
 ## Palace — Read Tools
 
@@ -685,6 +685,43 @@ Acknowledge an event: appends a new `event.ack` routed back to the original writ
 | `topic` | string | No | Topic override (defaults to target event's topic) |
 
 **Returns:** `{ success, event }` — the new ack event.
+
+---
+
+### `mempalace_exact_text_put`
+
+Commit local UTF-8 text without embedding. Pass `source` (string), `record_id`
+(string), and `content` (string, up to 4 MiB by default). Retrying an identical
+write succeeds. An existing ID with different content is rejected.
+
+**Returns:** `{ success: true }`
+
+---
+
+### `mempalace_exact_text_get`
+
+Read exact text by `source` and `record_id` (strings).
+
+**Returns:** `{ found, content }`. Missing records return `false` and `null`.
+
+---
+
+### `mempalace_exact_text_get_many`
+
+Read up to 500 exact-text records in one call. Pass `records`, an array of
+`{ source, record_id }` objects with string fields.
+
+**Returns:** `{ contents }`. Entries follow request order, with `null` for missing records.
+
+---
+
+### `mempalace_exact_text_delete_source`
+
+Delete all exact-text records for the given `source` (string). Exact text is
+local to the palace. Deleting it leaves ordinary drawers and coordination
+artifacts intact.
+
+**Returns:** `{ success: true, deleted }`, with the number of removed records.
 
 ---
 
