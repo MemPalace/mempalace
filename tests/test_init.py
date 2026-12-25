@@ -5,6 +5,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -186,3 +187,73 @@ def test_init_strips_foreign_paths_beneath_the_running_prefix(location):
     assert "OWN_PRESENT: True" in result.stdout, diag
     assert "FOREIGN_PRESENT: False" in result.stdout, diag
     assert "DEPENDENCY_IMPORTED: pydantic_core" in result.stdout, diag
+
+
+@pytest.mark.parametrize("path_form", ["direct", "trailing", "relative", "symlink"])
+@pytest.mark.parametrize("foreign_form", ["absolute", "relative", "symlink"])
+def test_init_keeps_the_directory_it_was_actually_loaded_from(tmp_path, path_form, foreign_form):
+    """Keep the selected detached provider, not other PYTHONPATH directories.
+
+    Exercise the real initializer in a fresh interpreter, outside the checkout.
+    Copy only its two dependency-free modules, not an environment or package tree.
+    The unrelated entry precedes the provider and poisons the sibling import if
+    the foreign-path defense is accidentally disabled.
+    """
+    provider = tmp_path / "detached environment" / "site-packages"
+    package = provider / "mempalace"
+    package.mkdir(parents=True)
+    original = Path(__file__).resolve().parents[1] / "mempalace"
+    for name in ("__init__.py", "version.py"):
+        (package / name).write_bytes((original / name).read_bytes())
+    (provider / "provider_sibling.py").write_text("value = 'selected'\n", encoding="utf-8")
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "provider_sibling.py").write_text(
+        "raise AssertionError('foreign dependency shadow survived')\n", encoding="utf-8"
+    )
+    neutral = tmp_path / "neutral"
+    neutral.mkdir()
+    selected = str(provider)
+    if path_form == "trailing":
+        selected += os.sep
+    elif path_form == "relative":
+        selected = os.path.relpath(provider, neutral)
+    elif path_form == "symlink":
+        alias = tmp_path / "provider alias"
+        try:
+            alias.symlink_to(provider, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+        selected = str(alias)
+    env = os.environ.copy()
+    foreign_entry = str(foreign)
+    if foreign_form == "relative":
+        foreign_entry = os.path.relpath(foreign, neutral)
+    elif foreign_form == "symlink":
+        foreign_alias = tmp_path / "foreign alias"
+        try:
+            foreign_alias.symlink_to(foreign, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+        foreign_entry = os.path.relpath(foreign_alias, neutral)
+    env["PYTHONPATH"] = foreign_entry + os.pathsep + selected
+    code = (
+        "import os, sys; from pathlib import Path; "
+        "before = os.environ['PYTHONPATH']; "
+        "import mempalace; "
+        f"assert Path(mempalace.__file__).resolve().parent == Path({str(package)!r}).resolve(); "
+        "import provider_sibling; assert provider_sibling.value == 'selected'; "
+        f"assert Path(provider_sibling.__file__).resolve().parent == Path({str(provider)!r}).resolve(); "
+        f"assert all(Path(p).resolve() != Path({str(foreign)!r}).resolve() for p in sys.path if p); "
+        "assert os.environ['PYTHONPATH'] == before; "
+        "assert '' in sys.path"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=neutral,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout!r}; stderr={result.stderr!r}"

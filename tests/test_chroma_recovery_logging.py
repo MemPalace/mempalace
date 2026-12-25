@@ -23,7 +23,7 @@ def test_recovery_fallback_logging(tmp_path, monkeypatch, caplog, caller, pendin
         else:
             conn.execute("DROP TABLE max_seq_id")
     col = cb.ChromaCollection(
-        SimpleNamespace(name="independent_repairs"), palace_path=str(tmp_path)
+        SimpleNamespace(name="independent_repairs", id="col"), palace_path=str(tmp_path)
     )
     monkeypatch.setattr(col, "count", lambda: 1)
     monkeypatch.setattr(
@@ -47,5 +47,13 @@ def test_recovery_fallback_logging(tmp_path, monkeypatch, caplog, caller, pendin
             assert not any(r.levelno >= logging.WARNING for r in messages)
         else:
             assert any(r.levelno >= logging.WARNING and r.exc_info for r in messages)
+            if caller == "hallways":
+                assert any(
+                    r.levelno >= logging.WARNING
+                    and r.exc_info
+                    and isinstance(r.exc_info[1], sqlite3.OperationalError)
+                    and "no such table: max_seq_id" in str(r.exc_info[1])
+                    for r in messages
+                )
     finally:
         release(str(db))

@@ -558,17 +558,33 @@ class SQLiteExactCollection(BaseCollection):
             cur = self._handle.conn.cursor()
             try:
                 yield cur
-            except Exception:
-                self._handle.conn.rollback()
-                raise
-            else:
                 # No-op write cursors never start a transaction. Bumping them
                 # would drop a warm immutable snapshot that still matches disk.
                 if write and self._handle.conn.in_transaction:
                     _bump_write_generation(cur)
-                self._handle.conn.commit()
+                changed_collection_id = None
                 if write:
-                    self._handle._vector_cache.clear()
+                    # Resolve cache ownership while rollback is still possible.
+                    # A new SQL read after commit could report failure even
+                    # though the caller's mutation was already durable.
+                    try:
+                        changed_collection_id = self._collection_id(cur)
+                    except CollectionNotInitializedError:
+                        pass
+                self._handle.conn.commit()
+            except Exception:
+                self._handle.conn.rollback()
+                raise
+            else:
+                if write:
+                    # Local writes evict only their collection's
+                    # NumPy matrix. Peer-commit invalidation remains global;
+                    # native indexes keep their existing invalidation policy.
+                    if changed_collection_id is None:
+                        # The collection is absent: the write cannot be scoped.
+                        self._handle._vector_cache.clear()
+                    else:
+                        self._handle._vector_cache.pop(changed_collection_id, None)
                     self._handle._native_cache.clear()
             finally:
                 cur.close()
