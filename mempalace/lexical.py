@@ -5,6 +5,12 @@ Kept dependency-free so importing it costs nothing on the wake-up path.
 
 import math
 import re
+from typing import Optional
+
+# Raise this when ``tokenize`` starts to give other tokens for the same text.
+# A backend that stores token counts keeps them under this number, so counts
+# made by an older tokenizer are never read as current ones.
+TOKENIZER_VERSION = 1
 
 TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 # Chinese and Japanese are written without spaces, so ``\w{2,}`` turns a whole
@@ -62,12 +68,20 @@ def bm25_scores(
     k1: float = 1.5,
     b: float = 0.75,
     stop_words: frozenset = frozenset(),
+    corpus_size: Optional[int] = None,
+    corpus_avgdl: Optional[float] = None,
 ) -> list:
     """Okapi-BM25 score of ``query`` against each document, in order.
 
     IDF is computed over the given documents with the smoothed form
     ``log((N - df + 0.5) / (df + 0.5) + 1)``, which never goes negative, so it
     ranks a candidate set by how discriminative each term is within it.
+
+    When ``documents`` is only the part of a collection that can match,
+    ``corpus_size`` (documents in the collection) and ``corpus_avgdl`` (their
+    mean token count) make the scores the ones the whole collection would
+    give. Document frequency needs no such value: every document that holds a
+    query term is among ``documents``.
     """
     n_docs = len(documents)
     query_terms = set(tokenize(query, stop_words))
@@ -78,7 +92,8 @@ def bm25_scores(
     doc_lens = [len(toks) for toks in tokenized]
     if not any(doc_lens):
         return [0.0] * n_docs
-    avgdl = sum(doc_lens) / n_docs or 1.0
+    avgdl = corpus_avgdl or sum(doc_lens) / n_docs or 1.0
+    n_docs = corpus_size or n_docs
 
     df = {term: 0 for term in query_terms}
     for toks in tokenized:
