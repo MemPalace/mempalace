@@ -10,6 +10,7 @@ palace as it was.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from mempalace.backends import chroma_disk_guard as guard
-from mempalace.backends.chroma import ChromaBackend
+from mempalace.backends.chroma import ChromaBackend, ChromaCollection
 from mempalace.backends.chroma_disk_guard import (
     HnswDiskGuardError,
     allocated_size,
@@ -68,7 +69,12 @@ def test_oversized_link_lists_is_refused_with_actionable_message(tmp_path):
     assert _SEGMENT in message
     assert "link_lists.bin" in message
     # Since #3241 an open may refuse the segment instead of quarantining it.
-    assert "mempalace repair --mode from-sqlite --archive-existing" in message
+    # The command names the refused palace, which may not be the configured one.
+    command = message.split("`")[1]
+    args = shlex.split(command, posix=sys.platform != "win32")
+    assert args[:2] == ["mempalace", "--palace"]
+    assert args[2].strip('"') == str(tmp_path)
+    assert args[3:] == ["repair", "--mode", "from-sqlite", "--archive-existing"]
     assert "next open quarantines" not in message
     assert "MEMPALACE_HNSW_MAX_LINK_RATIO" in message
 
@@ -296,6 +302,41 @@ def test_mine_prints_the_refusal_without_a_traceback(tmp_path, monkeypatch, caps
     err = capsys.readouterr().err
     assert "mempalace: Refusing to write to the palace" in err
     assert "MEMPALACE_MIN_FREE_DISK_MB" in err
+
+
+@pytest.mark.parametrize("mode", ["projects", "convos"])
+def test_mine_prints_the_refusal_when_a_segment_runs_away(tmp_path, monkeypatch, capsys, mode):
+    source = tmp_path / "src"
+    source.mkdir()
+    for name in ("one", "two"):
+        (source / f"{name}.txt").write_text(
+            f"> how do {name} gardens grow?\nWith water and light, slowly, all year long.\n\n" * 20,
+            encoding="utf-8",
+        )
+    palace = tmp_path / "palace"
+    monkeypatch.setattr(guard, "CHECK_INTERVAL_SECONDS", 0)
+    real_upsert = ChromaCollection.upsert
+    stored = []
+
+    def upsert_then_run_away(self, **kwargs):
+        real_upsert(self, **kwargs)
+        stored.append(self.count())
+        _write_segment(palace, data_size=1024, link_size=64 * 1024)
+
+    monkeypatch.setattr(ChromaCollection, "upsert", upsert_then_run_away)
+    argv = ["mempalace", "--palace", str(palace), "mine", str(source)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--mode", mode, "--wing", "w"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    # The first write landed; the next one was refused.
+    assert len(stored) == 1
+    assert stored[0] > 0
+    err = capsys.readouterr().err
+    assert "mempalace: Refusing to write to the palace" in err
+    assert _SEGMENT in err
 
 
 def test_source_adapter_mine_prints_the_refusal_without_a_traceback(tmp_path, monkeypatch, capsys):

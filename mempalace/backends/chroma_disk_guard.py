@@ -41,6 +41,7 @@ Thresholds resolve env var > ``config.json`` > default, see
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -131,6 +132,11 @@ def _format_bytes(n: float) -> str:
     return f"{n:.1f} TiB"
 
 
+def _quote_path(path: str) -> str:
+    """Quote ``path`` for a printed command; cmd.exe only knows double quotes."""
+    return f'"{path}"' if sys.platform == "win32" else shlex.quote(path)
+
+
 def _check_free_disk(palace_path: str, min_free_mb: float) -> None:
     if min_free_mb <= 0:
         return
@@ -189,9 +195,10 @@ def _check_segments(palace_path: str, max_ratio: float) -> None:
             "the runaway index growth that can fill the disk. Nothing from this write was stored "
             "and the rows already in chroma.sqlite3 are intact. Stop every "
             "MemPalace process using this palace (MCP server, hub, mine), then "
-            "run `mempalace repair --mode from-sqlite --archive-existing` to "
-            "rebuild the palace from chroma.sqlite3; the current one is kept "
-            "as an archive beside it. To change the limit set "
+            f"run `mempalace --palace {_quote_path(palace_path)} repair --mode "
+            "from-sqlite --archive-existing` to rebuild the palace from "
+            "chroma.sqlite3; the current one is kept as an archive beside it. "
+            "To change the limit set "
             "MEMPALACE_HNSW_MAX_LINK_RATIO or hnsw_max_link_ratio in "
             "config.json (0 turns the check off)."
         )
