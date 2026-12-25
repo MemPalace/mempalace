@@ -10,18 +10,21 @@ palace as it was.
 from __future__ import annotations
 
 import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from mempalace.backends import chroma_disk_guard as guard
-from mempalace.backends.chroma import ChromaBackend
+from mempalace.backends.chroma import ChromaBackend, ChromaCollection
 from mempalace.backends.chroma_disk_guard import (
     HnswDiskGuardError,
     allocated_size,
     check_palace_disk_guard,
 )
+from mempalace.cli import main
 from mempalace.config import MempalaceConfig
 
 _SEGMENT = "11111111-2222-3333-4444-555555555555"
@@ -65,8 +68,46 @@ def test_oversized_link_lists_is_refused_with_actionable_message(tmp_path):
     message = str(excinfo.value)
     assert _SEGMENT in message
     assert "link_lists.bin" in message
-    assert "mempalace repair rebuild-index" in message
+    # Since #3241 an open may refuse the segment instead of quarantining it.
+    # The command names the refused palace, which may not be the configured one.
+    command = message.split("`")[1]
+    args = shlex.split(command, posix=sys.platform != "win32")
+    assert args[:2] == ["mempalace", "--palace"]
+    assert args[2].strip('"') == str(tmp_path)
+    assert args[3:] == ["repair", "--mode", "from-sqlite", "--archive-existing"]
+    assert "next open quarantines" not in message
     assert "MEMPALACE_HNSW_MAX_LINK_RATIO" in message
+
+
+def _make_sparse(path: Path, size: int) -> None:
+    """Grow ``path`` to ``size`` logical bytes without allocating them, or skip."""
+    if sys.platform == "win32":
+        done = subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True)
+        if done.returncode != 0:
+            pytest.skip("filesystem does not support sparse files")
+    with open(path, "r+b") as f:
+        f.seek(size - 1)
+        f.write(b"x")
+    if allocated_size(str(path)) >= size // 2:
+        pytest.skip("filesystem does not create sparse files")
+
+
+def test_sparse_link_lists_is_refused(tmp_path, monkeypatch):
+    """A runaway file is mostly holes: huge in length, little of it on disk."""
+    seg = _write_segment(tmp_path, data_size=8192, link_size=512)
+    size = 16 * 1024 * 1024
+    _make_sparse(seg / "link_lists.bin", size)
+    # The bytes on disk alone are under the floor, so only the length shows it.
+    on_disk = allocated_size(str(seg / "link_lists.bin"))
+    monkeypatch.setattr(guard, "LINK_LISTS_MIN_BYTES", on_disk)
+
+    with pytest.raises(HnswDiskGuardError) as excinfo:
+        check_palace_disk_guard(str(tmp_path))
+
+    message = str(excinfo.value)
+    assert "link_lists.bin of 16.0 MiB" in message
+    assert "on disk)" in message
+    assert "2048.0x data_level0.bin" in message
 
 
 def test_small_link_lists_never_trips_ratio(tmp_path, monkeypatch):
@@ -235,3 +276,79 @@ def test_refused_write_leaves_palace_readable_and_delete_still_works(palace_path
         assert col.count() == 1
     finally:
         backend.close()
+
+
+# ---------------------------------------------------------------------------
+# mempalace mine
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["projects", "convos"])
+def test_mine_prints_the_refusal_without_a_traceback(tmp_path, monkeypatch, capsys, mode):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "notes.txt").write_text(
+        "> how do gardens grow?\nWith water and light, slowly, all year long.\n\n" * 20,
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MEMPALACE_MIN_FREE_DISK_MB", str(1024**4))
+    argv = ["mempalace", "--palace", str(tmp_path / "palace"), "mine", str(source)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--mode", mode, "--wing", "w"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "mempalace: Refusing to write to the palace" in err
+    assert "MEMPALACE_MIN_FREE_DISK_MB" in err
+
+
+@pytest.mark.parametrize("mode", ["projects", "convos"])
+def test_mine_prints_the_refusal_when_a_segment_runs_away(tmp_path, monkeypatch, capsys, mode):
+    source = tmp_path / "src"
+    source.mkdir()
+    for name in ("one", "two"):
+        (source / f"{name}.txt").write_text(
+            f"> how do {name} gardens grow?\nWith water and light, slowly, all year long.\n\n" * 20,
+            encoding="utf-8",
+        )
+    palace = tmp_path / "palace"
+    monkeypatch.setattr(guard, "CHECK_INTERVAL_SECONDS", 0)
+    real_upsert = ChromaCollection.upsert
+    stored = []
+
+    def upsert_then_run_away(self, **kwargs):
+        real_upsert(self, **kwargs)
+        stored.append(self.count())
+        _write_segment(palace, data_size=1024, link_size=64 * 1024)
+
+    monkeypatch.setattr(ChromaCollection, "upsert", upsert_then_run_away)
+    argv = ["mempalace", "--palace", str(palace), "mine", str(source)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--mode", mode, "--wing", "w"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    # The first write landed; the next one was refused.
+    assert len(stored) == 1
+    assert stored[0] > 0
+    err = capsys.readouterr().err
+    assert "mempalace: Refusing to write to the palace" in err
+    assert _SEGMENT in err
+
+
+def test_source_adapter_mine_prints_the_refusal_without_a_traceback(tmp_path, monkeypatch, capsys):
+    def refuse(**_kwargs):
+        raise HnswDiskGuardError("Refusing to write to the palace")
+
+    monkeypatch.setattr("mempalace.cli.mine_source_adapter", refuse)
+    argv = ["mempalace", "--palace", str(tmp_path / "palace"), "mine", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--source", "media"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    assert "mempalace: Refusing to write to the palace" in capsys.readouterr().err
