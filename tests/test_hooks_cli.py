@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -424,6 +425,31 @@ def test_extract_recent_messages_skips_additional_harness_wrappers(tmp_path):
                 "message": {
                     "role": "user",
                     "content": "[Image: original 2880x1458, displayed at 2000x1013.]",
+                }
+            },
+            {"message": {"role": "user", "content": "now wire the checkpoint to the deck"}},
+        ],
+    )
+    assert _extract_recent_messages(str(transcript)) == ["now wire the checkpoint to the deck"]
+
+
+def test_extract_recent_messages_skips_subagent_handback_and_resume_notice(tmp_path):
+    """Claude Code desktop injections reported in #2696."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "message": {
+                    "role": "user",
+                    "content": "Another Claude session sent a message:\nthe refactor is done",
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": "The app was quit while you were working. "
+                    "Please continue from where you left off.",
                 }
             },
             {"message": {"role": "user", "content": "now wire the checkpoint to the deck"}},
@@ -1972,6 +1998,73 @@ def test_ingest_transcript_uses_detached_kwargs(tmp_path):
                 assert kwargs.get("close_fds") is True
 
 
+def test_spawn_mine_retries_without_breakaway_when_job_refuses(tmp_path, monkeypatch):
+    """A job object without breakaway makes CreateProcess fail with WinError 5.
+
+    _spawn_mine must retry once without CREATE_BREAKAWAY_FROM_JOB and log it.
+    """
+    breakaway = 0x01000000
+    monkeypatch.setattr(
+        "mempalace.hooks_cli.subprocess.CREATE_BREAKAWAY_FROM_JOB", breakaway, raising=False
+    )
+    monkeypatch.setattr(
+        "mempalace.hooks_cli._detached_popen_kwargs",
+        lambda: {"creationflags": breakaway | 0x08000000},
+    )
+    proc = MagicMock(pid=4242)
+    logs = []
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._log", side_effect=logs.append):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen",
+                    side_effect=[PermissionError(5, "Access is denied"), proc],
+                ) as mock_popen:
+                    from mempalace.hooks_cli import _spawn_mine
+
+                    assert _spawn_mine(["mempalace", "mine", "/tmp/x"]) is True
+    assert mock_popen.call_count == 2
+    first, second = (c.kwargs["creationflags"] for c in mock_popen.call_args_list)
+    assert first & breakaway
+    assert not (second & breakaway)
+    assert second & 0x08000000
+    assert any("retrying without CREATE_BREAKAWAY_FROM_JOB" in m for m in logs)
+
+
+def test_spawn_mine_reraises_when_no_breakaway_flag_to_drop(tmp_path):
+    """An OSError with nothing to retry still releases the slot and propagates."""
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._detached_popen_kwargs", return_value={}):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen", side_effect=PermissionError("denied")
+                ) as mock_popen:
+                    from mempalace.hooks_cli import _spawn_mine
+
+                    with pytest.raises(PermissionError):
+                        _spawn_mine(["mempalace", "mine", "/tmp/x"])
+    assert mock_popen.call_count == 1
+    assert not list((tmp_path / "mine_pids").glob("*"))
+
+
+def test_ingest_transcript_logs_spawn_failure(tmp_path):
+    """A refused spawn is logged instead of silently dropped."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("x" * 200)
+    logs = []
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        with patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"):
+            with patch("mempalace.hooks_cli._log", side_effect=logs.append):
+                with patch(
+                    "mempalace.hooks_cli.subprocess.Popen",
+                    side_effect=PermissionError(5, "Access is denied"),
+                ):
+                    from mempalace.hooks_cli import _ingest_transcript
+
+                    _ingest_transcript(str(transcript))
+    assert any("Transcript ingest spawn failed: session.jsonl" in m for m in logs)
+
+
 def test_ingest_transcript_daemon_opt_in_submits_job(tmp_path):
     transcript = tmp_path / "session.jsonl"
     palace_dir = tmp_path / "palace"
@@ -2265,6 +2358,18 @@ def test_parse_harness_input_unknown():
     with pytest.raises(SystemExit) as exc_info:
         _parse_harness_input({"session_id": "test"}, "unknown-harness")
     assert exc_info.value.code == 1
+
+
+def test_parse_harness_input_normalizes_null_transcript_path():
+    result = _parse_harness_input({"session_id": "abc-123", "transcript_path": None}, "claude-code")
+    assert result["transcript_path"] == ""
+
+
+def test_parse_harness_input_normalizes_null_session_id():
+    result = _parse_harness_input(
+        {"session_id": None, "transcript_path": "/tmp/t.jsonl"}, "claude-code"
+    )
+    assert result["session_id"] == "unknown"
 
 
 def test_parse_harness_input_valid():
@@ -3146,3 +3251,461 @@ def test_ingest_transcript_passes_the_project_wing_to_mine(tmp_path, monkeypatch
     )
     hooks_cli._ingest_transcript(path)
     assert jobs and jobs[0]["wing"] == "mempalace"
+
+
+# --- _project_wing: linked git worktrees file under the main checkout ---
+
+
+def _make_main_repo(root):
+    """A normal checkout at ``root`` with a ``.git`` directory."""
+    (root / ".git" / "worktrees").mkdir(parents=True)
+    return root / ".git"
+
+
+def _add_linked_worktree(common_dir, wt_dir, name, relative=False, backslashes=False):
+    """A linked worktree at ``wt_dir`` whose ``.git`` file points into ``common_dir``.
+
+    Mirrors what ``git worktree add`` writes: ``<wt>/.git`` holds
+    ``gitdir: <common>/worktrees/<name>``, and that gitdir holds a
+    ``commondir`` file pointing back at the common dir (``../..``).
+    """
+    gitdir = common_dir / "worktrees" / name
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    target = os.path.relpath(gitdir, wt_dir) if relative else str(gitdir)
+    if backslashes:
+        target = target.replace("/", "\\")
+    (wt_dir / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
+    return wt_dir
+
+
+def test_project_wing_external_worktree_files_under_the_main_checkout(tmp_path):
+    # T3 Code / Conductor style: worktrees live outside the project.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "dev" / "acme-app")
+    wt = _add_linked_worktree(
+        common, tmp_path / "t3" / "worktrees" / "acme-app" / "t3-1a2b3c", "t3"
+    )
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "acme_app"
+
+
+def test_project_wing_same_branch_name_in_two_repos_stays_apart(tmp_path):
+    # Herdr style: <root>/<repo>/<branch>, where the leaf is a branch name.
+    from mempalace.hooks_cli import _project_wing
+
+    for repo in ("alpha", "beta"):
+        common = _make_main_repo(tmp_path / "src" / repo)
+        _add_linked_worktree(common, tmp_path / "herdr" / repo / "dev", "dev")
+    alpha = _write_transcript_with_cwd(
+        tmp_path, str(tmp_path / "herdr" / "alpha" / "dev"), "a.jsonl"
+    )
+    beta = _write_transcript_with_cwd(tmp_path, str(tmp_path / "herdr" / "beta" / "dev"), "b.jsonl")
+    assert _project_wing(alpha) == "alpha"
+    assert _project_wing(beta) == "beta"
+
+
+def test_project_wing_sibling_worktree_files_under_the_repo(tmp_path):
+    # Plain `git worktree add ../<repo>-<branch>`, with a relative gitdir.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "repo-feature", "repo-feature", relative=True)
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_subdirectory_of_a_worktree_files_under_the_repo(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "wt1", "wt1")
+    sub = wt / "packages" / "api"
+    sub.mkdir(parents=True)
+    path = _write_transcript_with_cwd(tmp_path, str(sub))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_worktree_of_a_bare_repo_drops_the_git_suffix(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = tmp_path / "repos" / "my-app.git"
+    (common / "worktrees").mkdir(parents=True)
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "main", "main")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "my_app"
+
+
+def test_project_wing_bare_repo_in_a_dot_folder_uses_the_enclosing_project(tmp_path):
+    # "<proj>/.bare" holds the bare repo, "<proj>/.git" points at it, and the
+    # worktrees sit beside it: the project is <proj>, not ".bare".
+    from mempalace.hooks_cli import _project_wing
+
+    proj = tmp_path / "code" / "acme-app"
+    common = proj / ".bare"
+    (common / "worktrees").mkdir(parents=True)
+    (proj / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+    wt = _add_linked_worktree(common, proj / "feature-x", "feature-x", relative=True)
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "acme_app"
+
+
+def test_project_wing_windows_style_paths_in_a_worktree(tmp_path):
+    # Backslashes in both the recorded cwd and the gitdir pointer.
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(
+        common, tmp_path / "wts" / "wt1", "wt1", relative=True, backslashes=True
+    )
+    path = _write_transcript_with_cwd(tmp_path, str(wt).replace("/", "\\"))
+    assert _project_wing(path) == "repo"
+
+
+def test_project_wing_codex_rollout_in_a_worktree(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    common = _make_main_repo(tmp_path / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "wts" / "wt1", "wt1")
+    path = tmp_path / "rollout.jsonl"
+    meta = {"type": "session_meta", "payload": {"cwd": str(wt)}}
+    path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    assert _project_wing(str(path)) == "repo"
+
+
+def test_project_wing_normal_checkout_and_its_subdirectory_are_unchanged(tmp_path):
+    # Wing stability (#2057): only linked worktrees change behaviour.
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "acme-app"
+    _make_main_repo(repo)
+    sub = repo / "packages" / "api"
+    sub.mkdir(parents=True)
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(repo), "a.jsonl")) == "acme_app"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(sub), "b.jsonl")) == "api"
+
+
+def test_project_wing_non_git_and_deleted_folders_keep_the_leaf(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    gone = tmp_path / "t3" / "worktrees" / "acme-app" / "t3-gone"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(notes), "a.jsonl")) == "notes"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(gone), "b.jsonl")) == "t3_gone"
+
+
+def test_project_wing_deleted_in_project_worktree_still_collapses(tmp_path):
+    # The marker-based collapse stays as the fallback once the folder is gone.
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "acme-app"
+    _make_main_repo(repo)
+    gone = repo / ".claude" / "worktrees" / "gone"
+    assert _project_wing(_write_transcript_with_cwd(tmp_path, str(gone))) == "acme_app"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    ["garbage", "missing_gitdir", "missing_commondir", "binary"],
+)
+def test_project_wing_broken_worktree_pointers_fall_back(tmp_path, setup):
+    from mempalace.hooks_cli import _project_wing
+
+    wt = tmp_path / "wts" / "wt-leaf"
+    wt.mkdir(parents=True)
+    common = _make_main_repo(tmp_path / "repo")
+    if setup == "garbage":
+        (wt / ".git").write_text("this is not a git pointer\n", encoding="utf-8")
+    elif setup == "missing_gitdir":
+        (wt / ".git").write_text(f"gitdir: {tmp_path / 'nowhere'}\n", encoding="utf-8")
+    elif setup == "missing_commondir":
+        # A submodule-style pointer: a gitdir with no commondir file.
+        gitdir = common / "modules" / "sub"
+        gitdir.mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    else:
+        (wt / ".git").write_bytes(b"\xff\xfe\x00gitdir: \x00\x80")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "wt_leaf"
+
+
+def test_project_wing_home_directory_wins_even_inside_a_worktree(tmp_path, monkeypatch):
+    from mempalace import hooks_cli
+
+    common = _make_main_repo(tmp_path / "dotfiles")
+    home = _add_linked_worktree(common, tmp_path / "home" / "me", "me")
+    monkeypatch.setattr(hooks_cli.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(hooks_cli.sys, "platform", "linux")
+    path = _write_transcript_with_cwd(tmp_path, str(home))
+    assert hooks_cli._project_wing(path) == "linux_workstation"
+
+
+def test_ingest_transcript_files_a_worktree_session_under_the_main_project(tmp_path, monkeypatch):
+    # The diary checkpoint and the ingest share _project_wing; check ingest end to end.
+    from mempalace import hooks_cli
+
+    common = _make_main_repo(tmp_path / "acme-app")
+    wt = _add_linked_worktree(common, tmp_path / "t3" / "acme-app" / "t3-9f8e", "t3-9f8e")
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    Path(path).write_text(Path(path).read_text() + "x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: None)
+
+    class Routing:
+        blocked = False
+        use_daemon = False
+
+    monkeypatch.setattr(hooks_cli, "_current_hook_write_routing", lambda: Routing())
+    spawned = []
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", lambda cmd: spawned.append(cmd))
+    hooks_cli._ingest_transcript(path)
+    assert spawned and spawned[0][-2:] == ["--wing", "acme_app"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_project_wing_real_git_worktree(tmp_path):
+    from mempalace.hooks_cli import _project_wing
+
+    repo = tmp_path / "real-repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "init")
+    wt = tmp_path / "elsewhere" / "feature-x"
+    git("worktree", "add", "-q", "-b", "feature-x", str(wt))
+    path = _write_transcript_with_cwd(tmp_path, str(wt))
+    assert _project_wing(path) == "real_repo"
+
+
+# --- #3124: a hook ingest that loses the palace lock ---
+
+
+def _refusing_palace_lock(refusals, holder_pid=4242):
+    """Stand-in for ``mine_palace_lock`` that refuses ``refusals`` times."""
+    from mempalace.palace import MineAlreadyRunning
+
+    state = {"left": refusals, "calls": 0, "held": False}
+
+    @contextlib.contextmanager
+    def _lock(palace_path):
+        state["calls"] += 1
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise MineAlreadyRunning("palace is held by PID", holder_pid=holder_pid)
+        state["held"] = True
+        try:
+            yield
+        finally:
+            state["held"] = False
+
+    return _lock, state
+
+
+def _hook_log(tmp_path) -> str:
+    return (tmp_path / ".mempalace" / "hook_state" / "hook.log").read_text()
+
+
+def test_hook_mine_waits_for_a_held_palace_lock(tmp_path, monkeypatch):
+    lock, state = _refusing_palace_lock(2)
+    sleeps = []
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(hooks_cli_mod.time, "sleep", sleeps.append)
+
+    with contextlib.ExitStack() as stack:
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+        assert state["held"] is True
+    assert state["held"] is False
+    assert state["calls"] == 3
+    assert sleeps == [1.0, 2.0]
+    log = _hook_log(tmp_path)
+    assert (
+        "Transcript ingest waiting for the palace lock (lock held by PID 4242): sess-a.jsonl" in log
+    )
+    assert "Transcript ingest got the palace lock after" in log
+    assert "refused" not in log
+
+
+def test_hook_mine_refusal_is_timestamped_and_names_the_transcript(tmp_path, monkeypatch):
+    import re
+
+    from mempalace.palace import MineAlreadyRunning
+
+    lock, state = _refusing_palace_lock(99)
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(
+        hooks_cli_mod.time, "sleep", lambda s: pytest.fail("a zero wait must not sleep")
+    )
+
+    with contextlib.ExitStack() as stack, pytest.raises(MineAlreadyRunning):
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert state["calls"] == 1
+    assert re.search(
+        r"^\[\d\d:\d\d:\d\d\] Transcript ingest refused "
+        r"\(lock held by PID 4242, waited 0s\): sess-a\.jsonl$",
+        _hook_log(tmp_path),
+        re.MULTILINE,
+    )
+
+
+def test_hook_mine_wait_is_bounded(tmp_path, monkeypatch):
+    from mempalace.palace import MineAlreadyRunning
+
+    lock, state = _refusing_palace_lock(10_000)
+    clock = {"now": 1000.0}
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.delenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", raising=False)
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(hooks_cli_mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        hooks_cli_mod.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s)
+    )
+
+    with contextlib.ExitStack() as stack, pytest.raises(MineAlreadyRunning):
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert clock["now"] - 1000.0 == hooks_cli_mod._MINE_LOCK_WAIT_DEFAULT
+    assert state["calls"] < 40
+    assert "Transcript ingest refused (lock held by PID 4242, waited 300s): sess-a.jsonl" in (
+        _hook_log(tmp_path)
+    )
+
+
+def test_manual_mine_does_not_wait_for_the_palace_lock(tmp_path, monkeypatch):
+    lock, state = _refusing_palace_lock(99)
+    monkeypatch.delenv("MEMPALACE_MINE_PID_FILE", raising=False)
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+
+    with contextlib.ExitStack() as stack:
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / "sess-a.jsonl"), "convos"
+        )
+    assert state["calls"] == 0
+
+
+def test_cmd_mine_from_a_hook_logs_the_refusal_and_exits_nonzero(tmp_path, monkeypatch):
+    import argparse
+
+    from mempalace.cli import cmd_mine
+
+    lock, _state = _refusing_palace_lock(99)
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setenv("MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    routing = MagicMock(use_daemon=False)
+    args = argparse.Namespace(
+        dir=str(tmp_path / "sess-b.jsonl"),
+        palace=str(tmp_path / "palace"),
+        mode="convos",
+        wing="w",
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+        include_subagents=False,
+    )
+    with (
+        patch("mempalace.cli._resolve_cli_write_routing_or_exit", return_value=routing),
+        patch("mempalace.cli._exit_on_misspelled_embedding_model"),
+        patch("mempalace.cli._forward_mine_to_hub", return_value=False),
+        patch("mempalace.convo_miner.mine_convos") as mine_convos,
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        cmd_mine(args)
+    assert exit_info.value.code == 1
+    mine_convos.assert_not_called()
+    assert "Transcript ingest refused (lock held by PID 4242, waited 0s): sess-b.jsonl" in (
+        _hook_log(tmp_path)
+    )
+
+
+def test_stop_leaves_the_ingest_to_an_in_flight_checkpoint(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    with (
+        patch("mempalace.hooks_cli._queue_diary_checkpoint", return_value=False),
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest") as auto_ingest,
+    ):
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "q", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    ingest.assert_not_called()
+    auto_ingest.assert_not_called()
+    assert "Transcript ingest left to the in-flight checkpoint: t.jsonl" in (
+        (tmp_path / "hook.log").read_text()
+    )
+
+
+def test_stop_still_ingests_when_the_checkpoint_errors(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    with (
+        patch("mempalace.hooks_cli._queue_diary_checkpoint", side_effect=OSError("no spawn")),
+        patch("mempalace.hooks_cli._ingest_transcript") as ingest,
+        patch("mempalace.hooks_cli._maybe_auto_ingest") as auto_ingest,
+    ):
+        _capture_hook_output(
+            hook_stop,
+            {"session_id": "q", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    ingest.assert_called_once_with(str(transcript))
+    auto_ingest.assert_called_once()
+
+
+def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monkeypatch):
+    transcript = tmp_path / "sess-c.jsonl"
+    transcript.write_text("x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli_mod, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(hooks_cli_mod, "MempalaceConfig", lambda: None)
+    monkeypatch.setattr(hooks_cli_mod, "_project_wing", lambda p: "w")
+    monkeypatch.setattr(
+        hooks_cli_mod,
+        "_current_hook_write_routing",
+        lambda: MagicMock(blocked=False, use_daemon=False),
+    )
+
+    monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: False)
+    hooks_cli_mod._ingest_transcript(str(transcript))
+    assert not (tmp_path / ".mempalace" / "hook_state" / "hook.log").exists()
+
+    monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: True)
+    hooks_cli_mod._ingest_transcript(str(transcript))
+    assert "Transcript ingest started: sess-c.jsonl -> w" in _hook_log(tmp_path)
