@@ -44,7 +44,7 @@ from typing import Callable, Iterator, Optional
 
 from chromadb.errors import NotFoundError as ChromaNotFoundError
 
-from . import paths
+from . import index_load, paths
 from .backends._inproc_sqlite import (
     open_reader as open_palace_reader,
     open_writer as open_palace_writer,
@@ -2117,6 +2117,41 @@ def _post_rebuild_cleanup(palace_path: str, backend: "ChromaBackend", progress=p
     _vacuum_and_rebuild_fts5(palace_path, progress=progress)
 
 
+def _unusable_rebuilt_indexes(palace_path: str, collection_names, progress=print) -> list[str]:
+    """Search each rebuilt collection in a child process; return what failed.
+
+    Row counts and FTS5 say nothing about the HNSW files, and a rebuild that
+    left a damaged graph used to be reported as complete. An index that lost
+    most of its vectors still answers from the rest, so every row must also
+    have its vector in the flushed index or the pending write log.
+    A check without a verdict is printed as a warning and is not a failure.
+    The caller must have closed its own Chroma handles.
+    """
+    failures = []
+    for name in collection_names:
+        load = index_load.check_index_load(palace_path, name)
+        # After the search: opening the palace can quarantine a segment.
+        coverage = searchable_coverage(palace_path, name)
+        if load.status not in (index_load.OK, index_load.UNVERIFIED):
+            failures.append(f"{name}: {load.detail}")
+        elif coverage["unsearchable_count"]:
+            failures.append(
+                f"{name}: vector search cannot return {coverage['unsearchable_count']:,} of "
+                f"{coverage['live_count']:,} rows, because their vectors are missing from the index"
+            )
+        elif load.status == index_load.UNVERIFIED:
+            progress(
+                f"  Warning: {name}: could not verify that the rebuilt index loads: {load.detail}.\n"
+                "  Do not rely on vector search, and keep the backup or the original palace, until\n"
+                "  `mempalace repair-status --deep` passes."
+            )
+        else:
+            progress(f"  {name}: the rebuilt index loads and answers a search.")
+            if coverage["message"]:
+                progress(f"  Warning: {name}: {coverage['message']}.")
+    return failures
+
+
 def _require_valid_embedding_model() -> None:
     """Refuse a misspelled ``embedding_model`` before anything is archived or created.
 
@@ -2338,6 +2373,12 @@ def _rebuild_index_under_lease(
         raise
 
     _post_rebuild_cleanup(palace_path, backend=backend, progress=progress)
+    unusable = _unusable_rebuilt_indexes(palace_path, [collection_name], progress=progress)
+    if unusable:
+        message = f"the rebuilt index is not usable: {'; '.join(unusable)}"
+        progress(f"\n  ERROR: {message}")
+        progress(index_read_recovery_guidance())
+        raise RebuildCollectionError(message, live_replaced=True)
 
     print(f"\n  Repair complete. {filed} drawers rebuilt.")
     print("  HNSW index is now clean with cosine distance metric.")
@@ -2389,11 +2430,12 @@ class RebuildPartialError(Exception):
 
 
 class RebuildCleanupError(Exception):
-    """Raised when all recoverable rows landed but final cleanup failed.
+    """Raised when all recoverable rows landed but final cleanup or a check failed.
 
     The destination is intentionally retained for inspection, and an in-place
     rebuild's original archive remains untouched. Callers must not treat this
-    as success because the derived FTS5 index has not been verified clean.
+    as success: either the derived FTS5 index has not been verified clean, or
+    Chroma cannot search a rebuilt vector index, or not all of its rows.
     """
 
     def __init__(
@@ -3213,17 +3255,30 @@ def _rebuild_from_sqlite_locked(
     finally:
         backend.close()
 
+    # Before the FTS5 step, because opening the palace writes to chroma.sqlite3
+    # and the integrity check below has to be the last word on that file.
+    print()
+    unusable = _unusable_rebuilt_indexes(dest_palace, [name for name, n in counts.items() if n])
+
     # Bulk Chroma upserts can leave the derived FTS5 index internally
     # inconsistent even when all source rows landed.  Rebuild it only after
     # the backend releases its SQLite handle; otherwise VACUUM cannot obtain
     # the exclusive lock it needs on Windows.
+    problems = []
+    if unusable:
+        problems.append(
+            f"Post-recovery check failed: the rebuilt index is not usable: {'; '.join(unusable)}"
+        )
+    cleanup_error: Optional[Exception] = None
     try:
         _vacuum_and_rebuild_fts5(dest_palace, strict=True)
     except Exception as exc:
-        message_parts = [
-            f"Post-recovery cleanup failed after {sum(counts.values())} rows were rebuilt: {exc}",
-            f"Recovered palace retained at: {dest_palace}",
-        ]
+        cleanup_error = exc
+        problems.append(
+            f"Post-recovery cleanup failed after {sum(counts.values())} rows were rebuilt: {exc}"
+        )
+    if problems:
+        message_parts = [*problems, f"Recovered palace retained at: {dest_palace}"]
         if archive_path is not None:
             message_parts.append(f"Original palace remains archived at: {archive_path}")
         else:
@@ -3235,7 +3290,7 @@ def _rebuild_from_sqlite_locked(
             counts=dict(counts),
             dest_palace=dest_palace,
             archive_path=archive_path,
-        ) from exc
+        ) from cleanup_error
 
     print(f"\n  Rebuild complete. {sum(counts.values())} total rows.")
     if archive_path is not None:
@@ -3260,7 +3315,46 @@ def _capacity_with_coverage(palace_path: str, collection_name: str) -> dict:
     return dict(capacity, searchable=searchable_coverage(palace_path, collection_name))
 
 
-def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
+def _deep_check(palace_path: str, collection_name: str, info: dict, *, optional: bool) -> dict:
+    """Search one index in a child process, then measure it again.
+
+    Returns ``info`` as it is after the search, because opening the palace can
+    replay pending writes or quarantine a segment, plus two keys: ``load``, the
+    child's verdict, and ``passed``, whether the index answered and has a
+    vector for every row. The child alone cannot tell the second: an index that
+    lost most of its vectors answers from the rest, while a healthy one may
+    return fewer rows than asked for when many vectors are alike.
+    """
+    if info["diverged"]:
+        load = index_load.IndexLoad("skipped", "a diverged index is not opened")
+    elif info["sqlite_count"] == 0:
+        load = index_load.IndexLoad(index_load.ABSENT, "there are no rows to search")
+    else:
+        load = index_load.check_index_load(palace_path, collection_name)
+        info = _capacity_with_coverage(palace_path, collection_name)
+        if info["searchable"]["unsearchable_count"] and not info["searchable"]["degraded"]:
+            # A drawer deleted during the reads looks like a lost one. Look again.
+            info = _capacity_with_coverage(palace_path, collection_name)
+
+    if info["searchable"]["unsearchable_count"] is None:
+        # Not measured, for example above the id ceiling: the counts must agree.
+        complete = info["status"] == "ok"
+    else:
+        complete = info["searchable"]["unsearchable_count"] == 0 and not info["diverged"]
+    passed = (load.status == index_load.OK and complete) or (
+        optional and load.status == index_load.ABSENT
+    )
+    return dict(info, load={"status": load.status, "detail": load.detail}, passed=passed)
+
+
+def _print_load_check(load: dict) -> None:
+    if load["status"] == index_load.OK:
+        print("    load check:     OK (opened and searched in a separate process)")
+    else:
+        print(f"    load check:     {load['status'].upper()} - {load['detail']}")
+
+
+def status(palace_path=None, collection_name: Optional[str] = None, *, deep: bool = False) -> dict:
     """Read-only health check: compare sqlite vs HNSW element counts.
 
     Catches the divergence failure mode where chromadb's HNSW segment freezes
@@ -3284,6 +3378,16 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     index, which ``status`` alone reports identically as ``unknown``.
     ``flush_unreachable`` reaches the operator as its own line
     for the same reason.
+
+    None of this proves that Chroma can use the index: matching counts can sit
+    on a graph that crashes the process searching it. ``deep=True`` finds out by
+    searching each index in a child process
+    (:func:`mempalace.index_load.check_index_load`), adds the verdict as a
+    ``load`` sub-dict, and prints ``UNUSABLE`` in place of ``OK`` when it fails.
+    An index that answers but lacks the vector of any drawer is printed as
+    ``INCOMPLETE``. ``passed`` says whether an index came through all of this.
+    An index already known to be diverged is not opened, as in a search. The
+    child opens a chromadb client on the palace, so this is never the default.
 
     ``status`` itself is deliberately unchanged: MCP gates vector search
     on it globally, so widening what it can say is a behaviour change for
@@ -3353,6 +3457,18 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
     drawers = _capacity_with_coverage(palace_path, collection_name)
     closets = _capacity_with_coverage(palace_path, CLOSETS_COLLECTION_NAME)
 
+    unusable, incomplete = [], []
+    if deep:
+        print("\n  Searching each index in a separate process...")
+        drawers = _deep_check(palace_path, collection_name, drawers, optional=False)
+        # A palace may never have built any closets.
+        closets = _deep_check(palace_path, CLOSETS_COLLECTION_NAME, closets, optional=True)
+        for label, info in (("drawers", drawers), ("closets", closets)):
+            if info["load"]["status"] in (index_load.CRASHED, index_load.ERROR):
+                unusable.append(label)
+            elif info["searchable"]["unsearchable_count"] and not info["diverged"]:
+                incomplete.append(label)
+
     for label, info in (("drawers", drawers), ("closets", closets)):
         coverage = info["searchable"]
         print(f"\n  [{label}]")
@@ -3374,7 +3490,13 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
                 f"{coverage['pending_count']:,} pending replay"
             )
         marker = "DIVERGED" if info["diverged"] else info["status"].upper()
+        if label in unusable:
+            marker = "UNUSABLE"
+        elif label in incomplete:
+            marker = "INCOMPLETE"
         print(f"    status:         {marker}")
+        if deep:
+            _print_load_check(info["load"])
         # The flag says the index can never be built at this collection size,
         # which is benign on its own — the write log still answers queries.
         # It reaches the operator as its own line rather than only as prose
@@ -3391,7 +3513,7 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
             print(f"    {gutter}{coverage['message']}")
 
     for label, info in (("drawers", drawers), ("closets", closets)):
-        if info["searchable"]["degraded"]:
+        if info["searchable"]["degraded"] or label in incomplete:
             print(
                 f"\n  {info['searchable']['unsearchable_count']:,} {label} are in neither the "
                 "flushed HNSW index nor the\n"
@@ -3410,6 +3532,14 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
             "  drawer rows are intact in SQLite, so --mode from-sqlite recovers them.\n"
             "  Do not re-mine from source files: that would drop drawers added via\n"
             "  the MCP server and diary entries, which have no source file."
+        )
+    if unusable:
+        print(f"\n  Vector search on the {' and '.join(unusable)} index does not work.")
+        print(index_read_recovery_guidance())
+    if not (deep or drawers["diverged"] or closets["diverged"]):
+        print(
+            "\n  These are row counts; no index was opened. To also search each index once:\n"
+            "\n      mempalace repair-status --deep"
         )
     print()
     return {"drawers": drawers, "closets": closets}

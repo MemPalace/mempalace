@@ -58,13 +58,24 @@ def cmd_palace_set_embedder(args):
 
 
 def cmd_repair_status(args):
-    """Read-only HNSW capacity health check."""
+    """HNSW capacity health check; ``--deep`` also searches each index.
+
+    Without ``--deep`` this only reads, and exits 0 whatever it reports. With
+    it, the exit status is 1 unless every index the palace has answered and
+    has a vector for every row.
+    """
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     if not _maintenance_requires_chroma(palace_path, "repair-status"):
         raise SystemExit(2)
     from ..repair import status as repair_status
 
-    repair_status(palace_path=palace_path)
+    deep = getattr(args, "deep", False)
+    result = repair_status(palace_path=palace_path, deep=deep)
+    if not deep or result.get("status") == "empty":
+        return
+    # Without a readable palace there is no per-index result, and no pass.
+    if not all(result.get(index, {}).get("passed") for index in ("drawers", "closets")):
+        raise SystemExit(1)
 
 
 def cmd_integrity_check(args):
@@ -120,7 +131,9 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
         _post_rebuild_cleanup,
         _promote_temp_collection,
         _rebuild_collection_via_temp,
+        _unusable_rebuilt_indexes,
         check_extraction_safety,
+        index_read_recovery_guidance,
     )
 
     # Extract all drawers in batches
@@ -200,6 +213,12 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
     # The bulk delete + re-upsert cycle above leaves the FTS5 inverted index
     # inconsistent, which fails the next repair's integrity preflight.
     _post_rebuild_cleanup(palace_path, backend=backend, progress=print)
+    unusable = _unusable_rebuilt_indexes(palace_path, [collection_name])
+    if unusable:
+        print(f"\n  Repair failed: the rebuilt index is not usable: {'; '.join(unusable)}")
+        print(index_read_recovery_guidance())
+        print(f"  Backup saved at {backup_path}")
+        sys.exit(1)
     return filed, backup_path
 
 
@@ -405,9 +424,10 @@ def _cmd_regular_repair(args):
             sys.exit(1)
         except RebuildCleanupError:
             # All rows may have landed, but rebuild_from_sqlite deliberately
-            # withholds success until FTS5 rebuild, VACUUM, and quick_check are
-            # clean. Its exception already includes the retained destination
-            # and archive/source recovery paths.
+            # withholds success until every index answers a search and covers
+            # every row, and the FTS5 rebuild, VACUUM, and quick_check are clean.
+            # Its exception already includes the retained destination and
+            # archive/source recovery paths.
             print("\n  Rebuild cleanup failed -- see recovery details above.")
             sys.exit(1)
         # An empty counts dict is rebuild_from_sqlite's documented signal
