@@ -414,7 +414,10 @@ def hnsw_graph_findings(segment_dir: str) -> Optional[dict[str, int]]:
         ):
             return None
         link_path = os.path.join(segment_dir, "link_lists.bin")
-        if os.path.getsize(link_path) > _HNSW_GRAPH_MAX_LINK_BYTES:
+        link_size = os.path.getsize(link_path)
+        # Every element has at least a uint32 size, so a header that claims more elements than the
+        # file can hold is rejected before the per-element lists are allocated.
+        if link_size > _HNSW_GRAPH_MAX_LINK_BYTES or link_size < count * 4:
             return None
         with open(link_path, "rb") as fh:
             links = fh.read()

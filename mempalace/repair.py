@@ -3402,7 +3402,7 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
                     f"from {graph['dangling_nodes']:,} nodes point to nodes that lack that level)"
                 )
                 print(
-                    "    note:           replaying the pending WAL onto this graph can crash chromadb "
+                    "    note:           a search or a WAL replay on this graph can crash chromadb "
                     "with an access violation"
                 )
             else:
@@ -3421,8 +3421,8 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
 
     if any((info.get("graph") or {}).get("dangling_links") for info in (drawers, closets)):
         print(
-            "\n  The vector graph is internally inconsistent although the counts agree. The drawer rows\n"
-            "  are intact in SQLite; rebuild the index from them rather than re-mining:\n"
+            "\n  The vector graph is internally inconsistent. This check reads only the index files;\n"
+            "  the drawer rows live in SQLite, so rebuild the index from them rather than re-mining:\n"
             "\n      mempalace repair --mode from-sqlite --archive-existing"
         )
 

@@ -7,6 +7,7 @@ violation, while ``repair-status`` counts and file sizes all look healthy.
 
 import sqlite3
 import struct
+import tracemalloc
 from unittest.mock import patch
 
 import pytest
@@ -109,6 +110,21 @@ def test_a_segment_that_cannot_be_judged_returns_none_and_never_raises(tmp_path,
     else:
         (seg / "header.bin").write_bytes(b"\0" * 10)
     assert hnsw_graph_findings(str(seg)) is None
+
+
+def test_a_header_claiming_more_elements_than_the_file_holds_is_rejected_cheaply(tmp_path):
+    """A corrupt count must not allocate per-element lists for elements that are not there."""
+    seg = write_segment(tmp_path / "s", [1, 1, 0, 0], {(0, 1): [1], (1, 1): [0]})
+    header = bytearray((seg / "header.bin").read_bytes())
+    struct.pack_into("<2Q", header, 12, 5_000_000, 5_000_000)  # max_elements, cur_element_count
+    (seg / "header.bin").write_bytes(bytes(header))
+    tracemalloc.start()
+    try:
+        assert hnsw_graph_findings(str(seg)) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1024 * 1024
 
 
 def test_missing_directory_returns_none(tmp_path):
