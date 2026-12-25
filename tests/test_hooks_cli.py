@@ -1547,6 +1547,32 @@ def test_log_oserror_is_silenced(tmp_path):
         _log("this will fail silently")
 
 
+def test_log_writes_utf8_whatever_the_locale(tmp_path):
+    """Lines an older version wrote in the locale's encoding stay as they are."""
+    old = "[10:00:00] caf\u00e9\n".encode("cp1252")
+    (tmp_path / "hook.log").write_bytes(old)
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        _log("Mine waiting: \u4f1a\u8bae\u8bb0\u5f55")
+    content = (tmp_path / "hook.log").read_bytes()
+    assert content.startswith(old)
+    assert content[len(old) :].decode("utf-8").rstrip().endswith("\u4f1a\u8bae\u8bb0\u5f55")
+
+
+def test_log_escapes_text_utf8_cannot_encode(tmp_path):
+    """A file name with undecodable bytes reaches Python as lone surrogates."""
+    with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+        _log("Mine waiting: caf\udce9")
+    assert "Mine waiting: caf\\udce9" in (tmp_path / "hook.log").read_text(encoding="utf-8")
+
+
+def test_log_never_raises(tmp_path):
+    with (
+        patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
+        patch("mempalace.hooks_cli.open", create=True, side_effect=ValueError("bad encoding")),
+    ):
+        _log("this will fail silently")
+
+
 # --- _maybe_auto_ingest ---
 
 
@@ -3545,6 +3571,20 @@ def test_hook_mine_waits_for_a_held_palace_lock(tmp_path, monkeypatch):
     )
     assert "Transcript ingest got the palace lock after" in log
     assert "refused" not in log
+
+
+@pytest.mark.parametrize("name", ["\u4f1a\u8bae\u8bb0\u5f55", "caf\udce9"])
+def test_hook_mine_waits_for_the_lock_whatever_the_folder_is_called(tmp_path, monkeypatch, name):
+    lock, state = _refusing_palace_lock(1)
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(tmp_path / "slot.pid"))
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lock)
+    monkeypatch.setattr(hooks_cli_mod.time, "sleep", lambda s: None)
+
+    with contextlib.ExitStack() as stack:
+        hooks_cli_mod.hold_palace_lock_for_hook_mine(
+            stack, str(tmp_path / "palace"), str(tmp_path / name), "projects"
+        )
+        assert state["held"] is True
 
 
 def test_hook_mine_refusal_is_timestamped_and_names_the_transcript(tmp_path, monkeypatch):
