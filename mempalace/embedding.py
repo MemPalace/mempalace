@@ -44,7 +44,7 @@ in ``~/.mempalace/config.json``):
 ``onnxruntime-gpu`` / ``onnxruntime-directml`` and chromadb's CPU
 ``onnxruntime`` install into the same ``onnxruntime/`` package directory, so an
 install or upgrade can leave the CPU build active even though the accelerator
-extra is installed (issue #2981). The one-time warning in that case explains
+extra is installed. The one-time warning in that case explains
 how to reinstall the accelerator wheel last.
 
 ``embeddinggemma2`` runs on PyTorch rather than ONNX Runtime and reads the same
@@ -69,6 +69,7 @@ import hashlib
 import logging
 import os
 import re
+import sys
 import threading
 from typing import Optional
 
@@ -135,8 +136,7 @@ _DEVICE_EXTRA = {
 # Accelerator ONNX Runtime wheels that install into the same ``onnxruntime/``
 # package directory as chromadb's CPU ``onnxruntime`` dependency: whichever
 # wheel is written last wins, so an install/upgrade can silently leave the CPU
-# build in place and the accelerator provider unavailable (issue #2981).
-# Value: (PyPI distribution prefix, package to reinstall).
+# build in place and the accelerator provider unavailable. Keyed by device.
 _ACCELERATOR_WHEEL = {
     "cuda": "onnxruntime-gpu",
     "dml": "onnxruntime-directml",
@@ -159,7 +159,7 @@ def _distribution_installed(name: str) -> bool:
 
 
 def _overlapping_wheel_hint(device: str) -> Optional[str]:
-    """Explain an adapter wheel that is installed but not active (issue #2981).
+    """Explain an accelerator wheel that is installed but not active.
 
     Returns ``None`` when the accelerator distribution is not installed at all:
     ``Install mempalace[dml]`` already covers that case.
@@ -172,7 +172,8 @@ def _overlapping_wheel_hint(device: str) -> Optional[str]:
         f"chromadb's CPU onnxruntime both install into the same onnxruntime/ package "
         f"directory, so the CPU build can overwrite the accelerator build. Reinstall "
         f"the accelerator wheel last — "
-        f"uv: 'uv pip install --reinstall-package {wheel} {wheel}', "
+        f"uv: 'uv pip install --reinstall-package {wheel} {wheel} "
+        f'--python "{sys.executable}"\', '
         f"pip: 'pip install --force-reinstall --no-deps {wheel}'."
     )
 
@@ -273,6 +274,17 @@ def _resolve_providers(device: str, model: Optional[str] = None) -> tuple[list, 
         for provider, name in _AUTO_ORDER:
             if provider in available and provider not in denied:
                 return ([provider, "CPUExecutionProvider"], name)
+        # "auto" is the default, so an overwritten accelerator wheel shows up
+        # here first. An available provider was skipped for this model on
+        # purpose: its wheel is fine. first_time() comes before the metadata
+        # lookup, so the lookup runs at most once per wheel.
+        for name in _ACCELERATOR_WHEEL:
+            if _PROVIDER_MAP[name][0] not in available and first_time(
+                "embedding", "overlapping-wheel", name
+            ):
+                hint = _overlapping_wheel_hint(name)
+                if hint:
+                    logger.warning("embedding_device='auto' is using CPU. %s", hint)
         return (["CPUExecutionProvider"], "cpu")
 
     requested = _PROVIDER_MAP.get(device)
@@ -296,17 +308,24 @@ def _resolve_providers(device: str, model: Optional[str] = None) -> tuple[list, 
 
     if preferred not in available:
         if first_time("embedding", "device", device):
-            extra = _DEVICE_EXTRA.get(device, "the matching mempalace extra for your device")
-            logger.warning(
-                "embedding_device=%r requested but %s is not installed — "
-                "falling back to CPU. Install %s.",
-                device,
-                preferred,
-                extra,
-            )
             hint = _overlapping_wheel_hint(device)
             if hint:
-                logger.warning("%s", hint)
+                logger.warning(
+                    "embedding_device=%r requested but %s is not available — "
+                    "falling back to CPU. %s",
+                    device,
+                    preferred,
+                    hint,
+                )
+            else:
+                extra = _DEVICE_EXTRA.get(device, "the matching mempalace extra for your device")
+                logger.warning(
+                    "embedding_device=%r requested but %s is not installed — "
+                    "falling back to CPU. Install %s.",
+                    device,
+                    preferred,
+                    extra,
+                )
         return (["CPUExecutionProvider"], "cpu")
 
     return (requested, device)
