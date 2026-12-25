@@ -84,6 +84,25 @@ def _hermes_dependency_layout(hermes_home: Path) -> tuple:
     return "none", None
 
 
+def _find_hermes():
+    """The ``hermes`` command from an absolute ``PATH`` entry, or None.
+
+    ``shutil.which`` on Windows can also look in the current directory, so a
+    ``hermes`` dropped there by someone else could run. Each result must
+    sit in the ``PATH`` entry that was searched, and relative entries
+    (``.``, ``""``) are skipped.
+    """
+    import shutil
+
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        found = shutil.which("hermes", path=entry)
+        if found and Path(found).parent.resolve() == Path(entry).resolve():
+            return found
+    return None
+
+
 def _hermes_env(hermes_home: Path) -> dict:
     env = dict(os.environ)
     env["HERMES_HOME"] = str(hermes_home)
@@ -168,12 +187,15 @@ def _update_hermes_config_yaml(config_yaml: Path, provider: str) -> tuple:
         return "error", f"Could not update {config_yaml}: {exc}"
 
 
-def _install_dependencies(hermes_home: Path, requirement: str) -> tuple:
+def _install_dependencies(
+    hermes_home: Path, requirement: str, *, provider_set: bool = True
+) -> tuple:
     """Get mempalace into the environment Hermes runs. Returns ``(ok, message)``.
 
     ``ok`` is None when there is nothing to install into yet (no Hermes).
+    ``provider_set`` says whether ``memory.provider`` names mempalace: Hermes'
+    package manager only prepares the active provider's dependencies.
     """
-    import shutil
     import subprocess
 
     layout, python = _hermes_dependency_layout(hermes_home)
@@ -181,7 +203,13 @@ def _install_dependencies(hermes_home: Path, requirement: str) -> tuple:
         # Hermes' provider guide: don't pip-inject into its environment. The
         # plugin declares its dependency and Hermes' package manager adds the
         # active memory provider's declarations to the environment it builds.
-        hermes = shutil.which("hermes")
+        if not provider_set:
+            return False, (
+                "Dependencies not prepared: Hermes only prepares the active memory "
+                "provider's, and memory.provider could not be set in config.yaml. Fix "
+                "config.yaml, then run `hermes pm repair`."
+            )
+        hermes = _find_hermes()
         if hermes is None:
             return False, (
                 "Hermes manages its own dependencies here, but no `hermes` command is on "
@@ -211,15 +239,18 @@ def _install_dependencies(hermes_home: Path, requirement: str) -> tuple:
 
 
 def _export_hermes_sessions(hermes_home: Path, out_dir: Path) -> tuple:
-    """Run ``hermes sessions export``. Returns ``(path or None, note)``."""
-    import shutil
+    """Run ``hermes sessions export``. Returns ``(path or None, problem)``.
+
+    ``problem`` is empty when the export worked or there is no ``state.db``
+    to export; otherwise it says why history in ``state.db`` was not read.
+    """
     import subprocess
 
-    hermes = shutil.which("hermes")
-    if hermes is None:
-        return None, "no `hermes` command on PATH to export state.db with"
     if not (hermes_home / "state.db").exists():
-        return None, f"no {hermes_home / 'state.db'}"
+        return None, ""
+    hermes = _find_hermes()
+    if hermes is None:
+        return None, "no `hermes` command on PATH to run `hermes sessions export` with"
     out = out_dir / "hermes-sessions.jsonl"
     proc = subprocess.run(
         [hermes, "sessions", "export", str(out), "--format", "jsonl"],
@@ -232,7 +263,11 @@ def _export_hermes_sessions(hermes_home: Path, out_dir: Path) -> tuple:
 
 
 def _run_backfill(hermes_home: Path, target) -> tuple:
-    """Backfill Hermes history into ``target``. Returns ``(result or None, notes)``."""
+    """Backfill Hermes history into ``target``.
+
+    Returns ``(result or None, notes, problem)``: ``problem`` is non-empty
+    when history in ``state.db`` could not be read, which fails the install.
+    """
     import tempfile
 
     from mempalace.fsio import make_new_temp_dir, remove_tree_with_retry
@@ -244,9 +279,7 @@ def _run_backfill(hermes_home: Path, target) -> tuple:
     # and delete it afterwards.
     tmp = make_new_temp_dir(tempfile.gettempdir(), "mempalace-hermes-")
     try:
-        export, note = _export_hermes_sessions(hermes_home, Path(tmp))
-        if note:
-            notes.append(f"state.db not read: {note}")
+        export, problem = _export_hermes_sessions(hermes_home, Path(tmp))
 
         def sessions():
             if export is not None:
@@ -255,15 +288,19 @@ def _run_backfill(hermes_home: Path, target) -> tuple:
                 yield from hb.read_sessions_dir(sessions_dir)
 
         if export is None and not sessions_dir.is_dir():
-            notes.append(f"no older session files in {sessions_dir}")
-            return None, notes
+            if not problem:
+                notes.append(
+                    f"nothing to import: no {hermes_home / 'state.db'} and no older "
+                    f"session files in {sessions_dir}"
+                )
+            return None, notes, problem
         collection = hb.open_target_collection(target)
         result = hb.backfill_sessions(sessions(), target, collection=collection)
     finally:
         remove_tree_with_retry(tmp)
-    if result.sessions == 0:
+    if result.sessions == 0 and not problem:
         notes.append("no sessions found in the export or in " + str(sessions_dir))
-    return result, notes
+    return result, notes, problem
 
 
 def cmd_hermes_install(args):
@@ -345,7 +382,9 @@ def cmd_hermes_install(args):
     print(f"  {config_message}")
 
     # 5. Get mempalace into the environment Hermes actually runs.
-    deps_ok, deps_message = _install_dependencies(hermes_home, requirement)
+    deps_ok, deps_message = _install_dependencies(
+        hermes_home, requirement, provider_set=not config_error
+    )
     print(f"  {deps_message}")
     deps_failed = deps_ok is False
 
@@ -360,27 +399,29 @@ def cmd_hermes_install(args):
     # 7. Optional backfill of existing Hermes history.
     backfill_result = None
     backfill_error = False
+    backfill_problem = ""
     do_backfill = False
     if not args.skip_backfill:
         if args.yes:
             do_backfill = True
         else:
-            answer = (
-                input(
+            try:
+                answer = input(
                     f"\nMine existing Hermes conversations (state.db, via `hermes sessions "
                     f"export`, and older files in {hermes_home / 'sessions'}) into "
                     f"{target.palace_path}? [y/N] "
                 )
-                .strip()
-                .lower()
-            )
-            do_backfill = answer in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                # No terminal to answer on (a pipe, CI): take the default.
+                print()
+                answer = ""
+            do_backfill = answer.strip().lower() in ("y", "yes")
         if do_backfill:
             try:
-                backfill_result, notes = _run_backfill(hermes_home, target)
+                backfill_result, notes, backfill_problem = _run_backfill(hermes_home, target)
                 for note in notes:
                     print(f"  Note: {note}")
-                if backfill_result is not None and backfill_result.failed:
+                if backfill_problem or (backfill_result is not None and backfill_result.failed):
                     backfill_error = True
             except Exception as exc:
                 print(f"Backfill error: {exc}")
@@ -409,6 +450,13 @@ def cmd_hermes_install(args):
             )
     elif not do_backfill:
         print("  Backfill skipped")
+    elif not backfill_problem:
+        print("  Backfill: nothing to import")
+    if backfill_problem:
+        print(
+            f"✗ History in {hermes_home / 'state.db'} was not imported: {backfill_problem}. "
+            "Run `mempalace hermes install` again once that is fixed."
+        )
     print()
     print("Next steps:")
     print("  1. mempalace init ~/your-project   (if you haven't already)")

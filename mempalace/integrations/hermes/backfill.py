@@ -358,7 +358,7 @@ def backfill_sessions(
             if verbose:
                 logger.info("  %s — no exchanges", session.origin)
             continue
-        if dry_run or collection is None:
+        if collection is None:
             to_file = segments
         else:
             to_file = _uncovered_segments(
@@ -462,7 +462,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.sessions_dir:
             yield from read_sessions_dir(Path(args.sessions_dir).expanduser())
 
-    collection = None if args.dry_run else open_target_collection(target)
+    if args.dry_run:
+        # Check against what is already filed, but create nothing.
+        from mempalace.palace import get_collection
+
+        try:
+            collection = get_collection(
+                target.palace_path, collection_name=target.collection_name, create=False
+            )
+        except Exception:
+            collection = None
+            logger.info("(no palace yet: every exchange counts as new)")
+    else:
+        collection = open_target_collection(target)
     result = backfill_sessions(
         sessions(),
         target,

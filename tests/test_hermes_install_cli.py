@@ -260,7 +260,7 @@ def test_managed_install_runs_pm_repair_against_that_home(tmp_path, monkeypatch)
         calls.append((cmd, kwargs.get("env", {}).get("HERMES_HOME")))
         return types.SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr("mempalace.cli._find_hermes", lambda: "/usr/bin/hermes")
     monkeypatch.setattr("subprocess.run", fake_run)
     ok, _ = _install_dependencies(tmp_path, "mempalace>=1")
     assert ok is True
@@ -270,13 +270,46 @@ def test_managed_install_runs_pm_repair_against_that_home(tmp_path, monkeypatch)
 def test_managed_install_never_pip_installs(tmp_path, monkeypatch):
     _managed(tmp_path)
     _legacy(tmp_path)
-    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr("mempalace.cli._find_hermes", lambda: None)
     monkeypatch.setattr(
         "subprocess.run", lambda *a, **k: pytest.fail("nothing should run without hermes")
     )
     ok, message = _install_dependencies(tmp_path, "mempalace>=1")
     assert ok is False
     assert "hermes pm repair" in message
+
+
+def test_managed_install_skips_pm_repair_when_the_provider_is_not_set(tmp_path, monkeypatch):
+    """pm repair only prepares the active provider's dependencies, so with
+    config.yaml not updated it would succeed without installing mempalace."""
+    _managed(tmp_path)
+    monkeypatch.setattr("mempalace.cli._find_hermes", lambda: "/usr/bin/hermes")
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: pytest.fail("must not run"))
+    ok, message = _install_dependencies(tmp_path, "mempalace>=1", provider_set=False)
+    assert ok is False
+    assert "memory.provider" in message
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable bits")
+def test_find_hermes_never_takes_one_from_a_relative_path_entry(tmp_path, monkeypatch):
+    from mempalace.cli import _find_hermes
+
+    here = tmp_path / "here"
+    here.mkdir()
+    planted = here / "hermes"
+    planted.write_text("#!/bin/sh\n")
+    planted.chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", ""]))
+    assert _find_hermes() is None
+
+    real_bin = tmp_path / "bin"
+    real_bin.mkdir()
+    real = real_bin / "hermes"
+    real.write_text("#!/bin/sh\n")
+    real.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(real_bin)]))
+    assert _find_hermes() == str(real)
 
 
 def test_legacy_install_pip_installs_into_the_venv(tmp_path, monkeypatch):
@@ -506,6 +539,48 @@ def test_export_rows_follow_hermes_flags_and_summaries_are_never_filed(tmp_path,
     assert "GENERATED_SUMMARY" not in text
 
 
+def test_export_keeps_the_real_text_a_merged_summary_row_carries(tmp_path, palace):
+    from mempalace.integrations.hermes import backfill as hb
+
+    target, col = palace
+    merged = (
+        "[PRIOR CONTEXT — for reference only; not a new message]\nkept question\n"
+        "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n"
+        "[CONTEXT COMPACTION — REFERENCE ONLY] GENERATED_SUMMARY"
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": merged,
+            "active": 1,
+            "compacted": 0,
+            "_compressed_summary": True,
+        },
+        {"role": "assistant", "content": "kept answer", "active": 1, "compacted": 0},
+    ]
+    export = _export(tmp_path / "e.jsonl", [{"id": "s1", "messages": messages}])
+    hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    docs = _docs(col, "hermes-session:s1")
+    assert len(docs) == 1
+    assert "kept question" in docs[0] and "kept answer" in docs[0]
+    assert "GENERATED_SUMMARY" not in docs[0]
+
+
+def test_dry_run_counts_what_is_already_filed(tmp_path, palace, monkeypatch, caplog):
+    import logging
+
+    from mempalace.integrations.hermes import backfill as hb
+
+    target, col = palace
+    export = _export(tmp_path / "e.jsonl", [{"id": "s1", "messages": _turns(("q", "a"))}])
+    hb.backfill_sessions(hb.read_export(export), target, collection=col)
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", target.palace_path)
+    with caplog.at_level(logging.INFO, logger="mempalace.backfill"):
+        assert hb.main(["--export", str(export), "--hermes-home", str(tmp_path), "--dry-run"]) == 0
+    assert "Would file 0 exchanges from 1 sessions (1 already in the palace)" in caplog.text
+    assert len(_docs(col, "hermes-session:s1")) == 1
+
+
 def test_sessions_dir_reads_one_file_per_session_and_skips_non_sessions(tmp_path):
     from mempalace.integrations.hermes import backfill as hb
 
@@ -658,6 +733,8 @@ def test_install_end_to_end_with_a_managed_hermes(tmp_path, monkeypatch, capsys)
         "subprocess.run",
         _guard_pip(__import__("subprocess").run),
     )
+    # A real install has no terminal in CI: answering the prompt must not crash.
+    monkeypatch.setattr("builtins.input", _eof)
 
     args = types.SimpleNamespace(hermes_home=str(home), skip_backfill=False, yes=True)
     cmd_hermes_install(args)  # no SystemExit: everything succeeded
@@ -682,3 +759,48 @@ def _guard_pip(real_run):
         return real_run(cmd, *args, **kwargs)
 
     return run
+
+
+def _eof(*args):
+    raise EOFError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake hermes is a POSIX script")
+def test_install_fails_when_state_db_cannot_be_exported(tmp_path, monkeypatch, capsys):
+    from mempalace.cli import cmd_hermes_install
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    _managed(home)
+    (home / "state.db").touch()
+    (home / "mempalace.json").write_text(json.dumps({"palace_path": str(tmp_path / "palace")}))
+    monkeypatch.delenv("MEMPALACE_PALACE_PATH", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "hermes"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.exit(3 if sys.argv[1] == 'sessions' else 0)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    args = types.SimpleNamespace(hermes_home=str(home), skip_backfill=False, yes=True)
+    with pytest.raises(SystemExit) as exit_info:
+        cmd_hermes_install(args)
+    assert exit_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "was not imported: `hermes sessions export` exited with 3" in out
+
+
+def test_install_without_a_terminal_skips_the_backfill_prompt(tmp_path, monkeypatch, capsys):
+    from mempalace.cli import cmd_hermes_install
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(tmp_path / "palace"))
+    monkeypatch.setattr("builtins.input", _eof)
+    args = types.SimpleNamespace(hermes_home=str(home), skip_backfill=False, yes=False)
+    cmd_hermes_install(args)  # no Hermes yet: nothing failed, nothing to install into
+    out = capsys.readouterr().out
+    assert "Backfill skipped" in out
+    assert "Next steps:" in out
