@@ -172,6 +172,7 @@ def test_light_server_structured_search_keeps_literal_query(monkeypatch, selecto
         ({"include_subagents": "true"}, "'include_subagents' must be a JSON boolean"),
         ({"include_subagents": 1}, "'include_subagents' must be a JSON boolean"),
         ({"include_subagents": None}, "'include_subagents' must be a JSON boolean"),
+        ({"keep_wing": "false"}, "'keep_wing' must be a JSON boolean"),
         ({"include_ignored": '["a"]'}, "'include_ignored' must be a JSON array"),
         ({"include_ignored": [1]}, "'include_ignored[0]' must be a JSON string"),
     ],

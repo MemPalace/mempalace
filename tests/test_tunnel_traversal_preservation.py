@@ -27,13 +27,16 @@ def setup_file(tmp_path, raw):
 
 
 @pytest.mark.parametrize("bad", [None, "legacy", {"id": "broken"}, {"id": 12}])
-def test_traversal_refuses_mixed_records_without_changing_bytes(tmp_path, bad):
+def test_traversal_keeps_malformed_records_unchanged(tmp_path, bad):
     raw = (json.dumps([record(), bad], indent=3) + "\n").encode()
     cfg, path = setup_file(tmp_path, raw)
-    assert graph.record_tunnel_traversal(["valid"], config=cfg) == 0
-    assert path.read_bytes() == raw
-    assert graph.record_tunnel_traversal(["absent"], config=cfg) == 0
-    assert path.read_bytes() == raw
+    for wanted in ("absent", "broken"):
+        assert graph.record_tunnel_traversal([wanted], config=cfg) == 0
+        assert path.read_bytes() == raw
+    assert graph.record_tunnel_traversal(["valid"], config=cfg) == 1
+    saved = json.loads(path.read_bytes())
+    assert saved[0]["access_count"] == 1 and saved[0]["unknown"] == {"keep": [1, 2]}
+    assert saved[1:] == [bad]
     assert not list(path.parent.glob("*.corrupt-*"))
 
 
@@ -76,7 +79,4 @@ def test_delete_parses_once_and_preserves_noop_mixed_bytes(tmp_path, monkeypatch
     raw = json.dumps([record(), None], indent=2).encode()
     path.write_bytes(raw)
     graph.delete_tunnel("absent", config=cfg)
-    assert path.read_bytes() == raw
-    with pytest.raises(OSError):
-        graph.delete_tunnel("valid", config=cfg)
     assert path.read_bytes() == raw

@@ -16,6 +16,12 @@ from __future__ import annotations
 
 from typing import Optional
 
+# Stamped by ``mempalace_update_drawer`` on a mined drawer whose text it replaced:
+# from then on the text is the user's, not the source's. A re-mine leaves such a
+# drawer alone once it was also moved, and drops the stamp when it files the
+# source's text over it.
+REWRITTEN_KEY = "rewritten_at"
+
 PRESERVE = "preserve"
 INDEX_CURRENT = "index_current"
 
@@ -97,3 +103,8 @@ def is_preserved(meta: Optional[dict]) -> bool:
 def owns(owner: str, meta: Optional[dict]) -> bool:
     """Whether ``owner``'s re-file may replace or remove this drawer."""
     return drawer_producer(meta) in _OWNED[owner]
+
+
+def is_mined(meta: Optional[dict]) -> bool:
+    """Whether some miner's re-file may replace or remove this drawer."""
+    return any(owns(owner, meta) for owner in OWNERS)
