@@ -65,6 +65,29 @@ def _exact_source(value):
     return strip_lone_surrogates(value)
 
 
+def _summarize(rows, closet_rows):
+    """Collect retention counts, sample locations and affected wings."""
+    by_class = {"preserve": 0, "index_current": 0, "unknown": 0}
+    sample = []
+    seen = set()
+    affected_wings = set()
+    for _, meta in rows:
+        by_class[retention_class(meta) or "unknown"] += 1
+        stored_wing = meta.get("wing", "")
+        room = meta.get("room", "")
+        if stored_wing:
+            affected_wings.add(stored_wing)
+        key = (stored_wing, room)
+        if key not in seen and len(sample) < 5:
+            seen.add(key)
+            sample.append({"wing": stored_wing, "room": room})
+    for _, meta in closet_rows:
+        if meta.get("wing"):
+            affected_wings.add(meta["wing"])
+
+    return by_class, sample, affected_wings
+
+
 def delete_source(
     palace_path,
     col,
@@ -133,23 +156,7 @@ def delete_source(
         # Nothing matched any candidate; report the exact value requested.
         source = source_file
 
-    by_class = {"preserve": 0, "index_current": 0, "unknown": 0}
-    sample = []
-    seen = set()
-    affected_wings = set()
-    for _, meta in rows:
-        by_class[retention_class(meta) or "unknown"] += 1
-        stored_wing = meta.get("wing", "")
-        room = meta.get("room", "")
-        if stored_wing:
-            affected_wings.add(stored_wing)
-        key = (stored_wing, room)
-        if key not in seen and len(sample) < 5:
-            seen.add(key)
-            sample.append({"wing": stored_wing, "room": room})
-    for _, meta in closet_rows:
-        if meta.get("wing"):
-            affected_wings.add(meta["wing"])
+    by_class, sample, affected_wings = _summarize(rows, closet_rows)
 
     report = {
         "success": True,
