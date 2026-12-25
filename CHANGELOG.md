@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.12.1] — 2026-12-25
+
+Fixes new installs. MemPalace 3.12.0 set no upper limit on `tokenizers`, so
+on Python 3.11 and newer a fresh install picks tokenizers 1.0, and every
+command that embeds text fails. Nothing else changes from 3.12.0.
+
+### Bug Fixes
+
+- **New installs can mine and search again.** tokenizers 1.0 removed
+  `Tokenizer.enable_truncation` and `Tokenizer.enable_padding`, which both
+  chromadb's MiniLM embedder and the EmbeddingGemma path call. The dependency
+  is now `tokenizers>=0.15,<1`. To repair an existing install, upgrade to this
+  version.
+  ([#3236](https://github.com/MemPalace/mempalace/issues/3236),
+  [#3177](https://github.com/MemPalace/mempalace/pull/3177))
+
+---
+
 ## [3.12.0] — 2026-11-09
 
 Mining keeps every byte of your sources, never leaves a file without its
