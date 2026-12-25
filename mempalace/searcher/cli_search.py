@@ -110,6 +110,23 @@ def _print_also_in(hit: dict) -> None:
     print(f"      Also in: {names}{more}")
 
 
+def _cli_initial_fetch(n_results: int, date_window_active: bool) -> int:
+    """Initial vector fetch size for CLI search, respecting the rerank pool floor."""
+    fetch = _candidate_pool_size(n_results, date_window_active)
+    rerank_enabled, rerank_pool = _resolve_rerank_settings()
+    return max(fetch, rerank_pool) if rerank_enabled else fetch
+
+
+def _format_cli_match_line(hit: dict, metric: str) -> str:
+    """Format the ``Match:`` metadata line for a CLI search hit."""
+    vec_sim = round(_distance_to_similarity(hit["distance"], metric), 3)
+    bm25 = hit.get("bm25_score", 0.0)
+    line = f"      Match:  {metric}_sim={vec_sim}  bm25={bm25}"
+    if "rerank_score" in hit:
+        line += f"  rerank={hit['rerank_score']}"
+    return line
+
+
 def _cli_ranked_hits(
     col, query, *, fetch, n_results, where, wing, room, window, metric, stop_words
 ):
@@ -323,7 +340,7 @@ def search(
     where = build_where_filter(wing, room, col=col)
 
     metric = _metric_for_collection(col)
-    fetch = _candidate_pool_size(n_results, date_window_active)
+    fetch = _cli_initial_fetch(n_results, date_window_active)
     while True:
         hits, fetched, skipped = _cli_ranked_hits(
             col,
@@ -351,7 +368,7 @@ def search(
     # Cut before the display limit so a weak match never takes a slot. The
     # pool is nearest-first, so widening it could only add hits past the cutoff.
     hits, dropped = _cli_distance_cutoff(hits, max_distance, metric)
-    hits = hits[:n_results]
+    hits = _apply_cross_encoder_rerank(hits, query, n_results)
     if not hits:
         _print_no_cli_results(query, max_distance, dropped)
         return None
@@ -371,8 +388,6 @@ def search(
     print(f"{'=' * 60}\n")
 
     for i, hit in enumerate(hits, 1):
-        vec_sim = round(_distance_to_similarity(hit["distance"], metric), 3)
-        bm25 = hit.get("bm25_score", 0.0)
         meta = hit["metadata"]
         source = Path(meta.get("source_file", "?")).name
         wing_name = meta.get("wing", "?")
@@ -381,7 +396,7 @@ def search(
         print(f"  [{i}] {wing_name} / {room_name}")
         print(f"      Source: {source}")
         _print_also_in(hit)
-        print(f"      Match:  {metric}_sim={vec_sim}  bm25={bm25}")
+        print(_format_cli_match_line(hit, metric))
         print()
         # Print the verbatim text, indented
         for line in hit["text"].strip().split("\n"):

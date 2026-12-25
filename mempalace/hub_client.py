@@ -39,6 +39,10 @@ SEARCH_SETTINGS = (
     ("hybrid_rank_vector_weight", ("MEMPALACE_HYBRID_VECTOR_WEIGHT",), None),
     ("hybrid_rank_bm25_weight", ("MEMPALACE_HYBRID_BM25_WEIGHT",), None),
     ("hybrid_rank_fusion", ("MEMPALACE_HYBRID_FUSION",), None),
+    ("rerank_enabled", ("MEMPALACE_RERANK_ENABLED",), None),
+    ("rerank_model", ("MEMPALACE_RERANK_MODEL",), None),
+    ("rerank_pool", ("MEMPALACE_RERANK_POOL",), None),
+    ("rerank_max_length", ("MEMPALACE_RERANK_MAX_LENGTH",), None),
     (
         "embedding_api_key",
         ("MEMPALACE_EMBEDDING_API_KEY", "MEMPALACE_EMBEDDING_API_KEY_FILE"),

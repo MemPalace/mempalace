@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in local ONNX cross-encoder reranker.** Search can now re-rank the top
+  deduplicated hybrid candidates with a local ONNX sequence-classification
+  cross-encoder (`mempalace.rerank`) using the `onnxruntime`, `tokenizers`,
+  `huggingface_hub`, and `numpy` packages already in core dependencies — no
+  PyTorch and no external API calls. Disabled by default; enable with
+  `MEMPALACE_RERANK_ENABLED=1` or `"rerank_enabled": true` in `config.json`.
+  Built-in pinned presets are `minilm-l6` (`cross-encoder/ms-marco-MiniLM-L-6-v2`,
+  default) and `minilm-l2` (`cross-encoder/ms-marco-MiniLM-L-2-v2`, faster on
+  CPU), selectable via `MEMPALACE_RERANK_MODEL` / `rerank_model`, along with `rerank_pool`
+  (`MEMPALACE_RERANK_POOL`, default `40`) and `rerank_max_length`
+  (`MEMPALACE_RERANK_MAX_LENGTH`, default `512`). A query with a pair longer
+  than `rerank_max_length`, or any model-load or inference error, logs a
+  one-shot warning and keeps the hybrid-rank order.
+
 ### Bug Fixes
 
 - **`mempalace-native` finds the palace of an XDG install.** `stats`, `bench`
