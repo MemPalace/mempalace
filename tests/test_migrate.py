@@ -236,9 +236,10 @@ def test_migrate_skips_count_on_hnsw_divergence(tmp_path, capsys):
     mock_backend.return_value.get_collection.assert_not_called()
     out = capsys.readouterr().out
     assert "HNSW index diverged" in out
+    assert "Not checked" not in out
 
 
-def test_migrate_dry_run_rebuilds_when_collection_is_readable_but_not_writable(tmp_path, capsys):
+def test_migrate_rebuilds_when_collection_is_readable_but_not_writable(tmp_path, capsys):
     palace_dir = tmp_path / "palace"
     palace_dir.mkdir()
     (palace_dir / "chroma.sqlite3").write_text("db")
@@ -263,15 +264,17 @@ def test_migrate_dry_run_rebuilds_when_collection_is_readable_but_not_writable(t
         patch(
             "mempalace.migrate.extract_drawers_from_sqlite", return_value=drawers
         ) as mock_extract,
+        patch("mempalace.migrate.confirm_destructive_action", return_value=False) as mock_confirm,
     ):
         mock_backend.backend_version.return_value = "1.5.8"
         mock_backend.return_value.get_collection.return_value = fake_col
 
-        result = migrate(str(palace_dir), dry_run=True)
+        result = migrate(str(palace_dir))
 
     out = capsys.readouterr().out
 
-    assert result is True
+    assert result is False
+    mock_confirm.assert_called_once()
     mock_probe.assert_called_once_with(fake_col)
     mock_extract.assert_called_once_with(
         os.path.join(os.path.abspath(os.fspath(palace_dir)), "chroma.sqlite3")
@@ -280,7 +283,6 @@ def test_migrate_dry_run_rebuilds_when_collection_is_readable_but_not_writable(t
     assert "readable by chromadb 1.5.8, but write/delete verification failed" in out
     assert "Rebuilding from SQLite" in out
     assert "Extracted 1 drawers from SQLite" in out
-    assert "DRY RUN" in out
 
 
 _ONE_DRAWER = [{"id": "id1", "document": "doc", "metadata": {"wing": "w", "room": "r"}}]
@@ -571,6 +573,47 @@ def test_migrate_rebuild_keeps_every_palace_file(tmp_path, monkeypatch):
     assert (rollback / "DO_NOT_DELETE").read_text(encoding="utf-8") == "previous rollback"
     assert not list(tmp_path.glob("palace.old.*"))
     assert not list(tmp_path.glob(".mempalace_migrate_*"))
+
+
+def _palace_bytes(palace):
+    """Every path in the palace, with the content of every file.
+
+    ``-shm`` is left out: it is SQLite's shared lock table, which any reader of
+    a WAL database updates, and it holds no data.
+    """
+    return {
+        path.relative_to(palace).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in sorted(palace.rglob("*"))
+        if not path.name.endswith("-shm")
+    }
+
+
+@pytest.mark.parametrize("wal", [False, True], ids=["rollback-journal", "uncheckpointed-wal"])
+def test_migrate_dry_run_changes_no_byte_of_the_palace(tmp_path, capsys, wal):
+    """Un-mocked: opening Chroma alone already rewrites HNSW and marker files."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    _seed_real_palace(palace)
+    live = sqlite3.connect(str(palace / "chroma.sqlite3"))
+    try:
+        if wal:
+            live.execute("PRAGMA journal_mode=WAL")
+            live.execute("PRAGMA wal_autocheckpoint=0")
+            live.execute("CREATE TABLE only_in_wal (v TEXT)")
+            live.commit()
+            assert (palace / "chroma.sqlite3-wal").stat().st_size > 0
+        before = _palace_bytes(palace)
+
+        assert migrate(str(palace), dry_run=True) is True
+
+        assert _palace_bytes(palace) == before
+    finally:
+        live.close()
+
+    out = capsys.readouterr().out
+    assert "Not checked: whether chromadb" in out
+    assert "Would migrate 2 drawers, but only if chromadb" in out
+    assert "No migration needed" not in out
 
 
 def test_count_mismatch_against_the_source_does_not_swap(tmp_path, monkeypatch, capsys):

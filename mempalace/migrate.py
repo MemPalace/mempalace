@@ -293,12 +293,20 @@ def _migrate_locked(palace_path: str, dry_run: bool = False, confirm: bool = Fal
     except Exception:
         capacity_info = {}
 
+    unverified = False
     if capacity_info.get("diverged"):
         print(
             f"\n Palace is NOT readable by chromadb {target_version}: HNSW index diverged from SQLite."
         )
         print(f" ({capacity_info.get('message', 'divergence detected')})")
         print(" Extracting from SQLite directly...")
+    elif dry_run:
+        # The probe below writes a row, and merely opening the palace in Chroma
+        # rewrites the HNSW files and adds marker files. Neither belongs in a
+        # preview, so say what stays unknown and read SQLite only.
+        unverified = True
+        print(f"\n Not checked: whether chromadb {target_version} can read and write this palace.")
+        print(" That test opens and writes to the palace, so a dry run skips it.")
     else:
         probe = ChromaBackend()
         try:
@@ -346,7 +354,14 @@ def _migrate_locked(palace_path: str, dry_run: bool = False, confirm: bool = Fal
 
     if dry_run:
         print("\n  DRY RUN -- no changes made.")
-        print(f"  Would migrate {len(drawers)} drawers.")
+        if unverified:
+            print(
+                f"  Would migrate {len(drawers)} drawers, but only if chromadb {target_version} "
+                "cannot read and write this palace."
+            )
+            print("  Without --dry-run, migrate tests that first and stops there if it can.")
+        else:
+            print(f"  Would migrate {len(drawers)} drawers.")
         return True
 
     if not confirm_destructive_action("Migration", palace_path, assume_yes=confirm):
@@ -550,6 +565,9 @@ def _apply_topics_by_wing_renames(renames):
     tbw = reg.get("topics_by_wing")
     if not isinstance(tbw, dict):
         return
+    # The loader's copy is shallow: this map still belongs to its cache, which
+    # must keep matching the file if the write below fails.
+    tbw = dict(tbw)
     for old, new in renames.items():
         if old not in tbw:
             continue
