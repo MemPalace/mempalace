@@ -593,7 +593,7 @@ def main():
         help=(
             "Also open each index and search it once, in a separate process, to catch damage "
             "that the counts do not show. Opens the palace like a search does; takes a few "
-            "seconds. Exits 1 unless every index answers"
+            "seconds. Exits 1 unless every index answers and has a vector for every row"
         ),
     )
 

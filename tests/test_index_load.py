@@ -4,10 +4,12 @@ The palaces here are real and the check runs in a real child process; conftest
 stubs it for every other module.
 """
 
+import contextlib
 import glob
 import os
 import random
 import shutil
+import sqlite3
 import struct
 import sys
 from pathlib import Path
@@ -38,6 +40,22 @@ def _damage_links(palace, rows=None):
         start = row * element_size + 4
         content[start : start + len(links)] = links
     Path(data).write_bytes(content)
+
+
+def _lose_vectors(palace):
+    """Remove the flushed id map: Chroma then answers from the pending writes alone."""
+    (metadata,) = glob.glob(os.path.join(str(palace), "*", "index_metadata.pickle"))
+    os.remove(metadata)
+
+
+def _add_rows_without_vectors(palace):
+    """Five more drawers whose vectors are in neither the index nor the write log."""
+    with contextlib.closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn, conn:
+        (segment,) = conn.execute("SELECT id FROM segments WHERE scope = 'METADATA'").fetchone()
+        conn.executemany(
+            "INSERT INTO embeddings (segment_id, embedding_id, seq_id) VALUES (?, ?, ?)",
+            [(segment, f"lost{i}", i) for i in range(5)],
+        )
 
 
 @pytest.fixture(scope="module")
@@ -177,6 +195,63 @@ def test_deep_status_does_not_say_ok_for_an_index_that_crashes(palace, capsys):
     assert "repair --mode from-sqlite --archive-existing" in out
 
 
+@pytest.mark.parametrize("lose", [_lose_vectors, _add_rows_without_vectors])
+def test_deep_status_fails_an_index_that_answers_but_lost_vectors(palace, lose, capsys):
+    lose(palace)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _status_cli(palace, deep=True)
+
+    out = capsys.readouterr().out
+    assert exit_info.value.code == 1
+    assert "load check:     OK" in out  # the search alone does not notice
+    assert "status:         INCOMPLETE" in out
+    assert "Vector search cannot return them" in out
+    assert "repair --mode from-sqlite --archive-existing" in out
+
+
+def test_deep_status_measures_the_index_after_the_search(palace, monkeypatch):
+    """Opening a palace can quarantine a segment, so an earlier reading is stale."""
+
+    def search(palace_path, _name):
+        _lose_vectors(palace_path)
+        return IndexLoad("ok")
+
+    monkeypatch.setattr(index_load, "check_index_load", search)
+
+    result = repair.status(str(palace), deep=True)
+
+    assert result["drawers"]["searchable"]["unsearchable_count"] > 0
+    assert result["drawers"]["passed"] is False
+
+
+@pytest.mark.parametrize(("capacity", "passed"), [("ok", True), ("unknown", False)])
+def test_deep_status_uses_the_counts_when_coverage_is_not_measured(
+    palace, monkeypatch, capacity, passed
+):
+    unmeasured = dict.fromkeys(repair.searchable_coverage(str(palace), DRAWERS))
+    counts = dict(repair.hnsw_capacity_status(str(palace), DRAWERS), status=capacity)
+    monkeypatch.setattr(repair, "searchable_coverage", lambda *_: unmeasured)
+    monkeypatch.setattr(repair, "hnsw_capacity_status", lambda *_: counts)
+    monkeypatch.setattr(index_load, "check_index_load", lambda *_, **__: IndexLoad("ok"))
+
+    assert repair.status(str(palace), deep=True)["drawers"]["passed"] is passed
+
+
+def test_deep_status_does_not_blame_closets_that_do_not_exist(palace, monkeypatch, capsys):
+    """A palace that cannot be opened fails the check of every collection."""
+    monkeypatch.setattr(
+        index_load, "check_index_load", lambda *_, **__: IndexLoad("error", "cannot open")
+    )
+
+    with pytest.raises(SystemExit):
+        _status_cli(palace, deep=True)
+
+    out = capsys.readouterr().out
+    assert "Vector search on the drawers index does not work" in out
+    assert out.count("UNUSABLE") == 1
+
+
 def test_deep_status_without_a_verdict_does_not_advise_a_rebuild(palace, monkeypatch, capsys):
     monkeypatch.setattr(
         index_load, "check_index_load", lambda *_, **__: IndexLoad("unverified", "no answer")
@@ -249,10 +324,37 @@ def test_from_sqlite_rebuild_with_a_damaged_index_is_not_complete(
         repair.rebuild_from_sqlite(str(palace), str(rebuilt))
 
     out = capsys.readouterr().out
-    assert "cannot be searched" in error.value.message
+    assert "the rebuilt index is not usable" in error.value.message
     assert "crashed" in error.value.message
     assert f"Source palace is unchanged at: {palace}" in error.value.message
     assert error.value.counts[DRAWERS] == ROWS
+    assert "Rebuild complete" not in out
+
+
+@pytest.mark.parametrize("load", ["real", "unverified"])
+def test_from_sqlite_rebuild_that_lost_vectors_is_not_complete(
+    palace, tmp_path, monkeypatch, capsys, load
+):
+    rebuilt = tmp_path / "rebuilt"
+
+    class ForgettingBackend(ChromaBackend):
+        def close(self):
+            super().close()
+            _lose_vectors(rebuilt)
+
+    monkeypatch.setattr(repair, "ChromaBackend", ForgettingBackend)
+    if load == "unverified":
+        monkeypatch.setattr(
+            index_load, "check_index_load", lambda *_, **__: IndexLoad("unverified", "no answer")
+        )
+
+    with pytest.raises(repair.RebuildCleanupError) as error:
+        repair.rebuild_from_sqlite(str(palace), str(rebuilt))
+
+    out = capsys.readouterr().out
+    assert "vector search cannot return" in error.value.message
+    assert f"of {ROWS:,} rows" in error.value.message
+    assert "loads and answers a search" not in out
     assert "Rebuild complete" not in out
 
 
@@ -285,4 +387,5 @@ def test_legacy_rebuild_without_a_verdict_completes_with_a_warning(palace, monke
 
     out = capsys.readouterr().out
     assert "could not verify that the rebuilt index loads: no answer" in out
+    assert "keep the backup" in out
     assert "Repair complete" in out

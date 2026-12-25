@@ -14,6 +14,11 @@ is not on its path. The full walk is cheap beside opening the index (0.4 s for
 the descent, can still go unnoticed. The query uses a constant vector, so no
 embedding model is loaded.
 
+``ok`` does not mean that every row can be found. HNSW may return fewer rows
+than asked for on a healthy index with many near-identical vectors, so the
+number returned proves nothing; callers compare the stored ids with
+:func:`mempalace.backends.chroma.searchable_coverage` for that.
+
 The child does whatever the first search after it would do, including Chroma's
 own replay of pending writes and MemPalace's quarantine of a segment it knows
 to be corrupt. That is why ``repair-status`` only runs it on request.
@@ -32,7 +37,7 @@ from ._proc import safe_child_env, safe_module_argv
 #: be reported as a problem, and a damaged graph can also make a search loop.
 _TIMEOUT_SECONDS = 300
 
-OK = "ok"  # opened, and a search over all rows answered
+OK = "ok"  # opened, and a search answered; not a claim that no row is missing
 CRASHED = "crashed"  # the process was killed by a native fault
 ERROR = "error"  # Chroma or MemPalace raised an ordinary error
 UNVERIFIED = "unverified"  # no verdict: timed out, could not start, or was killed

@@ -61,7 +61,8 @@ def cmd_repair_status(args):
     """HNSW capacity health check; ``--deep`` also searches each index.
 
     Without ``--deep`` this only reads, and exits 0 whatever it reports. With
-    it, the exit status is 1 unless every index the palace has answered.
+    it, the exit status is 1 unless every index the palace has answered and
+    has a vector for every row.
     """
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     if not _maintenance_requires_chroma(palace_path, "repair-status"):
@@ -72,11 +73,8 @@ def cmd_repair_status(args):
     result = repair_status(palace_path=palace_path, deep=deep)
     if not deep or result.get("status") == "empty":
         return
-    if "drawers" not in result:
-        raise SystemExit(1)
-    drawers, closets = result["drawers"]["load"], result["closets"]["load"]
-    # Closets are optional: a palace may never have built any.
-    if drawers["status"] != "ok" or closets["status"] not in ("ok", "absent"):
+    # Without a readable palace there is no per-index result, and no pass.
+    if not all(result.get(index, {}).get("passed") for index in ("drawers", "closets")):
         raise SystemExit(1)
 
 
@@ -217,7 +215,7 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
     _post_rebuild_cleanup(palace_path, backend=backend, progress=print)
     unusable = _unusable_rebuilt_indexes(palace_path, [collection_name])
     if unusable:
-        print(f"\n  Repair failed: the rebuilt index cannot be searched: {'; '.join(unusable)}")
+        print(f"\n  Repair failed: the rebuilt index is not usable: {'; '.join(unusable)}")
         print(index_read_recovery_guidance())
         print(f"  Backup saved at {backup_path}")
         sys.exit(1)
@@ -426,9 +424,10 @@ def _cmd_regular_repair(args):
             sys.exit(1)
         except RebuildCleanupError:
             # All rows may have landed, but rebuild_from_sqlite deliberately
-            # withholds success until every index answers a search and the FTS5
-            # rebuild, VACUUM, and quick_check are clean. Its exception already
-            # includes the retained destination and archive/source recovery paths.
+            # withholds success until every index answers a search and covers
+            # every row, and the FTS5 rebuild, VACUUM, and quick_check are clean.
+            # Its exception already includes the retained destination and
+            # archive/source recovery paths.
             print("\n  Rebuild cleanup failed -- see recovery details above.")
             sys.exit(1)
         # An empty counts dict is rebuild_from_sqlite's documented signal
