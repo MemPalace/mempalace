@@ -1370,6 +1370,20 @@ class TestWriteTools:
         assert kept.read_text(encoding="utf-8") == original
         assert str(path) in result["error"] and str(kept) in result["error"]
 
+    def test_delete_tunnel_reports_a_row_that_cannot_be_saved(self, monkeypatch, tmp_path):
+        """JSON can hold half of a surrogate pair, which UTF-8 cannot store."""
+        from mempalace import mcp_server, palace_graph
+
+        path = tmp_path / "tunnels.json"
+        original = '[{"id": "gone"}, "\\ud800"]'
+        path.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(palace_graph, "_get_tunnel_file", lambda *a, **kw: str(path))
+
+        result = mcp_server.TOOLS["mempalace_delete_tunnel"]["handler"]("gone")
+
+        assert "surrogates" in result["error"]
+        assert path.read_text(encoding="utf-8") == original
+
     # ── hallway MCP tools (mirror the tunnel pattern) ──
 
     def _seed_hallways(self, monkeypatch, tmp_path):

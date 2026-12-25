@@ -954,7 +954,7 @@ def tool_delete_tunnel(tunnel_id: str):
         return {"error": "tunnel_id is required"}
     try:
         return delete_tunnel(tunnel_id, config=_config)
-    except OSError as e:
+    except (ValueError, OSError) as e:
         return {"error": str(e)}
 
 
