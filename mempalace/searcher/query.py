@@ -60,8 +60,9 @@ def _query_drawers_with_filter_fallback(
     These are degraded retrieval attempts, not index repair or a recall guarantee.
     MCP disables the narrow attempt until its existing reset/retry has run, so
     a partial narrow result cannot suppress that recovery step. Empty recovery
-    pools preserve the error rather than masquerading as an empty successful
-    search. All returned rows are checked against wing, room and source scope.
+    pools advance to the next permitted attempt; only after exhausting those
+    attempts is the error surfaced instead of an empty successful search.
+    All returned rows are checked against wing, room and source scope.
     """
     where = dkwargs.get("where")
     try:
@@ -138,11 +139,12 @@ def _query_drawers_with_filter_fallback(
                     "distances": [fdists],
                     "_filter_fallback": True,
                 }
-            # Do not hide an index error behind a successful empty envelope;
-            # let the caller's existing recovery policy handle it.
-            raise last_err from None
+            # A wide pool dominated by another scope does not rule out the
+            # permitted narrow filtered query. Do not return an empty success
+            # or skip that recovery; the initial MCP gate still forbids it.
+            continue
 
-        # All attempted queries failed; preserve the final error.
+        # Every permitted attempt failed or had no in-scope rows.
         raise last_err from None
 
 

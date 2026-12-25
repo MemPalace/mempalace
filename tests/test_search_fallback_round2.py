@@ -97,11 +97,51 @@ def test_narrow_recovery_keeps_scope_and_id_alignment():
 
 
 def test_wide_success_with_no_survivors_surfaces_original_error():
+    """The initial MCP gate must surface the error before a narrow retry."""
     col = MagicMock()
     col.query.side_effect = [RuntimeError("Error finding id"), _rows("drop")]
     with pytest.raises(RuntimeError, match="Error finding id"):
-        _call(col)
+        _call(col, allow_narrow=False)
     assert col.query.call_count == 2
+
+
+@pytest.mark.parametrize("wide_wings", [(), ("drop",)])
+def test_empty_wide_recovery_tries_permitted_scoped_narrow(wide_wings):
+    col = MagicMock()
+    col.query.side_effect = [
+        RuntimeError("Error finding id"),
+        _rows(*wide_wings),
+        _rows("drop", "keep"),
+    ]
+    result = _call(col)
+    assert result["ids"] == [["d1"]]
+    assert result["_filter_fallback"] is True
+    calls = col.query.call_args_list
+    assert len(calls) == 3
+    assert "where" not in calls[1].kwargs
+    assert calls[2].kwargs["n_results"] == 5
+    assert calls[2].kwargs["where"] == calls[0].kwargs["where"]
+
+
+@pytest.mark.parametrize("wide_wings", [(), ("drop",)])
+def test_exhausted_empty_recovery_preserves_original_error(wide_wings):
+    col = MagicMock()
+    error = RuntimeError("Error finding id")
+    col.query.side_effect = [error, _rows(*wide_wings), _rows("drop")]
+    with pytest.raises(RuntimeError, match="Error finding id") as caught:
+        _call(col)
+    assert caught.value is error
+    assert col.query.call_count == 3
+
+
+def test_empty_wide_then_failed_narrow_preserves_last_error():
+    col = MagicMock()
+    error = RuntimeError("narrow query failed")
+    col.query.side_effect = [RuntimeError("Error finding id"), _rows("drop"), error]
+    with pytest.raises(RuntimeError, match="narrow query failed") as caught:
+        _call(col)
+    assert caught.value is error
+    assert col.query.call_count == 3
 
 
 def test_initial_mcp_gate_does_not_use_narrow_survivor():
@@ -349,3 +389,137 @@ def test_real_chroma_mcp_recovery_reports_only_healthy_query_as_recovered(
     if not healthy_after_reset:
         assert out["distinct_results_truncated"] is True
         assert calls[-1][1] == 3 and calls[-1][2] is not None
+
+
+def _seed_dominant_other_scope(col, scope):
+    """Controlled real retrieval, not an ANN recall or native-corruption test."""
+    from chromadb.api.types import DefaultEmbeddingFunction
+
+    # The suite supplies this deterministic EF. Keep all 63 distinct vectors
+    # on one connected arc: 60 outsiders rank ahead of all three scoped rows.
+    # Identical-vector plateaus do not guarantee exact approximate-search recall.
+    query_axis, other_axis = DefaultEmbeddingFunction()(input=["decision", "orchard"])
+    assert sum(a * b for a, b in zip(query_axis, other_axis)) == 0
+    ratios = [(i + 1) / 100 for i in range(60)] + [0.8, 0.9, 1.0]
+    vectors = [
+        [(a + ratio * b) / (1 + ratio * ratio) ** 0.5 for a, b in zip(query_axis, other_axis)]
+        for ratio in ratios
+    ]
+    selected = {"wing": "keep", "room": "notes", "source_file": "source.txt"}
+    other = dict(selected)
+    other[scope] = "other"
+    outside_ids = [f"outside-{i}" for i in range(60)]
+    selected_ids = ["keep-a", "keep-b", "keep-c"]
+    col.add(
+        ids=outside_ids + selected_ids,
+        documents=["decision"] * 60 + ["decision orchard", "decision harbor", "decision mountain"],
+        metadatas=[dict(other, chunk_index=i) for i in range(60)]
+        + [dict(selected, chunk_index=i) for i in range(3)],
+        embeddings=vectors,
+    )
+    wide = col.query(query_texts=["decision"], n_results=50)
+    assert len(wide["ids"][0]) == 50
+    assert set(wide["ids"][0]) <= set(outside_ids)
+    where = {scope: selected[scope]}
+    narrow = col.query(query_texts=["decision"], n_results=3, where=where)
+    assert set(narrow["ids"][0]) == set(selected_ids)
+    return where, set(selected_ids)
+
+
+@pytest.mark.parametrize("scope", ["wing", "room", "source_file"])
+def test_real_chroma_empty_wide_pool_recovers_with_scoped_narrow(
+    monkeypatch, collection, scope, caplog
+):
+    where, expected = _seed_dominant_other_scope(collection, scope)
+    original_query = collection.query
+    calls = []
+
+    def faulted(**kwargs):
+        calls.append((kwargs["n_results"], kwargs.get("where")))
+        if kwargs.get("where") is not None and kwargs["n_results"] > 3:
+            raise RuntimeError("Error finding id")
+        return original_query(**kwargs)
+
+    monkeypatch.setattr(collection, "query", faulted)
+    result = searcher._query_drawers_with_filter_fallback(
+        collection,
+        {
+            "query_texts": ["decision"],
+            "n_results": 50,
+            "where": where,
+            "include": ["documents", "metadatas", "distances"],
+        },
+        "decision",
+        3,
+        "keep",
+        "notes",
+        "source.txt",
+        allow_narrow=True,
+    )
+    assert set(result["ids"][0]) == expected
+    assert result["_filter_fallback"] is True
+    assert calls == [(50, where), (50, None), (3, where)]
+    assert all(
+        meta["wing"] == "keep" and meta["room"] == "notes" and meta["source_file"] == "source.txt"
+        for meta in result["metadatas"][0]
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("width=50" in message and "0 row(s) survived" in message for message in messages)
+    assert any("width=3" in message and "3 row(s) survived" in message for message in messages)
+
+
+@pytest.mark.parametrize("healthy_after_reset", [True, False])
+def test_real_chroma_mcp_empty_wide_pool_resets_before_narrow_recovery(
+    monkeypatch, config, kg, palace_path, healthy_after_reset
+):
+    from _mcp_server_helpers import _patch_mcp_server
+    from chromadb.api.models.Collection import Collection
+
+    from mempalace import mcp_server
+    from mempalace.palace import get_collection
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    col = get_collection(palace_path, create=True)
+    _, expected = _seed_dominant_other_scope(col, "wing")
+    original_query = Collection.query
+    original_reset = mcp_server._force_chroma_cache_reset
+    resets, calls = [], []
+
+    def reset():
+        original_reset()
+        resets.append(True)
+
+    def faulted(self, *args, **kwargs):
+        if self.name == config.collection_name:
+            calls.append((bool(resets), kwargs["n_results"], kwargs.get("where")))
+            if not resets or not healthy_after_reset:
+                if kwargs.get("where") is not None and kwargs["n_results"] > 3:
+                    raise RuntimeError("Error finding id")
+        return original_query(self, *args, **kwargs)
+
+    monkeypatch.setattr(Collection, "query", faulted)
+    monkeypatch.setattr(mcp_server, "_force_chroma_cache_reset", reset)
+    monkeypatch.setattr(mcp_server, "_refresh_vector_disabled_flag", lambda: None)
+    monkeypatch.setattr(mcp_server, "_vector_disabled", False)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda _: None)
+    out = mcp_server.tool_search(
+        query="decision",
+        wing="keep",
+        room="notes",
+        source_file="source.txt",
+        limit=3,
+        max_distance=2.0,
+    )
+    assert resets == [True]
+    assert [(width, where is not None) for after, width, where in calls if not after] == [
+        (50, True),
+        (50, False),
+    ]
+    assert set(hit["drawer_id"] for hit in out["results"]) == expected
+    assert all(hit["wing"] == "keep" and hit["room"] == "notes" for hit in out["results"])
+    assert (out.get("index_recovered") is True) is healthy_after_reset
+    assert bool(out.get("filter_fallback_used")) is (not healthy_after_reset)
+    after_calls = [(width, where is not None) for after, width, where in calls if after]
+    assert after_calls == (
+        [(50, True)] if healthy_after_reset else [(50, True), (50, False), (3, True)]
+    )
