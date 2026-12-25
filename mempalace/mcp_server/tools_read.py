@@ -918,7 +918,8 @@ def tool_create_tunnel(
     # missing endpoints (empty/non-string names, and create_tunnel's
     # room-existence checks). Catch both so the real reason is surfaced
     # instead of escaping and being wrapped as the opaque "Internal tool
-    # error", mirroring sibling tools.
+    # error", mirroring sibling tools. OSError is a refused write: a tunnel
+    # file that does not parse or cannot be replaced, named in the message.
     try:
         source_wing = sanitize_name(source_wing, "source_wing")
         source_room = sanitize_name(source_room, "source_room")
@@ -934,7 +935,7 @@ def tool_create_tunnel(
             target_drawer_id=target_drawer_id,
             config=_config,
         )
-    except (ValueError, GraphUnavailable) as e:
+    except (ValueError, OSError, GraphUnavailable) as e:
         return {"error": str(e)}
 
 
@@ -951,7 +952,10 @@ def tool_delete_tunnel(tunnel_id: str):
     """Delete an explicit tunnel by its ID."""
     if not tunnel_id or not isinstance(tunnel_id, str):
         return {"error": "tunnel_id is required"}
-    return delete_tunnel(tunnel_id, config=_config)
+    try:
+        return delete_tunnel(tunnel_id, config=_config)
+    except OSError as e:
+        return {"error": str(e)}
 
 
 def tool_list_hallways(wing: str = None, limit: int = 100, offset: int = 0):

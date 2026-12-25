@@ -1349,6 +1349,27 @@ class TestWriteTools:
 
         assert result == {"error": msg}
 
+    @pytest.mark.parametrize("original", ["{broken", '{"a": 1}'])
+    @pytest.mark.parametrize("name", ["mempalace_create_tunnel", "mempalace_delete_tunnel"])
+    def test_refused_tunnel_write_names_the_file(self, monkeypatch, tmp_path, name, original):
+        """A tunnel file that is not a JSON list is a tool error that says where
+        the bytes were kept, not a bare -32000 (#2266)."""
+        from mempalace import mcp_server, palace_graph
+
+        path = tmp_path / "tunnels.json"
+        path.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(palace_graph, "_get_tunnel_file", lambda *a, **kw: str(path))
+        monkeypatch.setattr(palace_graph, "_get_collection", lambda *a, **kw: None)
+        handler = mcp_server.TOOLS[name]["handler"]
+        if name == "mempalace_create_tunnel":
+            result = handler("wing_a", "r1", "wing_b", "r2")
+        else:
+            result = handler("some-id")
+
+        (kept,) = tmp_path.glob("tunnels.json.corrupt-*")
+        assert kept.read_text(encoding="utf-8") == original
+        assert str(path) in result["error"] and str(kept) in result["error"]
+
     # ── hallway MCP tools (mirror the tunnel pattern) ──
 
     def _seed_hallways(self, monkeypatch, tmp_path):
