@@ -748,6 +748,29 @@ def test_stop_hook_queued_checkpoint_leaves_both_markers_to_the_child(tmp_path):
     assert not (tmp_path / "test_last_ingest").exists()
 
 
+def test_stop_hook_in_flight_checkpoint_defers_the_ingest_without_marking_it(tmp_path):
+    """A checkpoint child from an earlier Stop still runs: no second mine is
+    started beside it, and neither marker moves, so the next Stop retries."""
+    data = _stop_data(tmp_path)
+    in_flight = {"drawers_filed": 0, "messages_folded": 0, "checkpoint_in_flight": True}
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=in_flight),
+        patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+    ):
+        _capture_hook_output(hook_stop, data, state_dir=tmp_path)
+    mock_ingest.assert_not_called()
+    assert not (tmp_path / "test_last_save").exists()
+    assert not (tmp_path / "test_last_ingest").exists()
+
+    failed = {"drawers_filed": 0, "messages_folded": 0}
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=failed),
+        patch("mempalace.hooks_cli._ingest_transcript", return_value=True) as mock_ingest,
+    ):
+        _capture_hook_output(hook_stop, data, state_dir=tmp_path)
+    mock_ingest.assert_called_once()
+
+
 @pytest.mark.parametrize("wait", [True, False])
 def test_save_diary_direct_retry_reuses_the_pending_daemon_checkpoint(tmp_path, wait):
     """A checkpoint the daemon timed out on or deferred is still filed later.
