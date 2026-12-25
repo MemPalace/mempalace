@@ -35,4 +35,4 @@ Both approaches give identical functionality. The plugin approach handles server
 
 ## Hooks
 
-Set up [auto-save hooks](/guide/hooks) to ensure memories are saved automatically during long conversations.
+The plugin already wires the [auto-save hooks](/guide/hooks). If you set MemPalace up by hand, add them yourself so memories are saved automatically.

@@ -32,6 +32,22 @@ mempalace mine ~/projects/myapp --limit 100
 mempalace mine ~/projects/myapp --dry-run
 ```
 
+#### Excluding files
+
+To leave files out of a project without touching `.gitignore`, list patterns under `exclude_patterns` in the project's `mempalace.yaml`:
+
+```yaml
+wing: myapp
+exclude_patterns:
+  - docs/generated/      # this directory, from the project root, and all under it
+  - "*.lock.json"        # matching names at any depth
+  - /fixtures            # only at the project root
+```
+
+The syntax is a subset of `.gitignore`: a trailing `/` matches directories only, a leading `/` anchors to the project root, `**` spans directories and `!` re-includes. As in git, `!` cannot re-include a file whose parent directory is excluded. The list applies with `--no-gitignore` too, and `--include-ignored <path>` overrides it for that path.
+
+It applies to projects mode only, not to `--mode convos` or `--mode extract`. Adding a pattern does not remove drawers already filed from matching files.
+
 ### Conversations Mode
 
 Indexes conversation exports from Claude, ChatGPT, Slack, and other tools. Chunks by exchange pair (human + assistant turns).

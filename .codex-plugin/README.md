@@ -52,7 +52,7 @@ The main `$mempalace:mempalace` skill can be invoked with six different subcomma
 
 ## Hooks
 
-The plugin includes auto-save hooks that run on session stop (every 15 messages) and before context compaction, automatically preserving conversation context into your palace.
+The plugin includes auto-save hooks that run on session stop (every 15 messages) and before context compaction, automatically preserving conversation context into your palace. It wires no session-end hook, so a session with fewer than 15 messages that is never compacted is not saved automatically.
 
 Set the `MEMPAL_DIR` environment variable to a directory path to automatically run `mempalace mine` on that directory during each save trigger.
 

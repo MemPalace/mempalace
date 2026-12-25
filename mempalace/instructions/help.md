@@ -71,13 +71,18 @@ AI memory system. Store everything, find anything. Local, free, no API key.
 
 - Stop hook -- Automatically saves memories every 15 messages. Counts human
   messages in the session transcript (skipping command-messages). When the
-  threshold is reached, blocks the AI with a save instruction. Uses
-  ~/.mempalace/hook_state/ to track save points per session. If
-  stop_hook_active is true, passes through to prevent infinite loops.
+  threshold is reached, saves a diary checkpoint and mines the transcript
+  without interrupting the AI. With hooks.silent_save set to false it blocks
+  the AI with a save instruction instead, and passes through when
+  stop_hook_active is true to prevent infinite loops. Uses
+  ~/.mempalace/hook_state/ to track save points per session.
 
-- PreCompact hook -- Emergency save before context compaction. Always blocks
-  with a comprehensive save instruction because compaction means the AI is
-  about to lose detailed context.
+- SessionEnd hook -- One final save, in the background, when a session exits
+  cleanly, so short sessions are not lost. Wired by the Claude Code plugin,
+  not by the Codex one.
+
+- PreCompact hook -- Mines the transcript before context compaction. Never
+  blocks.
 
 Hooks read JSON from stdin and output JSON to stdout. They can be invoked via:
 

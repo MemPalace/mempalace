@@ -240,11 +240,16 @@ these files or samples them for entity detection, and `init` adds them to
 ```yaml
 wing: myproject
 rooms:
-  - backend
-  - frontend
-  - decisions
-palace_path: ~/.mempalace/palace
+  - name: backend
+    description: Files from backend/
+  - name: frontend
+    description: Files from frontend/
+exclude_patterns:        # optional: files to leave out when mining
+  - docs/generated/
+  - "*.lock.json"
 ```
+
+See [Excluding files](/guide/mining#excluding-files) for the pattern syntax.
 
 The project config is the first of `mempalace.yaml`, `mempalace.yml`,
 `mempal.yaml` and `mempal.yml` that exists; `mempal.*` is the legacy name. When

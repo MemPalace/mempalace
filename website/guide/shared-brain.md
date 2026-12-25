@@ -62,6 +62,12 @@ registration file), so plugins and desktop apps join the shared brain — and
 follow a restarted hub — without touching their config. Set
 `MEMPALACE_HUB_FORWARD=0` to opt out.
 
+This discovery works only for agents running under the same user account as
+the hub, because the registration file is in that account's home directory.
+Agents under another account, or outside the hub's container, need the HTTP
+URL and token below; see
+[operating notes](/guide/remote-server#operating-notes).
+
 Local agents that speak HTTP natively can also connect directly to
 `http://127.0.0.1:8765/mcp` with the hub's token. `mempalace serve` prints
 where it stores it (`~/.mempalace/server/<key>/token`):

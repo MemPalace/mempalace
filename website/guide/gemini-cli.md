@@ -1,6 +1,6 @@
 # Gemini CLI
 
-MemPalace works natively with [Gemini CLI](https://github.com/google/gemini-cli), which handles the MCP server and save hooks automatically.
+MemPalace works natively with [Gemini CLI](https://github.com/google/gemini-cli), which can run the MCP server and a save hook before context compression.
 
 ## Prerequisites
 
@@ -84,6 +84,8 @@ Make sure the hook scripts are executable:
 ```bash
 chmod +x hooks/*.sh
 ```
+
+This setup wires no session-end hook, so a session that is never compressed is not saved automatically.
 
 ## Usage
 
