@@ -27,7 +27,7 @@ from collections import defaultdict
 
 from .backups import _uncopyable_reason, copy_palace_dir, prune_backups
 from .config import MempalaceConfig
-from .fsio import atomic_write_json, make_new_temp_dir
+from .fsio import atomic_write_json, make_new_temp_dir, remove_tree_with_retry
 from .timeutil import filename_stamp
 
 
@@ -121,6 +121,12 @@ def _rebuilt_counts_match(source_palace: str, dest_palace: str, counts: dict) ->
             print(f"  ERROR: {name}: source has {expected}, rebuilt {landed}.")
             ok = False
     return ok
+
+
+def _remove_or_report(path: str, what: str) -> None:
+    """Remove a folder migrate made, or name it so it can be deleted by hand."""
+    if not remove_tree_with_retry(path):
+        print(f"  Note: could not remove {what} at {path}; it is safe to delete it by hand.")
 
 
 def _unique_aside_path(palace_path: str) -> str:
@@ -410,9 +416,15 @@ def _migrate_locked(palace_path: str, dry_run: bool = False, confirm: bool = Fal
         except OSError:
             _restore_stale_palace(palace_path, stale_path)
             raise
-        shutil.rmtree(stale_path, ignore_errors=True)
+        _remove_or_report(stale_path, "the previous palace")
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        # The rebuild can leave a Chroma client on the staging palace, and on
+        # Windows its open files keep the folder from being removed.
+        from .palace import _DEFAULT_BACKEND
+        from .repair import _close_chroma_handles
+
+        _close_chroma_handles(temp_palace, backend=_DEFAULT_BACKEND)
+        _remove_or_report(work_dir, "the staging folder")
 
     move_aaak_after_rebuild(palace_path)
     print("\n  Migration complete.")

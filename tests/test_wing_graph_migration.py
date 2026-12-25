@@ -147,7 +147,11 @@ def test_tunnel_pure_rename_preserves_endpoint_details_and_dynamics(graph_config
     expected = deepcopy(original)
     expected["source"]["wing"] = "alpha"
     expected["id"] = palace_graph._canonical_tunnel_id("alpha", room, "beta", room)
-    assert palace_graph._load_tunnels(graph_config) == [expected, untouched, None]
+    # Storage retains opaque entries; the operational view only exposes
+    # traversable records. Verify both contracts instead of filtering the
+    # expected persisted list.
+    assert json.loads(Path(graph_config.tunnel_file).read_text()) == [expected, untouched, None]
+    assert palace_graph._load_tunnels(graph_config) == [expected, untouched]
     before = Path(graph_config.tunnel_file).read_bytes()
     assert palace_graph.rekey_tunnel_wings({"_alpha": "alpha"}, graph_config) == 0
     assert Path(graph_config.tunnel_file).read_bytes() == before
@@ -471,3 +475,78 @@ def test_public_migration_merges_activation_instants_without_rewriting_values(
     expected_pure["source"]["wing"] = "pure"
     expected_pure["id"] = palace_graph._canonical_tunnel_id("pure", "room", "beta", "room")
     assert next(t for t in result if t["source"]["wing"] == "pure") == expected_pure
+
+
+@pytest.mark.parametrize("room", ["room", "topic:memory"])
+def test_tunnel_rename_preserves_opaque_order_and_unknown_fields(graph_config, room):
+    original = _tunnel("_alpha", room, extension={"future": [None, "verbatim", 3]})
+    original["source"]["future_endpoint"] = {"nested": [True, False]}
+    untouched = _tunnel("other", room, unknown_field="leave exactly")
+    records = [None, original, "opaque", 7, ["opaque", {"wing": "_alpha"}], untouched, False]
+    palace_graph._save_tunnels(records, graph_config)
+    assert palace_graph.rekey_tunnel_wings({"_alpha": "alpha"}, graph_config) == 1
+    expected = deepcopy(records)
+    expected[1]["source"]["wing"] = "alpha"
+    expected[1]["id"] = palace_graph._canonical_tunnel_id("alpha", room, "beta", room)
+    path = Path(graph_config.tunnel_file)
+    assert json.loads(path.read_text()) == expected
+    before = path.read_bytes()
+    assert palace_graph.rekey_tunnel_wings({"_alpha": "alpha"}, graph_config) == 0
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "opaque",
+    [
+        {},
+        {"id": "opaque", "source": {"wing": "_alpha"}, "target": {"wing": "beta", "room": "room"}},
+        {"id": "opaque", "source": ["_alpha", "room"], "target": None},
+        {"id": "opaque", "source": {"wing": ["_alpha"], "room": "room"}, "target": {}},
+        {"source": {"wing": "_alpha", "room": "room"}, "target": {"wing": "beta", "room": "room"}},
+    ],
+)
+def test_tunnel_rename_ambiguous_dict_refuses_original_bytes(graph_config, opaque, monkeypatch):
+    path = Path(graph_config.tunnel_file)
+    records = [_tunnel("_alpha"), opaque, None]
+    raw = (json.dumps(records, indent=3) + "\n").encode()
+    path.write_bytes(raw)
+    monkeypatch.setattr(
+        palace_graph, "_save_tunnels", lambda *a, **k: pytest.fail("ambiguous save")
+    )
+    with pytest.raises(OSError, match="Ambiguous tunnel record"):
+        palace_graph.rekey_tunnel_wings({"_alpha": "alpha"}, graph_config)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("renames", [{}, {"_alpha": "_alpha"}, {"absent": "new"}])
+def test_tunnel_rename_opaque_noop_preserves_raw_bytes(graph_config, renames, monkeypatch):
+    path = Path(graph_config.tunnel_file)
+    raw = (json.dumps([None, _tunnel("_alpha"), ["opaque"]], indent=3) + "\n").encode()
+    path.write_bytes(raw)
+    monkeypatch.setattr(palace_graph, "_save_tunnels", lambda *a, **k: pytest.fail("no-op save"))
+    assert palace_graph.rekey_tunnel_wings(renames, graph_config) == 0
+    assert path.read_bytes() == raw
+
+
+def test_tunnel_rename_late_merge_error_preserves_original_bytes(graph_config, monkeypatch):
+    path = Path(graph_config.tunnel_file)
+    # A pure rename is computed first, but a later collision cannot be merged.
+    records = [_tunnel("_pure"), None, _tunnel("_alpha", strength="invalid"), _tunnel("alpha")]
+    raw = (json.dumps(records, indent=3) + "\n").encode()
+    path.write_bytes(raw)
+    monkeypatch.setattr(palace_graph, "_save_tunnels", lambda *a, **k: pytest.fail("partial save"))
+    with pytest.raises(ValueError):
+        palace_graph.rekey_tunnel_wings({"_pure": "pure", "_alpha": "alpha"}, graph_config)
+    assert path.read_bytes() == raw
+
+
+def test_tunnel_rename_does_not_relax_operational_write_validation(graph_config):
+    valid = _tunnel("_alpha")
+    palace_graph._save_tunnels([valid, None], graph_config)
+    path = Path(graph_config.tunnel_file)
+    before = path.read_bytes()
+    assert palace_graph._load_tunnels(graph_config) == [valid]
+    with pytest.raises(OSError, match="Invalid tunnel records"):
+        palace_graph._load_tunnels(graph_config, for_write=True)
+    assert palace_graph.record_tunnel_traversal([valid["id"]], graph_config) == 0
+    assert path.read_bytes() == before

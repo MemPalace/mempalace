@@ -357,6 +357,61 @@ def _resolve_embeddinggemma_batch_size() -> int:
         return _EMBEDDINGGEMMA_BATCH_SIZE
 
 
+def _prepare_tokenizer(tokenizer, *, max_length: int, padding: dict | None = None):
+    """Apply truncation and padding to ``tokenizer`` and return what encodes.
+
+    ``tokenizers`` 0.x configures a ``Tokenizer`` in place with
+    ``enable_truncation`` / ``enable_padding`` and encodes with it directly.
+    1.0 removed those methods and the encode methods from ``Tokenizer``:
+    truncation and padding are properties, and ``Tokenizer.compile()`` builds
+    the ``CompiledTokenizer`` that encodes. Both APIs share the same defaults
+    (``Padding()`` matches a bare ``enable_padding()``; ``Truncation`` matches
+    ``enable_truncation``), so the same arguments give the same token ids and
+    attention masks either way, and stored vectors stay valid across the
+    upgrade.
+
+    ``padding`` holds keyword arguments accepted by both ``enable_padding``
+    and ``tokenizers.Padding`` (``pad_id``, ``pad_token``, ``length``, ...).
+    The returned object has ``encode``, ``encode_batch``, ``token_to_id`` and
+    ``get_vocab_size`` under either version.
+    """
+    padding = padding or {}
+    if hasattr(tokenizer, "enable_padding"):  # tokenizers 0.x
+        tokenizer.enable_truncation(max_length=max_length)
+        tokenizer.enable_padding(**padding)
+        return tokenizer
+
+    from tokenizers import Padding, Truncation
+
+    tokenizer.truncation = Truncation(max_length=max_length)
+    tokenizer.padding = Padding(**padding)
+    return tokenizer.compile()
+
+
+class EmbeddingModelDownloadError(RuntimeError):
+    """The MiniLM model files could not be fetched on first use.
+
+    MiniLM embeds on this machine, but chromadb downloads its ONNX files
+    once, on the first embed, into ``~/.cache/chroma``. On a machine with no
+    route to that host the fetch dies inside httpx, and the caller got a
+    transport traceback that names neither the model nor the directory.
+    Raised for transport failures only: a full disk or a checksum mismatch
+    keeps its own error, since the network advice would be wrong for them.
+    """
+
+    def __init__(self, model_name: str, url: str, download_path, cause: BaseException):
+        self.download_path = str(download_path)
+        self.cause = cause
+        super().__init__(
+            f"Could not download the embedding model {model_name!r}: "
+            f"{type(cause).__name__}: {cause}\n"
+            "MemPalace embeds on this machine, but the model files are fetched once, "
+            f"on first use, from {url} into {self.download_path}. Check the network "
+            "or proxy settings and retry, or copy that directory from a machine that "
+            "already has it."
+        )
+
+
 def _build_ef_class():
     """Subclass ``ONNXMiniLM_L6_V2`` with name ``"default"``.
 
@@ -384,11 +439,47 @@ def _build_ef_class():
         def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol; embed_query routes here
             return super().__call__(as_text_batch(input))
 
+        if hasattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists"):
+            # Private upstream hook: only wrap it while chromadb still has it.
+            # If a release renames it, the override is left out and a failed
+            # first download surfaces as upstream raises it, as before, rather
+            # than shadowing a name upstream no longer calls (or calling a
+            # super() method that no longer exists).
+
+            def _download_model_if_not_exists(self):
+                # Upstream's only network call, made on the first embed of a
+                # machine that has no cached model.
+                import httpx
+
+                try:
+                    super()._download_model_if_not_exists()
+                except httpx.HTTPError as exc:
+                    raise EmbeddingModelDownloadError(
+                        self.MODEL_NAME, self.MODEL_DOWNLOAD_URL, self.DOWNLOAD_PATH, exc
+                    ) from exc
+
         def _forward(self, documents, batch_size=32):
             # Every upstream embed path (__call__, embed_query) runs the
             # session here, so this is the one place to serialize it.
             with _run_guard(self._preferred_providers, self._run_lock):
                 return super()._forward(documents, batch_size)
+
+        @cached_property
+        def tokenizer(self):
+            # Upstream configures its tokenizer with enable_truncation /
+            # enable_padding, which tokenizers 1.0 removed. Same file and the
+            # same settings as upstream (256 tokens, padded to 256 with
+            # [PAD]=0), applied through the version adapter so the vectors
+            # stay identical. Upstream's _forward only calls encode() and
+            # reads .ids / .attention_mask, which a CompiledTokenizer serves.
+            tokenizer = self.Tokenizer.from_file(
+                os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, "tokenizer.json")
+            )
+            return _prepare_tokenizer(
+                tokenizer,
+                max_length=256,
+                padding={"pad_id": 0, "pad_token": "[PAD]", "length": 256},
+            )
 
         @cached_property
         def model(self):
@@ -807,9 +898,9 @@ class EmbeddinggemmaONNX:
                 out_names.index("sentence_embedding") if "sentence_embedding" in out_names else 1
             )
 
-            tokenizer = Tokenizer.from_file(tok_path)
-            tokenizer.enable_padding()
-            tokenizer.enable_truncation(max_length=_EMBEDDINGGEMMA_MAX_LEN)
+            tokenizer = _prepare_tokenizer(
+                Tokenizer.from_file(tok_path), max_length=_EMBEDDINGGEMMA_MAX_LEN
+            )
 
             # Accelerators can compute this graph wrongly rather than refuse
             # it, so an accelerated session has to prove itself before it
