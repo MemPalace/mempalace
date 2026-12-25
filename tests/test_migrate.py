@@ -696,3 +696,84 @@ def test_cmd_migrate_exits_nonzero_when_migration_returns_false(tmp_path):
         patch("mempalace.migrate.migrate", return_value=True),
     ):
         cmd_migrate(args)
+
+
+def _sharing_violation(path):
+    exc = PermissionError(
+        13,
+        "The process cannot access the file because it is being used by another process",
+        str(path),
+    )
+    exc.winerror = 32
+    return exc
+
+
+def test_staging_folder_is_removed_once_a_late_handle_closes(tmp_path, monkeypatch, capsys):
+    """A file still held open for a moment must not leave the staging folder behind."""
+    import shutil as real_shutil
+
+    import mempalace.fsio as fsio
+
+    monkeypatch.setenv("MEMPALACE_MAX_BACKUPS", "4")
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    _seed_real_palace(palace)
+    import mempalace.repair as repair
+
+    real_count = repair.sqlite_drawer_count
+    monkeypatch.setattr(
+        repair,
+        "sqlite_drawer_count",
+        lambda path, name=None: (
+            (real_count(path, name) or 0) + (os.path.abspath(path) == str(palace))
+        ),
+    )
+    real_rmtree = real_shutil.rmtree
+    held = {"left": 2}
+
+    def rmtree(path, *args, **kwargs):
+        if ".mempalace_migrate_" in str(path) and held["left"]:
+            held["left"] -= 1
+            raise _sharing_violation(path)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(fsio.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(fsio.time, "sleep", lambda _s: None)
+    with patch("mempalace.migrate.collection_write_roundtrip_works", return_value=False):
+        assert migrate(str(palace), confirm=True) is False
+
+    assert held["left"] == 0
+    assert not list(tmp_path.glob(".mempalace_migrate_*"))
+    assert "could not remove" not in capsys.readouterr().out
+
+
+def test_a_staging_folder_that_stays_locked_is_named(tmp_path, monkeypatch, capsys):
+    import mempalace.fsio as fsio
+
+    monkeypatch.setenv("MEMPALACE_MAX_BACKUPS", "4")
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    _seed_real_palace(palace)
+    import mempalace.repair as repair
+
+    real_count = repair.sqlite_drawer_count
+    monkeypatch.setattr(
+        repair,
+        "sqlite_drawer_count",
+        lambda path, name=None: (
+            (real_count(path, name) or 0) + (os.path.abspath(path) == str(palace))
+        ),
+    )
+
+    def rmtree(path, *args, **kwargs):
+        raise _sharing_violation(path)
+
+    monkeypatch.setattr(fsio.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(fsio.time, "sleep", lambda _s: None)
+    with patch("mempalace.migrate.collection_write_roundtrip_works", return_value=False):
+        assert migrate(str(palace), confirm=True) is False
+
+    (staging,) = tmp_path.glob(".mempalace_migrate_*")
+    out = capsys.readouterr().out
+    assert f"could not remove the staging folder at {staging}" in out
+    assert "left unchanged" in out

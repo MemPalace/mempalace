@@ -1,10 +1,23 @@
-"""Multi-API concurrent clients for local NInfer servers.
+"""Concurrent clients for a local NInfer (or other OpenAI-compatible) server.
 
-Supports all three local NInfer endpoints with zero extra third-party dependencies:
-1. `http://127.0.0.1:8011/v1/embeddings` (`embeddinggemma-2`, ~900+ docs/sec)
-2. `http://127.0.0.1:8010/v1/rerank` (`ninfer-choice-rerank-v1`)
-3. `http://127.0.0.1:8010/v1/systemone` (`Qwen4-35B-A3B` 0-output-token calibrated decisions)
-4. `http://127.0.0.1:8010/v1/chat/completions` (`Qwen4-35B-A3B` with optional `json_schema` & `reasoning_effort`)
+Uses these endpoints, relative to the configured base URLs, with no third-party
+dependencies:
+1. `/embeddings` on the embedding server
+2. `/rerank` (cross-encoder reranker)
+3. `/systemone` (0-output-token calibrated decisions)
+4. `/chat/completions` (optional `json_schema` and `reasoning_effort`)
+
+Nothing about the server is hard-coded. Base URLs and model names come from the
+CLI flags or from these environment variables; a feature whose URL or model is
+not configured is reported unsupported by `probe()` and skipped, so the
+pipeline falls back to static mode:
+
+- `MEMPALACE_PIPELINE_LLM_URL`: chat, rerank and System One base URL
+- `MEMPALACE_PIPELINE_EMBED_URL`: embeddings base URL
+- `MEMPALACE_PIPELINE_CHAT_MODEL`: chat model (default: first model the server lists)
+- `MEMPALACE_PIPELINE_RERANK_MODEL`: rerank model (rerank is off when unset)
+- `MEMPALACE_PIPELINE_SYSTEMONE_MODEL`: System One model (the gate is off when unset)
+- `MEMPALACE_PIPELINE_EMBED_MODEL`: embedding model (default: first model the server lists)
 """
 
 from __future__ import annotations
@@ -12,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -23,12 +37,20 @@ from typing import Any, Callable, Optional, TypeVar
 
 logger = logging.getLogger("tools.pipeline.ninfer")
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8010/v1"
-DEFAULT_EMBED_URL = "http://127.0.0.1:8011/v1"
-DEFAULT_CHAT_MODEL = "Qwen4-35B-A3B"
-DEFAULT_RERANK_MODEL = "ninfer-choice-rerank-v1"
-DEFAULT_SYSTEMONE_MODEL = "jev-latest"
-DEFAULT_EMBED_MODEL = "embeddinggemma-2"
+LLM_URL_ENV = "MEMPALACE_PIPELINE_LLM_URL"
+EMBED_URL_ENV = "MEMPALACE_PIPELINE_EMBED_URL"
+CHAT_MODEL_ENV = "MEMPALACE_PIPELINE_CHAT_MODEL"
+RERANK_MODEL_ENV = "MEMPALACE_PIPELINE_RERANK_MODEL"
+SYSTEMONE_MODEL_ENV = "MEMPALACE_PIPELINE_SYSTEMONE_MODEL"
+EMBED_MODEL_ENV = "MEMPALACE_PIPELINE_EMBED_MODEL"
+
+
+def _setting(value: Optional[str], env_name: str) -> str:
+    """An explicit argument wins; otherwise the environment; otherwise empty."""
+    if value is not None:
+        return value.strip()
+    return os.environ.get(env_name, "").strip()
+
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -125,17 +147,17 @@ def cosine_top_k(
 
 
 class EmbeddingClient:
-    """Fast batched client for local `embeddinggemma-2` (`http://127.0.0.1:8011/v1`)."""
+    """Fast batched client for a local OpenAI-compatible `/embeddings` server."""
 
     def __init__(
         self,
-        base_url: str = DEFAULT_EMBED_URL,
-        model: str = DEFAULT_EMBED_MODEL,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
         batch_size: int = 64,
         timeout_seconds: float = 20.0,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+        self.base_url = _setting(base_url, EMBED_URL_ENV).rstrip("/")
+        self.model = _setting(model, EMBED_MODEL_ENV)
         self.batch_size = max(1, batch_size)
         self.timeout_seconds = timeout_seconds
         self._probe_cache: Optional[EmbedProbeResult] = None
@@ -163,6 +185,13 @@ class EmbeddingClient:
 
     def probe(self, force: bool = False) -> EmbedProbeResult:
         if self._probe_cache is not None and not force:
+            return self._probe_cache
+        if not self.base_url:
+            self._probe_cache = EmbedProbeResult(
+                ok=False,
+                base_url="",
+                error=f"no embedding URL configured (--embed-url or {EMBED_URL_ENV})",
+            )
             return self._probe_cache
         t0 = time.perf_counter()
         try:
@@ -220,21 +249,21 @@ class EmbeddingClient:
 
 
 class NInferClient:
-    """Client for local NInfer OpenAI-compatible chat + rerank + System One server."""
+    """Client for a local NInfer OpenAI-compatible chat + rerank + System One server."""
 
     def __init__(
         self,
-        base_url: str = DEFAULT_BASE_URL,
-        chat_model: str = DEFAULT_CHAT_MODEL,
-        rerank_model: str = DEFAULT_RERANK_MODEL,
-        systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
+        base_url: Optional[str] = None,
+        chat_model: Optional[str] = None,
+        rerank_model: Optional[str] = None,
+        systemone_model: Optional[str] = None,
         workers: int = 4,
         timeout_seconds: float = 60.0,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.chat_model = chat_model
-        self.rerank_model = rerank_model
-        self.systemone_model = systemone_model
+        self.base_url = _setting(base_url, LLM_URL_ENV).rstrip("/")
+        self.chat_model = _setting(chat_model, CHAT_MODEL_ENV)
+        self.rerank_model = _setting(rerank_model, RERANK_MODEL_ENV)
+        self.systemone_model = _setting(systemone_model, SYSTEMONE_MODEL_ENV)
         self.workers = max(1, workers)
         self.timeout_seconds = timeout_seconds
         self.stats = NInferStats()
@@ -264,6 +293,13 @@ class NInferClient:
         """Auto-probe `/v1/models`, `/v1/rerank`, and `/v1/systemone` safely."""
         if self._probe_cache is not None and not force:
             return self._probe_cache
+        if not self.base_url:
+            self._probe_cache = NInferProbeResult(
+                ok=False,
+                base_url="",
+                error=f"no LLM URL configured (--ninfer-url or {LLM_URL_ENV})",
+            )
+            return self._probe_cache
 
         t0 = time.perf_counter()
         try:
@@ -271,9 +307,11 @@ class NInferClient:
             model_ids = [
                 m["id"] for m in models_resp.get("data", []) if isinstance(m, dict) and "id" in m
             ]
-            supports_chat = self.chat_model in model_ids or len(model_ids) > 0
+            if not self.chat_model and model_ids:
+                self.chat_model = model_ids[0]
+            supports_chat = bool(self.chat_model and model_ids)
             supports_rerank = False
-            if self.rerank_model in model_ids:
+            if self.rerank_model and self.rerank_model in model_ids:
                 try:
                     rr = self._request_json(
                         "/rerank",
@@ -290,6 +328,8 @@ class NInferClient:
 
             supports_systemone = False
             try:
+                if not self.systemone_model:
+                    raise LookupError("no System One model configured")
                 s1 = self._request_json(
                     "/systemone",
                     {
@@ -330,7 +370,7 @@ class NInferClient:
         documents: list[str],
         top_n: int = 5,
     ) -> list[tuple[int, float]]:
-        """Score candidate documents with `ninfer-choice-rerank-v1`. Returns [(doc_index, score)]."""
+        """Score candidate documents with the rerank model. Returns [(doc_index, score)]."""
         if not documents:
             return []
         t0 = time.perf_counter()
@@ -409,7 +449,7 @@ class NInferClient:
         reasoning_effort: Optional[str] = "none",
         response_schema: Optional[dict[str, Any]] = None,
     ) -> Any:
-        """Call local `Qwen4-35B-A3B` with optional constrained `json_schema` and `reasoning_effort`."""
+        """Call the chat model with optional constrained `json_schema` and `reasoning_effort`."""
         t0 = time.perf_counter()
         payload: dict[str, Any] = {
             "model": self.chat_model,

@@ -80,11 +80,11 @@ from .miner import (
     chunk_text,
     detect_room,
     load_config,
+    should_skip_dir,
 )
 from .palace import (
     MINE_ABORTS,
     NORMALIZE_VERSION,
-    SKIP_DIRS,
     _validate_palace_fts5_after_mine,
     file_already_mined,
     get_collection,
@@ -455,7 +455,8 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
     """Walk ``directory`` recursively and return supported files, sorted.
 
     Skips:
-      - Hidden / build directories listed in ``palace.SKIP_DIRS``
+      - Directories ``miner.should_skip_dir`` skips (``palace.SKIP_DIRS``,
+        Python environments recognised by their contents, ...)
       - Filenames listed in ``_SKIP_FILENAMES`` (.DS_Store etc.)
       - Symlinks (prevents circular links / processing the same file via
         multiple paths; mirrors ``miner.py`` and ``convo_miner.py``)
@@ -474,14 +475,16 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
 
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        # Mutate dirnames in place to prune the walk. Uses the shared
-        # palace.SKIP_DIRS constant so this stays in sync with the other
-        # miners' skip set.
+        # Mutate dirnames in place to prune the walk. Uses the project
+        # miner's should_skip_dir so both mine modes skip the same
+        # directories.
         # os.walk does not follow symlinked directories, but on Windows it
         # descends into NTFS junctions (os.path.islink is False for them), so
         # prune those too.
         dirnames[:] = [
-            d for d in dirnames if d not in SKIP_DIRS and not _is_junction(Path(dirpath) / d)
+            d
+            for d in dirnames
+            if not should_skip_dir(Path(dirpath) / d) and not _is_junction(Path(dirpath) / d)
         ]
         for name in filenames:
             if name in _SKIP_FILENAMES:

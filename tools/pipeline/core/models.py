@@ -195,7 +195,7 @@ class TriageLinkResult:
     linked_issue: Optional[int] = None
     duplicate_of: Optional[int] = None
     cluster_id: str = ""
-    triage_verdict: str = "READY"  # READY | DUPLICATE | ALREADY_FIXED | NEEDS_REPAIR | ESCALATE_NEON | REJECT | NEEDS_INFO
+    triage_verdict: str = "READY"  # READY | DUPLICATE | ALREADY_FIXED | NEEDS_REPAIR | ESCALATE_REVIEW | REJECT | NEEDS_INFO
     confidence: float = 0.0
     reason: str = ""
     target_files: list[str] = field(default_factory=list)
@@ -229,7 +229,7 @@ class WaveItem:
     impacted_tests: list[str] = field(default_factory=list)
     co_author: str = ""
     closes_issues: list[int] = field(default_factory=list)
-    needs_neon: bool = False
+    needs_review: bool = False
     notes: str = ""
 
 
@@ -243,5 +243,5 @@ class SubsystemWave:
     touched_files: list[str] = field(default_factory=list)
     impacted_tests: list[str] = field(default_factory=list)
     estimated_ci_minutes_saved: float = 0.0
-    neon_review_required: bool = False
+    review_required: bool = False
     pairwise_conflicts_avoided: int = 0

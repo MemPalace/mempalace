@@ -105,6 +105,7 @@ def _read_open_failure(exc: Exception) -> str:
 
 # Wall-clock budget for the whole recent-memories fetch, retries and read
 # time included. Wake-up runs inside hooks with a 500 ms limit.
+_HOOK_BUDGET = 0.5
 _RECENT_READ_BUDGET = 0.3
 _READ_ATTEMPTS = 3
 _READ_RETRY_DELAY = 0.05
@@ -129,7 +130,7 @@ _inflight_reader: "threading.Thread | None" = None
 _inflight_guard = threading.Lock()
 
 
-def _read_before(deadline, read):
+def _read_before(deadline, read, previous_error=None):
     """``read()``, but stop waiting for it at ``deadline`` (``None``: inline).
 
     A read blocked in SQLite's busy timeout cannot be interrupted, so a
@@ -141,6 +142,9 @@ def _read_before(deadline, read):
         return read()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
+        # Backoff or scheduling used up the retry window. No read is stuck.
+        if previous_error is not None:
+            raise previous_error
         raise TimeoutError("the palace read did not finish within the wake-up budget")
     box = {}
 
@@ -156,7 +160,7 @@ def _read_before(deadline, read):
         worker = threading.Thread(target=run, name="mempalace-recent-read", daemon=True)
         _inflight_reader = worker
         worker.start()
-    worker.join(remaining)
+    worker.join(max(0, deadline - time.monotonic()))
     if worker.is_alive():
         raise TimeoutError("the palace read did not finish within the wake-up budget")
     if "error" in box:
@@ -170,16 +174,19 @@ def _read_with_retry(read, deadline, no_retry: tuple):
     Errors in ``no_retry`` (a missing capability or palace) and a timed-out
     read are not retried; they will not change on a second try.
     """
+    previous_error = None
     for attempt in range(_READ_ATTEMPTS):
         try:
-            return _read_before(deadline, read)
+            return _read_before(deadline, read, previous_error)
         except (TimeoutError,) + no_retry:
             raise
-        except Exception:
-            remaining = _READ_RETRY_DELAY if deadline is None else deadline - time.monotonic()
-            if attempt == _READ_ATTEMPTS - 1 or remaining <= 0:
+        except Exception as exc:
+            if attempt == _READ_ATTEMPTS - 1:
                 raise
-            time.sleep(min(_READ_RETRY_DELAY, remaining))
+            if deadline is not None and time.monotonic() + _READ_RETRY_DELAY >= deadline:
+                raise
+            previous_error = exc
+            time.sleep(_READ_RETRY_DELAY)
 
 
 def fetch_recent_window(
@@ -438,13 +445,13 @@ class Layer1:
         self.palace_path = palace_path or cfg.palace_path
         self.wing = wing
 
-    def _fetch_candidates(self, col) -> tuple[list, list]:
+    def _fetch_candidates(self, col, *, budget=None) -> tuple[list, list]:
         """The L1 candidate window: the MAX_SCAN most recently filed drawers."""
-        # Passed explicitly so both L1 paths read the budget at call time, as
-        # _fetch_top does; fetch_recent_window's default is fixed at import.
-        return fetch_recent_window(
-            col, wing=self.wing, max_scan=self.MAX_SCAN, budget=_RECENT_READ_BUDGET
-        )
+        # The budget is read at call time, as _fetch_top does; a default
+        # bound here or in fetch_recent_window would be fixed at import.
+        if budget is None:
+            budget = _RECENT_READ_BUDGET
+        return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN, budget=budget)
 
     def _fetch_top(self, reader) -> list:
         """``(metadata, document)`` of the drawers L1 shows, best first.
@@ -485,10 +492,13 @@ class Layer1:
         """Pull top drawers from the palace and format as compact L1 text."""
         # Both opens run on this thread, outside the read budget, so a broken
         # install (an ImportError while loading the backend) fails wake-up
-        # here whatever the timing.
+        # here whatever the timing. The hook budget counts read time only: a
+        # cold open can take longer than the whole budget on its own.
         top = None
+        fallback_budget = _RECENT_READ_BUDGET
         reader = _open_recent_reader(self.palace_path)
         if reader is not None:
+            read_started = time.monotonic()
             try:
                 top = self._fetch_top(reader)
             except ImportError:
@@ -496,8 +506,14 @@ class Layer1:
             except TimeoutError as exc:
                 # The budget is spent; a second read would only overrun it.
                 return f"## L1 — {recent_read_failure(exc)}"
-            except Exception:
-                pass  # the reader could not answer: open the collection
+            except Exception as exc:
+                # A failed reader and the collection must not each spend the
+                # read budget: the collection gets what the hook has left.
+                fallback_budget = min(
+                    _RECENT_READ_BUDGET, _HOOK_BUDGET - (time.monotonic() - read_started)
+                )
+                if fallback_budget <= 0:
+                    return f"## L1 — {recent_read_failure(exc)}"
 
         if top is None:
             try:
@@ -509,7 +525,7 @@ class Layer1:
                 return message if message.startswith("## ") else f"## L1 — {message}"
 
             try:
-                docs, metas = self._fetch_candidates(col)
+                docs, metas = self._fetch_candidates(col, budget=fallback_budget)
             except ImportError:
                 raise  # a broken install, not a palace read: fail like develop did
             except Exception as exc:

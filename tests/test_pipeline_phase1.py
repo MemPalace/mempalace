@@ -212,7 +212,7 @@ def test_dedupe_linker_and_wave_planner_split_conflicting_prs(tmp_path: Path):
 
     class _FakeNInfer:
         def probe(self):
-            return NInferProbeResult(ok=False, base_url="http://127.0.0.1:8010/v1")
+            return NInferProbeResult(ok=False, base_url="http://llm.invalid/v1")
 
     prs = [
         BacklogPR(
