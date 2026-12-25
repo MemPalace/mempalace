@@ -45,7 +45,6 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -836,12 +835,14 @@ class KnowledgeGraph:
 
         A fact with a known end that is still ahead can be ended earlier. An
         end that has passed is never changed, and no fact is extended.
+        ``ended`` defaults to the current UTC instant, so the fact stops being
+        current at once; a date without a time ends it when that UTC day ends.
 
         Returns the number of active triples that were ended. ``0`` means no
         active fact matched, so nothing changed.
         """
         pred = predicate.lower().replace(" ", "_")
-        ended = sanitize_iso_temporal(ended or date.today().isoformat(), "ended")
+        ended = sanitize_iso_temporal(ended or utc_now_z(), "ended")
 
         with self._lock, self._write_txn() as conn:
             sub_id = self._resolve_entity_id(conn, subject)
@@ -955,7 +956,7 @@ class KnowledgeGraph:
             # One that only starts later would leave a gap with no current value.
             existing = conn.execute(
                 "SELECT id FROM triples "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL "
+                "WHERE subject=? AND predicate=? AND object=? AND COALESCE(valid_to, '') = '' "
                 f"AND (valid_from IS NULL OR {_sql_temporal_start_expr('valid_from')} <= ?)",
                 (sub_id, pred, new_id, boundary),
             ).fetchone()

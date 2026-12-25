@@ -345,7 +345,7 @@ Mark a fact as no longer true. A fact with a known future end can be ended earli
 | `subject` | string | **Yes** | Entity |
 | `predicate` | string | **Yes** | Relationship |
 | `object` | string | **Yes** | Connected entity |
-| `ended` | string | No | When it stopped being true (default: today) |
+| `ended` | string | No | When it stopped being true (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; default: now UTC). A date without a time ends the fact when that UTC day ends. |
 
 **Returns:** `{ success, fact, ended }`
 

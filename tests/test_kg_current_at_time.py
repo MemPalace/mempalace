@@ -125,6 +125,49 @@ def test_invalidate_ends_a_fact_before_its_known_end(at, kg, ended):
     assert (again["success"], again["matched"]) == (False, 0)
 
 
+@pytest.mark.parametrize("now", [NOON, EAST_2_JUNE, WEST_1_JUNE])
+@pytest.mark.parametrize("known_end", [None, "2099-01-01"])
+@pytest.mark.parametrize("caller", ["python", "mcp", "hermes"])
+def test_a_fact_ended_without_a_date_stops_being_current_at_once(
+    at, kg, tmp_path, monkeypatch, now, known_end, caller
+):
+    mcp_server = at(now)
+    kg.add_triple("Ann", "husband", "Bob", valid_from="2020-01-01", valid_to=known_end)
+
+    if caller == "python":
+        assert kg.invalidate("Ann", "husband", "Bob") == 1
+    elif caller == "mcp":
+        result = mcp_server.tool_kg_invalidate("Ann", "husband", "Bob")
+        assert (result["matched"], result["ended"]) == (1, now)
+    else:
+        from mempalace.integrations import hermes
+
+        monkeypatch.setattr(hermes, "utc_now_z", lambda: now)
+        provider = hermes.MempalaceProvider()
+        monkeypatch.setattr(provider, "_kg_db_path", lambda: kg.db_path)
+        result = provider._tool_kg_invalidate("Ann", "husband", "Bob")
+        assert (result["matched"], result["ended"]) == (1, now)
+
+    assert _windows(kg, "Bob") == [("2020-01-01", now)]
+    result = mcp_server.tool_kg_query("Ann")
+    assert result["active_facts"] == []
+    assert [f["current"] for f in result["historical_facts"]] == [False]
+    assert [f["current"] for f in kg.timeline("Ann")] == [False]
+    stats = kg.stats()
+    assert (stats["current_facts"], stats["expired_facts"]) == (0, 1)
+    claim = {"subject": "Ann", "predicate": "brother", "object": "Bob", "span": "Ann is ..."}
+    assert _kg_issues(kg, [claim]) == []
+
+
+def test_invalidate_without_a_date_refuses_a_fact_whose_utc_day_has_not_begun(at, kg):
+    # In UTC+9 the local date is already 2 June, but in UTC it is still 1 June.
+    at(EAST_2_JUNE)
+    kg.add_triple("Ann", "has", "Licence", valid_from="2026-06-02")
+    with pytest.raises(ValueError, match="is before valid_from='2026-06-02'"):
+        kg.invalidate("Ann", "has", "Licence")
+    assert kg.invalidate("Ann", "has", "Licence", ended="2026-06-02") == 1
+
+
 @pytest.mark.parametrize(
     "now, local_date, still_current",
     [(EAST_2_JUNE, "2026-06-02", True), (WEST_1_JUNE, "2026-06-01", False)],
@@ -211,6 +254,26 @@ def test_supersede_still_reuses_a_successor_that_covers_the_boundary(at, kg, sta
     existing = kg.add_triple("Ann", "works_at", "New", valid_from=starts)
     assert kg.supersede("Ann", "works_at", "Old", "New") == existing
     assert len(kg.query_entity("Ann")) == 2
+
+
+def test_supersede_reuses_an_open_successor_with_a_blank_end(at, kg):
+    at(NOON)
+    existing = kg.add_triple("Ann", "works_at", "New", valid_from="2020-01-01")
+    kg._conn().execute("UPDATE triples SET valid_to=''")
+    kg.add_triple("Ann", "works_at", "Old", valid_from="2020-01-01")
+    assert kg.supersede("Ann", "works_at", "Old", "New") == existing
+    assert _current(kg) == ["New"]
+
+
+def test_ending_a_successor_leaves_its_planned_later_period(at, kg):
+    at(NOON)
+    kg.add_triple("Ann", "works_at", "Old", valid_from="2020-01-01")
+    kg.add_triple("Ann", "works_at", "New", valid_from="2099-01-01")
+    kg.supersede("Ann", "works_at", "Old", "New")
+    assert kg.invalidate("Ann", "works_at", "New") == 1
+    assert _current(kg) == []
+    assert _windows(kg, "New") == [(NOON, NOON), ("2099-01-01", None)]
+    assert [f["object"] for f in kg.query_entity("Ann", as_of="2100-01-01")] == ["New"]
 
 
 def test_supersede_at_a_future_date_can_be_brought_forward(at, kg):

@@ -66,7 +66,6 @@ import re
 import threading
 import time
 from collections import deque
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -90,6 +89,7 @@ from mempalace.palace import MineAlreadyRunning, get_collection
 from mempalace.query_sanitizer import sanitize_query, sanitizer_report
 from mempalace.search_util import build_where_filter
 from mempalace.searcher import search_memories
+from mempalace.timeutil import utc_now_z
 
 # When this plugin is loaded by Hermes, ``agent.memory_provider`` is on the
 # import path. When mempalace's own test suite imports this module (or a tool
@@ -1548,7 +1548,7 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
             ended = sanitize_iso_temporal(ended, "ended")
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
-        resolved_ended = ended or date.today().isoformat()
+        resolved_ended = ended or utc_now_z()
         kg = KnowledgeGraph(db_path=self._kg_db_path())
         try:
             matched = kg.invalidate(subject, predicate, obj, ended=resolved_ended)
