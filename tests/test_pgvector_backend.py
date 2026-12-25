@@ -1,9 +1,11 @@
 import json
 import os
+import re
 import sys
 import threading
 import types
-from hashlib import sha256
+import unicodedata
+from hashlib import md5, sha256
 
 import pytest
 from _backend_conformance import (
@@ -12,6 +14,7 @@ from _backend_conformance import (
     assert_where_filters_conform,
     assert_write_batch_validated,
 )
+from _lexical_judge import expected_hits as _full_read
 
 from mempalace.backends import (
     BackendError,
@@ -24,15 +27,18 @@ from mempalace.backends import (
 )
 from mempalace.backends._filters import matches_where
 from mempalace.backends._remote_common import as_vector_array
-from mempalace.backends.base import UnsupportedCapabilityError
+from mempalace.backends.base import UnsupportedCapabilityError, UnsupportedFilterError
 from mempalace.backends.pgvector import (
     PgVectorBackend,
+    _case_forms,
     _PgVectorClient,
     _PgVectorConfig,
     _shared_namespace_key,
     _shared_namespace_slug,
+    _token_pattern,
     _vector_distance,
 )
+from mempalace.lexical import tokenize
 
 
 def _utc_form(value) -> bool:
@@ -45,6 +51,10 @@ def _sql_text_key(value) -> tuple:
     if not isinstance(value, str) or not value:
         return (0, "")
     return (1, value)
+
+
+# A server that lowercases nothing itself, as the C locale does outside ASCII.
+_PYTHON_FORMS = _case_forms({})
 
 
 class _FakePgVectorClient:
@@ -64,6 +74,10 @@ class _FakePgVectorClient:
         self.scroll_calls: list = []
         self.id_lookups: list = []
         self.facet_calls: list = []
+        self.lexical_calls: list = []
+        self.lexical_fetched: list = []
+        # False stands for a table made before the token count columns.
+        self.token_counts = True
         _FakePgVectorClient.instances.append(self)
 
     def ping(self):
@@ -92,6 +106,20 @@ class _FakePgVectorClient:
     def _filtered(self, table, where):
         rows = list(self.tables.get(table, {"rows": {}})["rows"].values())
         return [row for row in rows if matches_where(row.get("metadata") or {}, where)]
+
+    def has_token_counts(self, table):
+        return self.token_counts and table in self.tables
+
+    def lexical_candidates(self, table, *, tokens, where):
+        self.lexical_calls.append((tokens, where))
+        rows = self._filtered(table, where)
+        # Python's ``re`` reads the pattern as Postgres does. What the server
+        # really matches is covered by test_live_pgvector_conformance.py.
+        matching = [
+            row for row in rows if re.search(_token_pattern(tokens, _PYTHON_FORMS), row["document"])
+        ]
+        self.lexical_fetched.append([row["id"] for row in matching])
+        return matching, len(rows), sum(len(tokenize(row["document"])) for row in rows)
 
     def query_rows(self, table, *, vector, limit, where, with_embedding):
         self.query_calls.append(where)
@@ -2114,3 +2142,405 @@ def test_execute_retry_covers_executemany(monkeypatch):
     client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
     client._execute("INSERT ...", [(1,), (2,)], many=True)
     assert len(handed_out) == 2
+
+
+# ---------------------------------------------------------------------------
+# Lexical filter pushdown
+# ---------------------------------------------------------------------------
+
+# Words whose lowercase form differs between Python and a Postgres locale, and
+# text the server never holds as it was written.
+_LEXICAL_DOCUMENTS = {
+    "sigma": "\u039f\u0394\u039f\u03a3 \u0391\u0398\u0397\u039d\u0391",
+    "sigma_dot": "\u039f\u0394\u039f\u03a3.x",
+    "french": "\u00c9COLE et caf\u00e9",
+    "dotted_i": "SK\u0130 resort",
+    "capital_i": "INDEX file",
+    "kelvin": "300 \u212aelvin",
+    "angstrom": "one \u212bngstrom",
+    "russian": "\u0421\u0415\u0420\u0412\u0415\u0420 down",
+    "chinese": "\u8bb0\u5fc6\u5bab\u6bbf\u7b14\u8bb0 alpha",
+    "japanese": "\u6771\u4eac\u3067\u4f1a\u8b70",
+    "arabic": "\u0642\u0635\u0631 \u0627\u0644\u0630\u0627\u0643\u0631\u0629",
+    "nul": "ab\x00cd \udc80 efgh",
+    "under": "def foo_bar(): pass",
+    "path": "open /etc/nginx/nginx.conf",
+    "plain": "alpha beta alpha",
+    "none": "nothing here",
+}
+
+
+def _lexical_hits(col, query, n_results=10, where=None):
+    hits = col.lexical_search(query=query, n_results=n_results, where=where).hits
+    return [(hit.id, hit.score) for hit in hits]
+
+
+def _add_lexical_documents(col):
+    ids = list(_LEXICAL_DOCUMENTS)
+    col.add(
+        ids=ids,
+        documents=[_LEXICAL_DOCUMENTS[doc_id] for doc_id in ids],
+        metadatas=[{"wing": "even" if i % 2 == 0 else "odd", "n": i} for i in range(len(ids))],
+        embeddings=[[1, 0] for _ in ids],
+    )
+
+
+def test_token_pattern_finds_every_cased_character():
+    """The pattern accepts each character that lowers to one of the token's."""
+    for code in range(sys.maxunicode + 1):
+        if chr(code).lower() == chr(code):
+            continue
+        for document in (f"ab{chr(code)}cd", f"ab{chr(code)}"):
+            for token in tokenize(document):
+                assert re.search(_token_pattern([token], _PYTHON_FORMS), document), (
+                    hex(code),
+                    token,
+                )
+
+
+@pytest.mark.parametrize("document", _LEXICAL_DOCUMENTS.values())
+def test_token_pattern_finds_the_document_of_each_token(document):
+    for token in tokenize(document):
+        assert re.search(_token_pattern(["zzz", token], _PYTHON_FORMS), document), token
+
+
+def test_token_pattern_finds_no_other_document():
+    """A pattern that accepts too much costs no hit, only the whole saving."""
+    pattern = _token_pattern(["alpha", "x_1"], _PYTHON_FORMS)
+    assert pattern == "[Aa][Ll][Pp][Hh][Aa]|[Xx]_1"
+    found = [key for key, text in _LEXICAL_DOCUMENTS.items() if re.search(pattern, text)]
+    assert found == ["chinese", "plain"]
+
+
+def test_lexical_search_fetches_only_rows_that_hold_a_token(tmp_path, fake_pgvector):
+    _backend, col = _collection(tmp_path)
+    _add_lexical_documents(col)
+    client = fake_pgvector.instances[-1]
+    for query, fetched in [("alpha", ["chinese", "plain"]), ("kelvin", ["kelvin"]), ("absent", [])]:
+        assert [doc_id for doc_id, _ in sorted(_lexical_hits(col, query))] == fetched
+        assert client.lexical_fetched[-1] == fetched
+
+
+def test_lexical_search_with_the_filter_equals_a_full_read(tmp_path, fake_pgvector):
+    _backend, col = _collection(tmp_path)
+    _add_lexical_documents(col)
+    client = fake_pgvector.instances[-1]
+    for where in (None, {"wing": "odd"}, {"wing": {"$ne": "odd"}}):
+        for document in _LEXICAL_DOCUMENTS.values():
+            for n_results in (1, 3, 50):
+                expected = _full_read(col, document.lower(), n_results, where)
+                client.scroll_calls.clear()
+                assert _lexical_hits(col, document.lower(), n_results, where) == expected
+                assert client.scroll_calls == [], "the filter is under test, not the full read"
+
+
+def test_equal_scores_come_in_the_order_of_their_ids(tmp_path, fake_pgvector):
+    """However the server hands out the rows, and with a full read too."""
+    _backend, col = _collection(tmp_path)
+    ids = ["z", "a", *(f"m{i * 7 % 40:02d}" for i in range(40))]
+    col.add(
+        ids=ids,
+        documents=["alpha beta"] * len(ids),
+        metadatas=[{}] * len(ids),
+        embeddings=[[1, 0]] * len(ids),
+    )
+    client = fake_pgvector.instances[-1]
+    stored = client.tables[col._table]
+    for with_counts in (True, False):
+        client.token_counts = with_counts
+        for _ in range(2):
+            stored["rows"] = dict(reversed(stored["rows"].items()))
+            for n_results in (1, 2, 20, 41, 42, 100):
+                hits = _lexical_hits(col, "alpha", n_results)
+                assert [doc_id for doc_id, _ in hits] == sorted(ids)[:n_results]
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        {"$or": [{"wing": "odd"}, {"wing": "even"}]},
+        {"n": 3},
+        {"n": {"$ne": 1}},
+        {"missing": None},
+        {"wing": {"$in": ["odd", None]}},
+        {"wing": ["odd"]},
+        {"wing": {"$eq": ["odd"]}},
+        {"wing": {"$ne": ["odd"]}},
+        {"wing": {"$in": [["odd"]]}},
+        {"wing": {"$nin": ["even", ["odd"]]}},
+        {"wing": {"$in": ("odd",)}},
+        {"wing": {"$nin": "oddly"}},
+        {"wing": {"$eq": {"a": "odd"}}},
+        {"wing": {"$in": [{"a": "odd"}]}},
+        {"$and": [{"wing": "odd"}, {"wing": {"$ne": ["even"]}}]},
+        {"wing": {"$ne": True}},
+        {"wing": {"$ne": 1.5}},
+        {"wing": {"$ne": None}},
+        {"wing": {"$ne": "od\x00d"}},
+    ],
+)
+def test_lexical_search_reads_all_rows_for_a_filter_sql_may_answer_differently(
+    tmp_path, fake_pgvector, where
+):
+    _backend, col = _collection(tmp_path)
+    _add_lexical_documents(col)
+    client = fake_pgvector.instances[-1]
+    hits = _lexical_hits(col, "alpha", where=where)
+    assert client.lexical_calls == []
+    assert hits == _full_read(col, "alpha", where=where)
+
+
+@pytest.mark.parametrize("error", [BackendError("statement timeout"), ValueError("bad row")])
+def test_lexical_search_reads_all_rows_without_columns_or_after_an_error(
+    tmp_path, fake_pgvector, error
+):
+    _backend, col = _collection(tmp_path)
+    _add_lexical_documents(col)
+    client = fake_pgvector.instances[-1]
+    expected = _lexical_hits(col, "alpha")
+    assert [doc_id for doc_id, _ in expected] == ["plain", "chinese"]
+    assert client.lexical_calls != []
+
+    client.token_counts = False
+    client.lexical_calls.clear()
+    assert _lexical_hits(col, "alpha") == expected
+    assert client.lexical_calls == []
+
+    def fail(*args, **kwargs):
+        raise error
+
+    client.token_counts = True
+    client.lexical_candidates = fail
+    assert _lexical_hits(col, "alpha") == expected
+
+
+def test_lexical_search_edge_cases(tmp_path, fake_pgvector):
+    backend, col = _collection(tmp_path)
+    assert _lexical_hits(col, "alpha") == []  # no table yet
+    _add_lexical_documents(col)
+    client = fake_pgvector.instances[-1]
+    assert _lexical_hits(col, "! ?") == []
+    assert client.lexical_calls == []
+    with pytest.raises(UnsupportedFilterError):
+        col.lexical_search(query="alpha", where={"wing": {"$regex": "x"}})
+    client.drop_table(col._table)
+    for query in ("alpha", "!"):
+        with pytest.raises(CollectionNotInitializedError):
+            col.lexical_search(query=query)
+
+
+def test_case_forms_include_the_letters_of_the_server():
+    """The trigram index files a document under the server's lowercase letters."""
+    forms = _case_forms({"I": "\u0131", "\u0130": "i\u0307", "\u3042": "\u3044"})
+    assert sorted(forms["i"]) == sorted("[iI\u0130\u0131]")
+    assert sorted(forms["\u03c2"]) == sorted(forms["\u03c3"]) == sorted("[\u03a3\u03c3\u03c2]")
+    # A letter only the server lowers: this Python may not know it as a capital.
+    assert forms["\u3042"] == "[\u3042\u3044]"
+    # The server lowers its own answer again, so the index cannot look it up.
+    assert _case_forms({"\u038f": "\u03cf", "\u03cf": "\u03d7"})["\u03ce"] == "."
+
+
+def test_client_asks_the_server_for_its_letters_once():
+    client = _SqlClient(lambda sql, params: [("I", "\u0131")])
+    assert "\u0131" in client.case_forms()["i"]
+    client.case_forms()
+    assert len(client.statements) == 1
+
+
+class _SqlClient(_PgVectorClient):
+    """The real client with a scripted server: records statements, answers from ``answer``."""
+
+    def __init__(self, answer=lambda sql, params: []):
+        super().__init__(_PgVectorConfig(dsn="postgresql://localhost/unused"))
+        self.answer = answer
+        self.statements: list = []
+
+    def _execute(self, sql, params=None, *, fetch=False, many=False):
+        self.statements.append((sql, params))
+        return self.answer(sql, params)
+
+
+_NUL_DOCUMENT = "ab\x00cd \udc80 efgh"  # 3 tokens; its stored form would give 5
+_NUL_STORED = "\x01mpesc:ab\\0cd \\uDC80 efgh"
+
+
+def _row_to_write(document=_NUL_DOCUMENT):
+    return {"id": "a", "document": document, "metadata": {}, "embedding": [1.0, 0.0]}
+
+
+def _counted_for(stored, flag=""):
+    """What a count of the stored text ``stored`` is made for."""
+    return f"{unicodedata.unidata_version} {md5(stored.encode()).hexdigest()}{flag}"
+
+
+def test_upsert_counts_the_tokens_of_the_text_a_read_returns():
+    client = _SqlClient(lambda sql, params: [(3,)])
+    client.upsert_rows("t", [_row_to_write(), _row_to_write("alpha beta")])
+    sql, [escaped, plain] = client.statements[-1]
+    assert escaped[1] == _NUL_STORED
+    assert escaped[5:] == (3, _counted_for(_NUL_STORED, "1")), "the checksum is of the column"
+    assert plain[5:] == (2, _counted_for("alpha beta"))
+    assert "token_count_v1 = EXCLUDED.token_count_v1" in sql
+    assert "document_checksum" not in sql, "only the server writes it"
+
+
+def test_a_count_names_the_unicode_tables_it_was_made_with():
+    """Python 3.10 and 3.12 find 1 and 2 tokens in "alpha " + "\\U00011f04" * 2."""
+    page = [("a", "alpha", {}, "checksum")]
+    client = _SqlClient(lambda sql, params: page if sql.startswith("SELECT id") else [])
+    client.lexical_candidates("t", tokens=["alpha"], where=None)
+    client.answer = lambda sql, params: (
+        page if sql.startswith("SELECT id") and params[0] == "" else []
+    )
+    client.count_tokens("t")
+    client.answer = lambda sql, params: [(0,)]
+    client.uncounted_rows("t")
+    stamped = [sql for sql, _ in client.statements if "token_count_v1" in sql]
+    assert len(stamped) == 5
+    assert all(f"'{unicodedata.unidata_version} ' || " in sql for sql in stamped)
+
+
+def test_upsert_sees_columns_that_another_process_added():
+    """Whether a table has the columns is asked each time, never remembered."""
+    present = [(0,)]
+    client = _SqlClient(lambda sql, params: present)
+    client.upsert_rows("t", [_row_to_write()])
+    sql, [bound] = client.statements[-1]
+    assert "token_count" not in sql and len(bound) == 5
+    present[0] = (3,)
+    client.upsert_rows("t", [_row_to_write()])
+    sql, [bound] = client.statements[-1]
+    assert "token_count_v1_for" in sql and len(bound) == 7
+
+
+@pytest.mark.parametrize("refused", ["pg_attribute", "token_count_v1"])
+def test_upsert_writes_without_counts_when_they_are_refused(refused):
+    def answer(sql, params):
+        if refused in sql:
+            raise BackendError("permission denied")
+        return [(3,)]
+
+    client = _SqlClient(answer)
+    client.upsert_rows("t", [_row_to_write()])
+    sql, [bound] = client.statements[-1]
+    assert sql.startswith("INSERT") and "token_count" not in sql
+    assert bound[:2] == ("a", _NUL_STORED) and len(bound) == 5
+
+
+def test_upsert_reports_an_error_that_is_not_about_the_counts():
+    def answer(sql, params):
+        if sql.startswith("INSERT"):
+            raise BackendError("disk full")
+        return [(3,)]
+
+    with pytest.raises(BackendError, match="disk full"):
+        _SqlClient(answer).upsert_rows("t", [_row_to_write()])
+
+
+def test_lexical_candidates_only_filters_and_counts_what_the_server_did_not():
+    records = [
+        (None, None, None, 9, 40),
+        ("a", "alpha", {}, 1, None),
+        ("b", _NUL_STORED, {"_mempalace_escaped": 1}, 0, None),
+    ]
+    client = _SqlClient(lambda sql, params: records if "UNION" in sql else [])
+    rows, size, total = client.lexical_candidates("t", tokens=["alpha"], where={"wing": "w"})
+    assert [(row["id"], row["document"]) for row in rows] == [("a", "alpha"), ("b", _NUL_DOCUMENT)]
+    assert (size, total) == (9, 40 + 3)
+    sql, params = client.statements[-1]
+    assert "LIMIT" not in sql and "ORDER BY" not in sql
+    wing = '{"wing":"w"}'
+    assert params == [wing, wing, "[Aa][Ll][Pp][Hh][Aa]", wing]
+
+
+def test_prepare_lexical_changes_nothing_when_nothing_is_missing():
+    def answer(sql, params):
+        if "pg_attribute" in sql:
+            return [(3,)]
+        return [(1,)] if "pg_indexes" in sql else []
+
+    client = _SqlClient(answer)
+    assert client.prepare_lexical("t") == {
+        "columns_added": False,
+        "rows_counted": 0,
+        "index_created": False,
+    }
+    assert all(sql.startswith("SELECT") for sql, _ in client.statements)
+
+
+def test_prepare_lexical_adds_what_is_missing_and_counts_decoded_text():
+    pages = [[("a", _NUL_STORED, {"_mempalace_escaped": 1}, "77"), ("b", "alpha", {}, "78")]]
+
+    def answer(sql, params):
+        if sql.startswith("SELECT id"):
+            return pages.pop() if pages else []
+        if "UPDATE" in sql:
+            return [(1,)]  # the other row was changed or held by a writer meanwhile
+        return [(0,)] if "pg_attribute" in sql else []
+
+    client = _SqlClient(answer)
+    assert client.prepare_lexical("t") == {
+        "columns_added": True,
+        "rows_counted": 1,
+        "index_created": True,
+    }
+    [(sql, params)] = [entry for entry in client.statements if "UPDATE" in entry[0]]
+    assert params == [["a", "b"], [3, 1], ["77", "78"]]
+    assert "document_checksum = checksum" in sql and "SKIP LOCKED" in sql
+
+
+def test_create_table_works_where_the_trigram_extension_is_refused():
+    def answer(sql, params):
+        if "pg_trgm" in sql:
+            raise BackendError("permission denied to create extension")
+        return []
+
+    client = _SqlClient(answer)
+    client.create_table("t", 2)
+    altered = [sql for sql, _ in client.statements if sql.startswith("ALTER TABLE")]
+    assert "token_count_v1 integer" in altered[0]
+    assert client.create_lexical_index("t") is False
+
+
+@pytest.mark.parametrize("refused", ["pg_attribute", "SELECT md5", "ALTER TABLE"])
+def test_create_table_works_where_the_count_columns_are_refused(refused):
+    """An old server has no generated columns, and one in FIPS mode no md5."""
+
+    def answer(sql, params):
+        if refused in sql:
+            raise BackendError("refused")
+        return []
+
+    client = _SqlClient(answer)
+    client.create_table("t", 2)
+    assert [sql for sql, _ in client.statements if sql.startswith("CREATE TABLE")]
+    assert not [sql for sql, _ in client.statements if sql.startswith("CREATE INDEX")]
+    if refused == "SELECT md5":
+        assert not [sql for sql, _ in client.statements if sql.startswith("ALTER")]
+
+
+def test_first_write_to_an_older_table_changes_no_schema():
+    """An existing table is prepared by ``run_maintenance("lexical")`` only."""
+
+    def answer(sql, params):
+        if "information_schema.tables" in sql:
+            return [(1,)]
+        if "format_type" in sql:
+            return [("vector(2)",)]
+        return [(0,)] if "pg_attribute" in sql else []
+
+    client = _SqlClient(answer)
+    backend = PgVectorBackend()
+    backend._write_marker = lambda palace, config: None
+    col = pgvector_module.PgVectorCollection(
+        backend=backend,
+        client=client,
+        config=client._config,
+        palace=PalaceRef(id="p", local_path="p"),
+        collection_name="drawers",
+        table="t",
+    )
+    col.upsert(ids=["a"], documents=["alpha"], metadatas=[{}], embeddings=[[1, 0]])
+    assert not [
+        sql for sql, _ in client.statements if sql.startswith(("ALTER", "CREATE", "UPDATE"))
+    ]

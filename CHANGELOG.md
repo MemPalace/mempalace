@@ -425,6 +425,23 @@ changes.
   being mined, at most 1,024 file paths per request so a large project never
   sends an oversized filter, and falls back to one full scan above 50,000
   files ([#3173](https://github.com/MemPalace/mempalace/pull/3173)).
+- **pgvector lexical search no longer fetches the whole table.** Every
+  `lexical_search` (so every `union` search) read all documents of a pgvector
+  palace over the connection. Postgres now filters out the rows that cannot
+  match, and the scores stay those of a full read: BM25 still runs in the
+  client, with the size and mean length of the whole collection. Each row
+  stores its token count for that, with the MD5 checksum of the text it was
+  counted from. Postgres keeps the checksum of the present text in a generated
+  column, and a count is used only while the two are equal, and only by a
+  Python with the same Unicode tables. Equal scores, which came in the order
+  the server scanned the table, are now ordered by id. A metadata filter with
+  a value that is not plain text still reads as before. New tables have the
+  count columns and a trigram index (`pg_trgm`) from the start, where the
+  server allows them. An existing table keeps the full
+  read until `run_maintenance("lexical")` has prepared it once; an ordinary
+  write never changes its schema. `maintenance_state()` reports
+  `lexical_pushdown` and `lexical_uncounted_rows`.
+  ([#2165](https://github.com/MemPalace/mempalace/pull/2165))
 - **A write to a `sqlite_exact` palace no longer drops every collection's
   cached vectors.** Filing a closet made the next drawer search read every
   drawer embedding again. Only the matrix of the written collection is dropped

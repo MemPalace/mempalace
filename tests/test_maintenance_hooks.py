@@ -9,6 +9,7 @@ fake client so the advisory-lock flow is tested without a live Postgres.
 import pytest
 
 from mempalace.backends.base import (
+    BackendError,
     BaseCollection,
     MaintenanceResult,
     PalaceRef,
@@ -49,7 +50,7 @@ def test_backend_maintenance_kinds_declared():
     from mempalace.backends.sqlite_exact import SQLiteExactBackend
 
     assert SQLiteExactBackend.maintenance_kinds == frozenset({"analyze", "compact"})
-    assert PgVectorBackend.maintenance_kinds == frozenset({"analyze", "reindex"})
+    assert PgVectorBackend.maintenance_kinds == frozenset({"analyze", "lexical", "reindex"})
     # qdrant self-optimizes; chroma maintenance is the separate repair CLI.
     assert QdrantBackend.maintenance_kinds == frozenset()
     assert ChromaBackend.maintenance_kinds == frozenset()
@@ -124,6 +125,25 @@ class _FakeClient:
         self.locked = False
         self.created = 0
         self.analyzed = 0
+        self.uncounted = None  # None: the table has no count columns
+
+    def has_token_counts(self, table):
+        return self.uncounted is not None
+
+    def uncounted_rows(self, table):
+        # The server's answer when the columns are missing is an error, not 0.
+        if self.uncounted is None:
+            raise BackendError("column does not exist")
+        return self.uncounted
+
+    def prepare_lexical(self, table):
+        done = {
+            "columns_added": self.uncounted is None,
+            "rows_counted": 7 if self.uncounted is None else self.uncounted,
+            "index_created": self.uncounted is None,
+        }
+        self.uncounted = 0
+        return done
 
     def table_exists(self, table):
         return True
@@ -212,6 +232,48 @@ def test_pgvector_maintenance_state_reports_index():
     state = col.maintenance_state()
     assert state["row_count"] == 7
     assert state["vector_index"] == "hnsw" and state["index_build_complete"] is True
+
+
+def test_pgvector_maintenance_state_of_a_table_without_token_counts():
+    client = _FakeClient(has_index=True)
+    state = _pg_collection(client).maintenance_state()
+    assert state["row_count"] == 7 and state["vector_index"] == "hnsw"
+    assert state["lexical_pushdown"] is False and state["lexical_uncounted_rows"] is None
+
+
+def test_pgvector_maintenance_state_keeps_its_values_when_the_lexical_probe_fails():
+    client = _FakeClient(has_index=True)
+
+    def fail(table):
+        raise BackendError("statement timeout")
+
+    client.has_token_counts = fail
+    state = _pg_collection(client).maintenance_state()
+    assert state["row_count"] == 7 and state["vector_index"] == "hnsw"
+    assert state["lexical_pushdown"] is False
+
+
+def test_pgvector_maintenance_state_counts_the_uncounted_rows():
+    client = _FakeClient()
+    client.uncounted = 3
+    state = _pg_collection(client).maintenance_state()
+    assert state["lexical_pushdown"] is True and state["lexical_uncounted_rows"] == 3
+
+
+def test_pgvector_lexical_maintenance_runs_once_and_releases_its_lock():
+    client = _FakeClient()
+    col = _pg_collection(client)
+    result = col.run_maintenance("lexical")
+    assert result.status == "ran" and result.stats["rows_counted"] == 7
+    assert client.locked is False
+    assert col.run_maintenance("lexical").status == "noop"
+
+
+def test_pgvector_lexical_maintenance_already_running():
+    client = _FakeClient()
+    client.locked = True
+    assert _pg_collection(client).run_maintenance("lexical").status == "already_running"
+    assert client.uncounted is None
 
 
 def test_pgvector_maintenance_noop_when_table_missing():
