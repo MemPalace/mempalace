@@ -726,7 +726,7 @@ TOOLS = {
         "handler": tool_list_drawers,
     },
     "mempalace_update_drawer": {
-        "description": "Update an existing drawer's content and/or metadata (wing, room). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until the drawer or its source is deleted.",
+        "description": "Update an existing drawer's content and/or metadata (wing, room, editor identity). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until the drawer or its source is deleted.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -742,6 +742,12 @@ TOOLS = {
                 "room": {
                     "type": "string",
                     "description": "New room (optional — omit to keep existing)",
+                },
+                "updated_by": {
+                    "type": "string",
+                    "description": (
+                        "Most recent editor; omitted on an edit clears prior attribution (optional)"
+                    ),
                 },
             },
             "required": ["drawer_id"],

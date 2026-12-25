@@ -1300,6 +1300,104 @@ class TestWriteTools:
         assert result["success"] is True
         assert result.get("noop") is True
 
+    def test_update_drawer_with_updated_by_stores_editor_metadata(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_update_drawer
+
+        result = tool_update_drawer("drawer_proj_backend_aaa", updated_by="user@example.com")
+        assert result["success"] is True
+
+        fetched = seeded_collection.get(ids=["drawer_proj_backend_aaa"], include=["metadatas"])
+        metadata = fetched["metadatas"][0]
+        assert metadata["updated_by"] == "user@example.com"
+        assert metadata["added_by"] == "miner"
+
+    def test_update_drawer_with_updated_by_includes_editor_in_wal_params(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        wal_calls = []
+        monkeypatch.setattr(
+            mcp_server,
+            "_wal_log",
+            lambda operation, params, result=None: wal_calls.append((operation, params, result)),
+        )
+        result = mcp_server.tool_update_drawer(
+            "drawer_proj_backend_aaa", updated_by="user@example.com"
+        )
+        assert result["success"] is True
+        assert wal_calls[0][0] == "update_drawer"
+        assert wal_calls[0][1]["updated_by"] == "user@example.com"
+
+    def test_update_drawer_without_updated_by_preserves_existing_behavior(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        wal_calls = []
+        monkeypatch.setattr(
+            mcp_server,
+            "_wal_log",
+            lambda operation, params, result=None: wal_calls.append((operation, params, result)),
+        )
+        result = mcp_server.tool_update_drawer(
+            "drawer_proj_backend_aaa", content="Updated content about auth."
+        )
+        assert result["success"] is True
+
+        fetched = seeded_collection.get(ids=["drawer_proj_backend_aaa"], include=["metadatas"])
+        metadata = fetched["metadatas"][0]
+        assert "updated_by" not in metadata
+        assert metadata["added_by"] == "miner"
+        assert "updated_by" not in wal_calls[0][1]
+
+    @pytest.mark.parametrize("chunked", [False, True])
+    @pytest.mark.parametrize("edit", ["content", "wing", "room"])
+    def test_unnamed_update_clears_previous_editor(
+        self, monkeypatch, config, palace_path, kg, chunked, edit
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, col = _get_collection(palace_path, create=True)
+        del _client
+        from mempalace import mcp_server
+
+        text = "A" * (config.chunk_size * 2 if chunked else 20)
+        added = mcp_server.tool_add_drawer("demo", "notes", text, added_by="miner")
+        assert added["success"]
+        drawer_id = added["drawer_id"]
+        ids = added.get("chunk_ids", [drawer_id])
+        assert (len(ids) > 1) is chunked
+
+        assert mcp_server.tool_update_drawer(drawer_id, updated_by="codex")["success"]
+        assert mcp_server.tool_update_drawer(drawer_id)["noop"]
+        named = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(named) == len(ids)
+        assert all(meta["updated_by"] == "codex" for meta in named)
+
+        changes = {"content": "B" * len(text), "wing": "other", "room": "moved"}
+        result = mcp_server.tool_update_drawer(drawer_id, **{edit: changes[edit]})
+        assert result["success"], result
+        metadata = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(metadata) == len(ids)
+        assert all("updated_by" not in meta for meta in metadata)
+        assert all(meta["added_by"] == "miner" for meta in metadata)
+
+        assert mcp_server.tool_update_drawer(drawer_id, updated_by="another")["success"]
+        renamed = col.get(ids=ids, include=["metadatas"])["metadatas"]
+        assert len(renamed) == len(ids)
+        assert all(meta["updated_by"] == "another" for meta in renamed)
+
+    def test_update_drawer_schema_exposes_updated_by(self):
+        from mempalace import mcp_server
+
+        properties = mcp_server.TOOLS["mempalace_update_drawer"]["input_schema"]["properties"]
+        assert properties["updated_by"]["type"] == "string"
+
     def test_tool_create_tunnel_preserves_hyphenated_wings(self, monkeypatch, tmp_path):
         """Regression for #1504: ``tool_create_tunnel`` stores the wing slug
         verbatim, and both hyphen and underscore queries find the result."""
