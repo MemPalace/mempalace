@@ -97,7 +97,9 @@ jobs:
     needs: [wheels, binaries]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # upload the assets to the release
+      id-token: write # Sigstore signing certificate for the attestation
+      attestations: write # store the attestation in this repository
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -112,6 +114,13 @@ jobs:
           python3 scripts/write_release_checksums.py native-assets
           cd native-assets
           sha256sum --check SHA256SUMS
+      # One SLSA build provenance attestation over every file SHA256SUMS lists,
+      # so `gh attestation verify` can tie a downloaded asset to this workflow.
+      # No artifact-metadata permission: that is only for registry pushes.
+      - name: Attest build provenance for the staged assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: native-assets/SHA256SUMS
       - name: Attach native wheels and executables to the release
         env:
           GH_TOKEN: ${{ github.token }}
