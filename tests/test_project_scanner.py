@@ -1009,6 +1009,8 @@ def test_discover_entities_keeps_a_project_found_only_in_code(tmp_path, files):
         ("package.json", b"[]"),
         ("package.json", b'{"version": ' + b"9" * 5000 + b"}"),
         ("pyproject.toml", b'name = "\xff"\n'),
+        pytest.param("package.json", b"[" * 200_000, id="deep json"),
+        pytest.param("pyproject.toml", b"a = " + b"[" * 20_000, id="deep toml"),
         ("pyproject.toml", b"project = 1\ntool = 1\n"),
         ("pyproject.toml", b"[tool]\npoetry = 1\n"),
         ("Cargo.toml", b"package = 1\n"),

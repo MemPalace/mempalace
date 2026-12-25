@@ -128,7 +128,7 @@ def _as_dict(value) -> dict:
 def _read_package_json(path: Path) -> dict:
     try:
         return _as_dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         return {}
 
 
@@ -143,7 +143,7 @@ def _parse_toml(path: Path) -> dict:
     try:
         with open(path, "rb") as f:
             return tomllib.load(f)
-    except (OSError, ValueError):  # not TOML, or not UTF-8
+    except (OSError, ValueError, RecursionError):  # not TOML, not UTF-8, nested too deep
         return {}
 
 
