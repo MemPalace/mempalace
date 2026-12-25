@@ -1182,11 +1182,9 @@ def test_entity_extraction_no_redos_on_adversarial_ascii_run():
 
 
 def test_al_and_ps1_are_sampled_when_prose_is_scarce(tmp_path):
-    """An AL-only Business Central repo still yields files to sample (#278).
-    The miner's own list gains the same two extensions in #2702."""
+    """An AL-only Business Central repo still yields files to sample (#278)."""
     from mempalace import entity_detector
 
-    assert {".al", ".ps1"} <= entity_detector.READABLE_EXTENSIONS
     (tmp_path / "Customer.Codeunit.al").write_text('codeunit 50100 "Greeting" { }\n')
     (tmp_path / "Build.AL").write_text("table 50100 Thing { }\n")
     (tmp_path / "build.ps1").write_text('Write-Host "build"\n')
@@ -1194,6 +1192,19 @@ def test_al_and_ps1_are_sampled_when_prose_is_scarce(tmp_path):
     found = sorted(p.name for p in entity_detector.scan_for_detection(str(tmp_path)))
 
     assert found == ["Build.AL", "Customer.Codeunit.al", "build.ps1"]
+
+
+def test_every_mined_file_type_is_sampled_when_prose_is_scarce(tmp_path):
+    from mempalace.miner import READABLE_EXTENSIONS
+
+    code_extensions = READABLE_EXTENSIONS - PROSE_EXTENSIONS
+    for ext in code_extensions:
+        (tmp_path / f"file{ext}").write_text("x\n")
+    (tmp_path / "picture.png").write_text("x\n")
+
+    found = {p.suffix for p in scan_for_detection(str(tmp_path), max_files=1000)}
+
+    assert found == code_extensions
 
 
 # ── issue #2811: entity_languages-aware filters ─────────────────────────

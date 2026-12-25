@@ -807,6 +807,21 @@ def _name_matches(a: str, b: str) -> bool:
     return b in _tokens(a) or a in _tokens(b)
 
 
+_FILENAME_SPACING = re.compile(r"[\s\-_./]+")
+
+
+def _filename_has_keyword(filename: str, keyword: str) -> bool:
+    """Return True when ``filename`` contains ``keyword`` as whole words.
+
+    Words are separated by spaces, ``-``, ``_``, ``.`` or ``/``, so
+    ``credit card`` is found in ``credit-card-refunds`` and ``api`` is not
+    found in ``capitals``. Unlike ``_name_matches`` this has one direction:
+    a file named ``client`` does not match the keyword ``api-client``.
+    """
+    name, words = (_FILENAME_SPACING.sub(" ", v.lower()).strip() for v in (filename, keyword))
+    return f" {words} " in f" {name} "
+
+
 def _match_name(room: dict) -> str:
     """The spelling ``room`` routes by, which is never a slug made from it.
 
@@ -819,8 +834,8 @@ def detect_room(filepath: Path, content: str, rooms: list, project_path: Path) -
     """
     Route a file to the right room.
     Priority:
-    1. Folder path matches a room name
-    2. Filename matches a room name or keyword
+    1. Folder path matches a room name or keyword
+    2. Filename matches a room name, then a room keyword
     3. Content keyword scoring
     4. Fallback: "general"
     """
@@ -836,9 +851,13 @@ def detect_room(filepath: Path, content: str, rooms: list, project_path: Path) -
             if any(_name_matches(part, c) for c in candidates):
                 return room["name"]
 
-    # Priority 2: filename matches room name
+    # Priority 2: filename matches room name, then keywords. Names come first
+    # across all rooms, so a keyword never takes a file from the room it names.
     for room in rooms:
         if _name_matches(filename, _match_name(room)):
+            return room["name"]
+    for room in rooms:
+        if any(_filename_has_keyword(filename, k) for k in room.get("keywords", [])):
             return room["name"]
 
     # Priority 3: keyword scoring from room keywords + name
