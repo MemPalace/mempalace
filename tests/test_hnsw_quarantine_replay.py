@@ -213,15 +213,18 @@ def test_legacy_blob_seq_ids_are_unmeasured(tmp_path):
     assert _unreplayable_embedding_count(str(palace), VECTOR_SEGMENT) is None
 
 
-def test_quarantine_with_purged_queue_reports_index_diverged(tmp_path):
+def test_quarantine_with_purged_queue_reports_index_diverged(tmp_path, caplog):
     # 40 lost vectors is far below the probe's flush-lag threshold, so only
     # the ledger can make this state visible.
     palace = _make_palace(tmp_path, embedded=50, queued_from=41)
     _write_bloated_segment(palace)
 
-    moved = quarantine_stale_hnsw(str(palace))
+    with caplog.at_level("ERROR", logger="mempalace.backends.chroma"):
+        moved = quarantine_stale_hnsw(str(palace))
 
     assert len(moved) == 1 and _DRIFT_SUFFIX in moved[0]
+    assert "can no longer replay" in caplog.text
+    assert "`mempalace repair --mode from-sqlite --archive-existing`" in caplog.text
     entry = _ledger(palace)[VECTOR_SEGMENT]
     assert entry["unreplayable"] == 40
     assert entry["quarantined_to"] == os.path.basename(moved[0])

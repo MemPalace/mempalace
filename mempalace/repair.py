@@ -3622,15 +3622,15 @@ def repair_max_seq_id(
     for seg_id, old_val, new_val in plan:
         progress(f"    {seg_id}  {old_val}  ->  {new_val}")
 
-    if dry_run:
-        progress("\n  DRY RUN -- no rows modified.\n" + "=" * 55 + "\n")
-        return result
-
     if not plan:
         progress("  No actionable repairs.")
         progress(f"\n{'=' * 55}\n")
         result["aborted"] = True
         result["reason"] = "no-clean-value"
+        return result
+
+    if dry_run:
+        progress("\n  DRY RUN -- no rows modified.\n" + "=" * 55 + "\n")
         return result
 
     if not confirm_destructive_action("Repair max_seq_id", palace_path, assume_yes=assume_yes):

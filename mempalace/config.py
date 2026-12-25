@@ -318,7 +318,7 @@ _MILVUS_CONSISTENCY_LEVELS = {
 
 # How many timestamped palace backups to retain before the oldest are
 # pruned. Applies to the accumulating backups written by ``mempalace
-# migrate`` and ``mempalace repair max-seq-id`` — see
+# migrate`` and ``mempalace repair --mode max-seq-id`` — see
 # ``MempalaceConfig.max_backups``.
 DEFAULT_MAX_BACKUPS = 10
 
@@ -1701,7 +1701,7 @@ class MempalaceConfig:
 
         Applies to the accumulating, timestamped backups created by
         ``mempalace migrate`` (``<palace>.pre-migrate.<timestamp>``) and
-        ``mempalace repair max-seq-id``
+        ``mempalace repair --mode max-seq-id``
         (``chroma.sqlite3.max-seq-id-backup-<timestamp>``). Each of those
         commands writes a fresh full-size copy every run and historically
         never deleted the old ones, so on a machine that mines or repairs on

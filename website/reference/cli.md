@@ -175,7 +175,9 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 
 Exits 0 when the repair finished, had nothing to do, or you declined it; 1 when it
 could not read the palace or stopped before finishing; 2 when another writer holds
-the palace or the index needs `--mode from-sqlite --archive-existing`.
+the palace, the index needs `--mode from-sqlite --archive-existing`, or the palace
+does not use ChromaDB. With `--dry-run`, an index that needs
+`--mode from-sqlite --archive-existing` is reported and the exit status is still 0.
 
 | Flag | Description |
 |------|-------------|

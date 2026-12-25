@@ -280,6 +280,32 @@ def test_mcp_probe_does_not_disable_vectors_for_unflushed_metadata(tmp_path, mon
     assert "leaving vector search enabled" in mcp_server._vector_capacity_status["message"]
 
 
+def test_mcp_divergence_warning_names_the_repair_that_works(tmp_path, monkeypatch, caplog):
+    """Plain ``mempalace repair`` refuses a diverged index."""
+    from mempalace import mcp_server
+
+    class _Cfg:
+        palace_path = str(tmp_path)
+        collection_name = "mempalace_drawers"
+
+    monkeypatch.setattr(mcp_server, "_config", _Cfg())
+    monkeypatch.setattr(mcp_server, "_vector_disabled", False)
+    monkeypatch.setattr(mcp_server, "_vector_disabled_reason", "")
+    monkeypatch.setattr(mcp_server, "_vector_capacity_status", None)
+    monkeypatch.setattr(
+        mcp_server,
+        "hnsw_capacity_status",
+        lambda *_args: {"diverged": True, "message": "40 drawers are missing"},
+    )
+
+    with caplog.at_level("WARNING", logger=mcp_server.logger.name):
+        mcp_server._refresh_vector_disabled_flag()
+
+    assert mcp_server._vector_disabled is True
+    assert "40 drawers are missing" in caplog.text
+    assert "`mempalace repair --mode from-sqlite --archive-existing`" in caplog.text
+
+
 def test_capacity_status_quiet_for_empty_palace(tmp_path):
     info = hnsw_capacity_status(str(tmp_path), COLLECTION)
     assert info["diverged"] is False
@@ -1249,7 +1275,8 @@ def test_capacity_status_flags_stub_payload_against_large_sqlite(tmp_path):
     info = hnsw_capacity_status(str(tmp_path), COLLECTION)
     assert info["status"] == "diverged"
     assert info["diverged"] is True
-    assert "repair" in info["message"].lower()
+    assert "replacement stub" in info["message"]
+    assert "`mempalace repair --mode from-sqlite --archive-existing`" in info["message"]
 
 
 def test_capacity_status_still_unknown_when_no_payload_written(tmp_path):
