@@ -57,9 +57,10 @@ def localize(dt: datetime) -> datetime:
 def parse_iso(value: str) -> datetime:
     """Parse an ISO date or timestamp into an aware datetime, or raise ValueError.
 
-    Accepts a date, a timestamp with optional fraction, and an optional
-    ``Z``/``±HH:MM`` offset (a trailing ``Z`` is stripped because
-    ``fromisoformat`` rejects it before Python 3.11). Naive input is local time.
+    Accepts a date, a timestamp with optional fraction, and either a ``Z``
+    suffix or a ``±HH:MM`` offset (combining ``Z`` with an offset raises
+    ``ValueError``; a trailing ``Z`` is stripped because ``fromisoformat``
+    rejects it before Python 3.11). Naive input is local time.
     """
     iso = value.strip()
     zulu = iso.endswith(("Z", "z"))
