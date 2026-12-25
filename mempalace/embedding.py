@@ -185,6 +185,20 @@ def _run_guard(providers, lock):
     return contextlib.nullcontext()
 
 
+def _is_allocation_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` says memory ran out during an ONNX Runtime run.
+
+    ONNX Runtime has no exception type for it: a failed CPU allocation is a
+    ``RuntimeException`` carrying the C++ text (``bad allocation`` on Windows,
+    ``std::bad_alloc`` elsewhere), and its arenas, which GPU providers use,
+    say ``Failed to allocate memory``. NumPy raises ``MemoryError``.
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    text = str(exc).lower()
+    return any(s in text for s in ("bad allocation", "bad_alloc", "failed to allocate memory"))
+
+
 # embedding_device values that name a PyTorch device for EmbeddingGemma 2
 # (mempalace.embeddinggemma2.SUPPORTED_DEVICES) but no ONNX Runtime provider.
 _TORCH_ONLY_DEVICES = frozenset({"mps"})
@@ -461,8 +475,44 @@ def _build_ef_class():
         def _forward(self, documents, batch_size=32):
             # Every upstream embed path (__call__, embed_query) runs the
             # session here, so this is the one place to serialize it.
+            import numpy as np
+
+            vectors, start = [], 0
             with _run_guard(self._preferred_providers, self._run_lock):
-                return super()._forward(documents, batch_size)
+                while start < len(documents):
+                    batch = documents[start : start + batch_size]
+                    try:
+                        vectors.append(super()._forward(batch, batch_size))
+                    except Exception as exc:
+                        # A run's memory grows with its batch: 32 documents
+                        # take about 280 MB, one about 10 MB. When that does
+                        # not fit, finish this call in smaller runs instead of
+                        # failing the file. MiniLM pads every document to 256
+                        # tokens, so the vectors do not depend on the batch.
+                        # A model that did not load is not helped by this.
+                        if (
+                            len(batch) < 2
+                            or "model" not in self.__dict__
+                            or not _is_allocation_failure(exc)
+                        ):
+                            raise
+                        smaller = len(batch) // 2
+                        log = (
+                            logger.warning
+                            if first_time("embedding", "minilm-low-memory")
+                            else logger.debug
+                        )
+                        log(
+                            "Not enough memory to embed %d documents at once (%s); "
+                            "continuing with %d at a time",
+                            len(batch),
+                            exc,
+                            smaller,
+                        )
+                        batch_size = smaller
+                        continue
+                    start += len(batch)
+            return np.concatenate(vectors)
 
         @cached_property
         def tokenizer(self):
