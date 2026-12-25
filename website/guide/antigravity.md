@@ -73,7 +73,7 @@ working directory.
 ### Idempotency
 
 Re-running the installer produces a byte-identical install —
-`cmp`-gated copies skip files whose contents already match. Safe to
+content-gated copies skip files whose contents already match. Safe to
 run from CI.
 
 ### Uninstall

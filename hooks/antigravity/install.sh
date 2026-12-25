@@ -228,7 +228,7 @@ with open(dst, 'w') as f:
     log info "wrote: $dst"
 }
 
-# ── copy_file: same_content-gated copy that preserves mode ────────────────────
+# ── copy_file: content-gated copy that preserves mode ────────────────
 copy_file() {
     local src="$1"
     local dst="$2"
