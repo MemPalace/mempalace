@@ -62,6 +62,7 @@ def cmd_mine(args):
         EmbedderIdentityRecordError,
         EmbeddingFunctionMismatchError,
     )
+    from ..backends.chroma_disk_guard import HnswDiskGuardError
     from ..embedding import (
         EmbeddingAPIError,
         EmbeddingFunctionUnavailableError,
@@ -108,7 +109,12 @@ def cmd_mine(args):
         except MineAlreadyRunning as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
-        except (*model_errors, EmbeddingAPIError, EmbeddingModelDownloadError) as exc:
+        except (
+            *model_errors,
+            EmbeddingAPIError,
+            EmbeddingModelDownloadError,
+            HnswDiskGuardError,
+        ) as exc:
             print(f"mempalace: {exc}", file=sys.stderr)
             sys.exit(1)
         suffix = " would be written" if args.dry_run else " written"
@@ -215,6 +221,12 @@ def cmd_mine(args):
         # machine could not fetch MiniLM. The miner has already printed its
         # "Mine aborted" summary (drawers filed so far are kept, and a re-run
         # resumes); the cause needs one line, not a traceback.
+        print(f"mempalace: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except HnswDiskGuardError as exc:
+        # The disk is nearly full or an HNSW segment is running away. The
+        # write was refused before it reached Chroma, and the message already
+        # says what to do.
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except MineValidationError as exc:
