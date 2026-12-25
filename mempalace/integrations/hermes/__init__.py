@@ -28,7 +28,8 @@ Design notes
   worker, and a held palace lock is no longer waited out once shutdown has
   begun. A safety net that meets a running mine at exit can drop the turns
   it was filing; each one is counted in ``write_failures`` and logged.
-  Interrupted turns, which Hermes never syncs (hermes-agent #15218), are
+  Interrupted turns, which Hermes never syncs (its
+  ``_sync_external_memory_for_turn`` returns early on an interrupt), are
   captured here. ``on_delegation`` synthetic turns overlap
   raw tool results by design; convo-miner ingest of Hermes transcripts
   from disk files under a different source_file and is not deduped.
