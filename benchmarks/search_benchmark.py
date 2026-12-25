@@ -380,6 +380,8 @@ class HubSearchClient:
             "query": query,
             "limit": kwargs["n_results"],
             "max_distance": kwargs["max_distance"],
+            # Named, so a hub with another configured default still runs it.
+            "candidate_strategy": "vector",
         }
         for name in ("wing", "room", "source_file", "since", "before"):
             if kwargs.get(name) is not None:

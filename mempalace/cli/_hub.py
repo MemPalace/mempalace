@@ -151,6 +151,9 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
     # cli-compatible mode; search directly rather than drop it.
     if max_distance is not None and "search_cli_max_distance" not in hub.capabilities:
         return False
+    strategy = getattr(args, "strategy", None)
+    if strategy is not None and "search_cli_candidate_strategy" not in hub.capabilities:
+        return False
     # A compatible, configuration-matching hub already owns the palace index.
     # A transient health failure must not cold-load a second copy.
     if not search_fingerprint_matches(hub.info, palace_path):
@@ -169,6 +172,8 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
             arguments[name] = value
     if max_distance is not None:
         arguments["max_distance"] = max_distance
+    if strategy is not None:
+        arguments["candidate_strategy"] = strategy
 
     try:
         payload = hub.call_tool("mempalace_search", arguments, timeout=_HUB_SEARCH_TIMEOUT_S)

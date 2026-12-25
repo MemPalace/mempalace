@@ -27,6 +27,8 @@ def cmd_search(args):
         experimental["query_task"] = args.query_task
     if getattr(args, "max_distance", None) is not None:
         experimental["max_distance"] = args.max_distance
+    if getattr(args, "strategy", None) is not None:
+        experimental["candidate_strategy"] = args.strategy
     try:
         search(
             query=args.query,

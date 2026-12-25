@@ -510,7 +510,10 @@ LIGHT_TOOLS = {
                 "candidate_strategy": {
                     "type": "string",
                     "enum": ["vector", "union", "lexical"],
-                    "description": "Search candidate strategy: vector, union, or lexical (optional)",
+                    "description": (
+                        "Search candidate strategy: vector, union, or lexical "
+                        "(optional; the configured search_candidate_strategy when omitted)"
+                    ),
                 },
                 "source_file": {
                     "type": "string",

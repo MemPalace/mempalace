@@ -80,6 +80,7 @@ mempalace search "query" --wing myapp
 mempalace search "query" --wing myapp --room auth
 mempalace search "query" --results 10
 mempalace search "query" --max-distance 0.8
+mempalace search "query" --strategy union
 ```
 
 | Option | Default | Description |
@@ -89,6 +90,7 @@ mempalace search "query" --max-distance 0.8
 | `--room` | all | Filter by room |
 | `--results` | `5` | Number of results |
 | `--max-distance` | no cutoff | Drop results further than this on the cosine scale (0 = identical, 2 = opposite), the same cutoff as the MCP `max_distance` parameter. Lower is stricter and may return no results |
+| `--strategy` | `search_candidate_strategy` (`vector` unless set) | Which drawers are ranked: `vector`, `union` or `lexical`. See [Candidate strategies](/guide/searching#candidate-strategies) |
 
 ## `mempalace split`
 

@@ -71,6 +71,7 @@ Semantic search. Returns verbatim drawer content with similarity scores.
 | `since` | string | No | Include drawers filed on or after this ISO date/datetime |
 | `before` | string | No | Include drawers filed strictly before this ISO date/datetime |
 | `max_distance` | number | No | Distance cutoff on the cosine scale (0 = identical, 2 = opposite), applied the same way whatever metric the palace uses. Default: no cutoff |
+| `candidate_strategy` | string | No | Which drawers are ranked: `vector`, `union` or `lexical`. Default: the configured `search_candidate_strategy`, `vector` unless set. See [Candidate strategies](/guide/searching#candidate-strategies) |
 
 **Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity }] }`
 

@@ -247,10 +247,33 @@ def _validate_candidate_strategy(strategy: str) -> None:
     Called eagerly at the top of ``search_memories`` so invalid values
     fail consistently regardless of whether the call routes through the
     vector path, the BM25-only fallback, or returns an early error dict.
+    ``None`` passes: it stands for the configured strategy.
     """
-    if strategy not in _CANDIDATE_MERGERS:
+    if strategy is not None and strategy not in _CANDIDATE_MERGERS:
         raise ValueError(
             f"candidate_strategy must be one of {tuple(_CANDIDATE_MERGERS)}, got {strategy!r}"
+        )
+
+
+def _resolve_candidate_strategy(strategy: Optional[str]) -> tuple:
+    """``(strategy, None)``, filling in the configured one for ``None``.
+
+    ``(None, error result)`` when the setting names no strategy.
+    """
+    if strategy is not None:
+        return strategy, None
+    cfg = _hybrid_rank_config()
+    if cfg is None:
+        return DEFAULT_SEARCH_CANDIDATE_STRATEGY, None
+    try:
+        return cfg.search_candidate_strategy, None
+    except InvalidSearchCandidateStrategyError as exc:
+        return None, _search_error_result(
+            str(exc),
+            hint=(
+                "Set MEMPALACE_SEARCH_CANDIDATE_STRATEGY or search_candidate_strategy in "
+                "config.json to vector (the default), union or lexical, or remove it."
+            ),
         )
 
 
