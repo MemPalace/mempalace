@@ -75,7 +75,7 @@ SKIP_DIRS = {
     "target",
     ".worktrees",
     # ``terraform init`` downloads third-party modules here as readable .tf
-    # files; it is the IaC equivalent of ``node_modules`` (#2990).
+    # files; it is the IaC equivalent of ``node_modules``.
     ".terraform",
 }
 

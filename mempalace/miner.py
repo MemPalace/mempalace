@@ -172,7 +172,7 @@ READABLE_EXTENSIONS = {
     # PowerShell scripts, the Windows counterpart of ``.sh`` above.
     ".ps1",
     # Infrastructure as code: Terraform/HCL and Bicep are plain text. Without
-    # these an IaC repository files only the docs/YAML around the code (#2990).
+    # these an IaC repository files only the docs/YAML around the code.
     ".tf",
     ".tfvars",
     ".hcl",

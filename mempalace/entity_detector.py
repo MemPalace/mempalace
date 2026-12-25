@@ -296,7 +296,7 @@ READABLE_EXTENSIONS = {
     ".al",
     ".ps1",
     # Mirrors miner.READABLE_EXTENSIONS: infrastructure-as-code sources, so an
-    # IaC-only repo still has files to sample (#2990).
+    # IaC-only repo still has files to sample.
     ".tf",
     ".tfvars",
     ".hcl",
