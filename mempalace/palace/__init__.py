@@ -75,6 +75,9 @@ SKIP_DIRS = {
     ".eggs",
     "htmlcov",
     "target",
+    "Pods",
+    ".build",
+    "DerivedData",
     ".worktrees",
 }
 

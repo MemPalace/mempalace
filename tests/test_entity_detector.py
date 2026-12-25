@@ -1299,3 +1299,12 @@ def test_entity_metadata_english_filters_unchanged(tmp_path, monkeypatch):
     assert "Markdown" in entities
     assert "The" not in entities
     assert "Code" not in entities
+
+
+def test_scan_for_detection_skips_rust_swift_and_xcode_build_dirs(tmp_path):
+    for name in ("target", "Pods", ".build", "DerivedData"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "README.md").write_text("Dependency docs")
+    notes = tmp_path / "notes.md"
+    notes.write_text("Project notes")
+    assert scan_for_detection(str(tmp_path)) == [notes.resolve()]
