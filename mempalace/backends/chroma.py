@@ -22,7 +22,7 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
-from ..fsio import atomic_write_json
+from ..fsio import atomic_write_json, rename_with_retry
 from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     document_filter_candidate,
@@ -1107,7 +1107,7 @@ def _quarantine_segment_dir(
         _write_quarantine_ledger(palace_path, ledger)
 
     try:
-        os.rename(seg_dir, target)
+        rename_with_retry(seg_dir, target)
     except OSError:
         if recorded:
             ledger = _read_quarantine_ledger(palace_path)

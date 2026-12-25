@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -186,6 +187,49 @@ def test_required_replay_does_not_swallow_failed_rename(tmp_path, monkeypatch, q
         quarantine(str(palace), require_replay=True)
     assert before == {p.name: p.read_bytes() for p in segment.iterdir()}
     assert _ledger(palace) == {}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to rename around an open file")
+@pytest.mark.parametrize("quarantine", [quarantine_stale_hnsw, quarantine_invalid_hnsw_metadata])
+def test_quarantine_waits_out_a_file_another_process_holds_briefly(
+    tmp_path, monkeypatch, quarantine
+):
+    from mempalace import fsio
+
+    palace = _make_palace(tmp_path, embedded=5, queued_from=1)
+    segment = _write_bloated_segment(palace)
+    (segment / "index_metadata.pickle").write_bytes(b"invalid metadata")
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; f = open(sys.argv[1], 'rb'); print('held', flush=True); sys.stdin.read()",
+            str(segment / "data_level0.bin"),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    waits = []
+
+    def release_on_second_wait(delay):
+        # The holder lets go after the rename was refused twice, so the test
+        # does not depend on how fast this machine is.
+        waits.append(delay)
+        if len(waits) == 2:
+            holder.communicate()
+
+    try:
+        assert holder.stdout.readline().strip() == b"held"
+        monkeypatch.setattr(fsio, "time", SimpleNamespace(sleep=release_on_second_wait))
+        moved = quarantine(str(palace), require_replay=True)
+    finally:
+        holder.kill()
+        holder.wait()
+
+    assert len(waits) >= 2
+    assert len(moved) == 1
+    assert Path(moved[0]).is_dir()
+    assert not segment.exists()
 
 
 def test_full_queue_and_unknown_segments_lose_nothing(tmp_path):
