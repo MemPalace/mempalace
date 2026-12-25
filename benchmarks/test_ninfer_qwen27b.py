@@ -2,8 +2,16 @@
 """
 benchmarks/test_ninfer_qwen27b.py — Evaluation of qwen3.8-27b-nvfp4 on MemPalace.
 
-Target endpoint: http://x870e-9950x3d:8010/v1
-Model: qwen3.8-27b-nvfp4
+Target: any OpenAI-compatible chat-completions endpoint serving the model.
+Default model: qwen3.8-27b-nvfp4
+
+Configuration (environment variables):
+  MEMPALACE_BENCH_LLM_URL           full chat-completions URL, required
+                                    (e.g. http://127.0.0.1:<port>/v1/chat/completions)
+  MEMPALACE_BENCH_LLM_MODEL         model name (default: qwen3.8-27b-nvfp4)
+  MEMPALACE_BENCH_LLM_API_KEY       bearer token, optional
+  MEMPALACE_BENCH_LLM_API_KEY_FILE  file holding the bearer token, optional
+                                    (used when MEMPALACE_BENCH_LLM_API_KEY is unset)
 
 Runs:
 1. 20 Routine Palace Operations (Lightweight 3-tool vs Legacy 45-tool MCP)
@@ -38,10 +46,30 @@ from mempalace.mcp_light_server import (
 )
 from mempalace.palace_graph import create_tunnel, invalidate_graph_cache
 
-API_URL = os.environ.get("NINFER_API_URL", "http://x870e-9950x3d:8010/v1/chat/completions")
-API_KEY_PATH = Path("P:/models/ninfer-api-key.txt")
-API_KEY = API_KEY_PATH.read_text(encoding="utf-8").strip() if API_KEY_PATH.exists() else ""
-MODEL_NAME = "qwen3.8-27b-nvfp4"
+API_URL = os.environ.get("MEMPALACE_BENCH_LLM_URL", "").strip()
+MODEL_NAME = os.environ.get("MEMPALACE_BENCH_LLM_MODEL", "").strip() or "qwen3.8-27b-nvfp4"
+
+
+def _read_api_key() -> str:
+    key = os.environ.get("MEMPALACE_BENCH_LLM_API_KEY", "").strip()
+    if key:
+        return key
+    key_file = os.environ.get("MEMPALACE_BENCH_LLM_API_KEY_FILE", "").strip()
+    if key_file:
+        return Path(key_file).expanduser().read_text(encoding="utf-8").strip()
+    return ""
+
+
+API_KEY = _read_api_key()
+
+
+def _require_api_url() -> str:
+    if not API_URL:
+        raise SystemExit(
+            "MEMPALACE_BENCH_LLM_URL is not set. Point it at an OpenAI-compatible "
+            "chat-completions endpoint, e.g. http://127.0.0.1:<port>/v1/chat/completions"
+        )
+    return API_URL
 
 
 def call_ninfer_chat(
@@ -60,7 +88,7 @@ def call_ninfer_chat(
 
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        API_URL,
+        _require_api_url(),
         data=data,
         headers={
             "Content-Type": "application/json",
@@ -427,6 +455,7 @@ def evaluate_stress_benchmark() -> Dict[str, Any]:
 
 
 def main():
+    _require_api_url()
     print(f"Connecting to {API_URL} for model {MODEL_NAME}...")
     routine_report = evaluate_routine_benchmark()
     stress_report = evaluate_stress_benchmark()

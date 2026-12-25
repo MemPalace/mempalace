@@ -63,7 +63,14 @@ follow a restarted hub — without touching their config. Set
 `MEMPALACE_HUB_FORWARD=0` to opt out.
 
 Local agents that speak HTTP natively can also connect directly to
-`http://127.0.0.1:8765/mcp`.
+`http://127.0.0.1:8765/mcp` with the hub's token. `mempalace serve` prints
+where it stores it (`~/.mempalace/server/<key>/token`):
+
+```bash
+TOKEN_FILE=~/.mempalace/server/<key>/token   # the path serve printed
+claude mcp add --transport http mempalace http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer $(cat "$TOKEN_FILE")"
+```
 
 ## 3. Bring in remote machines
 
@@ -79,21 +86,18 @@ claude mcp add --transport http mempalace https://memory.example.com/mcp \
   --header "Authorization: Bearer $MEMPALACE_MCP_HTTP_TOKEN"
 ```
 
-One trap worth calling out: the hub **auto-generates a bearer token only for
-non-loopback binds**. A loopback bind fronted by a proxy is tokenless unless
-you set one explicitly — mint one and pass it at startup:
-
-```bash
-mempalace serve --host 127.0.0.1 --port 8765 --token "$(openssl rand -hex 32)"
-```
-
-(or export `MEMPALACE_MCP_HTTP_TOKEN` before starting the hub).
+The hub requires a bearer token on every bind, loopback included: it reuses or
+auto-generates one stored `0600` at `~/.mempalace/server/<key>/token` (the
+path is printed at startup), and local `mempalace` clients read it from there.
+Hand that token to remote agents, or pass your own with `--token` /
+`MEMPALACE_MCP_HTTP_TOKEN`. Once a proxy publishes the hub, it mines only under
+the roots you allow on its host, for local agents and save hooks too (see
+[Remote / Team Server](/guide/remote-server)).
 
 ::: warning Never expose the logstream unauthenticated
 Events and artifacts carry work metadata and patch contents. The hub's
-bearer-token policy covers them — don't weaken it with `--allow-insecure`
-outside a trusted proxy setup, and verify the token is actually set when
-fronting a loopback bind.
+bearer-token policy covers them — don't weaken it with `--no-token` or
+`--allow-insecure` outside a trusted setup.
 :::
 
 ## 4. Give every agent a name
@@ -121,6 +125,7 @@ agent's identity filled in:
 ```bash
 mempalace rules --host mac --harness claude --project myapp >> ~/.claude/CLAUDE.md
 # 3-tool server: add --mcp light
+# memory rules only, coordination rules as a skill: add --coordination skill
 ```
 
 The output is wrapped in `<!-- mempalace-shared-brain:start/end -->`
@@ -136,12 +141,14 @@ runtime identity is `host:harness:<project>` from the current workspace:
 You share a MemPalace hub with other agents. Your agent identity is
 host:harness:project — on this machine <HOST>:<HARNESS>:<project>, where
 <project> is the current workspace/repo name (lowercase, e.g.
-<HOST>:<HARNESS>:<PROJECT>). Use that composed identity as
-from_agent/created_by in every MemPalace call. Sessions in the same
-project share ONE identity (one knowledge scope); put per-session
-detail like PID in event metadata, not in the identity. Never
-impersonate another agent. Never mint a second harness suffix to split
-windows — parallel lanes use topic, not a forged identity.
+<HOST>:<HARNESS>:<PROJECT>). Pass that composed identity as the identity
+argument each tool declares: `added_by` for drawers and checkpoint,
+`agent_name` for diary entries, `from_agent` for events, tasks, acks
+and patches, `created_by` for artifacts. Sessions in the same project
+share ONE identity (one knowledge scope); put per-session detail like
+PID in event metadata, not in the identity. Never impersonate another
+agent. Never mint a second harness suffix to split windows — parallel
+lanes use topic, not a forged identity.
 
 Memory (recall + writing):
 - Before answering about past work, decisions, people, or projects,
@@ -533,7 +540,12 @@ machine sleeping.
 Two steps per machine:
 
 1. **Run a hub locally** (same `mempalace serve` as above, LaunchAgent /
-   systemd unit recommended) — agents on that machine point at `127.0.0.1`.
+   systemd unit / Windows scheduled task recommended) — agents on that machine
+   point at `127.0.0.1`.
+   Templates for all three ship in [`deploy/`](https://github.com/MemPalace/mempalace/tree/develop/deploy).
+   On macOS, use the template rather than a hand-written plist: a LaunchAgent
+   with no `ProcessType` is CPU and I/O throttled by launchd, which shows up as
+   a slow hub. See [Remote / Team Server](/guide/remote-server#one-command-deployments).
 2. **Name the peers** in `peers.json` in the palace directory — each entry
    is a `name`, the peer hub's `url`, and its bearer `token` (exchange
    tokens out-of-band; never through the coordination stream):
@@ -545,6 +557,11 @@ Two steps per machine:
      ]
    }
    ```
+
+   To keep the token out of `peers.json`, give `token_file` instead of
+   `token`: the path of a file holding it, read on every sync, so a rotated
+   file takes effect without a restart. A relative path is resolved against
+   the palace directory that holds `peers.json`. Setting both is refused.
 
    The hub's background loop picks up `peers.json` changes within one sync
    cycle — events and artifacts converge every `MEMPALACE_SYNC_INTERVAL`

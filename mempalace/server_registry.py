@@ -2,7 +2,7 @@
 
 ``mempalace serve`` (and ``mempalace-mcp --transport http``) is meant to be
 the single long-lived writer for a shared palace: once it performs its first
-mutating tool call it holds the per-palace MCP writer lease (#1818) for its
+mutating tool call it holds the per-palace MCP writer lease for its
 whole lifetime, and every other process is refused palace writes. That is
 correct for agents — they talk to the hub — but the background save hooks
 and the plain CLI still spawn short-lived ``mempalace mine`` processes,
@@ -25,38 +25,57 @@ that every reader ignores and the next hub overwrites.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
-import time
+import re
+import secrets
 from pathlib import Path
+
+from mempalace import paths
+from mempalace._proc import pid_alive as _pid_alive
+from mempalace.fsio import atomic_write_text, read_published_bytes
+
+from .secret_env import SecretEnvError, read_secret_env
+from .timeutil import utc_now_z
 
 logger = logging.getLogger(__name__)
 
 # Bind-address wildcards: a hub bound to "all interfaces" is dialed via
 # loopback by local forwarders.
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "[::]"}
+
+# Proof that the listener at the recorded address is the hub that wrote the
+# record. The hub keeps a random key for its lifetime and writes it into the
+# private serverinfo.json; a client sends a fresh nonce to /healthz and checks
+# the hub's HMAC over that nonce and the socket address it is connected to
+# before it sends a credential or a payload. A process that took the port of
+# a hub that died, or that answers on another address the recorded host name
+# resolves to, cannot produce it.
+LISTENER_PROOF_HEADER = "X-MemPalace-Hub-Proof"
+_LISTENER_PROOF_CONTEXT = b"mempalace-hub-listener-proof-v1"
+# The palace daemon proves itself the same way under its own context, so a
+# proof from one service never stands in for the other.
+DAEMON_PROOF_CONTEXT = b"mempalace-daemon-listener-proof-v1"
+# The largest proof reply body a client reads: the real ones are a few bytes.
+_MAX_PROOF_BODY = 64
+_LISTENER_NONCE = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _TOKEN_ENV = "MEMPALACE_MCP_HTTP_TOKEN"
 
 
-def _canonical(palace_path: str) -> str:
-    return os.path.abspath(os.path.realpath(os.path.expanduser(palace_path)))
-
-
 def _utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return utc_now_z()
 
 
 def server_state_dir(palace_path: str) -> Path:
     """Per-palace state directory shared by the token and the serverinfo.
 
     Keyed by the canonical palace path so one hub per palace reuses a stable
-    directory across restarts. Must stay in sync with the token location used
-    by ``mempalace serve`` (see ``cli._server_token_path``, which delegates
-    here).
+    directory across restarts.
     """
-    key = hashlib.sha256(os.path.normcase(_canonical(palace_path)).encode("utf-8")).hexdigest()[:24]
-    return Path.home() / ".mempalace" / "server" / key
+    return paths.state_path("server", paths.palace_key(palace_path))
 
 
 def server_token_path(palace_path: str) -> Path:
@@ -68,10 +87,122 @@ def serverinfo_path(palace_path: str) -> Path:
 
 
 def _read_server_token_file(palace_path: str) -> str:
+    """The stored token, or "" when it is missing, unreadable or not text."""
     try:
-        return server_token_path(palace_path).read_text(encoding="utf-8").strip()
-    except OSError:
+        return read_published_bytes(server_token_path(palace_path)).decode("utf-8").strip()
+    except (OSError, ValueError):
         return ""
+
+
+def load_or_create_server_token(palace_path: str) -> tuple[str, bool]:
+    """Return ``(token, created)`` for the palace's HTTP bearer token.
+
+    Reuses the stored token so it is stable across restarts, or mints one.
+    Creation runs under a cross-process lock, so hubs starting together settle
+    on one token, and an empty or garbled file left by a crash is replaced.
+    The file is published 0600 by rename, so it is never readable half-written;
+    a symlink at the path is removed first, never written through.
+    """
+    import secrets
+
+    from .palace import mine_lock
+
+    path = server_token_path(palace_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(path.parent), 0o700)
+    except OSError:
+        pass
+    with mine_lock(str(path)):
+        existing = _read_server_token_file(palace_path)
+        if existing:
+            return existing, False
+        token = secrets.token_urlsafe(32)
+        if path.is_symlink():
+            path.unlink()
+        atomic_write_text(path, token + "\n")
+    return token, True
+
+
+def new_listener_key() -> str:
+    """A fresh key for one hub process to prove it is the listener."""
+    return secrets.token_urlsafe(32)
+
+
+def valid_listener_nonce(nonce) -> bool:
+    return isinstance(nonce, str) and _LISTENER_NONCE.fullmatch(nonce) is not None
+
+
+def _socket_host(host) -> str:
+    text = str(host).split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text.lower()
+    mapped = getattr(address, "ipv4_mapped", None)
+    return str(mapped or address)
+
+
+class ListenerIdentityError(ConnectionError):
+    """The listener did not prove it holds the key its record names.
+
+    Raised before any credential or payload is sent on the connection.
+    """
+
+
+def listener_proof(
+    key: str, nonce: str, address, *, context: bytes = _LISTENER_PROOF_CONTEXT
+) -> str:
+    """HMAC of ``nonce`` and the socket ``address`` (host, port) under ``key``.
+
+    The server passes the local address of the connection it accepted; the
+    client passes the peer address of the connection it opened. The two match
+    only on the very socket the server is listening on.
+    """
+    message = b"\n".join(
+        (
+            context,
+            nonce.encode("ascii"),
+            _socket_host(address[0]).encode("ascii", "replace"),
+            str(int(address[1])).encode("ascii"),
+        )
+    )
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def prove_listener(
+    conn, key: str, path: str, *, headers=None, context: bytes = _LISTENER_PROOF_CONTEXT
+) -> None:
+    """Make the listener on ``conn`` prove it holds ``key``, keeping the connection.
+
+    Sends ``GET <path>?nonce=<fresh nonce>`` on the ``http.client`` connection
+    and checks the proof header against the address the connection reached.
+    On success the connection stays open with reconnecting turned off, so the
+    caller's next request goes to the very listener that proved itself. Raises
+    :class:`ListenerIdentityError` otherwise; closing ``conn`` is the caller's.
+    """
+    nonce = secrets.token_urlsafe(24)
+    conn.request("GET", f"{path}?nonce={nonce}", headers=dict(headers or {}))
+    response = conn.getresponse()
+    # Judge the reply from its headers before reading a body whose size the
+    # listener chose.
+    if response.status != 200 or response.length is None or response.length > _MAX_PROOF_BODY:
+        raise ListenerIdentityError("it did not prove it holds the recorded key")
+    proof = response.getheader(LISTENER_PROOF_HEADER) or ""
+    peer = conn.sock.getpeername() if conn.sock is not None else None
+    try:
+        expected = listener_proof(key, nonce, peer, context=context) if peer else ""
+        proven = bool(expected) and proof.isascii() and hmac.compare_digest(proof, expected)
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ListenerIdentityError("it did not prove it holds the recorded key") from exc
+    if not proven:
+        raise ListenerIdentityError("it did not prove it holds the recorded key")
+    response.read()
+    if response.will_close or conn.sock is None:
+        raise ListenerIdentityError("it closed the verified connection")
+    # Never reconnect behind the caller's back: a new connection would be an
+    # unverified one.
+    conn.auto_open = 0
 
 
 def write_serverinfo(
@@ -83,11 +214,13 @@ def write_serverinfo(
     read_only: bool,
     capabilities=None,
     search_config_fingerprint=None,
+    listener_key: str | None = None,
 ):
     """Record this process as the palace's HTTP hub. Returns the file path.
 
-    0600 like the token: the record itself is not secret, but the directory
-    convention is "private to the user" and there is no reason to relax it.
+    0600 like the token: ``listener_key`` lets local clients check that the
+    process answering on the recorded port is this hub before they send it a
+    credential, so the record is as private as the token itself.
     """
     path = serverinfo_path(palace_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,12 +236,11 @@ def write_serverinfo(
         "read_only": bool(read_only),
         "capabilities": sorted(set(capabilities or [])),
         "search_config_fingerprint": search_config_fingerprint,
-        "palace_path": _canonical(palace_path),
+        "palace_path": paths.canonical_palace_path(palace_path),
     }
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
-        fh.write("\n")
+    if listener_key:
+        payload["listener_key"] = listener_key
+    atomic_write_text(path, json.dumps(payload) + "\n")
     return path
 
 
@@ -143,21 +275,9 @@ def write_mesh_state(palace_path: str, *, peers: dict, profiles: dict) -> Path:
         "peers": peers,
         "profiles": profiles,
     }
-    # Write-and-rename: readers in other processes must never observe a
-    # half-serialized estate, and this file is rewritten every sync round.
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-            fh.write("\n")
-        os.replace(str(tmp), str(path))
-    except BaseException:
-        try:
-            os.unlink(str(tmp))
-        except OSError:
-            pass
-        raise
+    # Readers in other processes must never observe a half-serialized
+    # estate, and this file is rewritten every sync round.
+    atomic_write_text(path, json.dumps(payload) + "\n", follow_symlinks=False)
     return path
 
 
@@ -172,7 +292,7 @@ def read_mesh_state(palace_path: str) -> dict:
     """
     empty = {"peers": {}, "profiles": {}, "written_at": None, "writer_alive": False}
     try:
-        state = json.loads(mesh_state_path(palace_path).read_text(encoding="utf-8"))
+        state = json.loads(read_published_bytes(mesh_state_path(palace_path)).decode("utf-8"))
     except (OSError, ValueError):
         return empty
     if not isinstance(state, dict):
@@ -195,7 +315,7 @@ def clear_serverinfo(palace_path: str) -> None:
     """
     path = serverinfo_path(palace_path)
     try:
-        recorded = json.loads(path.read_text(encoding="utf-8"))
+        recorded = json.loads(read_published_bytes(path).decode("utf-8"))
     except (OSError, ValueError):
         return
     if recorded.get("pid") != os.getpid():
@@ -206,29 +326,6 @@ def clear_serverinfo(palace_path: str) -> None:
         logger.debug("serverinfo cleanup failed for %s", path, exc_info=True)
 
 
-def _pid_alive(pid) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if os.name == "nt":  # pragma: no cover - exercised on Windows CI only
-        import ctypes
-
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
 def read_live_serverinfo(palace_path: str):
     """Return the hub record for this palace, or None.
 
@@ -237,7 +334,7 @@ def read_live_serverinfo(palace_path: str):
     """
     path = serverinfo_path(palace_path)
     try:
-        info = json.loads(path.read_text(encoding="utf-8"))
+        info = json.loads(read_published_bytes(path).decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(info, dict):
@@ -271,49 +368,15 @@ def load_server_tokens(palace_path: str) -> tuple[str, ...]:
     while an older generated palace credential remains on disk.
     """
     palace_token = _read_server_token_file(palace_path)
-    process_token = os.environ.get(_TOKEN_ENV, "").strip()
+    try:
+        process_token = (read_secret_env(_TOKEN_ENV) or "").strip()
+    except SecretEnvError as exc:
+        # A client-side fallback candidate, not the Hub's own auth: the palace
+        # credential above can still authenticate, so report and drop it.
+        logger.warning("Ignoring the process Hub token: %s", exc)
+        process_token = ""
     candidates = []
     for token in (palace_token, process_token):
         if token and token not in candidates:
             candidates.append(token)
     return tuple(candidates)
-
-
-def load_server_token(palace_path: str) -> str:
-    """Return the preferred Hub bearer token, or "" when none is configured."""
-    candidates = load_server_tokens(palace_path)
-    return candidates[0] if candidates else ""
-
-
-def urlopen_with_server_tokens(
-    palace_path: str,
-    url: str,
-    *,
-    data=None,
-    headers=None,
-    timeout=None,
-):
-    """Open one Hub request, retrying only a pre-acceptance HTTP 401.
-
-    At most two distinct local credentials exist.  A 401 means the Hub's
-    authentication gate rejected the request before dispatch, so trying the
-    second credential is safe even for mutating JSON-RPC calls.  Every other
-    HTTP or transport failure is surfaced immediately and is never replayed.
-    """
-    import urllib.error
-    import urllib.request
-
-    candidates = load_server_tokens(palace_path) or ("",)
-    for index, token in enumerate(candidates):
-        attempt_headers = dict(headers or {})
-        if token:
-            attempt_headers["Authorization"] = f"Bearer {token}"
-        else:
-            attempt_headers.pop("Authorization", None)
-        request = urllib.request.Request(url, data=data, headers=attempt_headers)
-        try:
-            return urllib.request.urlopen(request, timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 401 or index + 1 >= len(candidates):
-                raise
-            exc.close()
