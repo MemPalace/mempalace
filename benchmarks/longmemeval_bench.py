@@ -12,9 +12,14 @@ For each of the 500 questions:
 3. Score retrieval against ground-truth answer sessions
 
 Outputs:
-- Recall@k and NDCG@k at session and turn level
+- Recall@k (all targets), Hit@k (any target) and NDCG@k at session and turn level
 - Per-question-type breakdown
-- JSONL log compatible with LongMemEval's evaluation scripts
+- JSONL log readable by LongMemEval's print_retrieval_metrics.py
+
+Abstention questions (_abs) are logged but excluded from retrieval summaries.
+Session targets are the supplied answer_session_ids, without relabelling from
+has_answer. Turn targets are all indexed items in those sessions, not annotated
+evidence turns. These target definitions can differ from LongMemEval's retriever.
 
 Modes:
     raw     — baseline: raw text into ChromaDB (default)
@@ -38,6 +43,7 @@ import math
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime
+from statistics import fmean
 
 import chromadb
 
@@ -75,7 +81,7 @@ def evaluate_retrieval(rankings, correct_ids, corpus_ids, k):
     """
     top_k_ids = set(corpus_ids[idx] for idx in rankings[:k])
     recall_any = float(any(cid in top_k_ids for cid in correct_ids))
-    recall_all = float(all(cid in top_k_ids for cid in correct_ids))
+    recall_all = float(bool(correct_ids) and all(cid in top_k_ids for cid in correct_ids))
     ndcg_score = ndcg(rankings, correct_ids, corpus_ids, k)
     return recall_any, recall_all, ndcg_score
 
@@ -3063,15 +3069,8 @@ def run_benchmark(
 
     # Collect metrics
     ks = [1, 3, 5, 10, 30, 50]
-    metrics_session = {f"recall_any@{k}": [] for k in ks}
-    metrics_session.update({f"recall_all@{k}": [] for k in ks})
-    metrics_session.update({f"ndcg_any@{k}": [] for k in ks})
-
-    metrics_turn = {f"recall_any@{k}": [] for k in ks}
-    metrics_turn.update({f"recall_all@{k}": [] for k in ks})
-    metrics_turn.update({f"ndcg_any@{k}": [] for k in ks})
-
-    per_type = defaultdict(lambda: defaultdict(list))
+    scored = []
+    per_type = defaultdict(list)
 
     results_log = []
     start_time = datetime.now()
@@ -3164,26 +3163,15 @@ def run_benchmark(
 
         entry_metrics = {"session": {}, "turn": {}}
 
-        for k in ks:
-            # Session-level metrics
-            ra, rl, nd = evaluate_retrieval(rankings, session_correct, session_level_ids, k)
-            metrics_session[f"recall_any@{k}"].append(ra)
-            metrics_session[f"recall_all@{k}"].append(rl)
-            metrics_session[f"ndcg_any@{k}"].append(nd)
-            entry_metrics["session"][f"recall_any@{k}"] = ra
-            entry_metrics["session"][f"ndcg_any@{k}"] = nd
-
-            # Turn-level metrics
-            ra_t, rl_t, nd_t = evaluate_retrieval(rankings, turn_correct, corpus_ids, k)
-            metrics_turn[f"recall_any@{k}"].append(ra_t)
-            metrics_turn[f"recall_all@{k}"].append(rl_t)
-            metrics_turn[f"ndcg_any@{k}"].append(nd_t)
-            entry_metrics["turn"][f"recall_any@{k}"] = ra_t
-
-        # Per-type tracking
-        per_type[qtype]["recall_any@5"].append(metrics_session["recall_any@5"][-1])
-        per_type[qtype]["recall_any@10"].append(metrics_session["recall_any@10"][-1])
-        per_type[qtype]["ndcg_any@10"].append(metrics_session["ndcg_any@10"][-1])
+        for level, targets, ids in (
+            ("session", session_correct, session_level_ids),
+            ("turn", turn_correct, corpus_ids),
+        ):
+            for k in ks:
+                hit, recall, nd = evaluate_retrieval(rankings, targets, ids, k)
+                entry_metrics[level][f"recall_any@{k}"] = hit
+                entry_metrics[level][f"recall_all@{k}"] = recall
+                entry_metrics[level][f"ndcg_any@{k}"] = nd
 
         # Log entry
         ranked_items = []
@@ -3210,11 +3198,19 @@ def run_benchmark(
             }
         )
 
-        # Progress
-        r5 = metrics_session["recall_any@5"][-1]
-        r10 = metrics_session["recall_any@10"][-1]
-        status = "HIT" if r5 > 0 else "miss"
-        print(f"  [{i + 1:4}/{len(data)}] {qid[:30]:30} R@5={r5:.0f} R@10={r10:.0f}  {status}")
+        # Match the abstention filter in LongMemEval's print_retrieval_metrics.py.
+        progress = f"  [{i + 1:4}/{len(data)}] {qid[:30]:30}"
+        if "_abs" in qid:
+            print(f"{progress} excluded (abstention)")
+            continue
+
+        scored.append(entry_metrics)
+        session = entry_metrics["session"]
+        per_type[qtype].append(session)
+        print(
+            f"{progress} R@5={session['recall_all@5']:.0f} R@10={session['recall_all@10']:.0f}"
+            f"  Hit@5={session['recall_any@5']:.0f}"
+        )
 
     elapsed = (datetime.now() - start_time).total_seconds()
 
@@ -3222,25 +3218,30 @@ def run_benchmark(
     print(f"\n{'=' * 60}")
     print(f"  RESULTS — MemPal ({mode} mode, {granularity} granularity)")
     print(f"{'=' * 60}")
-    print(f"  Time: {elapsed:.1f}s ({elapsed / len(data):.2f}s per question)\n")
+    if data:
+        print(f"  Time: {elapsed:.1f}s ({elapsed / len(data):.2f}s per question)\n")
 
-    print("  SESSION-LEVEL METRICS:")
-    for k in ks:
-        ra = sum(metrics_session[f"recall_any@{k}"]) / len(metrics_session[f"recall_any@{k}"])
-        nd = sum(metrics_session[f"ndcg_any@{k}"]) / len(metrics_session[f"ndcg_any@{k}"])
-        print(f"    Recall@{k:2}: {ra:.3f}    NDCG@{k:2}: {nd:.3f}")
+    if not scored:
+        print("  No questions to score after excluding abstentions and empty rankings.")
+    else:
+        print(f"  Scored: {len(scored)} questions (excluding abstentions and empty rankings)")
+        print("  Recall = all targets retrieved, Hit = any target retrieved")
+        print("  Targets: answer_session_ids and all indexed items in those sessions")
+        for level in ("session", "turn"):
+            print(f"\n  {level.upper()}-LEVEL METRICS:")
+            for k in ks:
+                recall = fmean(row[level][f"recall_all@{k}"] for row in scored)
+                hit = fmean(row[level][f"recall_any@{k}"] for row in scored)
+                nd = fmean(row[level][f"ndcg_any@{k}"] for row in scored)
+                print(
+                    f"    Recall@{k:2}: {recall:.3f}    Hit@{k:2}: {hit:.3f}    NDCG@{k:2}: {nd:.3f}"
+                )
 
-    print("\n  TURN-LEVEL METRICS:")
-    for k in ks:
-        ra = sum(metrics_turn[f"recall_any@{k}"]) / len(metrics_turn[f"recall_any@{k}"])
-        nd = sum(metrics_turn[f"ndcg_any@{k}"]) / len(metrics_turn[f"ndcg_any@{k}"])
-        print(f"    Recall@{k:2}: {ra:.3f}    NDCG@{k:2}: {nd:.3f}")
-
-    print("\n  PER-TYPE BREAKDOWN (session recall_any@10):")
-    for qtype, vals in sorted(per_type.items()):
-        r10 = sum(vals["recall_any@10"]) / len(vals["recall_any@10"])
-        n = len(vals["recall_any@10"])
-        print(f"    {qtype:35} R@10={r10:.3f}  (n={n})")
+        print("\n  PER-TYPE BREAKDOWN (session):")
+        for qtype, rows in sorted(per_type.items()):
+            recall = fmean(row["recall_all@10"] for row in rows)
+            hit = fmean(row["recall_any@10"] for row in rows)
+            print(f"    {qtype:35} R@10={recall:.3f}  Hit@10={hit:.3f}  (n={len(rows)})")
 
     print(f"\n{'=' * 60}\n")
 
