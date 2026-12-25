@@ -249,3 +249,39 @@ def test_restricted_run_names_the_uncopied(tmp_path, capsys):
         assert backend.list_collection_names(str(dst)) == ["mempalace_drawers"]
     finally:
         backend.close()
+
+
+def test_staging_handle_survives_argv_spelling(tmp_path, monkeypatch, capsys):
+    """qwen4-max delta round on fc6958e8, MAJOR-2: the backend now keys its
+    handle cache by canonical palace identity, and the script's post-import
+    FTS rebuild looks that cache up by the STAGING path - a raw argv spelling
+    (forward slashes, trailing separator) missed the lookup and the rebuild was
+    silently SKIPPED, so the swapped destination lost the contracted pre-swap
+    consistency pass. Staging must be built in the same identity the backend
+    caches under."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3})
+
+    from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+    calls: list = []
+    original = SQLiteVecBackend._rebuild_fts_rows
+
+    def spy(conn):
+        calls.append(conn)
+        return original(conn)
+
+    monkeypatch.setattr(SQLiteVecBackend, "_rebuild_fts_rows", staticmethod(spy))
+
+    messy = str(dst).replace("\\", "/") + "/"
+    _load_script().main(["--chroma-path", str(src), "--vec-path", messy])
+
+    assert calls, "staged fts rebuild was skipped for a messy --vec-path spelling"
+    out = capsys.readouterr().out
+    assert "Migration verified complete" in out
+    backend, col = _open_vec_collection(dst, "mempalace_drawers")
+    try:
+        assert col.count() == 3
+    finally:
+        backend.close()

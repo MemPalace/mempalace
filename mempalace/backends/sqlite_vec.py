@@ -445,7 +445,9 @@ class SQLiteVecCollection(BaseCollection):
             with self._backend._clients_lock:
                 path = self._handle.palace_path
                 if self._backend._palace_lifetimes.get(path) is self._handle.lifetime:
-                    self._handle = self._backend._connect_read_only(self._backend._db_path(path))
+                    self._handle = self._backend._connect_read_only(
+                        self._backend._db_path(path), palace_path=path
+                    )
 
     def _ensure_open(self) -> None:
         if self._closed or self._handle.closed:
@@ -1337,6 +1339,21 @@ class SQLiteVecBackend(BaseBackend):
     def _db_path(palace_path: str) -> str:
         return os.path.join(palace_path, _DB_FILENAME)
 
+    @staticmethod
+    def _palace_identity(palace_path: str) -> str:
+        # ONE string per palace, for every spelling. This is exactly the
+        # identity the palace lease itself computes (mempalace.paths.
+        # canonical_palace_path + normcase, the expanduser/realpath/abspath/
+        # case chain palace_lock cites in its own docstring) - so the caches,
+        # lifetime tokens, lease arguments and this backend's db-path keys all
+        # agree with the writer-exclusion layer. Bare os.path.normpath is NOT
+        # enough (qwen4-max delta round on fc6958e8): '.' maps to '' under
+        # dirname and resurrects closed palaces, and case/symlink spellings
+        # split cache identity while the lease stayed unified.
+        from ..paths import canonical_palace_path
+
+        return os.path.normcase(canonical_palace_path(palace_path))
+
     def _connect(self, palace_path: str, create: bool, *, read_only: bool = False):
         if self._closed:
             raise BackendClosedError("SQLiteVecBackend has been closed")
@@ -1348,16 +1365,16 @@ class SQLiteVecBackend(BaseBackend):
         # and mine_palace_lock the form 'x/' and the read side 'x', so
         # close_palace evicted one key and left the read-only lifetime alive:
         # an explicitly closed palace resurrected on the next ro read.
-        # Normalize once here; every cache key, lifetime token and lease
-        # below is derived from this form (also in _connect_read_only,
+        # Canonicalize once here; every cache key, lifetime token and lease
+        # below is derived from this form (same in _connect_read_only,
         # close_palace and delete_collection, which lease directly).
-        palace_path = os.path.normpath(palace_path)
+        palace_path = self._palace_identity(palace_path)
         db_path = self._db_path(palace_path)
         if not os.path.isfile(db_path):
             if not create:
                 raise PalaceNotFoundError(db_path)
         if read_only:
-            return self._connect_read_only(db_path)
+            return self._connect_read_only(db_path, palace_path=palace_path)
         if create:
             os.makedirs(palace_path, exist_ok=True)
             try:
@@ -1472,7 +1489,7 @@ class SQLiteVecBackend(BaseBackend):
             "SELECT seq, collection_id, id, document FROM documents"
         )
 
-    def _connect_read_only(self, db_path: str) -> _SQLiteVecHandle:
+    def _connect_read_only(self, db_path: str, palace_path: str | None = None) -> _SQLiteVecHandle:
         """Open without creating WAL sidecars while preserving an active WAL.
 
         Same contract as sqlite_exact._connect_read_only: mode=ro when the
@@ -1480,12 +1497,21 @@ class SQLiteVecBackend(BaseBackend):
         immutable=1 only for a clean database (otherwise SQLite itself creates
         -wal/-shm on connect). Never runs _init_schema — a read-only
         inspection must not mutate the palace.
+
+        ``palace_path`` is the canonical palace this db belongs to; callers
+        that hold one pass it, and the handle's lifetime/lease identity uses
+        it directly. Only an explicit-free ro open falls back to deriving the
+        palace from dirname(db_path) - the derivation IRIS n4834 named as the
+        original split site, so it is now the last resort, not the rule.
         """
         # Same one-key rule as _connect (IRIS n4834 finding A): normalize the
-        # db path so _ro_clients, the handle's palace_path attribute (its
-        # dirname) and the lifetime token agree for every spelling of the
-        # same palace (trailing separator, mixed separators on Windows).
+        # db path so _ro_clients and the handle identity agree for every
+        # spelling of the same palace (trailing separator, mixed slashes).
         db_path = os.path.normpath(db_path)
+        if palace_path is not None:
+            palace_path = self._palace_identity(palace_path)
+        else:
+            palace_path = os.path.normpath(os.path.dirname(db_path))
         with self._clients_lock:
             if self._closed:
                 raise BackendClosedError("SQLiteVecBackend has been closed")
@@ -1548,10 +1574,12 @@ class SQLiteVecBackend(BaseBackend):
                     read_only=True,
                     immutable=immutable,
                     immutable_signature=signature if immutable else None,
-                    # dirname of <palace>/sqlite_vec.sqlite3 is the palace path
-                    # this handle was opened for; kept so accidental writes on
-                    # the ro connection still report against the right lease.
-                    palace_path=os.path.dirname(db_path),
+                    # The palace path this ro handle belongs to: the canonical
+                    # identity computed at the top of this method (explicit
+                    # caller palace, else dirname fallback). Kept so accidental
+                    # writes on the ro connection still report against the
+                    # right lease and the lifetime token matches _connect.
+                    palace_path=palace_path,
                 )
                 handle.lifetime = self._palace_lifetimes.setdefault(handle.palace_path, object())
             except BaseException:
@@ -1765,13 +1793,14 @@ class SQLiteVecBackend(BaseBackend):
         raise TypeError("get_collection requires palace= or a positional palace_path")
 
     def list_collection_names(self, palace_path: str) -> list[str]:
+        palace_path = self._palace_identity(palace_path)
         db_path = self._db_path(palace_path)
         if not os.path.exists(db_path):
             return []
         try:
             # listing is an inspection: the writer-path open used to run
             # _init_schema and create WAL sidecars just to read a name list
-            handle = self._connect_read_only(db_path)
+            handle = self._connect_read_only(db_path, palace_path=palace_path)
         except PalaceNotFoundError:
             return []
         with handle.lock:
@@ -1813,9 +1842,9 @@ class SQLiteVecBackend(BaseBackend):
         if not palace_path:
             raise ValueError("sqlite_vec backend requires a local palace")
         # Lease-key unity (IRIS n4834 finding A): this method takes
-        # mine_palace_lock directly below, so it must lease the SAME string
-        # every other writer leases - the normalized path.
-        palace_path = os.path.normpath(palace_path)
+        # mine_palace_lock directly below, so it must lease the SAME identity
+        # every other writer leases - the canonical palace path.
+        palace_path = self._palace_identity(palace_path)
         # The collection name is concatenated into the DROP DDL below; it must
         # pass the SAME identifier charset the collection constructor enforces
         # (multi-statement is refused by sqlite3.execute, but a rejected name
@@ -1899,9 +1928,10 @@ class SQLiteVecBackend(BaseBackend):
         if not path:
             return
         # One key per palace (IRIS n4834 finding A): the caches and lifetimes
-        # are keyed normalized, so the eviction must normalize the same way -
-        # otherwise close_palace('x/') pops nothing that 'x' inserted.
-        path = os.path.normpath(path)
+        # are keyed by canonical identity, so the eviction must canonicalize
+        # the same way - otherwise close_palace pops a spelling nothing
+        # inserted (trailing sep, '.'-relative, case).
+        path = self._palace_identity(path)
         db_path = self._db_path(path)
         with self._clients_lock:
             self._palace_lifetimes.pop(path, None)
@@ -1934,15 +1964,16 @@ class SQLiteVecBackend(BaseBackend):
         if palace is None or not palace.local_path:
             return HealthStatus.unhealthy("No local path for sqlite_vec backend")
         try:
-            db_path = self._db_path(palace.local_path)
+            palace_path = self._palace_identity(palace.local_path)
+            db_path = self._db_path(palace_path)
             if os.path.isfile(db_path):
                 # liveness must not bootstrap schema or WAL into an untouched
                 # palace: read the existing database instead of opening the
                 # writer path (the missing-file case still falls through to
                 # _connect, whose PalaceNotFoundError makes us unhealthy)
-                handle = self._connect_read_only(db_path)
+                handle = self._connect_read_only(db_path, palace_path=palace_path)
             else:
-                handle = self._connect(palace.local_path, create=False)
+                handle = self._connect(palace_path, create=False)
             handle.conn.execute("SELECT 1")
             return HealthStatus.healthy()
         except Exception as exc:

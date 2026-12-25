@@ -960,8 +960,8 @@ def test_close_palace_evicts_writer_and_reader_handles(tmp_path):
     assert backend._clients and backend._ro_clients
 
     backend.close_palace(palace)
-    assert str(tmp_path) not in backend._clients
-    assert backend._db_path(str(tmp_path)) not in backend._ro_clients
+    assert backend._palace_identity(str(tmp_path)) not in backend._clients
+    assert backend._db_path(backend._palace_identity(str(tmp_path))) not in backend._ro_clients
     with pytest.raises(BackendClosedError):
         col.get(ids=["cp"])
     with pytest.raises(BackendClosedError):
@@ -975,15 +975,27 @@ def test_close_palace_evicts_writer_and_reader_handles(tmp_path):
     backend2.close()
 
 
-def test_close_palace_normalizes_trailing_separator(tmp_path):
-    """IRIS n4834 finding A: a trailing-separator palace path keyed the
-    writable handle/lifetime as 'x/' while the read-only handle derived 'x'
-    via os.path.dirname(db_path). close_palace then evicted HALF the palace:
-    the read binding survived the close and RESURRECTED on the next get(),
-    because _refresh_read_handle matched its still-live token. One palace,
-    one normalized key, whatever the spelling."""
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        os.sep,
+        "/",
+        os.sep + os.sep,
+        os.sep + "." + os.sep,
+        os.sep + "sub" + os.sep + "..",
+    ],
+    ids=["plain", "sep", "slash", "double-sep", "dot-segment", "parent-segment"],
+)
+def test_close_palace_one_identity_per_palace(tmp_path, suffix):
+    """IRIS n4834 finding A + qwen4-max delta round on fc6958e8: every
+    spelling of one palace must share ONE cache/lifetime identity, or
+    close_palace evicts half and the read binding RESURRECTS the closed
+    palace through _refresh_read_handle. Plain normpath was the first fix
+    and it broke on exactly the '.' spelling below, so the backend now
+    keys by the same canonical identity the palace lease uses."""
     backend = SQLiteVecBackend()
-    palace_dir = os.path.normpath(str(tmp_path)) + os.sep
+    palace_dir = os.path.normpath(str(tmp_path)) + suffix
     palace = PalaceRef(id=palace_dir, local_path=palace_dir)
     col = backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=True)
     col.add(documents=["ts"], ids=["ts"], embeddings=[_vec(0.3)])
@@ -993,7 +1005,7 @@ def test_close_palace_normalizes_trailing_separator(tmp_path):
         create=False,
         options={"read_only": True},
     )
-    key = os.path.normpath(palace_dir)
+    key = backend._palace_identity(palace_dir)
     assert set(backend._palace_lifetimes) == {key}, (
         f"one palace must hold exactly one lifetime key, got {sorted(backend._palace_lifetimes)}"
     )
@@ -1007,6 +1019,40 @@ def test_close_palace_normalizes_trailing_separator(tmp_path):
         col.get(ids=["ts"])
     with pytest.raises(BackendClosedError):
         ro.get(ids=["ts"])
+
+    # and the palace itself must REOPEN clean on the same backend
+    col3 = backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=False)
+    assert col3.get(ids=["ts"])["documents"] == ["ts"]
+    backend.close()
+
+
+def test_close_palace_relative_dot_palace(tmp_path, monkeypatch):
+    """The '.'-relative spelling is the fixed point where dirname(join('.',
+    f)) collapses to '' - the resurrection qwen4-max measured as introduced
+    by the first (normpath) pass. Canonical identity absolutizes it, so
+    close must evict everything and both bindings must stay dead."""
+    monkeypatch.chdir(tmp_path)
+    backend = SQLiteVecBackend()
+    palace = PalaceRef(id=".", local_path=".")
+    col = backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=True)
+    col.add(documents=["rel"], ids=["rel"], embeddings=[_vec(0.3)])
+    ro = backend.get_collection(
+        palace=palace,
+        collection_name="mempalace_drawers",
+        create=False,
+        options={"read_only": True},
+    )
+    assert set(backend._palace_lifetimes) == {backend._palace_identity(str(tmp_path))}
+    assert os.path.isabs(next(iter(backend._palace_lifetimes)))
+
+    backend.close_palace(palace)
+    assert not backend._palace_lifetimes
+    assert not backend._clients
+    assert not backend._ro_clients
+    with pytest.raises(BackendClosedError):
+        col.get(ids=["rel"])
+    with pytest.raises(BackendClosedError):
+        ro.get(ids=["rel"])
     backend.close()
 
 

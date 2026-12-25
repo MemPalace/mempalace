@@ -220,8 +220,13 @@ def main(argv=None) -> None:
     # first: a rerun keeps it, preserved with a timestamp, until the new
     # build has verified (review item 2).
     # Strip both separators so a trailing-slash argument ("D:/palace_vec/")
-    # still puts staging BESIDE the destination, not inside it as .tmp.
-    staging_path = args.vec_path.rstrip("/\\") + ".tmp"
+    # still puts staging BESIDE the destination, not inside it as .tmp; then
+    # map to the backend's canonical palace identity, because the post-import
+    # rebuild below looks the staging handle up in backend._clients - which
+    # sqlite_vec keys by exactly that identity (qwen4-max delta round on
+    # fc6958e8: a raw argv spelling missed the canonicalized key and SILENTLY
+    # skipped the contracted rebuild).
+    staging_path = SQLiteVecBackend._palace_identity(args.vec_path.rstrip("/\\") + ".tmp")
     print(f"2. Building staging palace at {staging_path}...")
     if os.path.exists(staging_path):
         shutil.rmtree(staging_path)  # our own scratch directory only
