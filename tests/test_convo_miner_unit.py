@@ -1,6 +1,7 @@
 """Unit tests for convo_miner pure functions (no chromadb needed)."""
 
 import contextlib
+import json
 import sys
 
 import pytest
@@ -10,11 +11,11 @@ from mempalace.convo_miner import (
     _emit_bounded,
     _extract_authored_at,
     _file_chunks_locked,
-    _source_file_delete_ids,
     chunk_exchanges,
     detect_convo_room,
     scan_convos,
 )
+from mempalace.palace import _source_file_delete_ids, file_already_mined
 
 
 class TestChunkExchanges:
@@ -56,27 +57,101 @@ class TestChunkExchanges:
         max_len = max(len(c["content"]) for c in chunks)
         assert max_len <= CHUNK_SIZE, f"oversized chunk: max_len={max_len}"
 
-    def test_line_group_fallback_drops_sub_min_trailing_group(self):
-        """A trailing line-group whose stripped length is at or below
-        MIN_CHUNK_SIZE must be dropped, not emitted as a tiny drawer."""
+    def test_line_group_fallback_attaches_sub_min_trailing_group(self):
+        """A trailing line-group at or below MIN_CHUNK_SIZE is kept by
+        attaching it to the previous drawer, not emitted as a tiny drawer
+        and not dropped."""
         lines = [f"Line {i}" for i in range(51)]
         content = "\n".join(lines)
         chunks = chunk_exchanges(content)
-        from mempalace.convo_miner import MIN_CHUNK_SIZE
 
-        assert len(chunks) == 2, (
-            f"expected 2 drawers (groups 0-24 and 25-49); got {len(chunks)}; "
-            f"the single-line tail group should drop below MIN_CHUNK_SIZE={MIN_CHUNK_SIZE}"
-        )
+        assert len(chunks) == 2, f"expected groups 0-24 and 25-50; got {len(chunks)}"
+        assert chunks[1]["content"].endswith("Line 49\nLine 50")
 
     def test_empty_content(self):
         chunks = chunk_exchanges("")
         assert chunks == []
 
-    def test_short_content_skipped(self):
+    def test_short_content_kept(self):
+        """Content below MIN_CHUNK_SIZE is still filed verbatim."""
         chunks = chunk_exchanges("> hi\nbye")
-        # Too short to produce chunks (below MIN_CHUNK_SIZE)
-        assert isinstance(chunks, list)
+        assert [c["content"] for c in chunks] == ["> hi\nbye"]
+
+    def test_response_after_horizontal_rule_kept(self):
+        """A ``---`` rule inside an AI response is part of the response.
+        It used to end the response and drop everything up to the next turn."""
+        content = (
+            "> how do we release?\n"
+            "Phase one: freeze the branch.\n\n---\n\n"
+            "Phase two: tag and publish the wheel.\n\n"
+            "> and the rollback?\n"
+            "Yank the release and repoint latest.\n\n"
+            "> changelog?\n"
+            "Curate it by theme.\n"
+        )
+        chunks = chunk_exchanges(content)
+        assert chunks[0]["content"] == (
+            "> how do we release?\n"
+            "Phase one: freeze the branch.\n\n---\n\n"
+            "Phase two: tag and publish the wheel."
+        )
+
+    def test_text_before_first_turn_kept(self):
+        """Text before the first user turn is filed as its own unit."""
+        content = (
+            "Session notes written before the conversation started.\n\n"
+            "> first question here?\nFirst answer with some detail.\n"
+            "> second question here?\nSecond answer with some detail.\n"
+            "> third question here?\nThird answer with some detail.\n"
+        )
+        chunks = chunk_exchanges(content)
+        assert chunks[0]["content"] == "Session notes written before the conversation started."
+        assert chunks[1]["content"].startswith("> first question here?")
+
+    def test_tiny_exchange_attached_to_previous(self):
+        """An exchange at or below MIN_CHUNK_SIZE joins the previous drawer."""
+        content = (
+            "> what should we name the module?\nCall it palace_graph, it maps rooms.\n"
+            "> ok\n"
+            "> and the tests?\nMirror the module name under tests/ as usual.\n"
+        )
+        chunks = chunk_exchanges(content)
+        assert len(chunks) == 2
+        assert chunks[0]["content"].endswith("it maps rooms.\n> ok")
+        assert chunks[1]["content"].startswith("> and the tests?")
+
+    def test_tiny_exchange_keeps_the_blank_line_before_it(self):
+        """Joining a small unit to the previous drawer keeps the separator that
+        stood between them in the source, not a single newline."""
+        content = (
+            "> what should we name the module?\nCall it palace_graph, it maps rooms.\n\n"
+            "> ok\n"
+            "> and the tests?\nMirror the module name under tests/ as usual.\n"
+        )
+        chunks = chunk_exchanges(content)
+        assert chunks[0]["content"].endswith("it maps rooms.\n\n> ok")
+
+    def test_every_word_survives(self):
+        """No input word is lost across exchange, preamble, rule, and tiny units."""
+        content = (
+            "alpha preamble words\n\n"
+            "> bravo question?\ncharlie answer\n\n---\n\ndelta after rule\n"
+            "> ok\n"
+            "> echo question?\n" + "foxtrot " * 150 + "\n"
+        )
+        stored = " ".join(c["content"] for c in chunk_exchanges(content)).split()
+        for word in content.split():
+            assert word in stored, word
+
+    def test_oversized_exchange_split_at_whitespace(self):
+        """Splitting an oversized exchange never cuts a word in two."""
+        content = "> q?\n" + "wordy " * 300 + "\n> q2?\nanswer text here\n> q3?\nanswer text\n"
+        chunks = chunk_exchanges(content)
+        assert sum("wordy" in c["content"] for c in chunks) > 1
+        input_words = set(content.split())
+        for chunk in chunks:
+            assert len(chunk["content"]) <= CHUNK_SIZE
+            assert set(chunk["content"].split()) <= input_words
 
     def test_chunk_size_zero_raises_valueerror(self):
         """Reject chunk_size == 0 explicitly.
@@ -291,13 +366,38 @@ class TestEmitBounded:
         assert chunks[0]["content"] == "a" * 10
         assert chunks[1]["content"] == " " * 10
 
-    def test_whole_content_below_floor_dropped(self):
-        """The floor is applied to the stripped whole content. An all-whitespace
-        input (stripped length 0) or a too-short input is dropped without slicing."""
+    def test_whitespace_only_content_dropped(self):
+        """Whitespace-only input carries no text and produces no drawer."""
         chunks = []
         _emit_bounded(chunks, " " * 100, chunk_size=10, min_chunk_size=5)
-        _emit_bounded(chunks, "ab", chunk_size=10, min_chunk_size=5)
         assert chunks == []
+
+    def test_below_floor_content_kept_on_its_own_without_a_previous_drawer(self):
+        chunks = []
+        _emit_bounded(chunks, "ab", chunk_size=10, min_chunk_size=5)
+        assert chunks == [{"content": "ab", "chunk_index": 0}]
+
+    def test_below_floor_content_attached_with_joiner(self):
+        chunks = [{"content": "first", "chunk_index": 0}]
+        _emit_bounded(chunks, "ab", chunk_size=10, min_chunk_size=5, joiner="\n\n")
+        assert chunks == [{"content": "first\n\nab", "chunk_index": 0}]
+
+    def test_below_floor_content_emitted_alone_when_previous_is_full(self):
+        chunks = [{"content": "x" * 9, "chunk_index": 0}]
+        _emit_bounded(chunks, "ab", chunk_size=10, min_chunk_size=5)
+        assert [c["content"] for c in chunks] == ["x" * 9, "ab"]
+        assert chunks[1]["chunk_index"] == 1
+
+    def test_split_prefers_whitespace_in_back_half(self):
+        chunks = []
+        _emit_bounded(chunks, "aaaaaa bbbb cc", chunk_size=10, min_chunk_size=0)
+        assert [c["content"] for c in chunks] == ["aaaaaa ", "bbbb cc"]
+
+    def test_split_ignores_whitespace_in_front_half(self):
+        """A cut that early would halve the drawer; cut at chunk_size instead."""
+        chunks = []
+        _emit_bounded(chunks, "ab " + "c" * 20, chunk_size=10, min_chunk_size=0)
+        assert [c["content"] for c in chunks] == ["ab ccccccc", "c" * 10, "ccc"]
 
     def test_split_805_chars_at_chunk_size_800_preserves_tail(self):
         """805 chars at chunk_size=800 produces a 5-char tail. With the
@@ -331,6 +431,103 @@ class TestDetectConvoRoom:
     def test_general_fallback(self):
         content = "Hello, how are you doing today? The weather is nice."
         assert detect_convo_room(content) == "general"
+
+    def test_empty_content_returns_general(self):
+        assert detect_convo_room("") == "general"
+
+    def test_word_boundaries_prevent_substring_false_positives(self):
+        # Substrings like ca[pit]al/c[api]tal, di[git], ex[plan]ation, la[test], en[code]
+        # must not trigger 'api', 'git', 'plan', 'test', or 'code'.
+        assert detect_convo_room("Can you explain the capital city digit?") == "general"
+        assert detect_convo_room("Let's check the latest contest on the planet.") == "general"
+        assert detect_convo_room("We can encode unicode characters cleanly.") == "general"
+
+    def test_single_weak_coding_token_falls_back_to_general(self):
+        assert detect_convo_room("What is the dress code for dinner tonight?") == "general"
+        assert detect_convo_room("Let's test the waters tomorrow morning.") == "general"
+
+    def test_multiple_weak_coding_tokens_route_to_technical(self):
+        assert detect_convo_room("Push the code to git and run the api test.") == "technical"
+
+    def test_specific_rooms_win_over_background_coding_tokens(self):
+        assert (
+            detect_convo_room(
+                "How should we design the module architecture for our Python API code in git?"
+            )
+            == "architecture"
+        )
+        assert (
+            detect_convo_room("What is our sprint roadmap to test and deploy the server?")
+            == "planning"
+        )
+        assert (
+            detect_convo_room(
+                "We decided to switch our git code and chose a new API deploy approach."
+            )
+            == "decisions"
+        )
+        assert (
+            detect_convo_room("The server deploy failed and left the build broken in git code.")
+            == "problems"
+        )
+        assert (
+            detect_convo_room(
+                "Let's write the README documentation and tutorial guide for the Python API."
+            )
+            == "documentation"
+        )
+
+    def test_single_specific_keyword_beats_weak_technical_tokens(self):
+        assert detect_convo_room("Should we update the roadmap for this API git deploy?") == (
+            "planning"
+        )
+
+    def test_terminal_ansi_ls_and_deploy_noise_route_to_logs(self):
+        ansi_dump = "\x1b[32mPASS\x1b[0m src/api.py\n\x1b[31mFAIL\x1b[0m tests/test_code.py"
+        assert detect_convo_room(ansi_dump) == "logs"
+
+        ls_dump = (
+            "total 48\n"
+            "-rw-r--r--  1 dev staff  4096 Nov 11 10:00 code.py\n"
+            "drwxr-xr-x  5 dev staff   160 Nov 11 10:00 tests\n"
+        )
+        assert detect_convo_room(ls_dump) == "logs"
+
+        deploy_dump = "Deploy ID: 0Af8c000001\nDeploying Metadata...\n[==========          ] 50%\n"
+        assert detect_convo_room(deploy_dump) == "logs"
+
+    def test_single_colored_phrase_does_not_misroute_discussion_to_logs(self):
+        colored = (
+            "Let's review the \x1b[32marchitecture\x1b[0m and schema design for the module.\n"
+            "We want a clean component interface across the service layer."
+        )
+        assert detect_convo_room(colored) == "architecture"
+
+    def test_hyphenated_compounds_match_component_keywords_and_trade_off(self):
+        assert (
+            detect_convo_room("Discuss architecture-level design-pattern and module-interface.")
+            == "architecture"
+        )
+        assert detect_convo_room("We weighed the trade-off before making this call.") == "decisions"
+
+    def test_multiword_custom_keyword_uses_word_boundaries(self, monkeypatch):
+        import mempalace.convo_miner as cm
+
+        custom = dict(cm.TOPIC_KEYWORDS, release_ops=["canary rollout"])
+        monkeypatch.setitem(cm.__dict__, "TOPIC_KEYWORDS", custom)
+        assert detect_convo_room("Let's start the canary rollout now.") == "release_ops"
+
+    def test_detect_convo_room_always_returns_valid_room_slug(self):
+        from hypothesis import given, strategies as st
+
+        from mempalace.config import sanitize_name
+
+        @given(st.text(min_size=0, max_size=500))
+        def _check(text: str):
+            room = detect_convo_room(text)
+            assert sanitize_name(room, "room") == room
+
+        _check()
 
 
 class TestScanConvos:
@@ -387,6 +584,20 @@ class TestScanConvos:
         (nested / "old-chat.md").write_text("> q\na\n> q2\na2\n> q3\na3", encoding="utf-8")
         files = scan_convos(str(tmp_path))
         assert [f.name for f in files] == ["old-chat.md"]
+
+    def test_scan_skips_claude_code_session_artifacts(self, tmp_path):
+        # Workflow run state and classifier debug dumps sit beside session JSONL
+        # but are not conversations; a user's own "workflows" folder still scans.
+        session_dir = tmp_path / "1234-5678-session"
+        (session_dir / "workflows").mkdir(parents=True)
+        (session_dir / "workflows" / "wf_3af02285-4b0.json").write_text("{}", encoding="utf-8")
+        (session_dir / "auto-mode-classifier-error.txt").write_text("dump", encoding="utf-8")
+        (tmp_path / "workflows").mkdir()
+        (tmp_path / "workflows" / "chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
+        (tmp_path / "workflows" / "wf_chat.md").write_text("> q\na\n> q2\na2", encoding="utf-8")
+        (tmp_path / "session.jsonl").write_text('{"type": "user"}', encoding="utf-8")
+        files = scan_convos(str(tmp_path))
+        assert sorted(f.name for f in files) == ["chat.md", "session.jsonl", "wf_chat.md"]
 
     @pytest.mark.skipif(
         sys.platform == "win32",
@@ -625,9 +836,12 @@ class TestFileChunksLocked:
             def upsert(self, documents, ids, metadatas):
                 self.batch_sizes.append(len(documents))
 
+            def update(self, *args, **kwargs):
+                pass
+
         chunks = [{"content": f"chunk {i} " * 20, "chunk_index": i} for i in range(5)]
         col = FakeCol()
-        monkeypatch.setattr(convo_miner, "DRAWER_UPSERT_BATCH_SIZE", 2)
+        monkeypatch.setattr("mempalace.palace.DRAWER_UPSERT_BATCH_SIZE", 2)
         monkeypatch.setattr(
             convo_miner, "file_already_mined", lambda collection, source_file, **kwargs: False
         )
@@ -641,7 +855,9 @@ class TestFileChunksLocked:
         assert drawers == 5
         assert dict(room_counts) == {}
         assert skipped is False
-        assert col.batch_sizes == [2, 2, 1]
+        # The drawers in bounded batches, then the registry row that marks
+        # the transcript filed.
+        assert col.batch_sizes == [2, 2, 1, 1]
 
     def test_populates_entities_metadata(self, monkeypatch):
         import mempalace.convo_miner as convo_miner
@@ -658,6 +874,9 @@ class TestFileChunksLocked:
 
             def upsert(self, documents, ids, metadatas):
                 self.metas.extend(metadatas)
+
+            def update(self, *args, **kwargs):
+                pass
 
         chunks = [
             {
@@ -679,24 +898,31 @@ class TestFileChunksLocked:
         assert "rag/foo.py" in entities
         assert "do_thing_now" in entities
 
-    def test_aborts_when_stale_drawer_purge_fails(self, monkeypatch):
-        """#105: a failed purge must abort the mine attempt, not silently
-        proceed to upsert on top of it — the same swallow already fixed
-        for miner.py's process_file at #23, own instance here."""
+    def test_a_failed_stale_drawer_purge_raises_and_keeps_the_marker(self, monkeypatch):
+        """#105: a failed purge is an error the mine counts. The fresh chunks
+        are already written and stay marked unfinished, so the next mine
+        finishes the job instead of skipping the file."""
         import mempalace.convo_miner as convo_miner
+        from mempalace.palace import StaleDrawerPurgeFailed
 
         class FailingPurgeCol:
             def __init__(self):
-                self.upsert_called = False
+                self.upserted = []
+                self.update_called = False
 
-            def get(self, *args, **kwargs):
-                raise RuntimeError("simulated transient backend error")
+            def get(self, where=None, ids=None, **kwargs):
+                if where is not None:
+                    raise RuntimeError("simulated transient backend error")
+                return {"ids": [], "metadatas": []}
 
             def delete(self, *args, **kwargs):
                 pass
 
             def upsert(self, documents, ids, metadatas):
-                self.upsert_called = True
+                self.upserted.extend(metadatas)
+
+            def update(self, *args, **kwargs):
+                self.update_called = True
 
         chunks = [{"content": f"chunk {i} " * 20, "chunk_index": i} for i in range(3)]
         col = FailingPurgeCol()
@@ -706,25 +932,24 @@ class TestFileChunksLocked:
         monkeypatch.setattr(convo_miner, "mine_lock", lambda source_file: contextlib.nullcontext())
         monkeypatch.setattr(convo_miner, "_detect_hall_cached", lambda content: "conversations")
 
-        drawers, room_counts, skipped = _file_chunks_locked(
-            col, "chat.txt", chunks, "wing", "general", "agent", "exchange"
-        )
+        with pytest.raises(StaleDrawerPurgeFailed):
+            _file_chunks_locked(col, "chat.txt", chunks, "wing", "general", "agent", "exchange")
 
-        assert col.upsert_called is False, (
-            "_file_chunks_locked inserted new chunks even though the "
-            "stale-drawer purge raised — old and new rows can now coexist "
-            "as duplicates/orphans"
-        )
-        assert drawers == 0
-        assert skipped is True
+        assert [m["chunk_total"] for m in col.upserted] == [4, 4, 4]
+        assert col.update_called is False, "the new drawers were marked finished"
 
     def test_stamps_chunk_total_for_completion_check(self, monkeypatch):
-        """Every convo drawer of one pass must carry chunk_total (#2183)."""
+        """Every convo drawer of one pass must carry chunk_total (#2183).
+
+        With nothing to prune it is the real count, and the registry row,
+        written last, is what marks the pass complete: a mid-file crash
+        leaves fewer drawers of the new state than their chunk_total."""
         import mempalace.convo_miner as convo_miner
 
         class FakeCol:
             def __init__(self):
                 self.metas = []
+                self.updated = []
 
             def delete(self, *args, **kwargs):
                 pass
@@ -735,9 +960,12 @@ class TestFileChunksLocked:
             def upsert(self, documents, ids, metadatas):
                 self.metas.extend(metadatas)
 
+            def update(self, ids, metadatas):
+                self.updated.extend(metadatas)
+
         chunks = [{"content": f"chunk {i} " * 20, "chunk_index": i} for i in range(5)]
         col = FakeCol()
-        monkeypatch.setattr(convo_miner, "DRAWER_UPSERT_BATCH_SIZE", 2)
+        monkeypatch.setattr("mempalace.palace.DRAWER_UPSERT_BATCH_SIZE", 2)
         monkeypatch.setattr(
             convo_miner, "file_already_mined", lambda collection, source_file, **kwargs: False
         )
@@ -746,14 +974,20 @@ class TestFileChunksLocked:
 
         _file_chunks_locked(col, "chat.txt", chunks, "wing", "general", "agent", "exchange")
 
-        assert len(col.metas) == 5
-        assert all(m.get("chunk_total") == 5 for m in col.metas), (
-            "not every convo chunk carries the pass's chunk_total — a mid-file "
-            "crash would leave mtime-stamped partials that skip forever (#2183)"
+        assert len(col.metas) == 6
+        drawers, registry = col.metas[:5], col.metas[5]
+        assert all(m.get("chunk_total") == 5 for m in drawers), (
+            "not every convo chunk carries chunk_total — a mid-file crash "
+            "would leave mtime-stamped partials that skip forever (#2183)"
         )
+        assert registry["ingest_mode"] == "registry"
+        assert "chunk_total" not in registry
+        assert col.updated == [], "a re-file with nothing to prune takes one pass"
 
-    def test_cleans_partial_drawers_after_batch_upsert_failure(self, monkeypatch, tmp_path):
-        """A failed later batch must not leave mtime-stamped partials (#2183)."""
+    def test_a_failed_batch_leaves_its_drawers_marked_unfinished(self, monkeypatch, tmp_path):
+        """A failed later batch leaves what it wrote marked unfinished, so the
+        next mine retries instead of skipping the file (#2183), and deletes
+        nothing the file already had."""
         import mempalace.convo_miner as convo_miner
 
         class FailingCol:
@@ -799,11 +1033,14 @@ class TestFileChunksLocked:
                     for drawer_id, metadata in zip(ids, metadatas)
                 )
 
+            def update(self, *args, **kwargs):
+                pass
+
         source = tmp_path / "chat.txt"
         source.write_text("content\n", encoding="utf-8")
         chunks = [{"content": f"chunk {i} " * 20, "chunk_index": i} for i in range(3)]
         col = FailingCol()
-        monkeypatch.setattr(convo_miner, "DRAWER_UPSERT_BATCH_SIZE", 2)
+        monkeypatch.setattr("mempalace.palace.DRAWER_UPSERT_BATCH_SIZE", 2)
         monkeypatch.setattr(
             convo_miner, "file_already_mined", lambda collection, source_file, **kwargs: False
         )
@@ -813,11 +1050,11 @@ class TestFileChunksLocked:
         with pytest.raises(RuntimeError, match="second-batch failure"):
             _file_chunks_locked(col, str(source), chunks, "wing", "general", "agent", "exchange")
 
-        assert col.records == [], (
-            "partial convo drawers survived a mid-file upsert failure — the "
-            "next mine would skip this incomplete file forever (#2183)"
-        )
-        assert col.deleted_ids, "cleanup did not delete the partial drawer ids"
+        # Two of three drawers and no registry row: unfinished.
+        assert [r["metadata"]["chunk_total"] for r in col.records] == [3, 3]
+        assert not any(r["id"].startswith("_reg_") for r in col.records)
+        assert col.deleted_ids == []
+        assert not file_already_mined(col, str(source), check_mtime=True, extract_mode="exchange")
 
 
 class TestSourceFileDeleteIds:
@@ -854,6 +1091,40 @@ class TestExtractAuthoredAt:
     """authored_at = max per-line ``timestamp`` in a transcript (real authored date,
     independent of mine time). Both Claude Code and Codex JSONL carry a top-level
     ISO-8601 ``timestamp`` per line."""
+
+    @pytest.mark.parametrize(
+        ("timestamps", "expected"),
+        [
+            (
+                ["2026-09-09T10:00:00+09:00", "2026-09-09T02:00:00Z"],
+                "2026-09-09T02:00:00Z",
+            ),
+            (
+                ["2026-09-09T02:00:00Z", "2026-09-09T10:00:00+09:00"],
+                "2026-09-09T02:00:00Z",
+            ),
+            (
+                ["2026-09-09T02:00:00Z", "2026-09-09T02:00:00.500Z"],
+                "2026-09-09T02:00:00.500Z",
+            ),
+            (
+                ["not-a-date", "2026-09-09T02:00:00Z", "2026-99-99T00:00:00Z"],
+                "2026-09-09T02:00:00Z",
+            ),
+            (["not-a-date", "2026-99-99T00:00:00Z", ""], None),
+        ],
+        ids=["offsets", "reversed-offsets", "fractional-seconds", "invalid-mixed", "invalid-only"],
+    )
+    def test_selects_latest_valid_instant(self, tmp_path, timestamps, expected):
+        transcript = tmp_path / "session.jsonl"
+        transcript.write_text(
+            "\n".join(json.dumps({"timestamp": value}) for value in timestamps),
+            encoding="utf-8",
+        )
+
+        authored_at = _extract_authored_at(transcript)
+
+        assert authored_at == expected
 
     def test_returns_latest_timestamp(self, tmp_path):
         f = tmp_path / "session.jsonl"
@@ -951,6 +1222,9 @@ class TestSourceDirectoryIdentity:
             def upsert(self, documents, ids, metadatas):
                 self.metadatas.extend(metadatas)
 
+            def update(self, *args, **kwargs):
+                pass
+
         chunks = [{"content": f"chunk {i} " * 20, "chunk_index": i} for i in range(3)]
         col = FakeCol()
         monkeypatch.setattr(
@@ -991,6 +1265,9 @@ class TestSourceDirectoryIdentity:
             def upsert(self, documents, ids, metadatas):
                 self.metadatas.extend(metadatas)
 
+            def update(self, *args, **kwargs):
+                pass
+
         col = FakeCol()
         monkeypatch.setattr(
             convo_miner, "file_already_mined", lambda collection, source_file, **kwargs: False
@@ -1015,8 +1292,7 @@ class TestSourceDirectoryIdentity:
 def test_mine_convos_passes_the_directory_it_read_from(tmp_path, monkeypatch):
     """The storing half is covered above; this covers the wiring, so removing
     the call in ``_mine_convos_impl`` cannot pass unnoticed (#2320)."""
-    from mempalace import convo_miner
-    from mempalace import source_identity as si
+    from mempalace import convo_miner, source_identity as si
 
     transcripts = tmp_path / "transcripts"
     transcripts.mkdir()

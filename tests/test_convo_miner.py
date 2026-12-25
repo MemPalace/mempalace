@@ -1,21 +1,23 @@
 import json
 import os
-import tempfile
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
 import chromadb
 import pytest
 
+from mempalace import palace
 from mempalace.convo_miner import (
     _is_ai_tool_path,
     _register_file,
     _resolve_wing,
     mine_convos,
 )
-from mempalace import palace
 from mempalace.palace import (
+    CONVO_CHUNKER_VERSION,
+    GENERAL_EXTRACTOR_VERSION,
     NORMALIZE_VERSION,
     MineAlreadyRunning,
     file_already_mined,
@@ -23,6 +25,44 @@ from mempalace.palace import (
 )
 
 _PREFETCH_SCOPE_THRESHOLD = palace._PREFETCH_SCOPE_THRESHOLD
+
+
+@pytest.mark.parametrize("earlier", ["2026-09-09T10:00:00+09:00", "not-a-date"])
+def test_mine_convos_stores_latest_valid_authored_time(tmp_path, earlier):
+    transcript = tmp_path / "session.jsonl"
+    latest = "2026-09-09T02:00:00Z"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(record)
+            for record in [
+                {
+                    "type": "user",
+                    "timestamp": earlier,
+                    "message": {"role": "user", "content": "Which database did we choose?"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": latest,
+                    "message": {
+                        "role": "assistant",
+                        "content": "We chose SQLite for local storage.",
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(transcript), palace_path, wing="test")
+
+    collection = palace.get_collection(palace_path)
+    stored = collection.get(
+        where={"source_file": str(transcript.resolve())}, include=["documents", "metadatas"]
+    )
+    assert stored["ids"]
+    assert all(meta["authored_at"] == latest for meta in stored["metadatas"])
+    assert "We chose SQLite for local storage." in "\n".join(stored["documents"])
 
 
 def test_convo_mining():
@@ -47,7 +87,7 @@ def test_convo_mining():
 
 
 def test_mine_convos_does_not_reprocess_short_files(capsys):
-    """Files below MIN_CHUNK_SIZE get a sentinel so they are skipped on re-run."""
+    """A file shorter than MIN_CHUNK_SIZE is filed, not dropped, and skipped on re-run."""
     tmpdir = tempfile.mkdtemp()
     try:
         # A file too short to produce any chunks
@@ -65,6 +105,8 @@ def test_mine_convos_does_not_reprocess_short_files(capsys):
         client = chromadb.PersistentClient(path=palace_path)
         col = client.get_collection("mempalace_drawers")
         assert file_already_mined(col, resolved_file)
+        stored = col.get(where={"source_file": resolved_file}, include=["documents"])
+        assert "hi" in stored["documents"]
 
         # Second run -- file should be skipped
         mine_convos(tmpdir, palace_path, wing="test")
@@ -120,6 +162,9 @@ def test_mine_convos_allows_general_after_exchange(capsys):
         modes = {meta.get("extract_mode") for meta in rows["metadatas"]}
         assert {"exchange", "general"} <= modes
         assert any(drawer_id.startswith("drawer_test_decision_") for drawer_id in rows["ids"])
+        for meta in rows["metadatas"]:
+            if meta.get("extract_mode") == "general":
+                assert meta["general_extractor_version"] == GENERAL_EXTRACTOR_VERSION
         del col, client
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -180,6 +225,8 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
                     "source_file": resolved,
                     "chunk_index": 999,
                     "normalize_version": 1,
+                    "ingest_mode": "convos",
+                    "extract_mode": "exchange",
                 }
             ],
         )
@@ -204,6 +251,66 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
         for meta in rebuilt["metadatas"]:
             assert meta.get("normalize_version") == NORMALIZE_VERSION
         del col, client
+        # The rebuild replaced conversation text, so it journaled every word first.
+        from mempalace.revisions import load_drawer_revisions
+
+        journaled = load_drawer_revisions(palace_path)
+        # The transcript's registry row holds no conversation text to journal.
+        drawer_ids = {i for i in first_ids if not i.startswith("_reg_")}
+        assert {r["drawer_id"] for r in journaled} == drawer_ids | {"orphan_drawer"}
+        assert {r["content"] for r in journaled} == {"STALE NOISE", "OLD ORPHAN"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_mine_convos_rebuilds_drawers_from_older_chunker(capsys):
+    """Exchange drawers from an older chunker revision are rebuilt on the next
+    mine, which recovers text the old chunker discarded (here: everything
+    after a ``---`` rule inside a response)."""
+    tmpdir = tempfile.mkdtemp()
+    try:
+        convo_path = Path(tmpdir) / "chat.txt"
+        convo_path.write_text(
+            "> How do we release?\nFreeze the branch.\n\n---\n\n"
+            "AFTER_RULE_MARKER tag and publish.\n\n"
+            "> Rollback?\nYank the release and repoint latest.\n\n"
+            "> Changelog?\nCurate it by theme.\n"
+        )
+        palace_path = os.path.join(tmpdir, "palace")
+        mine_convos(tmpdir, palace_path, wing="test")
+        capsys.readouterr()
+
+        client = chromadb.PersistentClient(path=palace_path)
+        col = client.get_collection("mempalace_drawers")
+        resolved = str(convo_path.resolve())
+        first_pass = col.get(where={"source_file": resolved})
+        for meta in first_pass["metadatas"]:
+            assert meta["convo_chunker_version"] == CONVO_CHUNKER_VERSION
+
+        # Simulate drawers written by the v1 chunker, which lost the marker.
+        col.update(
+            ids=list(first_pass["ids"]),
+            documents=["V1 CHUNK"] * len(first_pass["ids"]),
+            metadatas=[{**m, "convo_chunker_version": 1} for m in first_pass["metadatas"]],
+        )
+        del col, client
+
+        mine_convos(tmpdir, palace_path, wing="test")
+        out = capsys.readouterr().out
+        assert "Files skipped (already filed): 0" in out
+
+        client = chromadb.PersistentClient(path=palace_path)
+        col = client.get_collection("mempalace_drawers")
+        rebuilt = col.get(where={"source_file": resolved})
+        assert all("V1 CHUNK" not in d for d in rebuilt["documents"])
+        assert any("AFTER_RULE_MARKER" in d for d in rebuilt["documents"])
+        for meta in rebuilt["metadatas"]:
+            assert meta["convo_chunker_version"] == CONVO_CHUNKER_VERSION
+        del col, client
+
+        # Current drawers are skipped again (only mined files are listed).
+        mine_convos(tmpdir, palace_path, wing="test")
+        assert "chat.txt" not in capsys.readouterr().out
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -394,6 +501,23 @@ def test_resolve_wing_explicit_wins_over_auto_detection(tmp_path):
     assert _resolve_wing(target, wing="my_custom_wing") == "my_custom_wing"
 
 
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_resolve_wing_canonicalizes_explicit_name(tmp_path, explicit):
+    assert _resolve_wing(tmp_path, wing=explicit) == "a_b"
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_resolve_wing_rejects_invalid_explicit_name(tmp_path, invalid):
+    with pytest.raises(ValueError, match="wing"):
+        _resolve_wing(tmp_path, wing=invalid)
+
+
+def test_resolve_wing_canonical_explicit_name_precedes_ai_tool_default(tmp_path):
+    target = tmp_path / ".claude" / "projects" / "project"
+    target.mkdir(parents=True)
+    assert _resolve_wing(target, wing="A B") == "a_b"
+
+
 def test_resolve_wing_claude_projects_auto_routes_to_wing_api(tmp_path):
     target = tmp_path / ".claude" / "projects" / "-Users-test-myapp"
     target.mkdir(parents=True)
@@ -581,40 +705,41 @@ def test_mine_convos_grown_file_purges_stale_drawers_not_additive(capsys):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_mine_convos_skips_same_content_under_new_filename(capsys):
-    """Re-exporting the same conversation from Claude/ChatGPT under a new
-    filename (fresh export bundle, regenerated slug, etc.) must not create
-    a duplicate set of drawers -- only the exact-new content should file."""
+def _drawer_sources(palace_path, marker):
+    """source_file of every real (non-sentinel) drawer whose text holds marker."""
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    rows = col.get(include=["documents", "metadatas"])
+    return sorted(
+        Path(m["source_file"]).name
+        for d, m in zip(rows["documents"], rows["metadatas"])
+        if marker in d and m.get("ingest_mode") != "registry"
+    )
+
+
+def test_mine_convos_files_the_same_conversation_under_each_filename():
+    """The same conversation exported twice under two filenames is filed under
+    both (D-09): dropping the second copy hid it from anything scoped to that
+    source. Re-mining files nothing new."""
     tmpdir = tempfile.mkdtemp()
     try:
         transcript = (
             "> What is the plan?\nStart with the schema, then the API.\n\n"
             "> Any risks?\nMigration ordering is the main one.\n"
         )
-        (Path(tmpdir) / "export_2026-01-01.txt").write_text(transcript)
+        convo_dir = Path(tmpdir) / "convos"
+        convo_dir.mkdir()
+        (convo_dir / "export_2026-01-01.txt").write_text(transcript)
+        (convo_dir / "export_2026-02-01.txt").write_text(transcript)
         palace_path = os.path.join(tmpdir, "palace")
-        mine_convos(tmpdir, palace_path, wing="test")
+        mine_convos(str(convo_dir), palace_path, wing="test")
 
-        client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
-        count_after_first = col.count()
-        assert count_after_first >= 2
+        sources = _drawer_sources(palace_path, "Migration ordering is the main one")
+        assert sources == ["export_2026-01-01.txt", "export_2026-02-01.txt"]
 
-        # Simulate a later export: the same conversation lands under a new
-        # filename, alongside one genuinely new conversation.
-        (Path(tmpdir) / "export_2026-02-01.txt").write_text(transcript)
-        (Path(tmpdir) / "export_2026-02-01_new.txt").write_text(
-            "> What's next?\nUNIQUE_SECOND_EXPORT_MARKER covers the new work.\n"
-        )
-        mine_convos(tmpdir, palace_path, wing="test")
-        out = capsys.readouterr().out
-        assert "duplicate of export_2026-01-01.txt" in out
-
-        col = client.get_collection("mempalace_drawers")
-        docs = col.get(include=["documents"])["documents"]
-        dup_hits = sum(1 for d in docs if "Migration ordering is the main one" in d)
-        assert dup_hits == 1, f"duplicate transcript re-filed: {dup_hits} copies"
-        assert any("UNIQUE_SECOND_EXPORT_MARKER" in d for d in docs)
+        col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+        count = col.count()
+        mine_convos(str(convo_dir), palace_path, wing="test")
+        assert col.count() == count
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -635,56 +760,61 @@ def _privacy_export_bundle(conversations):
     ]
 
 
-def test_mine_convos_skips_same_conversation_within_re_exported_bundle(capsys):
-    """A Claude.ai privacy export bundles every conversation into one JSON
-    file. Re-exporting that bundle under a new filename with one additional
-    conversation must not re-file the conversations that didn't change --
-    hashing the whole bundle would change the file-level hash the moment
-    any conversation is added, hiding the ones that are still duplicates.
-    """
+def test_re_exported_bundle_files_every_conversation_under_its_own_source():
+    """A re-exported privacy bundle keeps all of its conversations, including
+    the ones an earlier export already filed, under the new file's name."""
     tmpdir = tempfile.mkdtemp()
     try:
         convo_a = ["What is the plan?", "CONVO_A_MARKER: start with the schema."]
         convo_b = ["Any risks?", "CONVO_B_MARKER: migration ordering is the main one."]
         convo_c = ["What's next?", "CONVO_C_MARKER: covers the new work."]
-
-        bundle1 = _privacy_export_bundle([convo_a, convo_b])
-        (Path(tmpdir) / "export_2026-01-01.json").write_text(json.dumps(bundle1))
-
+        old, new = "export_2026-01-01.json", "export_2026-02-01.json"
+        (Path(tmpdir) / old).write_text(json.dumps(_privacy_export_bundle([convo_a, convo_b])))
         palace_path = os.path.join(tmpdir, "palace")
         mine_convos(tmpdir, palace_path, wing="test")
 
-        client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
-        docs_after_first = col.get(include=["documents"])["documents"]
-        assert any("CONVO_A_MARKER" in d for d in docs_after_first)
-        assert any("CONVO_B_MARKER" in d for d in docs_after_first)
-
-        # Re-export: same two conversations plus one genuinely new one, all
-        # under a fresh filename (as a real re-export from Claude would do).
         bundle2 = _privacy_export_bundle([convo_a, convo_b, convo_c])
-        (Path(tmpdir) / "export_2026-02-01.json").write_text(json.dumps(bundle2))
-
+        (Path(tmpdir) / new).write_text(json.dumps(bundle2))
         mine_convos(tmpdir, palace_path, wing="test")
 
-        col = client.get_collection("mempalace_drawers")
-        docs = col.get(include=["documents"])["documents"]
-        a_hits = sum(1 for d in docs if "CONVO_A_MARKER" in d)
-        b_hits = sum(1 for d in docs if "CONVO_B_MARKER" in d)
-        c_hits = sum(1 for d in docs if "CONVO_C_MARKER" in d)
-        assert a_hits == 1, f"conversation A re-filed from the updated bundle: {a_hits} copies"
-        assert b_hits == 1, f"conversation B re-filed from the updated bundle: {b_hits} copies"
-        assert c_hits >= 1, "new conversation C was not filed at all"
+        assert _drawer_sources(palace_path, "CONVO_A_MARKER") == [old, new]
+        assert _drawer_sources(palace_path, "CONVO_B_MARKER") == [old, new]
+        assert _drawer_sources(palace_path, "CONVO_C_MARKER") == [new]
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_content_dedup_is_scoped_per_wing():
-    """Mining the same transcript content into a second wing must file real
-    drawers there, not just the registry sentinel -- the content-hash map
-    is a dedup signal within a wing, not a cross-wing "already have this
-    content anywhere" gate.
-    """
+def test_a_copy_registered_as_a_duplicate_by_an_older_palace_is_mined():
+    """Older palaces registered a copy of an already-filed conversation as a
+    bare sentinel. A sentinel from an older NORMALIZE_VERSION reads as not
+    mined, so the copy gets its own drawers on the next mine."""
+    from mempalace.convo_miner import _register_file
+    from mempalace.palace import NORMALIZE_VERSION, get_collection
+
+    tmpdir = tempfile.mkdtemp()
+    try:
+        transcript = "> What is the plan?\nCOPY_MARKER start with the schema.\n"
+        first, copy = Path(tmpdir) / "first.txt", Path(tmpdir) / "copy.txt"
+        first.write_text(transcript)
+        palace_path = os.path.join(tmpdir, "palace")
+        mine_convos(tmpdir, palace_path, wing="test")
+
+        copy.write_text(transcript)
+        col = get_collection(palace_path)
+        _register_file(col, str(copy.resolve()), "test", "mempalace", "exchange")
+        sentinel = col.get(where={"source_file": str(copy.resolve())}, include=["metadatas"])
+        meta = dict(sentinel["metadatas"][0], normalize_version=NORMALIZE_VERSION - 1)
+        col.update(ids=sentinel["ids"], metadatas=[meta])
+
+        mine_convos(tmpdir, palace_path, wing="test")
+        assert _drawer_sources(palace_path, "COPY_MARKER") == ["copy.txt", "first.txt"]
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_same_content_mined_into_a_second_wing_files_real_drawers():
+    """Mining the same transcript content into a second wing files real
+    drawers there, not just the registry sentinel."""
     tmpdir = tempfile.mkdtemp()
     try:
         transcript = (
@@ -710,9 +840,7 @@ def test_content_dedup_is_scoped_per_wing():
             for d, m in zip(wing_b_docs["documents"], wing_b_docs["metadatas"])
             if m.get("room") != "_registry"
         ]
-        assert real_drawers, (
-            "wing_b holds only the registry sentinel -- content dedup leaked across wings"
-        )
+        assert real_drawers, "wing_b holds only the registry sentinel"
         assert any("Migration ordering is the main one" in d for d in real_drawers)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -765,6 +893,7 @@ def test_prefetch_mined_set_none_for_drawer_without_stored_mtime():
                     "chunk_index": 0,
                     "extract_mode": "exchange",
                     "normalize_version": 999,  # force >= current version
+                    "convo_chunker_version": 999,
                 }
             ],
         )
@@ -796,6 +925,7 @@ def test_prefetch_mined_set_omits_incomplete_chunk_total_group():
                     "chunk_index": 0,
                     "extract_mode": "exchange",
                     "normalize_version": NORMALIZE_VERSION,
+                    "convo_chunker_version": CONVO_CHUNKER_VERSION,
                     "source_mtime": mtime,
                     "chunk_total": 3,
                 },
@@ -806,6 +936,7 @@ def test_prefetch_mined_set_omits_incomplete_chunk_total_group():
                     "chunk_index": 1,
                     "extract_mode": "exchange",
                     "normalize_version": NORMALIZE_VERSION,
+                    "convo_chunker_version": CONVO_CHUNKER_VERSION,
                     "source_mtime": mtime,
                     "chunk_total": 3,
                 },
@@ -828,6 +959,7 @@ def test_prefetch_mined_set_omits_incomplete_chunk_total_group():
                     "chunk_index": 2,
                     "extract_mode": "exchange",
                     "normalize_version": NORMALIZE_VERSION,
+                    "convo_chunker_version": CONVO_CHUNKER_VERSION,
                     "source_mtime": mtime,
                     "chunk_total": 3,
                 }
@@ -899,7 +1031,14 @@ def test_register_file_sentinel_includes_source_mtime():
         client = chromadb.PersistentClient(path=palace_path)
         col = client.get_or_create_collection("mempalace_drawers")
 
-        _register_file(col, str(tiny_file), "test", "mempalace", "exchange")
+        _register_file(
+            col,
+            str(tiny_file),
+            "test",
+            "mempalace",
+            "exchange",
+            source_metadata={"source_mtime": tiny_file.stat().st_mtime},
+        )
 
         mined = prefetch_mined_set(col, extract_mode="exchange")
         assert str(tiny_file) in mined
@@ -922,6 +1061,7 @@ def _seed_two_source_drawer(col, source, mtime):
         "chunk_index": 0,
         "extract_mode": "exchange",
         "normalize_version": NORMALIZE_VERSION,
+        "convo_chunker_version": CONVO_CHUNKER_VERSION,
         "source_mtime": mtime,
     }
     col.upsert(
@@ -1008,9 +1148,7 @@ def test_prefetch_mined_set_scoped_with_no_candidates_returns_empty_without_erro
 
 def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
     """The convo miner must actually pass the candidate file list through to
-    prefetch_mined_set, not just leave the new parameter unused. It must
-    NOT pass source_files to prefetch_content_hashes (the cross-path
-    dedup test coverage), which stays a full unconditional scan."""
+    prefetch_mined_set, not just leave the new parameter unused."""
     import mempalace.convo_miner as convo_miner_module
 
     tmpdir = tempfile.mkdtemp()
@@ -1024,26 +1162,34 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
 
         seen = {}
         real_prefetch_mined_set = convo_miner_module.prefetch_mined_set
-        real_prefetch_content_hashes = convo_miner_module.prefetch_content_hashes
 
-        def _spy_mined_set(collection, extract_mode=None, source_files=None):
+        def _spy_mined_set(
+            collection,
+            extract_mode=None,
+            source_files=None,
+            *,
+            source_fingerprints=False,
+            wing=None,
+        ):
             seen["mined_set_source_files"] = source_files
+            seen["mined_set_source_fingerprints"] = source_fingerprints
+            seen["mined_set_wing"] = wing
             return real_prefetch_mined_set(
-                collection, extract_mode=extract_mode, source_files=source_files
+                collection,
+                extract_mode=extract_mode,
+                source_files=source_files,
+                source_fingerprints=source_fingerprints,
+                wing=wing,
             )
 
-        def _spy_content_hashes(collection, extract_mode=None):
-            seen["content_hashes_called"] = True
-            return real_prefetch_content_hashes(collection, extract_mode=extract_mode)
-
         monkeypatch.setattr(convo_miner_module, "prefetch_mined_set", _spy_mined_set)
-        monkeypatch.setattr(convo_miner_module, "prefetch_content_hashes", _spy_content_hashes)
 
         mine_convos(tmpdir, palace_path, wing="test")
 
         resolved = str(convo_path.resolve())
         assert seen["mined_set_source_files"] == [resolved]
-        assert seen["content_hashes_called"] is True
+        assert seen["mined_set_source_fingerprints"] is True
+        assert seen["mined_set_wing"] == "test"
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1096,6 +1242,17 @@ def test_file_conversation_exchange_extra_metadata_cannot_clobber_canonical():
     assert meta["source"] == "hermes"
 
 
+def test_file_conversation_exchange_stamps_current_chunker_version():
+    """A live exchange must read as current to the mined-set check, or a
+    later mine of the same source would purge it as stale."""
+    from mempalace.convo_miner import file_conversation_exchange
+
+    col = _RecordingCollection()
+    file_conversation_exchange(col, **_exchange_kwargs())
+    meta = col.upserts[0]["metadatas"][0]
+    assert meta["convo_chunker_version"] == CONVO_CHUNKER_VERSION
+
+
 def test_file_conversation_exchange_invalid_wing_falls_back_to_wing_general():
     """A bad configured wing must not drop the turn — verbatim first.
 
@@ -1133,10 +1290,58 @@ def _write_dry_run_transcript(path: Path) -> None:
     )
 
 
-def test_mine_convos_dry_run_skips_unchanged_mined_file(
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_mine_convos_files_explicit_wing_under_canonical_name(tmp_path, explicit, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(source), palace_path, wing=explicit)
+
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    stored = col.get(include=["metadatas"])
+    assert stored["ids"]
+    assert {meta["wing"] for meta in stored["metadatas"]} == {"a_b"}
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_mine_convos_invalid_explicit_wing_does_not_write_drawers(tmp_path, invalid, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(source), palace_path, wing="original")
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    before = col.get(include=["metadatas"])
+
+    with pytest.raises(ValueError, match="wing"):
+        mine_convos(str(source), palace_path, wing=invalid)
+
+    after = col.get(include=["metadatas"])
+    assert after == before
+
+
+def test_mine_convos_dry_run_prints_canonical_explicit_wing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = tmp_path / "palace"
+
+    mine_convos(str(source), str(palace_path), wing="A B", dry_run=True)
+
+    output = capsys.readouterr().out
+    assert "Wing:    a_b" in output
+    assert "[DRY RUN] session.txt" in output
+    assert not palace_path.exists()
+
+
+@pytest.mark.parametrize("wing", ["original", "target"])
+def test_mine_convos_dry_run_skips_only_the_unchanged_destination(
     tmp_path,
     capsys,
     monkeypatch,
+    wing,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -1156,15 +1361,19 @@ def test_mine_convos_dry_run_skips_unchanged_mined_file(
     mine_convos(
         str(convo_dir),
         palace_path,
-        wing="target",
+        wing=wing,
         dry_run=True,
     )
     output = capsys.readouterr().out
 
-    assert "[DRY RUN] session.txt" not in output
-    assert "Files processed: 0" in output
-    assert "Files skipped (already filed): 1" in output
-    assert "Drawers filed: 0" in output
+    skipped = wing == "original"
+    assert ("[DRY RUN] session.txt" not in output) == skipped
+    assert f"Files processed: {0 if skipped else 1}" in output
+    assert f"Files skipped (already filed): {1 if skipped else 0}" in output
+    assert f"Drawers filed: {0 if skipped else 3}" in output
+    rows = palace.get_collection(palace_path).get(include=["metadatas"])
+    assert rows["ids"]
+    assert all(meta["wing"] == "original" for meta in rows["metadatas"])
 
 
 def test_mine_convos_dry_run_keeps_modified_file_as_work(
@@ -1273,3 +1482,491 @@ def test_mine_convos_dry_run_single_file_does_not_scan_siblings(
     assert "[DRY RUN] selected.txt" in output
     assert "sibling.txt" not in output
     assert not palace_path.exists()
+
+
+def test_mine_convos_reaches_a_yield_point_before_each_file(tmp_path, capsys):
+    """The hub hands its lock to waiting requests at these points (between
+    files), so a long mine no longer blocks every read until it ends."""
+    from mempalace.palace import mine_yield_hook
+
+    src = tmp_path / "convos"
+    src.mkdir()
+    for n in range(3):
+        (src / f"chat{n}.txt").write_text(f"> question {n}?\nanswer {n} with enough words.\n" * 3)
+    calls: list = []
+    with mine_yield_hook(lambda: calls.append(1)):
+        mine_convos(str(src), str(tmp_path / "palace"), wing="test")
+    assert len(calls) == 3
+
+
+_THREE_TURNS = (
+    "> What is memory?\nMemory is persistence of the read.\n\n"
+    "> Why does it matter?\nIt enables continuity of the read.\n\n"
+    "> How do we build it?\nWith structured storage of the read.\n"
+)
+
+
+def test_drawer_source_mtime_is_the_read_not_a_later_stat(tmp_path, monkeypatch):
+    """An append between the read and a later stat must not be skipped forever.
+
+    The stored source_mtime is the one from the same fstat as the bytes that
+    were chunked. A getmtime() after that read can already see the append.
+    """
+    convo = tmp_path / "chat.txt"
+    convo.write_text(_THREE_TURNS, encoding="utf-8")
+    real_mtime = convo.stat().st_mtime
+    monkeypatch.setattr(os.path, "getmtime", lambda _path: real_mtime + 5000)
+
+    palace = tmp_path / "palace"
+    mine_convos(str(tmp_path), str(palace), wing="test")
+
+    client = chromadb.PersistentClient(path=str(palace))
+    col = client.get_collection("mempalace_drawers")
+    metas = col.get(include=["metadatas"])["metadatas"]
+    assert metas
+    for meta in metas:
+        assert abs(float(meta["source_mtime"]) - real_mtime) < 0.001
+        assert abs(float(meta["source_mtime"]) - (real_mtime + 5000)) > 1
+
+
+def test_empty_file_sentinel_uses_the_read_mtime(tmp_path, monkeypatch):
+    blank = tmp_path / "blank.txt"
+    blank.write_text("   \n", encoding="utf-8")
+    real_mtime = blank.stat().st_mtime
+    monkeypatch.setattr(os.path, "getmtime", lambda _path: real_mtime + 5000)
+
+    palace = tmp_path / "palace"
+    mine_convos(str(tmp_path), str(palace), wing="test")
+
+    client = chromadb.PersistentClient(path=str(palace))
+    col = client.get_collection("mempalace_drawers")
+    metas = col.get(where={"source_file": str(blank.resolve())}, include=["metadatas"])["metadatas"]
+    assert len(metas) == 1
+    assert abs(float(metas[0]["source_mtime"]) - real_mtime) < 0.001
+
+
+def test_one_bad_transcript_does_not_abort_the_mine(tmp_path, monkeypatch):
+    """A TypeError in one export is a file error. The rest of the mine still runs."""
+    from mempalace import convo_miner
+    from mempalace.palace import MineFileErrors
+
+    good = tmp_path / "good.txt"
+    good.write_text(
+        "> What stayed?\nUNIQUE_GOOD_MARKER is still here.\n\n"
+        "> And the other file?\nIt failed on its own.\n\n"
+        "> Will the mine stop?\nNo, it records the error and continues.\n",
+        encoding="utf-8",
+    )
+    bad = tmp_path / "bad.json"
+    bad.write_text("[]", encoding="utf-8")
+    real = convo_miner.normalize_conversations_with_mtime
+
+    def flaky(filepath, **kwargs):
+        if filepath.endswith("bad.json"):
+            raise TypeError("expected string or bytes-like object, got 'NoneType'")
+        return real(filepath, **kwargs)
+
+    monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", flaky)
+    palace = tmp_path / "palace"
+    with pytest.raises(MineFileErrors) as exc_info:
+        mine_convos(str(tmp_path), str(palace), wing="test")
+
+    assert any(str(path).endswith("bad.json") for path in exc_info.value.failed_files)
+    client = chromadb.PersistentClient(path=str(palace))
+    col = client.get_collection("mempalace_drawers")
+    stored = col.get(include=["documents", "metadatas"])
+    assert any("UNIQUE_GOOD_MARKER" in doc for doc in stored["documents"])
+    assert not any(
+        meta and str(meta.get("source_file", "")).endswith("bad.json")
+        for meta in stored["metadatas"]
+    )
+
+
+def test_a_collision_aborts_the_mine_instead_of_failing_one_file(tmp_path, monkeypatch):
+    """CollisionError means the palace is unsafe to write, not that one file is bad."""
+    from mempalace import convo_miner
+    from mempalace.collision_scan import CollisionError
+
+    (tmp_path / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    def collide(*_args, **_kwargs):
+        raise CollisionError("drawer_x maps to two sources")
+
+    monkeypatch.setattr(convo_miner, "_file_chunks_locked", collide)
+    with pytest.raises(CollisionError):
+        mine_convos(str(tmp_path), str(tmp_path / "palace"), wing="test")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #2917: convo_miner PID-slot cleanup & shutdown watchdog
+# ---------------------------------------------------------------------------
+
+
+def test_mine_convos_cleans_up_pid_file_on_clean_exit(tmp_path, monkeypatch):
+    """Hook-spawned `mine --mode convos` must remove its MEMPALACE_MINE_PID_FILE slot."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    pid_file = tmp_path / "mine_slot.pid"
+    pid_file.write_text(f"{os.getpid()} 1700000000", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test")
+
+    assert not pid_file.exists(), "mine_convos must remove its own PID slot on completion"
+
+
+def test_mine_convos_cleans_up_pid_file_on_dry_run_and_error(tmp_path, monkeypatch):
+    """Dry-run and raised errors in mine_convos also release our own PID slot."""
+    from mempalace import convo_miner
+    from mempalace.collision_scan import CollisionError
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    pid_file = tmp_path / "mine_slot.pid"
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test", dry_run=True)
+    assert not pid_file.exists()
+
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    monkeypatch.setattr(
+        convo_miner,
+        "_file_chunks_locked",
+        lambda *_a, **_kw: (_ for _ in ()).throw(CollisionError("boom")),
+    )
+    with pytest.raises(CollisionError):
+        mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test")
+    assert not pid_file.exists()
+
+
+def test_mine_convos_preserves_other_process_pid_file(tmp_path, monkeypatch):
+    """A PID slot belonging to a different process must never be unlinked."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    other_pid = os.getpid() + 999_999
+    pid_file = tmp_path / "mine_slot.pid"
+    pid_file.write_text(f"{other_pid} 1700000000", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test", dry_run=True)
+
+    assert pid_file.exists()
+    assert pid_file.read_text(encoding="utf-8").split()[0] == str(other_pid)
+
+
+def test_hook_mine_exit_watchdog_noop_without_pid_file_env(monkeypatch):
+    """Manual `mempalace mine` (no MEMPALACE_MINE_PID_FILE) never starts a watchdog."""
+    from mempalace.miner import _arm_hook_mine_exit_watchdog
+
+    monkeypatch.delenv("MEMPALACE_MINE_PID_FILE", raising=False)
+    assert _arm_hook_mine_exit_watchdog() is None
+
+
+def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
+    """Give CLI startup its own budget; time termination from actual shutdown."""
+    import subprocess
+    import sys
+
+    import mempalace.convo_miner as cm
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+    palace_dir = tmp_path / "palace"
+    pid_file = tmp_path / "mine_slot.pid"
+    armed_file = tmp_path / "armed.json"
+    shutdown_file = tmp_path / "shutdown.json"
+    # An isolated interpreter must exercise the same source as this test.
+    source_root = Path(cm.__file__).resolve().parents[1]
+    script = (
+        "import json, os, pathlib, sys, threading, time\n"
+        f"sys.path.insert(0, {str(source_root)!r})\n"
+        "from unittest.mock import patch\n"
+        "import mempalace.convo_miner as cm\n"
+        "import mempalace.miner as miner\n"
+        "import mempalace._mine_exit_watchdog as watchdog\n"
+        "from mempalace.cli import main\n"
+        f"source_root = pathlib.Path({str(source_root)!r})\n"
+        "for module in (cm, miner, watchdog):\n"
+        "    assert pathlib.Path(module.__file__).resolve().parent == source_root / 'mempalace'\n"
+        "pathlib.Path(os.environ['MEMPALACE_MINE_PID_FILE']).write_text(f'{os.getpid()} 1')\n"
+        "orig = cm.mine_convos\n"
+        "def hung_mine_convos(*a, **kw):\n"
+        "    res = orig(*a, **kw)\n"
+        "    global hanging_thread\n"
+        "    hanging_thread = threading.Thread(target=time.sleep, args=(30,), daemon=False)\n"
+        "    hanging_thread.start()\n"
+        "    return res\n"
+        "real_arm = miner._arm_hook_mine_exit_watchdog\n"
+        "def observed_arm(*a, **kw):\n"
+        f"    handle = None if {watchdog_fault!r} == 'missing' else real_arm(*a, **kw)\n"
+        f"    if {watchdog_fault!r} == 'cancelled' and handle is not None:\n"
+        "        handle.cancel()\n"
+        f"    pathlib.Path({str(armed_file)!r}).write_text(json.dumps({{'armed': handle is not None, 'source': str(source_root)}}))\n"
+        "    return handle\n"
+        "real_shutdown = threading._shutdown\n"
+        "def observed_shutdown():\n"
+        "    assert hanging_thread.is_alive() and not hanging_thread.daemon\n"
+        f"    pathlib.Path({str(shutdown_file)!r}).write_text(json.dumps(time.monotonic()))\n"
+        "    return real_shutdown()\n"
+        "threading._shutdown = observed_shutdown\n"
+        f"sys.argv = ['mempalace', '--palace', {str(palace_dir)!r}, 'mine', {str(convo_dir)!r}, '--mode', 'convos', '--dry-run', '--direct']\n"
+        "with patch.object(cm, 'mine_convos', side_effect=hung_mine_convos), patch.object(miner, '_arm_hook_mine_exit_watchdog', side_effect=observed_arm):\n"
+        "    main()\n"
+    )
+    env = os.environ.copy()
+    env["MEMPALACE_MINE_PID_FILE"] = str(pid_file)
+    env["MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"] = "0.1"
+    # This subprocess does not inherit pytest's in-process path isolation.
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    env["HOME"] = str(isolated_home)
+    env["USERPROFILE"] = str(isolated_home)
+    env["MEMPALACE_CONFIG_DIR"] = str(isolated_home / "config")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        startup_deadline = time.monotonic() + 30
+        while True:
+            try:
+                shutdown_at = json.loads(shutdown_file.read_text())
+                break
+            except (FileNotFoundError, json.JSONDecodeError):
+                if proc.poll() is not None:
+                    stdout, stderr = proc.communicate(timeout=5)
+                    pytest.fail(
+                        f"CLI exited before shutdown boundary: {proc.returncode}; "
+                        f"stdout={stdout!r}; stderr={stderr!r}"
+                    )
+                assert time.monotonic() < startup_deadline, (
+                    "CLI did not reach shutdown boundary within startup budget"
+                )
+                time.sleep(0.01)
+        armed = json.loads(armed_file.read_text())
+        assert armed["source"] == str(source_root)
+        assert armed["armed"], "CLI did not arm the watchdog"
+        # Keep the original five-second shutdown limit, excluding imports/mine.
+        shutdown_deadline = shutdown_at + 5
+        remaining = shutdown_deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        try:
+            stdout, stderr = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pytest.fail("watchdog did not terminate the hung process within shutdown budget")
+        if time.monotonic() > shutdown_deadline:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        assert proc.returncode == (0 if os.name == "nt" else -9), f"stderr={stderr!r}"
+        assert not pid_file.exists(), "PID slot must be removed before/on forced exit"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+
+
+def test_hook_mine_exit_watchdog_terminates_hung_non_daemon_thread(tmp_path):
+    """The real CLI watchdog bounds a non-daemon hang after shutdown begins."""
+    _run_hook_mine_shutdown_probe(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("watchdog_fault", "message"),
+    [
+        ("missing", "CLI did not arm the watchdog"),
+        ("cancelled", "watchdog did not terminate the hung process within shutdown budget"),
+    ],
+)
+def test_hook_mine_shutdown_probe_rejects_broken_watchdog(tmp_path, watchdog_fault, message):
+    """A missing or cancelled helper must not pass the termination discriminator."""
+    expected = pytest.fail.Exception if watchdog_fault == "cancelled" else AssertionError
+    with pytest.raises(expected, match=message):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=watchdog_fault)
+
+
+@pytest.mark.parametrize("observation_delay", ["before_wait", "after_wait"])
+def test_hook_mine_shutdown_probe_rejects_late_observation(
+    tmp_path, monkeypatch, observation_delay
+):
+    """Neither an expired wait nor late completion observation can pass."""
+    import subprocess
+    from types import SimpleNamespace
+
+    real_popen = subprocess.Popen
+
+    def launch(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if observation_delay == "before_wait":
+            # Let the actual cancelled-helper child finish its real30s hang.
+            # Model only the Windows expected-zero branch, never Windows APIs.
+            try:
+                proc.wait(timeout=60)
+            except BaseException:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+        else:
+            real_communicate = proc.communicate
+            delayed = False
+
+            def observe_late(*a, **kw):
+                nonlocal delayed
+                result = real_communicate(*a, **kw)
+                if not delayed:
+                    delayed = True
+                    time.sleep(5.1)
+                return result
+
+            proc.communicate = observe_late
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    fault = None
+    if observation_delay == "before_wait":
+        fault = "cancelled"
+        monkeypatch.setitem(
+            _run_hook_mine_shutdown_probe.__globals__,
+            "os",
+            SimpleNamespace(name="nt", environ=os.environ),
+        )
+    with pytest.raises(
+        pytest.fail.Exception,
+        match="watchdog completion was not observed within shutdown budget",
+    ):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=fault)
+
+
+def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_path):
+    """If cmd_mine fails AND an atexit handler hangs, watchdog exits with the failure code."""
+    import subprocess
+    import sys
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    palace_dir = tmp_path / "palace"
+    pid_file = tmp_path / "mine_slot.pid"
+
+    script = (
+        "import atexit, os, pathlib, sys, time\n"
+        "from unittest.mock import patch\n"
+        "import mempalace.convo_miner as cm\n"
+        "from mempalace.palace import MineFileErrors\n"
+        "from mempalace.cli import main\n"
+        "pathlib.Path(os.environ['MEMPALACE_MINE_PID_FILE']).write_text(f'{os.getpid()} 1')\n"
+        "def failing_mine_convos(*a, **kw):\n"
+        "    atexit.register(time.sleep, 30)\n"
+        "    raise MineFileErrors(['bad.jsonl'], 1)\n"
+        f"sys.argv = ['mempalace', '--palace', {str(palace_dir)!r}, 'mine', {str(convo_dir)!r}, '--mode', 'convos', '--dry-run', '--direct']\n"
+        "with patch.object(cm, 'mine_convos', side_effect=failing_mine_convos):\n"
+        "    main()\n"
+    )
+    env = os.environ.copy()
+    env["MEMPALACE_MINE_PID_FILE"] = str(pid_file)
+    env["MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"] = "0.1"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == (1 if os.name == "nt" else -9), (
+        f"Expected a failure status, got {proc.returncode}; stderr={proc.stderr!r}"
+    )
+    assert not pid_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #2300: per-chunk room classification & noise routing
+# ---------------------------------------------------------------------------
+
+
+def test_mine_convos_classifies_each_exchange_chunk_independently(tmp_path, capsys):
+    """#2300: exchange mode must score each chunk rather than collapsing the
+    entire transcript (including chunks past char 3000) into the first chunk's room,
+    and terminal dumps must land in 'logs' without dropping verbatim content."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+
+    # Make chunk 0 pad well past the old 3000-char file prefix so later chunks
+    # would never even have been inspected by per-file content[:3000] scoring.
+    tech_padding = "We refactored the python function and database server query. " * 55
+    transcript = convo_dir / "multi_topic.txt"
+    transcript.write_text(
+        f"> Can we debug this python function and database server error?\n{tech_padding}\n\n"
+        "> How should we structure the service architecture and module interface?\n"
+        "Let's design a clean component layer and schema pattern for the service.\n\n"
+        "> What is the sprint roadmap and milestone deadline for the backlog?\n"
+        "Our priority plan sets the spec scope and requirements for next week.\n\n"
+        "> Why did we switch storage engines in git?\n"
+        "We decided and chose to migrate after weighing the trade-off and alternatives.\n\n"
+        "> Can you share the README documentation and tutorial guide for the API?\n"
+        "Yes, I updated the docs walkthrough and changelog docstring examples.\n\n"
+        "> What did the terminal print during deploy?\n"
+        "\x1b[32mDeploying Metadata...\x1b[0m\n"
+        "\x1b[36mDeploy ID: 0Af8c00000\x1b[0m\n"
+        "-rw-r--r--  1 dev staff  4096 Nov 11 10:00 app.py\n"
+        "drwxr-xr-x  5 dev staff   160 Nov 11 10:00 tests\n",
+        encoding="utf-8",
+    )
+
+    palace_path = str(tmp_path / "palace")
+
+    # Dry-run reports per-chunk room breakdown without mutating disk.
+    mine_convos(str(convo_dir), palace_path, wing="proj", dry_run=True)
+    dry_out = capsys.readouterr().out
+    assert "[DRY RUN] multi_topic.txt ->" in dry_out
+    for expected_room in (
+        "technical",
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ):
+        assert f"{expected_room}:" in dry_out
+
+    # Real mine files every chunk verbatim under its own classified room.
+    mine_convos(str(convo_dir), palace_path, wing="proj")
+    capsys.readouterr()
+
+    col = palace.get_collection(palace_path)
+    stored = col.get(
+        where={"source_file": str(transcript.resolve())},
+        include=["documents", "metadatas"],
+    )
+    drawers = sorted(
+        [
+            (meta["chunk_index"], meta["room"], doc)
+            for doc, meta in zip(stored["documents"], stored["metadatas"])
+            if meta.get("room") != "_registry"
+        ],
+        key=lambda row: row[0],
+    )
+    rooms_in_order = [room for _, room, _ in drawers]
+    assert rooms_in_order[0] == "technical"
+    assert rooms_in_order[-5:] == [
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ]
+    # Verbatim terminal text is preserved inside the 'logs' drawer, never dropped.
+    assert any(
+        room == "logs" and "Deploying Metadata..." in doc and "drwxr-xr-x" in doc
+        for _, room, doc in drawers
+    )
