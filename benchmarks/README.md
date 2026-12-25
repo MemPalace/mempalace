@@ -20,13 +20,13 @@ mkdir -p /tmp/longmemeval-data
 curl -fsSL -o /tmp/longmemeval-data/longmemeval_s_cleaned.json \
   https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
 
-# Run (raw mode — our headline 96.6% result)
+# Run in raw mode
 python benchmarks/longmemeval_bench.py /tmp/longmemeval-data/longmemeval_s_cleaned.json
 
-# Run with AAAK compression (84.2%)
+# Run with AAAK compression
 python benchmarks/longmemeval_bench.py /tmp/longmemeval-data/longmemeval_s_cleaned.json --mode aaak
 
-# Run with room-based boosting (89.4%)
+# Run with room-based boosting
 python benchmarks/longmemeval_bench.py /tmp/longmemeval-data/longmemeval_s_cleaned.json --mode rooms
 
 # Quick test on 20 questions first
@@ -36,13 +36,17 @@ python benchmarks/longmemeval_bench.py /tmp/longmemeval-data/longmemeval_s_clean
 python benchmarks/longmemeval_bench.py /tmp/longmemeval-data/longmemeval_s_cleaned.json --granularity turn
 ```
 
-**Expected output (raw mode, full 500):**
-```
-Recall@5:  0.966
-Recall@10: 0.982
-NDCG@10:   0.889
-Time:      ~5 minutes on Apple Silicon
-```
+**Reading the results.** Session `Recall@k` requires **all** supplied
+`answer_session_ids` in the top k. `Hit@k` requires **any** of them.
+The summary excludes the 30 abstention questions (`_abs`) in the 500-question
+dataset. The JSONL log retains these rows and records both `recall_all@k` and
+`recall_any@k` alongside `ndcg_any@k`.
+
+The earlier raw figures of 0.966 at 5 and 0.982 at 10 measured any hit across
+all 500 questions, including abstentions.
+MemPalace uses the supplied session labels directly. Its turn targets include
+every indexed item in those sessions, so they can differ from LongMemEval's
+targets derived from `has_answer` annotations.
 
 ## Benchmark 2: LoCoMo (1,986 QA pairs)
 
