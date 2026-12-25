@@ -571,7 +571,7 @@ class Logstream:
                 pending_rowid INTEGER,
                 source_epoch TEXT,
                 rows_verified INTEGER NOT NULL DEFAULT 0,
-                storage_inode INTEGER,
+                storage_inode TEXT,
                 mutation_seq INTEGER NOT NULL DEFAULT 0,
                 predecessor_dirty INTEGER NOT NULL DEFAULT 0,
                 resume_rowid INTEGER NOT NULL DEFAULT 0,
@@ -579,16 +579,30 @@ class Logstream:
                 PRIMARY KEY (stream, room)
             );
 
-            CREATE TRIGGER IF NOT EXISTS events_chain_insert AFTER INSERT ON events BEGIN
+            BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS events_chain_insert;
+            DROP TRIGGER IF EXISTS events_chain_update;
+            DROP TRIGGER IF EXISTS event_artifacts_chain_insert;
+
+            -- A new tail row changes the mutation counter but leaves every
+            -- verified row intact. Shift the saved baseline by exactly one
+            -- so earlier edits and inserts below the cursor still invalidate it.
+            CREATE TRIGGER IF NOT EXISTS events_chain_insert_v2 AFTER INSERT ON events BEGIN
                 INSERT INTO logstream_chain_state (stream, room, dirty, tip_rowid, pending_rowid, mutation_seq)
                 VALUES (NEW.stream, NEW.room, 1, NEW.rowid, NEW.rowid, 1)
                 ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NEW.rowid,
                     predecessor_dirty = logstream_chain_state.dirty,
+                    resume_mutation_seq = CASE WHEN NEW.rowid > resume_rowid
+                        THEN resume_mutation_seq + 1 ELSE resume_mutation_seq END,
                     mutation_seq = logstream_chain_state.mutation_seq + 1;
             END;
 
-            CREATE TRIGGER IF NOT EXISTS events_chain_update AFTER UPDATE ON events
-            WHEN NOT (NEW.origin_seq = OLD.rowid AND OLD.origin_seq IS NULL) BEGIN
+            -- Only the local counter assignment on the pending insert is
+            -- part of an append. A legacy row may still have a NULL counter.
+            CREATE TRIGGER IF NOT EXISTS events_chain_update_v2 AFTER UPDATE ON events
+            WHEN NOT (OLD.origin_seq IS NULL AND NEW.origin_seq IS OLD.rowid
+                AND EXISTS (SELECT 1 FROM logstream_chain_state
+                    WHERE stream = OLD.stream AND room = OLD.room AND pending_rowid = OLD.rowid)) BEGIN
                 INSERT INTO logstream_chain_state (stream, room, dirty, pending_rowid, mutation_seq)
                 VALUES (OLD.stream, OLD.room, 1, NULL, 1)
                 ON CONFLICT(stream, room) DO UPDATE SET dirty = 1, pending_rowid = NULL, predecessor_dirty = 1,
@@ -607,9 +621,12 @@ class Logstream:
                     mutation_seq = logstream_chain_state.mutation_seq + 1;
             END;
 
-            CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_insert AFTER INSERT ON event_artifacts BEGIN
+            -- The pending event already dirtied its scope. Its own links
+            -- are part of that append and are hashed before publication.
+            CREATE TRIGGER IF NOT EXISTS event_artifacts_chain_insert_v2 AFTER INSERT ON event_artifacts BEGIN
                 UPDATE logstream_chain_state SET dirty = 1, predecessor_dirty = 1, mutation_seq = mutation_seq + 1
-                WHERE stream = (SELECT stream FROM events WHERE id = NEW.event_id)
+                WHERE pending_rowid IS NOT (SELECT rowid FROM events WHERE id = NEW.event_id)
+                  AND stream = (SELECT stream FROM events WHERE id = NEW.event_id)
                   AND room = (SELECT room FROM events WHERE id = NEW.event_id);
             END;
 
@@ -627,6 +644,7 @@ class Logstream:
                 WHERE stream = (SELECT stream FROM events WHERE id = NEW.event_id)
                   AND room = (SELECT room FROM events WHERE id = NEW.event_id);
             END;
+            COMMIT;
         """)
         self._migrate_schema(conn)
         conn.commit()
@@ -751,7 +769,13 @@ class Logstream:
 
     def _conn(self):
         if self._connection is None:
+            before = self._storage_inode()
             self._connection = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
+            self._opened_inode = self._storage_inode()
+            if before is not None and before != self._opened_inode:
+                self._connection.close()
+                self._connection = None
+                raise ValueError("checkpoint storage changed while opening")
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.row_factory = sqlite3.Row
         return self._connection
@@ -828,9 +852,11 @@ class Logstream:
         prefix = bytes.fromhex(previous) if previous else b""
         return sha256(prefix + canonical.encode()).hexdigest()
 
-    def _storage_inode(self) -> int | None:
+    def _storage_inode(self) -> str | None:
         try:
-            return os.stat(self.db_path).st_ino
+            # A file id may exceed SQLite's signed integer range. The prefix
+            # also preserves exact text on earlier INTEGER-affinity schemas.
+            return f"ino:{os.stat(self.db_path).st_ino}"
         except FileNotFoundError:
             return None
 
@@ -854,7 +880,7 @@ class Logstream:
             or (previous is not None and state["tip_rowid"] != previous["rowid"])
         ):
             return
-        event = self._event_dict(row, artifact_ids=list(artifact_ids or []))
+        event = self._event_dict(row, artifact_ids=sorted(artifact_ids or []))
         if artifact_ids is None:
             event = self._attach_artifact_ids(conn, [event])[0]
         previous_digest = previous["chain_digest"] if previous is not None else ""
@@ -987,16 +1013,19 @@ class Logstream:
     def reopen_checkpoint_storage(self) -> None:
         """Fence a restored database before any checkpoint rebuild."""
         with self._lock:
-            if self._connection is not None:
-                self._connection.close()
-                self._connection = None
-            self._init_db()
-            conn = self._conn()
-            conn.execute(
-                "UPDATE logstream_chain_state SET dirty = 1, storage_inode = NULL, pending_rowid = NULL, predecessor_dirty = 1, "
-                "resume_rowid = 0, resume_mutation_seq = NULL, rows_verified = 0"
-            )
-            conn.commit()
+            self._reopen_checkpoint_storage_locked()
+
+    def _reopen_checkpoint_storage_locked(self):
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+        self._init_db()
+        conn = self._conn()
+        conn.execute(
+            "UPDATE logstream_chain_state SET dirty = 1, storage_inode = NULL, pending_rowid = NULL, predecessor_dirty = 1, "
+            "resume_rowid = 0, resume_mutation_seq = NULL, rows_verified = 0"
+        )
+        conn.commit()
 
     def _checkpoint_scopes(self, requests: list[dict]) -> list[tuple]:
         if not isinstance(requests, list) or not requests or len(requests) > 100:
@@ -1037,6 +1066,8 @@ class Logstream:
         checkpoints = []
         with self._lock:
             conn = self._conn()
+            if self._opened_inode != self._storage_inode():
+                return {"checkpoints": [self._unready(s, r, "storage", t) for s, r, t, _ in scopes]}
             started_tx = not conn.in_transaction
             if started_tx:
                 conn.execute("BEGIN")
@@ -1118,6 +1149,8 @@ class Logstream:
             finally:
                 if started_tx and conn.in_transaction:
                     conn.execute("ROLLBACK")
+            if self._opened_inode != self._storage_inode():
+                return {"checkpoints": [self._unready(s, r, "storage", t) for s, r, t, _ in scopes]}
         return {"checkpoints": checkpoints}
 
     def rebuild_checkpoint_events(self, requests: list[dict]) -> dict:
@@ -1125,20 +1158,29 @@ class Logstream:
         scopes = self._checkpoint_scopes(requests)
         with self._lock:
             conn = self._conn()
+            # A copied file carries its old inode. A live connection may
+            # also still point at a replaced file. Reopen before resetting
+            # either one so no proof from the old file can be published.
+            inode = self._storage_inode()
+            if self._opened_inode != inode or any(
+                conn.execute(
+                    "SELECT 1 FROM logstream_chain_state WHERE stream=? AND room=? "
+                    "AND storage_inode IS NOT NULL AND storage_inode IS NOT ?",
+                    (stream, room, inode),
+                ).fetchone()
+                for stream, room, *_ in scopes
+            ):
+                self._reopen_checkpoint_storage_locked()
+                conn = self._conn()
             try:
+                # Even an empty room must exclude a concurrent first append
+                # between reading its tip and publishing the empty prefix.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 for stream, room, _through, empty in scopes:
-                    state = conn.execute(
-                        "SELECT storage_inode FROM logstream_chain_state WHERE stream = ? AND room = ?",
-                        (stream, room),
-                    ).fetchone()
-                    if (
-                        state is not None
-                        and state["storage_inode"] is not None
-                        and state["storage_inode"] != self._storage_inode()
-                    ):
-                        conn.rollback()
-                        raise ValueError("checkpoint storage requires reopen")
                     refreshed = self._refresh_chain(conn, stream, room) if not empty else True
+                    if self._opened_inode != self._storage_inode():
+                        raise ValueError("checkpoint storage changed during rebuild")
                     if refreshed is False:
                         conn.rollback()
                         return {
@@ -1526,6 +1568,9 @@ class Logstream:
             raise ValueError("limit must be a positive integer")
         limit = min(limit, MAX_LIST_LIMIT)
 
+        # A large room can bury a rare match. Keep SQLite on the filter's
+        # append-order index by excluding room from index selection only.
+        selective = any(value is not None for value in (topic, type, correlation_id, to_agent))
         where = []
         params = []
         for column, value in (
@@ -1538,6 +1583,8 @@ class Logstream:
             ("status", status),
         ):
             if value is not None:
+                if column == "room" and selective:
+                    column = "+room"
                 where.append(f"{column} = ?")
                 params.append(value)
         if since_created_at is not None:

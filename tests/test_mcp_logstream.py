@@ -608,6 +608,37 @@ class TestTopicAndOrderMcp:
 
 
 class TestCheckpointDispatch:
+    def test_restored_copy_recovers_through_tools(self, patched_server):
+        import shutil
+        from pathlib import Path
+
+        _result(_call(patched_server, "mempalace_event_append", APPEND_ARGS))
+        args = {
+            "requests": [
+                {"stream": "project/mempalace", "room": "delegation"},
+                {"stream": "project/mempalace", "room": "empty"},
+            ]
+        }
+
+        def call(tool):
+            return _result(_call(patched_server, tool, args))["checkpoints"]
+
+        before = call("mempalace_event_checkpoint_rebuild")
+        ls = next(iter(patched_server._logstream_by_path.values()))
+        path = Path(ls.db_path)
+        ls.close()
+        patched_server._logstream_by_path.clear()
+        copy = path.with_suffix(".copy")
+        shutil.copyfile(path, copy)
+        copy.replace(path)
+        assert all(not x["ready"] for x in call("mempalace_event_checkpoint"))
+        after = call("mempalace_event_checkpoint_rebuild")
+        assert [x["digest"] for x in after] == [x["digest"] for x in before]
+        assert all(
+            x["ready"] and x["source_epoch"] != y["source_epoch"] for x, y in zip(after, before)
+        )
+        assert call("mempalace_event_checkpoint") == after
+
     def test_checkpoint_round_trip_is_read_only(self, patched_server):
         appended = _result(_call(patched_server, "mempalace_event_append", APPEND_ARGS))
         event = appended["event"]

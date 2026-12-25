@@ -665,6 +665,8 @@ Return authoritative prefix commitments for one coherent set of event scopes. Th
 
 ---
 
+For version 1, start with an empty byte string. In append order, encode each event as UTF-8 JSON with sorted keys, ASCII escapes, compact separators and sorted `artifact_ids` (Python `json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"))`). Hash the previous digest as raw bytes followed by those JSON bytes with SHA-256. The checkpoint returns the final lowercase hexadecimal digest, or an empty string for an empty prefix.
+
 ### `mempalace_event_checkpoint_rebuild`
 
 Rebuild dirty event-prefix commitments. This maintenance operation publishes new state only when its mutation fence detects no intervening change. Use `mempalace_event_checkpoint` for read-only access.
@@ -673,7 +675,7 @@ Rebuild dirty event-prefix commitments. This maintenance operation publishes new
 |-----------|------|----------|-------------|
 | `requests` | array | **Yes** | One to 100 scope objects with the same `stream`, `room`, optional `through_event_id` and optional `empty` fields as `mempalace_event_checkpoint` |
 
-**Returns:** `{ checkpoints: [...] }`, with ready proofs or an unready `mutation`, `dirty`, `storage`, `cut`, `progress` or `pending` result. `progress` includes `rows_verified`; retrying the same request resumes at the committed prefix. Any mutation between chunks restarts validation from the beginning, and no proof becomes ready until the final chunk publishes atomically.
+**Returns:** `{ checkpoints: [...] }`, with ready proofs or an unready `mutation`, `dirty`, `storage`, `cut`, `progress` or `pending` result. `progress` includes `rows_verified`; retrying the same request resumes at the committed prefix. Tail appends extend the remaining work. Edits, deletions, changes to existing links and insertions before the resume point restart validation from the beginning, and no proof becomes ready until the final chunk publishes atomically.
 
 ---
 

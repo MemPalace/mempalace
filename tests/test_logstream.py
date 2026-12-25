@@ -254,6 +254,26 @@ class TestSelectivePageIndexes:
             ({"topic": "coordination"}, "events_topic_rowid_idx", 1),
             ({"correlation_id": "task_123"}, "events_correlation_rowid_idx", 1),
             ({"to_agent": "windows-codex"}, "events_to_agent_rowid_idx", 2),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "correlation_id": "task_123"},
+                "events_correlation_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "to_agent": "windows-codex"},
+                "events_to_agent_rowid_idx",
+                2,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "type": "task.request"},
+                "events_type_rowid_idx",
+                1,
+            ),
+            (
+                {"stream": "project/mempalace", "room": "delegation", "topic": "coordination"},
+                "events_topic_rowid_idx",
+                1,
+            ),
         ],
     )
     def test_newest_pages_follow_append_order_without_a_sqlite_sort(
@@ -1385,6 +1405,68 @@ class TestCheckpoints:
         assert checkpoint["ready"] is True
         assert checkpoint["rows_verified"] == 62
 
+    @pytest.mark.parametrize("remote", [False, True])
+    def test_artifact_append_matches_rebuild(self, logstream, tmp_path, remote):
+        first = _append(logstream)
+        self._rebuild(logstream, self._scope(first))
+        peer = Logstream(str(tmp_path / "peer" / "logstream.sqlite3"))
+        try:
+            writer = peer if remote else logstream
+            ids = sorted(
+                [writer.put_artifact("note", text, "writer")["id"] for text in ("a", "b")],
+                reverse=True,
+            )
+            event = _append(writer, artifact_ids=ids)
+            if remote:
+                for aid in ids:
+                    logstream.apply_remote_artifact(peer.get_artifact(aid))
+                assert logstream.apply_remote_event(event)
+        finally:
+            peer.close()
+        scope = self._scope(event)
+        original = self._checkpoint(logstream, scope)[0]
+        assert original["ready"]
+        logstream._conn().execute("UPDATE events SET body=body WHERE id=?", (first["id"],))
+        assert not self._checkpoint(logstream, scope)[0]["ready"]
+        assert self._rebuild(logstream, scope)[0]["digest"] == original["digest"]
+
+    def test_empty_rebuild_excludes_concurrent_first_insert(self, logstream):
+        scope = {"stream": "project/mempalace", "room": "delegation"}
+        peer = sqlite3.connect(logstream.db_path, timeout=0)
+
+        def race(_):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                peer.execute("BEGIN IMMEDIATE")
+            return "epoch"
+
+        try:
+            with mock.patch("mempalace.logstream.secrets.token_hex", side_effect=race):
+                assert self._rebuild(logstream, scope)[0]["rows_verified"] == 0
+        finally:
+            peer.close()
+        _append(logstream)
+        result = self._checkpoint(logstream, scope)[0]
+        assert result["ready"] and result["rows_verified"] == 1 and result["digest"]
+
+    def test_large_file_id(self, tmp_path):
+        from types import SimpleNamespace
+
+        path = tmp_path / "large.sqlite"
+        ls = Logstream(str(path))
+        try:
+            real_stat = os.stat
+
+            def stat(name, *args, **kwargs):
+                if name == ls.db_path:
+                    return SimpleNamespace(st_ino=2**80 + 1)
+                return real_stat(name, *args, **kwargs)
+
+            with mock.patch("mempalace.logstream.os.stat", side_effect=stat):
+                scope = self._scope(_append(ls))
+                assert self._rebuild(ls, scope)[0]["ready"]
+        finally:
+            ls.close()
+
     def test_first_append_after_empty_rebuild_is_ready(self, logstream):
         scope = {"stream": "project/mempalace", "room": "empty"}
         logstream.rebuild_checkpoint_events([scope])
@@ -1393,7 +1475,7 @@ class TestCheckpoints:
         assert checkpoint["ready"] is True
         assert checkpoint["rows_verified"] == 1
 
-    def test_replaced_storage_requires_reopen_before_rebuild(self, logstream):
+    def test_replaced_storage_recovers_with_public_rebuild(self, logstream):
         event = _append(logstream)
         self._rebuild(logstream, self._scope(event))
         logstream._conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1402,9 +1484,6 @@ class TestCheckpoints:
         shutil.copyfile(logstream.db_path, replacement)
         os.replace(replacement, logstream.db_path)
         assert self._checkpoint(logstream, self._scope(event))[0]["reason"] == "storage"
-        with pytest.raises(ValueError, match="requires reopen"):
-            logstream.rebuild_checkpoint_events([self._scope(event)])
-        logstream.reopen_checkpoint_storage()
         recovered = self._rebuild(logstream, self._scope(event))[0]
         assert recovered["ready"] is True
 
@@ -1492,17 +1571,37 @@ class TestCheckpoints:
             digest = Logstream._chain_digest(digest, event)
         assert ready["digest"] == digest
 
-    def test_append_between_progress_restarts_and_includes_it(self, logstream):
+    def test_tail_appends_preserve_progress_and_join_the_chain(self, logstream):
         events = [_append(logstream, body=f"row {index}") for index in range(4)]
         with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
             assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
-            latest = _append(logstream, body="latest")
+            for expected in (4, 6):
+                latest = _append(logstream, body="latest")
+                result = self._rebuild(logstream, self._scope(latest))[0]
+                assert result["rows_verified"] == expected
+            assert result["ready"]
+            assert result["through_event_id"] == latest["id"]
+            digest = ""
+            for event in logstream.list_events():
+                digest = Logstream._chain_digest(digest, event)
+            assert result["digest"] == digest
+
+    def test_insert_in_verified_prefix_restarts(self, logstream):
+        first = _append(logstream)
+        other = _append(logstream, room="other")
+        _append(logstream)
+        latest = _append(logstream)
+        conn = logstream._conn()
+        gap = conn.execute("SELECT rowid FROM events WHERE id=?", (other["id"],)).fetchone()[0]
+        conn.execute("DELETE FROM events WHERE id=?", (other["id"],))
+        with mock.patch("mempalace.logstream._CHECKPOINT_REBUILD_ROWS", 2):
+            assert self._rebuild(logstream, self._scope(latest))[0]["rows_verified"] == 2
+            conn.execute(
+                "INSERT INTO events(rowid,id,type,stream,room,from_agent,created_at) SELECT ?, 'inserted',type,stream,room,from_agent,created_at FROM events WHERE id=?",
+                (gap, first["id"]),
+            )
             assert self._rebuild(logstream, self._scope(latest))[0]["rows_verified"] == 2
             assert self._rebuild(logstream, self._scope(latest))[0]["rows_verified"] == 4
-            ready = self._rebuild(logstream, self._scope(latest))[0]
-        assert ready["ready"] is True
-        assert ready["rows_verified"] == 5
-        assert ready["through_event_id"] == latest["id"]
 
     def test_multi_scope_progress_keeps_every_scope_unready(self, logstream):
         chat = _append(logstream, room="chat")
@@ -1562,7 +1661,6 @@ class TestCheckpoints:
             assert self._rebuild(logstream, self._scope(events[-1]))[0]["reason"] == "progress"
             latest = _append(logstream, body="latest")
             assert self._checkpoint(logstream, self._scope(latest))[0]["ready"] is False
-            assert self._rebuild(logstream, self._scope(latest))[0]["reason"] == "progress"
             assert self._rebuild(logstream, self._scope(latest))[0]["reason"] == "progress"
             ready = self._rebuild(logstream, self._scope(latest))[0]
         assert ready["ready"] is True
