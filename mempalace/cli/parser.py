@@ -327,6 +327,16 @@ def main():
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
     p_search.add_argument(
+        "--max-distance",
+        type=float,
+        default=None,
+        help=(
+            "Drop results further than this distance on the cosine scale "
+            "(0=identical, 2=opposite); lower = stricter, may return no results. "
+            "Default: no cutoff"
+        ),
+    )
+    p_search.add_argument(
         "--include-media",
         action="store_true",
         help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",
@@ -453,6 +463,16 @@ def main():
         help=(
             "Tool names in the block: 'full' (default, the 47-tool mempalace-mcp) or "
             "'light' (palace_query / palace_exec / palace_coordinate)"
+        ),
+    )
+    p_rules.add_argument(
+        "--coordination",
+        choices=["inline", "skill"],
+        default="inline",
+        help=(
+            "Where the logstream rules live: 'inline' (default, in the block) or "
+            "'skill' (the block keeps the memory rules and points at the "
+            "mempalace-logstream skill, loaded only when coordination starts)"
         ),
     )
 
@@ -627,14 +647,15 @@ def main():
     p_serve.add_argument(
         "--token",
         default=None,
-        help="Bearer token clients must present. A loopback bind needs none unless this is "
-        "given; a network bind reuses/auto-generates one (stored 0600 under "
-        "~/.mempalace/server/; local clients read it from there).",
+        help="Bearer token clients must present. Without it every bind, loopback included, "
+        "reuses/auto-generates one (stored 0600 under ~/.mempalace/server/; local clients "
+        "read it from there).",
     )
     p_serve.add_argument(
         "--no-token",
         action="store_true",
-        help="Accepted for compatibility: a loopback bind already serves without a token",
+        help="Serve a loopback bind without a token. Any process or user on this machine "
+        "can then call every tool; refused on a network or proxied bind",
     )
     p_serve.add_argument("--tls-cert", default=None, help="PEM certificate to enable TLS")
     p_serve.add_argument("--tls-key", default=None, help="PEM private key matching --tls-cert")

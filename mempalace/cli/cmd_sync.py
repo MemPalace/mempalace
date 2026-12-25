@@ -139,6 +139,26 @@ def cmd_sync(args):
     print(f"\n{'=' * 55}\n")
 
 
+def _daemon_job_exit_code(job: dict) -> int:
+    """Replay a result without losing a separate terminal-job failure."""
+    from ..service import print_job_result
+
+    result = job.get("result")
+    exit_code = print_job_result(result)
+    if job.get("state") != "succeeded":
+        reported = isinstance(result, dict) and (
+            result.get("stderr") or (result.get("success") is not True and result.get("error"))
+        )
+        if not reported:
+            error = job.get("error") or {}
+            message = (
+                error.get("message", "unknown error") if isinstance(error, dict) else str(error)
+            )
+            print(f"mempalace: daemon job failed: {message}", file=sys.stderr)
+        return exit_code or 1
+    return exit_code
+
+
 def _submit_daemon_cli_job(
     kind: str,
     payload: dict,
@@ -194,17 +214,7 @@ def _submit_daemon_cli_job(
         )
         sys.exit(1)
 
-    result = job.get("result") or {}
-    from ..service import print_job_result
-
-    exit_code = print_job_result(result)
-    if job.get("state") != "succeeded" and exit_code == 0:
-        error = job.get("error") or {}
-        print(
-            f"mempalace: daemon job failed: {error.get('message', 'unknown error')}",
-            file=sys.stderr,
-        )
-        exit_code = 1
+    exit_code = _daemon_job_exit_code(job)
     if exit_code:
         sys.exit(exit_code)
 
@@ -221,6 +231,7 @@ def cmd_daemon(args):
         queue_path,
         start_daemon,
         stop_daemon,
+        unreachable_daemon_message,
     )
 
     action = getattr(args, "daemon_action", None)
@@ -246,6 +257,9 @@ def cmd_daemon(args):
         if action == "status":
             client = get_client_if_running(palace_path)
             if client is None:
+                reason = unreachable_daemon_message(palace_path)
+                if reason:
+                    raise DaemonError(reason)
                 print("MemPalace daemon is not running")
                 sys.exit(1)
             health = client.health()
@@ -283,14 +297,9 @@ def cmd_daemon(args):
                     raise DaemonError("daemon is not running")
                 job = job_to_dict(QueueStore(qpath).get(args.job_id))
                 if job.get("state") not in TERMINAL_STATES:
-                    raise DaemonError(f"daemon is not running; job {args.job_id} is {job['state']}")
-            result = job.get("result") or {}
-            from ..service import print_job_result
-
-            exit_code = print_job_result(result)
-            if job.get("state") != "succeeded" and exit_code == 0:
-                print(f"mempalace: daemon job failed: {job.get('error')}", file=sys.stderr)
-                exit_code = 1
+                    reason = unreachable_daemon_message(palace_path) or "daemon is not running"
+                    raise DaemonError(f"{reason}; job {args.job_id} is {job['state']}")
+            exit_code = _daemon_job_exit_code(job)
             if exit_code:
                 sys.exit(exit_code)
             return
