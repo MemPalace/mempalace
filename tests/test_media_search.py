@@ -113,6 +113,36 @@ def test_code_task_and_date_scope(indexed_media):
     assert not filtered["results"]
 
 
+def test_closer_records_outside_the_window_do_not_hide_media(indexed_media):
+    """More closer drawers and assets of another month than any pool holds."""
+    from mempalace.palace import ASSETS_COLLECTION_NAME
+
+    palace, _, _ = indexed_media
+    count = 700
+    for name, kind in ((None, "text"), (ASSETS_COLLECTION_NAME, "image")):
+        col = get_collection(palace, collection_name=name) if name else get_collection(palace)
+        col.upsert(
+            documents=[f"near {kind} {i}" for i in range(count)],
+            ids=[f"near-{kind}-{i}" for i in range(count)],
+            metadatas=[
+                {
+                    "wing": "demo",
+                    "room": "general",
+                    "source_file": f"near-{kind}-{i}",
+                    "filed_at": "2026-11-15",
+                }
+                for i in range(count)
+            ],
+            embeddings=[[1.0, i / 1e6] + [0.0] * 766 for i in range(count)],
+        )
+    found = search_memories(
+        "screenshot", palace, include_media=True, since="2026-10-01", before="2026-10-03"
+    )
+    assert not found.get("error"), found
+    assert [r["result_type"] for r in found["results"]] == ["asset", "text"]
+    assert "date_filter_pool_truncated" not in found
+
+
 def test_default_search_excludes_assets_and_keeps_legacy_hit_schema(indexed_media):
     palace, _, _ = indexed_media
     found = search_memories("authentication", palace)

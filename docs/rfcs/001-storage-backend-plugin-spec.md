@@ -254,6 +254,7 @@ Defined capability tokens (v1):
 | `supports_update` | `update()` is atomic and single-round-trip (vs the ABC default of get+merge+upsert) |
 | `supports_metadata_filters` | Implements the required where-clause subset (§1.4) |
 | `supports_range_filters` | Implements `$gt` / `$gte` / `$lt` / `$lte` |
+| `supports_filed_window` | `query()` and `lexical_search()` accept `filed_window=(since, before)` and rank only records filed inside it |
 | `supports_contains_fast` | `$contains` is indexed (vs scan-based) |
 | `supports_server_side_indexes` | Exposes index creation / maintenance to operators |
 | `supports_migration_export` | Implements a bulk read path suitable for `mempalace migrate` |

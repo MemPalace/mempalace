@@ -111,10 +111,11 @@ def _print_also_in(hit: dict) -> None:
 
 
 def _cli_ranked_hits(
-    col, query, *, fetch, n_results, where, wing, room, window, metric, stop_words
+    col, query, *, fetch, wanted, n_results, where, wing, room, window, metric, stop_words
 ):
-    """``(hits, fetched, skipped)``: the top ``fetch`` drawers, re-ranked and
-    folded, and how many bookkeeping rows the fetch held.
+    """``(hits, fetched, skipped, window_incomplete)``: the top ``fetch`` drawers,
+    re-ranked and folded, how many bookkeeping rows the fetch held, and whether
+    drawers in ``window`` may be missing (see ``_fetch_in_window``).
 
     ``hits`` is not cut to ``n_results``; the caller widens ``fetch`` when
     folded copies or skipped rows leave it short.
@@ -122,15 +123,16 @@ def _cli_ranked_hits(
     try:
         kwargs = {
             "query_texts": [query],
-            # The window is a post-filter (ChromaDB can't range-compare
-            # string metadata), and copies folded below free their slots,
-            # so fetch a pool and trim back after both.
+            # The window filters the first pool, and copies folded below free
+            # their slots, so fetch a pool and trim back after both.
             "n_results": fetch,
             "include": ["documents", "metadatas", "distances"],
         }
         if where:
             kwargs["where"] = where
-        results = _query_drawers_with_filter_fallback(col, kwargs, query, n_results, wing, room)
+        results, window_incomplete = _query_drawers_in_window(
+            col, kwargs, query, n_results, wing, room, window=window, wanted=wanted
+        )
     except Exception as e:
         if _model_error_class(e) is not None:
             # The configured embedding function could not be built (C): the
@@ -186,7 +188,8 @@ def _cli_ranked_hits(
         metric=metric,
         stop_words=stop_words,
     )
-    return _fold_copies_across_sources(hits, _cli_hit_source, _cli_hit_ref), fetched, skipped
+    hits = _fold_copies_across_sources(hits, _cli_hit_source, _cli_hit_ref)
+    return hits, fetched, skipped, window_incomplete
 
 
 def _cli_distance_cutoff(hits, max_distance, metric):
@@ -195,6 +198,17 @@ def _cli_distance_cutoff(hits, max_distance, metric):
         return hits, 0
     kept = [h for h in hits if not _beyond_max_distance(h["distance"], max_distance, metric)]
     return kept, len(hits) - len(kept)
+
+
+def _print_window_notice(incomplete) -> None:
+    """Say so when a search under a date window may have missed drawers."""
+    if not incomplete:
+        return
+    print(
+        "\n  NOTICE: these dates were applied after ranking, so drawers filed inside\n"
+        "          --since/--before may be missing. Raise --results, or narrow the\n"
+        "          search with --wing or --room.\n"
+    )
 
 
 def _print_no_cli_results(query, max_distance, dropped) -> None:
@@ -266,6 +280,7 @@ def search(
                 print(hit["text"])
         if not result["results"]:
             print("No results found.")
+        _print_window_notice(result.get("date_filter_pool_truncated"))
         return None
     # Resolved before the fence below: both exits from this function rank by
     # BM25, so the filter has to be in hand on either branch.
@@ -324,11 +339,14 @@ def search(
 
     metric = _metric_for_collection(col)
     fetch = _candidate_pool_size(n_results, date_window_active)
+    # The pool this search would rank without a window.
+    wanted = min(_candidate_pool_size(n_results, False), fetch)
     while True:
-        hits, fetched, skipped = _cli_ranked_hits(
+        hits, fetched, skipped, window_incomplete = _cli_ranked_hits(
             col,
             query,
             fetch=fetch,
+            wanted=wanted,
             n_results=n_results,
             where=where,
             wing=wing,
@@ -348,12 +366,14 @@ def search(
         ):
             break
         fetch = min(fetch * 4, _MAX_FOLD_POOL)
+        wanted = min(wanted * 4, fetch)
     # Cut before the display limit so a weak match never takes a slot. The
     # pool is nearest-first, so widening it could only add hits past the cutoff.
     hits, dropped = _cli_distance_cutoff(hits, max_distance, metric)
     hits = hits[:n_results]
     if not hits:
         _print_no_cli_results(query, max_distance, dropped)
+        _print_window_notice(window_incomplete)
         return None
 
     print(f"\n{'=' * 60}")
@@ -389,4 +409,5 @@ def search(
         print()
         print(f"  {'-' * 56}")
 
+    _print_window_notice(window_incomplete)
     print()

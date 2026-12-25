@@ -30,53 +30,6 @@ def _result_date_fields(meta: dict) -> dict:
     }
 
 
-def _window_sql_prefilters(since_dt, before_dt) -> list:
-    """(operator, bound-string) pairs for the SQL date-window narrowing.
-
-    A SQL-side *narrowing* on the ISO ``filed_at`` string, kept at
-    whole-DAY granularity so it is provably wider than the window for
-    every ISO-8601 spelling that shares the YYYY-MM-DD prefix (bare date,
-    space separator, minute precision, Z/offset suffixes) — a
-    full-isoformat bound would sort after some of those on the boundary
-    day and drop an in-window row at the SQL layer, where the
-    authoritative Python re-filter (instant comparison, unparseable
-    exclusion — mirroring the wing/room double-check) can't recover it.
-    Stored values are UTC or naive local, so a stored date can sit up to a
-    day either side of the bound's UTC date; the narrowing widens by that
-    day. Python decides the exact window.
-    """
-    prefilters = []
-    if since_dt is not None:
-        try:
-            lower = (localize(since_dt).astimezone(timezone.utc) - timedelta(days=1)).date()
-            prefilters.append((">=", lower.isoformat()))
-        except OverflowError:
-            # since at the calendar floor: nothing to narrow by.
-            pass
-    if before_dt is not None:
-        try:
-            upper = (localize(before_dt).astimezone(timezone.utc) + timedelta(days=2)).date()
-            prefilters.append(("<", upper.isoformat()))
-        except OverflowError:
-            # before at the calendar ceiling ("9999-12-31" as an open-ended
-            # sentinel): there is no next day to bound by, so skip the SQL
-            # narrowing entirely — the Python re-filter stays authoritative
-            # and such a window is effectively unbounded above anyway.
-            pass
-    return prefilters
-
-
-def _flag_truncations(result: dict, window_pool_truncated: bool, candidates_truncated: bool):
-    """Mark a fallback result whose candidate pool was cut short."""
-    if window_pool_truncated:
-        result["date_filter_pool_truncated"] = True
-    if candidates_truncated:
-        # A missing whole word was searched for past the ranked window and
-        # the read budget ran out: drawers holding it may not have been seen.
-        result["candidates_truncated"] = True
-    return result
-
-
 def _pick_fts_candidates(
     conn, collection_name, query, *, max_candidates, equalities, fts_filter, row_filter, stop_words
 ) -> list[int]:
@@ -166,14 +119,9 @@ def _bm25_only_via_sqlite(
 
     def _metadata_filter_sql(row_id_expr: str) -> tuple[str, list[str]]:
         sql, params = _match_sql(equalities, row_id_expr, "mf")
-        for op, sql_bound in _window_sql_prefilters(since_dt, before_dt):
-            sql += (
-                " AND EXISTS (SELECT 1 FROM embedding_metadata mf"
-                f" WHERE mf.id = {row_id_expr} AND mf.key = 'filed_at'"
-                f" AND mf.string_value {op} ?)"
-            )
-            params.append(sql_bound)
-        return sql, params
+        # Before the candidate cut, so no drawer from another date takes a slot.
+        window_sql, window_params = _in_window_sql(conn, window, row_id_expr)
+        return sql + window_sql, params + window_params
 
     try:
         conn = open_palace_reader(db_path)
@@ -181,6 +129,7 @@ def _bm25_only_via_sqlite(
         return _search_error_result(f"sqlite open failed: {e}")
 
     window_active = since_dt is not None or before_dt is not None
+    window = (since_dt, before_dt) if window_active else None
     try:
         # FTS5 MATCH expects whitespace-separated tokens. Drop tokens
         # shorter than 3 chars (trigram tokenizer can't match them).
@@ -224,11 +173,6 @@ def _bm25_only_via_sqlite(
             except sqlite3.Error:
                 logger.debug("recency-window queries failed", exc_info=True)
                 candidate_ids = []
-
-        # A full candidate page means rows beyond it never got a chance to
-        # match the window — mirror the vector path's truncation honesty
-        # (``date_filter_pool_truncated``) instead of a silently thin result.
-        window_pool_truncated = window_active and len(candidate_ids) >= max_candidates
 
         if not candidate_ids:
             return {
@@ -310,7 +254,11 @@ def _bm25_only_via_sqlite(
         "fallback": "bm25_only_via_sqlite",
         "fallback_reason": "vector_search_disabled",
     }
-    return _flag_truncations(result, window_pool_truncated, candidates_truncated)
+    if candidates_truncated:
+        # A missing whole word was searched for past the ranked window and
+        # the read budget ran out: drawers holding it may not have been seen.
+        result["candidates_truncated"] = True
+    return result
 
 
 def _merge_bm25_union_candidates(
@@ -356,11 +304,15 @@ def _merge_bm25_union_candidates(
     stats = {} if stats is None else stats
     known_distances = known_distances or {}
     where = build_where_filter(wing, room, source_file, col=drawers_col)
+    window_active = since_dt is not None or before_dt is not None
     try:
-        lexical = drawers_col.lexical_search(
+        lexical, window_incomplete = _lexical_in_window(
+            drawers_col,
             query=query,
-            n_results=n_results * 3,
-            where=where or None,
+            pool_size=n_results * 3,
+            wanted=n_results,
+            where=where,
+            window=(since_dt, before_dt) if window_active else None,
         )
     except UnsupportedCapabilityError:
         raise
@@ -368,6 +320,8 @@ def _merge_bm25_union_candidates(
         logger.warning("candidate_strategy=union: lexical fetch failed", exc_info=True)
         stats["candidate_strategy_fallback"] = "lexical_search_failed"
         return
+    if window_incomplete:
+        stats["date_filter_pool_truncated"] = True
 
     metric = _metric_for_collection(drawers_col)
     unmeasured = [hit for hit in lexical.hits if hit.id not in known_distances]
@@ -388,9 +342,7 @@ def _merge_bm25_union_candidates(
         # The window applies to every candidate source; a lexically strong
         # drawer outside [since, before) must not enter through this side
         # door (the vector-path candidates are filtered upstream).
-        if (since_dt is not None or before_dt is not None) and not filed_at_in_window(
-            meta.get("filed_at"), since_dt, before_dt
-        ):
+        if window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
             continue
         full_source = meta.get("source_file", "") or ""
         if hit.id in known_distances:
