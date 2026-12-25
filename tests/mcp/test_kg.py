@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 from _mcp_server_helpers import (
+    _get_collection,
     _patch_mcp_server,
 )
 
@@ -281,6 +282,34 @@ class TestKGTools:
         assert (link["a"], link["b"]) == ("notes", "project")
         # Alice and Auth each span two wings: 2 * 1/log2(3).
         assert link["weight"] == 1.262
+        assert link["entity"] == "Alice"
+
+    def test_kg_wing_links_places_chunked_drawers(self, monkeypatch, config, palace_path, kg):
+        """A drawer above chunk_size has no row under the id add_drawer returns."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_add_drawer, tool_diary_write, tool_kg_wing_links
+
+        _client, _col = _get_collection(palace_path, create=True)
+        del _client
+
+        long_text = "The auth service signs every session token. " * 60
+        assert len(long_text) > config.chunk_size
+        added = tool_add_drawer(wing="project", room="backend", content=long_text)
+        assert added["success"] and added["chunks"] > 1
+        diary = tool_diary_write(agent_name="ada", entry=long_text, wing="journal")
+        assert diary["success"] and diary["chunks"] > 1
+
+        # One fact cites the logical id, one a physical chunk of the same drawer.
+        kg.add_triple("Alice", "works_on", "Auth", source_drawer_id=added["drawer_id"])
+        kg.add_triple(
+            "Alice", "owns", "Auth", source_drawer_id=f"{added['drawer_id']}_chunk_000000"
+        )
+        kg.add_triple("Alice", "wrote_about", "Tokens", source_drawer_id=diary["entry_id"])
+
+        result = tool_kg_wing_links()
+        assert result["count"] == 1
+        (link,) = result["links"]
+        assert {link["a"], link["b"]} == {"project", "journal"}
         assert link["entity"] == "Alice"
 
     def test_kg_wing_links_empty_graph(

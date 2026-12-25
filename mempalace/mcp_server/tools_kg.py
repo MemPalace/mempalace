@@ -312,7 +312,7 @@ def tool_kg_stats():
     return _with_kg_notice(_call_kg(lambda kg: kg.stats(), read=True))
 
 
-_KG_WING_LINKS_ID_BATCH = 500
+_KG_WING_LINKS_ID_BATCH = 250
 
 
 def tool_kg_wing_links(limit: int = 40):
@@ -337,17 +337,26 @@ def tool_kg_wing_links(limit: int = 40):
         return _collection_error_or_no_palace()
 
     # drawer_id -> wing, fetched only for the drawers the graph cites rather
-    # than paging the whole collection.
+    # than paging the whole collection. A drawer above ``chunk_size`` has no row
+    # under its logical id, only ``<id>_chunk_NNNNNN`` rows that all carry the
+    # drawer's wing, so its first chunk is asked for as well.
     drawer_ids = sorted({did for _, _, did in triples})
     d2w = {}
     for i in range(0, len(drawer_ids), _KG_WING_LINKS_ID_BATCH):
-        batch = col.get(ids=drawer_ids[i : i + _KG_WING_LINKS_ID_BATCH], include=["metadatas"])
+        cited = drawer_ids[i : i + _KG_WING_LINKS_ID_BATCH]
+        # A fact can cite a drawer and its first chunk, so drop repeated ids.
+        lookup = list(dict.fromkeys(cited + [f"{did}_chunk_000000" for did in cited]))
+        batch = col.get(ids=lookup, include=["metadatas"])
         ids = batch.get("ids") or []
         metas = batch.get("metadatas") or []
-        for j, did in enumerate(ids):
-            wing = _safe_meta(metas[j] if j < len(metas) else None).get("wing")
+        for j, row_id in enumerate(ids):
+            meta = _safe_meta(metas[j] if j < len(metas) else None)
+            wing = meta.get("wing")
             if wing:
-                d2w[did] = wing
+                d2w[row_id] = wing
+                parent = _logical_parent_id(meta)
+                if parent:
+                    d2w[parent] = wing
 
     # entity -> set(wings it is mentioned in)
     ent_wings = {}
