@@ -252,6 +252,7 @@ def _resolve_tls_paths() -> tuple:
         raise ValueError("TLS requires both --tls-cert and --tls-key (or the matching env vars)")
     if not cert:
         return None, None
+    cert, key = os.path.expanduser(cert), os.path.expanduser(key)
     for label, path in (("--tls-cert", cert), ("--tls-key", key)):
         if not os.path.isfile(path):
             raise ValueError(f"{label} file not found: {path!r}")

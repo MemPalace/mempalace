@@ -368,10 +368,10 @@ def resolve_watch_state_file(state_file: Optional[str], agent: Optional[str]) ->
 
     ``None`` means "apply the default from ``--agent``". An empty string is
     an explicit disable (tests, or a caller that does not want a cursor).
-    A non-empty string is used as-is.
+    A non-empty string is the path, with a leading ``~`` expanded.
     """
     if state_file:
-        return state_file
+        return os.path.expanduser(state_file)
     if state_file == "":
         return None
     if agent:
