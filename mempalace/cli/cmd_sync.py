@@ -171,7 +171,7 @@ def _submit_daemon_cli_job(
 ) -> None:
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     backend = _backend_arg(args)
-    from ..daemon import DaemonError, submit_job
+    from ..daemon import DaemonError, DaemonWaitTimeout, submit_job
 
     try:
         job = submit_job(
@@ -190,6 +190,15 @@ def _submit_daemon_cli_job(
             # running (a long mine) is still waited out.
             stop_on_lock_deferral=not background,
         )
+    except DaemonWaitTimeout as exc:
+        # Accepted, and the daemon still runs it: not a failed submission.
+        palace_flag = f"--palace {shlex.quote(args.palace)} " if args.palace else ""
+        print(
+            f"mempalace: stopped waiting; daemon job {exc.job_id} is still {exc.state} "
+            f"(check it with: mempalace {palace_flag}daemon jobs)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except DaemonError as exc:
         print(f"mempalace: daemon submission failed: {exc}", file=sys.stderr)
         sys.exit(1)
