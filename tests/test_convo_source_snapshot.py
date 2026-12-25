@@ -28,32 +28,36 @@ def _mine(source, palace):
     convo_miner.mine_convos(str(source), str(palace), wing="snapshot")
 
 
+def _recorded(palace, source, wing="snapshot", mode="exchange"):
+    """The source record a convo mine keeps for ``source`` (#3055).
+
+    Its snapshot is the freshness proof: drawers a re-mine did not need to
+    rewrite keep the per-row stamps they were filed with.
+    """
+    from mempalace.palace.source_state import SourceStateStore, source_stream
+
+    return SourceStateStore(str(palace)).get(
+        source_stream(str(source), extract_mode=mode, wing=wing)
+    )
+
+
 def _filed_at_current_state(palace, source) -> bool:
     """Whether the transcript reads as filed at the bytes it holds now.
 
     A re-mine re-stamps only the drawers whose text or filing changed; the
     ones an appended transcript already had keep the state they were filed
-    at. The registry row, written last, names the state the whole file was
-    filed at, and both mined-set checks must agree on it.
+    at. The source record, completed last, names the state the whole file
+    was filed at, and both mined-set checks must agree on it.
     """
-    from mempalace.metadata_types import is_bookkeeping
-
     current = source_fingerprint(source.stat())
     col = get_collection(str(palace))
     rows = col.get(where={"source_file": str(source)}, include=["metadatas"])
-    registry = [
-        meta
-        for drawer_id, meta in zip(rows["ids"], rows["metadatas"])
-        if is_bookkeeping(meta, drawer_id)
-    ]
-    drawers = [
-        meta
-        for drawer_id, meta in zip(rows["ids"], rows["metadatas"])
-        if not is_bookkeeping(meta, drawer_id)
-    ]
+    head = _recorded(palace, source)
     return (
-        [meta["source_fingerprint"] for meta in registry] == [current]
-        and all(meta.get("source_fingerprint") for meta in drawers)
+        head is not None
+        and head.complete
+        and head.source_fingerprint == current
+        and all(meta.get("source_fingerprint") for meta in rows["metadatas"])
         and file_already_mined(
             col,
             str(source),
@@ -62,7 +66,11 @@ def _filed_at_current_state(palace, source) -> bool:
             wing="snapshot",
         )
         and prefetch_mined_set(
-            col, extract_mode="exchange", source_files=[str(source)], source_fingerprints=True
+            col,
+            extract_mode="exchange",
+            source_files=[str(source)],
+            source_fingerprints=True,
+            wing="snapshot",
         ).get(str(source))
         == current
     )
@@ -258,6 +266,10 @@ def test_atomic_replacement_with_same_size_and_mtime_is_remined(tmp_path):
     )
     assert replaced_rows["ids"]
     assert all(m.get("source_dir_ino") == directory_identity for m in replaced_rows["metadatas"])
+    head = _recorded(palace, source)
+    assert head.complete
+    assert head.source_fingerprint == source_fingerprint(replaced_stat)
+    assert head.source_fingerprint not in original_fingerprints
     # The replaced exchange is re-stamped; the file is filed at its new state.
     replaced = [
         m
@@ -282,6 +294,10 @@ def test_legacy_mtime_only_rows_upgrade_once_then_skip(tmp_path, monkeypatch, re
         ids=rows["ids"],
         metadatas=[{"source_fingerprint": None} for _ in rows["ids"]],
     )
+    # A palace mined before source records had none.
+    from mempalace.palace.source_state import SOURCE_STATE_FILENAME
+
+    os.remove(palace / SOURCE_STATE_FILENAME)
     legacy_rows = collection.get(include=["metadatas"])
     assert all("source_fingerprint" not in meta for meta in legacy_rows["metadatas"])
     assert all("source_mtime" in meta for meta in legacy_rows["metadatas"])
@@ -302,8 +318,7 @@ def test_legacy_mtime_only_rows_upgrade_once_then_skip(tmp_path, monkeypatch, re
     monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", counted_normalize)
     _mine(source, palace)
     assert normalizations == 1, "legacy mtime-only rows must be verified once"
-    upgraded = get_collection(str(palace)).get(include=["metadatas"])
-    assert all(meta.get("source_fingerprint") for meta in upgraded["metadatas"])
+    assert _recorded(palace, source).source_fingerprint == source_fingerprint(source.stat())
     if rewrite:
         assert any("design" in doc for doc in _documents(palace))
 
@@ -1002,6 +1017,7 @@ def test_lossless_decoding_keeps_snapshot_freshness(
     assert any("APPENDED_TURN_MARKER" in doc for doc in rows["documents"])
     assert any(expected in doc for doc in rows["documents"])
     assert all(meta["source_encoding"] == encoding for meta in rows["metadatas"])
+    assert _recorded(palace, source).source_fingerprint == source_fingerprint(source.stat())
     assert _filed_at_current_state(palace, source)
 
 
@@ -1078,6 +1094,7 @@ def test_failed_source_retries_each_pass_and_recovers_without_source_change(
     _mine(source, palace)
     rows = _rows(palace)
     assert rows
+    assert _recorded(palace, source).source_fingerprint == source_fingerprint(snapshot)
     assert source_fingerprint(source.stat()) == source_fingerprint(snapshot)
     assert _filed_at_current_state(palace, source)
     if already_mined:
