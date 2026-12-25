@@ -66,7 +66,7 @@ mempalace mine <dir> --wing myapp
 | `--dry-run` | — | Preview without filing |
 | `--extract` | `exchange` | `exchange` or `general` (for convos mode) |
 | `--no-gitignore` | — | Don't respect .gitignore |
-| `--include-ignored` | — | Always scan these paths even if ignored |
+| `--include-ignored` | — | Always scan these paths even if ignored. Also mines a [credential file](/guide/mining#credential-files) when its own path is given |
 
 Exits `1` when one or more files could not be mined (a stale-drawer purge failed). The summary shows `Files failed: N`, and stderr reports the failed files. Those files keep their existing drawers and are retried by the next mine.
 

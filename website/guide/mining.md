@@ -32,6 +32,40 @@ mempalace mine ~/projects/myapp --limit 100
 mempalace mine ~/projects/myapp --dry-run
 ```
 
+#### Credential files
+
+A project mine leaves out files whose only purpose is to hold credentials, and
+the summary names each one. The list is short and goes by file name, in any
+letter case:
+
+- `credentials` and `secrets` as `.json`, `.toml`, `.yaml` or `.yml`, plus
+  `credentials.csv` and `.credentials.json`
+- Google OAuth and service-account keys: `application_default_credentials.json`,
+  `client_secret.json`, `client_secrets.json`,
+  `client_secret_*.apps.googleusercontent.com.json`, `oauth_creds.json`,
+  `service-account.json`, `service-account-key.json` (or with `_`),
+  `serviceAccountKey.json`, `*-firebase-adminsdk-*.json`
+- AWS key downloads: `rootkey.csv`, `*_accessKeys.csv`
+
+Private keys (`id_rsa`, `*.pem`, `*.key`), `.env` and `.netrc` are not mined
+either, because their file types never are. MemPalace does not look for secrets
+inside other files.
+
+To mine one of these files anyway, name it. Naming its folder is not enough:
+
+```bash
+mempalace mine ~/projects/myapp --include-ignored locales/en/credentials.json
+```
+
+Drawers that an earlier mine filed from such a file stay in the palace. The
+summary lists them under `Still filed from an earlier mine`. To remove them, call
+[`mempalace_delete_by_source`](/reference/mcp-tools#mempalace-delete-by-source)
+with that path and `dry_run=false`; without `dry_run=false` the tool only shows
+what it would remove. Or add the file to `.gitignore` and run
+`mempalace sync ~/projects/myapp`, which also only shows what it would remove,
+then again with `--apply`. Sync keeps drawers that a `--mode convos` mine filed,
+so remove those with the MCP tool.
+
 ### Conversations Mode
 
 Indexes conversation exports from Claude, ChatGPT, Slack, and other tools. Chunks by exchange pair (human + assistant turns).

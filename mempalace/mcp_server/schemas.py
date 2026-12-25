@@ -576,7 +576,9 @@ TOOLS = {
                     "items": {"type": "string"},
                     "description": (
                         "Project-relative paths to scan even if ignored, matching CLI "
-                        "--include-ignored. Projects mode only; default: []."
+                        "--include-ignored. Also mines a credential file (e.g. "
+                        "credentials.json) when its own path is given. Projects mode "
+                        "only; default: []."
                     ),
                 },
                 "include_subagents": {
