@@ -21,6 +21,7 @@ Translating a filter into an engine's own language (SQL, Qdrant, Milvus
 expressions) stays in each backend, which knows what its engine can push down.
 """
 
+import math
 from typing import Any, Optional
 
 from .base import UnsupportedFilterError
@@ -78,13 +79,14 @@ def _align(actual: Any, expected: Any) -> tuple:
     metadata column after an ``i64`` conversion, so ``{"y": {"$gte": 2024.5}}``
     matches a stored ``2024`` — the fraction is dropped, not rounded. Booleans
     are excluded on both sides: they live in their own column and never take
-    part in numeric comparison.
+    part in numeric comparison. Infinity and NaN have no integer form and are
+    compared as they are.
     """
     if (
         isinstance(actual, int)
         and not isinstance(actual, bool)
         and isinstance(expected, float)
-        and not isinstance(expected, bool)
+        and math.isfinite(expected)
     ):
         return actual, int(expected)
     return actual, expected

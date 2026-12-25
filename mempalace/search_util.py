@@ -124,7 +124,14 @@ def metadata_filter_clauses(metadata_filter, explicit_keys=()) -> list:
       silently override it;
     * an empty operand dict, or one holding more than one operator
       (``{"$gte": 2020, "$lte": 2025}``);
-    * ``$in`` / ``$nin`` without a non-empty list operand.
+    * ``$in`` / ``$nin`` without a non-empty list operand, or with values of
+      more than one type;
+    * an operator other than ``$eq``, ``$ne``, ``$in``, ``$nin``, ``$gt``,
+      ``$gte``, ``$lt`` and ``$lte`` (``$contains`` included: ChromaDB does
+      not match substrings of a stored string);
+    * a range operand that is not a number (``{"date": {"$gte": "2026-01-01"}}``);
+    * any other value that is not a string, boolean, finite float or signed
+      64-bit integer.
 
     An empty or ``None`` filter yields no clauses.
     """
@@ -150,9 +157,30 @@ def metadata_filter_clauses(metadata_filter, explicit_keys=()) -> list:
     return clauses
 
 
+_EQUALITY_OPERATORS = ("$eq", "$ne")
+_LIST_OPERATORS = ("$in", "$nin")
+_RANGE_OPERATORS = ("$gt", "$gte", "$lt", "$lte")
+
+
+def _metadata_scalar_type(label: str, value) -> type:
+    """The metadata type of ``value``; ``ValueError`` when it cannot be compared."""
+    # ``bool`` first: it is a subclass of ``int``.
+    for kind in (bool, int, float, str):
+        if isinstance(value, kind):
+            break
+    else:
+        raise ValueError(f"{label} needs a string, number or boolean, got {value!r}")
+    if kind is float and not math.isfinite(value):
+        raise ValueError(f"{label} needs a finite number, got {value!r}")
+    if kind is int and not -(2**63) <= value < 2**63:
+        raise ValueError(f"{label} needs a signed 64-bit integer, got {value!r}")
+    return kind
+
+
 def _validated_metadata_operand(key: str, value):
     """``value``, or its single-operator dict, checked against the filter rules."""
     if not isinstance(value, dict):
+        _metadata_scalar_type(f"metadata_filter[{key!r}]", value)
         return value
     if not value:
         raise ValueError(f"metadata_filter[{key!r}] is an empty operator dict")
@@ -161,11 +189,20 @@ def _validated_metadata_operand(key: str, value):
             f"metadata_filter[{key!r}] allows one operator per key, got {sorted(value)}"
         )
     op, operand = next(iter(value.items()))
-    if not isinstance(op, str) or not op.startswith("$"):
-        raise ValueError(f"metadata_filter[{key!r}] operator {op!r} must start with '$'")
-    if op in ("$in", "$nin"):
+    supported = (*_EQUALITY_OPERATORS, *_LIST_OPERATORS, *_RANGE_OPERATORS)
+    if op not in supported:
+        raise ValueError(
+            f"metadata_filter[{key!r}] operator {op!r} is not supported; "
+            f"use one of {', '.join(supported)}"
+        )
+    label = f"metadata_filter[{key!r}]{op}"
+    if op in _LIST_OPERATORS:
         if not isinstance(operand, list) or not operand:
-            raise ValueError(f"metadata_filter[{key!r}]{op} needs a non-empty list of values")
+            raise ValueError(f"{label} needs a non-empty list of values")
+        if len({_metadata_scalar_type(label, item) for item in operand}) > 1:
+            raise ValueError(f"{label} needs values of one type, got {operand!r}")
+    elif _metadata_scalar_type(label, operand) in (bool, str) and op in _RANGE_OPERATORS:
+        raise ValueError(f"{label} compares numbers only, got {operand!r}")
     return {op: operand}
 
 

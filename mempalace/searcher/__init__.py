@@ -30,6 +30,7 @@ from ..backends import (
     CollectionNotInitializedError,
     PalaceNotFoundError,
     UnsupportedCapabilityError,
+    chroma_sqlite,
 )
 from ..backends._filters import matches_where
 from ..backends._inproc_sqlite import open_reader as open_palace_reader

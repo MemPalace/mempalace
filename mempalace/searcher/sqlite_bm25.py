@@ -123,6 +123,26 @@ def _pick_fts_candidates(
     return candidate_ids
 
 
+def _rows_matching_filter(conn, candidate_ids, metadata_filter, limit) -> list[tuple]:
+    """The first ``limit`` candidates that satisfy ``metadata_filter``, decoded.
+
+    Candidates are tested in rank order and in batches, so a selective filter
+    reaches past the first ``limit`` of them without decoding the palace at
+    once. The rows come back in row order, like an unfiltered read.
+    """
+    kept = []
+    for start in range(0, len(candidate_ids), 256):
+        batch = candidate_ids[start : start + 256]
+        marks = ",".join("?" for _ in batch)
+        row_ids = dict(
+            conn.execute(f"SELECT embedding_id, id FROM embeddings WHERE id IN ({marks})", batch)
+        )
+        kept.extend((row_ids[row[0]], row) for row in _decoded_rows(conn, batch, metadata_filter))
+        if len(kept) >= limit:
+            break
+    return [row for _, row in sorted(kept[:limit], key=lambda item: item[0])]
+
+
 def _bm25_only_via_sqlite(
     query: str,
     palace_path: str,
@@ -194,6 +214,9 @@ def _bm25_only_via_sqlite(
         return _search_error_result(f"sqlite open failed: {e}")
 
     window_active = since_dt is not None or before_dt is not None
+    # A metadata filter is tested on decoded rows, so the pickers must not cut
+    # the candidates first: the matching drawers may all lie past the cut.
+    pick_limit = None if metadata_filter else max_candidates
     try:
         # FTS5 MATCH expects whitespace-separated tokens. Drop tokens
         # shorter than 3 chars (trigram tokenizer can't match them).
@@ -208,7 +231,7 @@ def _bm25_only_via_sqlite(
                     conn,
                     collection_name,
                     query,
-                    max_candidates=max_candidates,
+                    max_candidates=pick_limit,
                     equalities=equalities,
                     fts_filter=(filter_sql, filter_params),
                     row_filter=_metadata_filter_sql("e.id"),
@@ -232,16 +255,32 @@ def _bm25_only_via_sqlite(
             # ordered by id, and failing that is empty rather than raising.
             try:
                 candidate_ids = _newest_row_ids(
-                    conn, collection_name, max_candidates, *_metadata_filter_sql("e.id")
+                    conn, collection_name, pick_limit, *_metadata_filter_sql("e.id")
                 )
             except sqlite3.Error:
                 logger.debug("recency-window queries failed", exc_info=True)
                 candidate_ids = []
 
+        if metadata_filter:
+            # matches_where holds the ChromaDB semantics (bool/int/str type
+            # classes, $ne/$nin matching a missing key), so this path answers
+            # the vector path's filter exactly.
+            rows = _rows_matching_filter(conn, candidate_ids, metadata_filter, max_candidates)
+            pool_size = len(rows)
+            # Matches past the ranked full-text window are read only when they
+            # hold a whole query word, so a full window may have hidden some.
+            candidates_truncated = pool_size < max_candidates and (
+                candidates_truncated or len(candidate_ids) >= chroma_sqlite._FTS_SCAN_CAP
+            )
+        else:
+            # In row order: the BM25 sort below keeps it for ties.
+            rows = _decoded_rows(conn, sorted(candidate_ids))
+            pool_size = len(candidate_ids)
+
         # A full candidate page means rows beyond it never got a chance to
         # match the window — mirror the vector path's truncation honesty
         # (``date_filter_pool_truncated``) instead of a silently thin result.
-        window_pool_truncated = window_active and len(candidate_ids) >= max_candidates
+        window_pool_truncated = window_active and pool_size >= max_candidates
 
         if not candidate_ids:
             return {
@@ -251,9 +290,6 @@ def _bm25_only_via_sqlite(
                 "results": [],
                 "fallback": "bm25_only_via_sqlite",
             }
-
-        # In row order: the BM25 sort below keeps it for ties.
-        rows = _decoded_rows(conn, sorted(candidate_ids))
     finally:
         conn.close()
 
@@ -270,12 +306,6 @@ def _bm25_only_via_sqlite(
         if room and meta.get("room") != room:
             continue
         if source_file and meta.get("source_file") != source_file:
-            continue
-        # The metadata_filter is evaluated here rather than pushed into SQL:
-        # matches_where holds the ChromaDB semantics (bool/int/str type classes,
-        # $ne/$nin matching a missing key), so this path answers the vector
-        # path's filter exactly.
-        if metadata_filter and not matches_where(meta, metadata_filter):
             continue
         if window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
             continue
