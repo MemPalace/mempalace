@@ -1010,6 +1010,67 @@ TOOLS = {
         },
         "handler": tool_event_list,
     },
+    "mempalace_event_checkpoint": {
+        "description": (
+            "Return authoritative prefix commitments for one coherent set of event scopes. "
+            "Each request names stream, room and an optional through_event_id. The result binds "
+            "replica identity, a non-reused source epoch, the scope, append-order cut and prefix digest. "
+            "Appends extend the chain incrementally; any other mutation is fully revalidated before "
+            "a checkpoint is returned. This is a read-only operation."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "requests": {
+                    "type": "array",
+                    "description": "One to 100 scopes, each with stream, room and optional through_event_id",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "stream": {"type": "string"},
+                            "room": {"type": "string"},
+                            "through_event_id": {
+                                "type": "string",
+                                "description": "Prefix cut event ID (optional)",
+                            },
+                            "empty": {"type": "boolean"},
+                        },
+                        "required": ["stream", "room"],
+                    },
+                },
+            },
+            "required": ["requests"],
+        },
+        "handler": tool_event_checkpoint,
+    },
+    "mempalace_event_checkpoint_rebuild": {
+        "description": (
+            "Rebuild dirty event-prefix commitments. This is a maintenance operation that publishes "
+            "only when no intervening mutation is detected. Large rebuilds return progress with rows_verified "
+            "and can be resumed safely with the same request. Read checkpoints with mempalace_event_checkpoint."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "requests": {
+                    "type": "array",
+                    "description": "One to 100 scopes, each with stream, room and optional through_event_id",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "stream": {"type": "string"},
+                            "room": {"type": "string"},
+                            "through_event_id": {"type": "string"},
+                            "empty": {"type": "boolean"},
+                        },
+                        "required": ["stream", "room"],
+                    },
+                },
+            },
+            "required": ["requests"],
+        },
+        "handler": tool_event_checkpoint_rebuild,
+    },
     "mempalace_event_wait": {
         "description": (
             "Block until a matching coordination event exists or the timeout expires (default"

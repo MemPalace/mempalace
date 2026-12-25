@@ -78,6 +78,11 @@ TOOL_CAPABILITIES = {
     ),
     "mempalace_task_create": ("write", "mutating peer_exempt lock_free integrity_allowed additive"),
     "mempalace_event_list": ("read", "lock_free integrity_allowed"),
+    "mempalace_event_checkpoint": ("read", "lock_free integrity_allowed"),
+    "mempalace_event_checkpoint_rebuild": (
+        "maintenance",
+        "mutating peer_exempt lock_free integrity_allowed",
+    ),
     "mempalace_event_wait": ("read", "lock_free integrity_allowed"),
     "mempalace_event_ack": ("write", "mutating peer_exempt lock_free integrity_allowed"),
     "mempalace_artifact_put": (
