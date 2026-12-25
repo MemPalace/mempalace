@@ -668,11 +668,29 @@ def tool_search(
         error_output = io.StringIO()
         try:
             with _cli_search_capture_lock, contextlib.redirect_stderr(error_output):
+                strategy, setting_error = _resolve_candidate_strategy(candidate_strategy)
+                if setting_error:
+                    return setting_error
+                lexical = strategy == "lexical"
                 _refresh_vector_disabled_flag()
-                collection = None if _vector_disabled else _get_collection()
+                if _vector_disabled:
+                    collection = None
+                elif lexical:
+                    # Keyword search uses no vectors, so a palace built with
+                    # another model answers it, as it does without a hub.
+                    # _get_collection() would refuse that palace.
+                    collection, open_error = _open_search_collection(
+                        _config.palace_path,
+                        _config.collection_name,
+                        skip_identity_check=True,
+                    )
+                    if open_error:
+                        return open_error
+                else:
+                    collection = _get_collection()
                 if collection is None and not _vector_disabled:
                     return _collection_error_or_no_palace()
-                if collection is not None:
+                if collection is not None and not lexical:
                     from ..backends.base import (
                         DimensionMismatchError,
                         EmbedderIdentityMismatchError,

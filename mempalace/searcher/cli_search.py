@@ -216,6 +216,8 @@ def _raise_cli_search_error(result: dict) -> None:
         print(f"mempalace: {result['details']}", file=sys.stderr)
     else:
         print(result["error"])
+        if result.get("hint"):
+            print(f"  {result['hint']}")
     raise SearchError(result["error"])
 
 
@@ -238,6 +240,12 @@ def _cli_strategy_hits(strategy, query, palace_path, *, max_distance, **scope):
         print("\n  NOTICE: the keyword lookup failed; these are vector results only.")
     if strategy == "lexical" and _has_distance_cutoff(max_distance):
         print("\n  NOTICE: --max-distance is ignored: keyword results have no vector distance.")
+    short = len(result["results"]) < scope["n_results"]
+    if short and result.get("date_filter_pool_truncated"):
+        print(
+            "\n  NOTICE: only the best matches were checked against the dates, so more drawers"
+            "\n  in this period may match. A higher --results may find them."
+        )
     hits = [
         {
             "text": hit["text"],

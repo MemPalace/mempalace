@@ -153,6 +153,53 @@ def test_tool_descriptions_name_the_setting_as_the_default():
         assert "search_candidate_strategy" in schema["description"]
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_a_hub_answers_a_keyword_search_after_a_model_change(
+    tmp_path, monkeypatch, capsys, configured
+):
+    # ``cli_compatible`` is what a hub runs for ``mempalace search``. It has to
+    # answer what the direct CLI search and the MCP tool answer.
+    from mempalace import mcp_server, palace as palace_module
+
+    path = str(tmp_path / "exact")
+    col = get_collection(path, create=True, backend="sqlite_exact")
+    col.upsert(
+        ids=["t"], documents=[TARGET], metadatas=[{"wing": "w", "source_file": "/garden.md"}]
+    )
+    col.close()
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "embeddinggemma")
+    monkeypatch.setattr(palace_module, "_VALIDATED_IDENTITY", set())
+    monkeypatch.setattr(mcp_server, "_config", MempalaceConfig(palace_path=path))
+    monkeypatch.setattr(mcp_server, "_collection_cache", None)
+
+    refused = mcp_server.tool_search("ERR_4471", cli_compatible=True)
+    assert refused["error"] == "Embedder identity mismatch"
+
+    arguments = {} if configured else {"candidate_strategy": "lexical"}
+    if configured:
+        monkeypatch.setenv(ENV, "lexical")
+    search("ERR_4471", path, **arguments)
+    direct = capsys.readouterr().out
+    assert "garden.md" in direct
+    assert _sources(mcp_server.tool_search("ERR_4471", **arguments)) == ["garden.md"]
+    assert mcp_server.tool_search("ERR_4471", cli_compatible=True, **arguments) == {
+        "query": "ERR_4471",
+        "cli_output": direct,
+    }
+
+
+def test_a_hub_reports_an_unknown_setting_and_a_missing_palace(tmp_path, monkeypatch):
+    from mempalace import mcp_server
+
+    config = MempalaceConfig(palace_path=str(tmp_path / "absent"))
+    monkeypatch.setattr(mcp_server, "_config", config)
+    missing = mcp_server.tool_search(QUERY, cli_compatible=True, candidate_strategy="lexical")
+    assert missing["error"] == "No palace found"
+    monkeypatch.setenv(ENV, "uniom")
+    unknown = mcp_server.tool_search(QUERY, cli_compatible=True)
+    assert "MEMPALACE_SEARCH_CANDIDATE_STRATEGY='uniom'" in unknown["error"]
+
+
 # ── CLI ───────────────────────────────────────────────────────────────
 
 
@@ -223,6 +270,45 @@ def test_cli_reports_a_search_error(palace, capsys):
     ):
         search(QUERY, palace, candidate_strategy="union")
     assert "boom" in capsys.readouterr().out
+
+
+def test_cli_error_prints_the_hint(palace, capsys):
+    error = {"error": "no keyword search here", "hint": "Use vector.", "results": []}
+    with (
+        patch("mempalace.searcher.search_memories", return_value=error),
+        pytest.raises(SearchError),
+    ):
+        search(QUERY, palace, candidate_strategy="union")
+    assert "Use vector." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("strategy", ["union", "lexical"])
+def test_cli_says_when_a_date_window_was_not_searched_in_full(tmp_path, capsys, strategy):
+    path = str(tmp_path / "dated")
+    ids = [f"old{i}" for i in range(30)] + ["new"]
+    get_collection(path, create=True).upsert(
+        ids=ids,
+        documents=[f"deploy note {i}" for i in range(30)]
+        + ["Gardening log about tomatoes and compost, with one late deploy at the very end."],
+        metadatas=[
+            {
+                "wing": "w",
+                "room": "r",
+                "source_file": f"/notes/{name}.md",
+                "filed_at": "2026-05-01T00:00:00" if name == "new" else "2026-01-01T00:00:00",
+            }
+            for name in ids
+        ],
+    )
+    notice = "only the best matches were checked against the dates"
+    search("deploy", path, n_results=1, since="2026-04-01", candidate_strategy=strategy)
+    out = capsys.readouterr().out
+    assert "No results found" in out
+    assert notice in out
+    search("deploy", path, n_results=11, since="2026-04-01", candidate_strategy=strategy)
+    out = capsys.readouterr().out
+    assert "new.md" in out
+    assert notice not in out
 
 
 @pytest.mark.parametrize("extra", [{"include_media": True}, {"query_task": "code"}])

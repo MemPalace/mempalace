@@ -165,6 +165,8 @@ from ..searcher import (  # noqa: E402
     SearchError,
     _distance_to_similarity,
     _metric_for_collection,
+    _open_search_collection,
+    _resolve_candidate_strategy,
     build_where_filter,
     search as cli_search,
     search_memories,
