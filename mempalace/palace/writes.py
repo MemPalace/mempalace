@@ -230,6 +230,14 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
     return owned, kept
 
 
+def _index_windows(windows, written: list, source_file: str) -> None:
+    if windows is None:
+        return
+    from ..subwindows import index_quietly
+
+    index_quietly(windows, written, source_file)
+
+
 # Metadata a re-file stamps on every drawer of a file whatever happened to the
 # drawer itself: when and by whom this pass filed it, the source state it read,
 # the completion count, and what the parse did anywhere in the file. A drawer
@@ -379,6 +387,7 @@ def _settling_refile(
     preserving,
     palace_path,
     aaak_col,
+    windows,
 ) -> int:
     """The one-pass re-file :func:`write_file_drawers` describes for ``completion``."""
     stale, owned, kept = stale_plan
@@ -387,7 +396,8 @@ def _settling_refile(
     # prove the new state complete before they are gone: they go in one short
     # of their count, as the two-pass rewrite files every drawer, and are
     # settled once the stale ones are removed.
-    marker = total + 1 if stale else total
+    # An interrupted window write must also leave the source incomplete.
+    marker = total + 1 if stale or windows is not None else total
     drawers = [(i, doc, {**meta, "chunk_total": marker}) for i, doc, meta in drawers]
     written = []
     rewritten = []
@@ -422,13 +432,6 @@ def _settling_refile(
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     _purge_stale(collection, source_file, stale, owned, preserving, palace_path)
-    if marker != total:
-        for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
-            batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
-            collection.update(
-                ids=[drawer_id for drawer_id, _, _ in batch],
-                metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
-            )
     if kept:
         logger.info(
             "kept %d drawers another producer filed under %r while re-filing it as %s",
@@ -437,7 +440,21 @@ def _settling_refile(
             owner,
         )
     if rewritten or stale:
-        drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
+        drawers_removed(
+            None,
+            aaak_ids=rewritten + stale,
+            aaak_col=aaak_col,
+            windows_col=getattr(windows, "collection", None),
+            reraise=MINE_ABORTS,
+        )
+    _index_windows(windows, drawers, source_file)
+    if marker != total:
+        for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
+            batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
+            collection.update(
+                ids=[drawer_id for drawer_id, _, _ in batch],
+                metadatas=[{**meta, "chunk_total": total} for _, _, meta in batch],
+            )
     # Last: until this row names the new source state, that state has fewer
     # drawers than their chunk_total and the file reads as unfinished.
     assert_no_collisions([(completion[0], completion[2])], collection)
@@ -460,6 +477,7 @@ def write_file_drawers(
     owner: Optional[str] = None,
     palace_path: Optional[str] = None,
     prune_wing: Optional[str] = None,
+    windows=None,
     before_complete=None,
     completion: Optional[tuple] = None,
 ) -> int:
@@ -514,6 +532,14 @@ def write_file_drawers(
     since they quote text the file no longer has; drawers whose text did not
     change keep theirs.
 
+    ``windows`` is the palace's :class:`mempalace.subwindows.WindowIndex`
+    when ``embedding_subwindows`` is on. Windows of rewritten or removed
+    drawers are purged with their AAAK summaries, and the written drawers'
+    windows are brought up to date before the set is marked complete, so a
+    mine killed first redoes the file. A window failure is logged and never
+    fails the file: the file is still marked complete, its long drawers are
+    recorded as pending, and the next mine indexes just their windows.
+
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
     removed and :class:`PriorTextArchiveFailed` when prior text could not be
@@ -540,6 +566,7 @@ def write_file_drawers(
                 preserving,
                 palace_path,
                 aaak_col,
+                windows,
             )
     if prune:
         total = len(drawers)
@@ -574,6 +601,7 @@ def write_file_drawers(
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     if not prune:
+        _index_windows(windows, written, source_file)
         return FiledDrawers(len(written))
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
@@ -606,7 +634,16 @@ def write_file_drawers(
             owner,
         )
     if rewritten or stale:
-        drawers_removed(None, aaak_ids=rewritten + stale, aaak_col=aaak_col, reraise=MINE_ABORTS)
+        drawers_removed(
+            None,
+            aaak_ids=rewritten + stale,
+            aaak_col=aaak_col,
+            windows_col=getattr(windows, "collection", None),
+            reraise=MINE_ABORTS,
+        )
+    # Windows too go in before the stamp: a mine killed after it skips the file
+    # next time, and the long drawers' tails would stay unsearchable.
+    _index_windows(windows, written, source_file)
     # Publish completeness only after the pointers to these drawers exist.
     # The next mine must finish the index even if it reuses every vector.
     if before_complete and (unfinished or rewritten or stale or not written):
