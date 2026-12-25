@@ -27,6 +27,44 @@ from mempalace.palace import (
 _PREFETCH_SCOPE_THRESHOLD = palace._PREFETCH_SCOPE_THRESHOLD
 
 
+@pytest.mark.parametrize("earlier", ["2026-09-09T10:00:00+09:00", "not-a-date"])
+def test_mine_convos_stores_latest_valid_authored_time(tmp_path, earlier):
+    transcript = tmp_path / "session.jsonl"
+    latest = "2026-09-09T02:00:00Z"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(record)
+            for record in [
+                {
+                    "type": "user",
+                    "timestamp": earlier,
+                    "message": {"role": "user", "content": "Which database did we choose?"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": latest,
+                    "message": {
+                        "role": "assistant",
+                        "content": "We chose SQLite for local storage.",
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(transcript), palace_path, wing="test")
+
+    collection = palace.get_collection(palace_path)
+    stored = collection.get(
+        where={"source_file": str(transcript.resolve())}, include=["documents", "metadatas"]
+    )
+    assert stored["ids"]
+    assert all(meta["authored_at"] == latest for meta in stored["metadatas"])
+    assert "We chose SQLite for local storage." in "\n".join(stored["documents"])
+
+
 def test_convo_mining():
     tmpdir = tempfile.mkdtemp()
     with open(os.path.join(tmpdir, "chat.txt"), "w") as f:
@@ -187,6 +225,8 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
                     "source_file": resolved,
                     "chunk_index": 999,
                     "normalize_version": 1,
+                    "ingest_mode": "convos",
+                    "extract_mode": "exchange",
                 }
             ],
         )
@@ -211,6 +251,14 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys):
         for meta in rebuilt["metadatas"]:
             assert meta.get("normalize_version") == NORMALIZE_VERSION
         del col, client
+        # The rebuild replaced conversation text, so it journaled every word first.
+        from mempalace.revisions import load_drawer_revisions
+
+        journaled = load_drawer_revisions(palace_path)
+        # The transcript's registry row holds no conversation text to journal.
+        drawer_ids = {i for i in first_ids if not i.startswith("_reg_")}
+        assert {r["drawer_id"] for r in journaled} == drawer_ids | {"orphan_drawer"}
+        assert {r["content"] for r in journaled} == {"STALE NOISE", "OLD ORPHAN"}
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -451,6 +499,23 @@ def test_resolve_wing_explicit_wins_over_auto_detection(tmp_path):
     target = tmp_path / ".claude" / "projects" / "-Users-x"
     target.mkdir(parents=True)
     assert _resolve_wing(target, wing="my_custom_wing") == "my_custom_wing"
+
+
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_resolve_wing_canonicalizes_explicit_name(tmp_path, explicit):
+    assert _resolve_wing(tmp_path, wing=explicit) == "a_b"
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_resolve_wing_rejects_invalid_explicit_name(tmp_path, invalid):
+    with pytest.raises(ValueError, match="wing"):
+        _resolve_wing(tmp_path, wing=invalid)
+
+
+def test_resolve_wing_canonical_explicit_name_precedes_ai_tool_default(tmp_path):
+    target = tmp_path / ".claude" / "projects" / "project"
+    target.mkdir(parents=True)
+    assert _resolve_wing(target, wing="A B") == "a_b"
 
 
 def test_resolve_wing_claude_projects_auto_routes_to_wing_api(tmp_path):
@@ -966,7 +1031,14 @@ def test_register_file_sentinel_includes_source_mtime():
         client = chromadb.PersistentClient(path=palace_path)
         col = client.get_or_create_collection("mempalace_drawers")
 
-        _register_file(col, str(tiny_file), "test", "mempalace", "exchange")
+        _register_file(
+            col,
+            str(tiny_file),
+            "test",
+            "mempalace",
+            "exchange",
+            source_metadata={"source_mtime": tiny_file.stat().st_mtime},
+        )
 
         mined = prefetch_mined_set(col, extract_mode="exchange")
         assert str(tiny_file) in mined
@@ -1091,10 +1163,23 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
         seen = {}
         real_prefetch_mined_set = convo_miner_module.prefetch_mined_set
 
-        def _spy_mined_set(collection, extract_mode=None, source_files=None):
+        def _spy_mined_set(
+            collection,
+            extract_mode=None,
+            source_files=None,
+            *,
+            source_fingerprints=False,
+            wing=None,
+        ):
             seen["mined_set_source_files"] = source_files
+            seen["mined_set_source_fingerprints"] = source_fingerprints
+            seen["mined_set_wing"] = wing
             return real_prefetch_mined_set(
-                collection, extract_mode=extract_mode, source_files=source_files
+                collection,
+                extract_mode=extract_mode,
+                source_files=source_files,
+                source_fingerprints=source_fingerprints,
+                wing=wing,
             )
 
         monkeypatch.setattr(convo_miner_module, "prefetch_mined_set", _spy_mined_set)
@@ -1103,6 +1188,8 @@ def test_mine_convos_scopes_mined_set_prefetch_to_candidate_files(monkeypatch):
 
         resolved = str(convo_path.resolve())
         assert seen["mined_set_source_files"] == [resolved]
+        assert seen["mined_set_source_fingerprints"] is True
+        assert seen["mined_set_wing"] == "test"
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1203,10 +1290,58 @@ def _write_dry_run_transcript(path: Path) -> None:
     )
 
 
-def test_mine_convos_dry_run_skips_unchanged_mined_file(
+@pytest.mark.parametrize("explicit", ["A B", "a-b"])
+def test_mine_convos_files_explicit_wing_under_canonical_name(tmp_path, explicit, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+
+    mine_convos(str(source), palace_path, wing=explicit)
+
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    stored = col.get(include=["metadatas"])
+    assert stored["ids"]
+    assert {meta["wing"] for meta in stored["metadatas"]} == {"a_b"}
+
+
+@pytest.mark.parametrize("invalid", ["../other", "a/b", "a\\b", "bad\x00wing", "x" * 129])
+def test_mine_convos_invalid_explicit_wing_does_not_write_drawers(tmp_path, invalid, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = str(tmp_path / "palace")
+    mine_convos(str(source), palace_path, wing="original")
+    col = chromadb.PersistentClient(path=palace_path).get_collection("mempalace_drawers")
+    before = col.get(include=["metadatas"])
+
+    with pytest.raises(ValueError, match="wing"):
+        mine_convos(str(source), palace_path, wing=invalid)
+
+    after = col.get(include=["metadatas"])
+    assert after == before
+
+
+def test_mine_convos_dry_run_prints_canonical_explicit_wing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "session.txt"
+    _write_dry_run_transcript(source)
+    palace_path = tmp_path / "palace"
+
+    mine_convos(str(source), str(palace_path), wing="A B", dry_run=True)
+
+    output = capsys.readouterr().out
+    assert "Wing:    a_b" in output
+    assert "[DRY RUN] session.txt" in output
+    assert not palace_path.exists()
+
+
+@pytest.mark.parametrize("wing", ["original", "target"])
+def test_mine_convos_dry_run_skips_only_the_unchanged_destination(
     tmp_path,
     capsys,
     monkeypatch,
+    wing,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -1226,15 +1361,19 @@ def test_mine_convos_dry_run_skips_unchanged_mined_file(
     mine_convos(
         str(convo_dir),
         palace_path,
-        wing="target",
+        wing=wing,
         dry_run=True,
     )
     output = capsys.readouterr().out
 
-    assert "[DRY RUN] session.txt" not in output
-    assert "Files processed: 0" in output
-    assert "Files skipped (already filed): 1" in output
-    assert "Drawers filed: 0" in output
+    skipped = wing == "original"
+    assert ("[DRY RUN] session.txt" not in output) == skipped
+    assert f"Files processed: {0 if skipped else 1}" in output
+    assert f"Files skipped (already filed): {1 if skipped else 0}" in output
+    assert f"Drawers filed: {0 if skipped else 3}" in output
+    rows = palace.get_collection(palace_path).get(include=["metadatas"])
+    assert rows["ids"]
+    assert all(meta["wing"] == "original" for meta in rows["metadatas"])
 
 
 def test_mine_convos_dry_run_keeps_modified_file_as_work(
@@ -1422,10 +1561,10 @@ def test_one_bad_transcript_does_not_abort_the_mine(tmp_path, monkeypatch):
     bad.write_text("[]", encoding="utf-8")
     real = convo_miner.normalize_conversations_with_mtime
 
-    def flaky(filepath):
+    def flaky(filepath, **kwargs):
         if filepath.endswith("bad.json"):
             raise TypeError("expected string or bytes-like object, got 'NoneType'")
-        return real(filepath)
+        return real(filepath, **kwargs)
 
     monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", flaky)
     palace = tmp_path / "palace"
@@ -1456,3 +1595,378 @@ def test_a_collision_aborts_the_mine_instead_of_failing_one_file(tmp_path, monke
     monkeypatch.setattr(convo_miner, "_file_chunks_locked", collide)
     with pytest.raises(CollisionError):
         mine_convos(str(tmp_path), str(tmp_path / "palace"), wing="test")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #2917: convo_miner PID-slot cleanup & shutdown watchdog
+# ---------------------------------------------------------------------------
+
+
+def test_mine_convos_cleans_up_pid_file_on_clean_exit(tmp_path, monkeypatch):
+    """Hook-spawned `mine --mode convos` must remove its MEMPALACE_MINE_PID_FILE slot."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    pid_file = tmp_path / "mine_slot.pid"
+    pid_file.write_text(f"{os.getpid()} 1700000000", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test")
+
+    assert not pid_file.exists(), "mine_convos must remove its own PID slot on completion"
+
+
+def test_mine_convos_cleans_up_pid_file_on_dry_run_and_error(tmp_path, monkeypatch):
+    """Dry-run and raised errors in mine_convos also release our own PID slot."""
+    from mempalace import convo_miner
+    from mempalace.collision_scan import CollisionError
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    pid_file = tmp_path / "mine_slot.pid"
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test", dry_run=True)
+    assert not pid_file.exists()
+
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    monkeypatch.setattr(
+        convo_miner,
+        "_file_chunks_locked",
+        lambda *_a, **_kw: (_ for _ in ()).throw(CollisionError("boom")),
+    )
+    with pytest.raises(CollisionError):
+        mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test")
+    assert not pid_file.exists()
+
+
+def test_mine_convos_preserves_other_process_pid_file(tmp_path, monkeypatch):
+    """A PID slot belonging to a different process must never be unlinked."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+
+    other_pid = os.getpid() + 999_999
+    pid_file = tmp_path / "mine_slot.pid"
+    pid_file.write_text(f"{other_pid} 1700000000", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_MINE_PID_FILE", str(pid_file))
+
+    mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test", dry_run=True)
+
+    assert pid_file.exists()
+    assert pid_file.read_text(encoding="utf-8").split()[0] == str(other_pid)
+
+
+def test_hook_mine_exit_watchdog_noop_without_pid_file_env(monkeypatch):
+    """Manual `mempalace mine` (no MEMPALACE_MINE_PID_FILE) never starts a watchdog."""
+    from mempalace.miner import _arm_hook_mine_exit_watchdog
+
+    monkeypatch.delenv("MEMPALACE_MINE_PID_FILE", raising=False)
+    assert _arm_hook_mine_exit_watchdog() is None
+
+
+def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
+    """Give CLI startup its own budget; time termination from actual shutdown."""
+    import subprocess
+    import sys
+
+    import mempalace.convo_miner as cm
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    (convo_dir / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
+    palace_dir = tmp_path / "palace"
+    pid_file = tmp_path / "mine_slot.pid"
+    armed_file = tmp_path / "armed.json"
+    shutdown_file = tmp_path / "shutdown.json"
+    # An isolated interpreter must exercise the same source as this test.
+    source_root = Path(cm.__file__).resolve().parents[1]
+    script = (
+        "import json, os, pathlib, sys, threading, time\n"
+        f"sys.path.insert(0, {str(source_root)!r})\n"
+        "from unittest.mock import patch\n"
+        "import mempalace.convo_miner as cm\n"
+        "import mempalace.miner as miner\n"
+        "import mempalace._mine_exit_watchdog as watchdog\n"
+        "from mempalace.cli import main\n"
+        f"source_root = pathlib.Path({str(source_root)!r})\n"
+        "for module in (cm, miner, watchdog):\n"
+        "    assert pathlib.Path(module.__file__).resolve().parent == source_root / 'mempalace'\n"
+        "pathlib.Path(os.environ['MEMPALACE_MINE_PID_FILE']).write_text(f'{os.getpid()} 1')\n"
+        "orig = cm.mine_convos\n"
+        "def hung_mine_convos(*a, **kw):\n"
+        "    res = orig(*a, **kw)\n"
+        "    global hanging_thread\n"
+        "    hanging_thread = threading.Thread(target=time.sleep, args=(30,), daemon=False)\n"
+        "    hanging_thread.start()\n"
+        "    return res\n"
+        "real_arm = miner._arm_hook_mine_exit_watchdog\n"
+        "def observed_arm(*a, **kw):\n"
+        f"    handle = None if {watchdog_fault!r} == 'missing' else real_arm(*a, **kw)\n"
+        f"    if {watchdog_fault!r} == 'cancelled' and handle is not None:\n"
+        "        handle.cancel()\n"
+        f"    pathlib.Path({str(armed_file)!r}).write_text(json.dumps({{'armed': handle is not None, 'source': str(source_root)}}))\n"
+        "    return handle\n"
+        "real_shutdown = threading._shutdown\n"
+        "def observed_shutdown():\n"
+        "    assert hanging_thread.is_alive() and not hanging_thread.daemon\n"
+        f"    pathlib.Path({str(shutdown_file)!r}).write_text(json.dumps(time.monotonic()))\n"
+        "    return real_shutdown()\n"
+        "threading._shutdown = observed_shutdown\n"
+        f"sys.argv = ['mempalace', '--palace', {str(palace_dir)!r}, 'mine', {str(convo_dir)!r}, '--mode', 'convos', '--dry-run', '--direct']\n"
+        "with patch.object(cm, 'mine_convos', side_effect=hung_mine_convos), patch.object(miner, '_arm_hook_mine_exit_watchdog', side_effect=observed_arm):\n"
+        "    main()\n"
+    )
+    env = os.environ.copy()
+    env["MEMPALACE_MINE_PID_FILE"] = str(pid_file)
+    env["MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"] = "0.1"
+    # This subprocess does not inherit pytest's in-process path isolation.
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    env["HOME"] = str(isolated_home)
+    env["USERPROFILE"] = str(isolated_home)
+    env["MEMPALACE_CONFIG_DIR"] = str(isolated_home / "config")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        startup_deadline = time.monotonic() + 30
+        while True:
+            try:
+                shutdown_at = json.loads(shutdown_file.read_text())
+                break
+            except (FileNotFoundError, json.JSONDecodeError):
+                if proc.poll() is not None:
+                    stdout, stderr = proc.communicate(timeout=5)
+                    pytest.fail(
+                        f"CLI exited before shutdown boundary: {proc.returncode}; "
+                        f"stdout={stdout!r}; stderr={stderr!r}"
+                    )
+                assert time.monotonic() < startup_deadline, (
+                    "CLI did not reach shutdown boundary within startup budget"
+                )
+                time.sleep(0.01)
+        armed = json.loads(armed_file.read_text())
+        assert armed["source"] == str(source_root)
+        assert armed["armed"], "CLI did not arm the watchdog"
+        # Keep the original five-second shutdown limit, excluding imports/mine.
+        shutdown_deadline = shutdown_at + 5
+        remaining = shutdown_deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        try:
+            stdout, stderr = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pytest.fail("watchdog did not terminate the hung process within shutdown budget")
+        if time.monotonic() > shutdown_deadline:
+            pytest.fail("watchdog completion was not observed within shutdown budget")
+        assert proc.returncode == (0 if os.name == "nt" else -9), f"stderr={stderr!r}"
+        assert not pid_file.exists(), "PID slot must be removed before/on forced exit"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+
+
+def test_hook_mine_exit_watchdog_terminates_hung_non_daemon_thread(tmp_path):
+    """The real CLI watchdog bounds a non-daemon hang after shutdown begins."""
+    _run_hook_mine_shutdown_probe(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("watchdog_fault", "message"),
+    [
+        ("missing", "CLI did not arm the watchdog"),
+        ("cancelled", "watchdog did not terminate the hung process within shutdown budget"),
+    ],
+)
+def test_hook_mine_shutdown_probe_rejects_broken_watchdog(tmp_path, watchdog_fault, message):
+    """A missing or cancelled helper must not pass the termination discriminator."""
+    expected = pytest.fail.Exception if watchdog_fault == "cancelled" else AssertionError
+    with pytest.raises(expected, match=message):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=watchdog_fault)
+
+
+@pytest.mark.parametrize("observation_delay", ["before_wait", "after_wait"])
+def test_hook_mine_shutdown_probe_rejects_late_observation(
+    tmp_path, monkeypatch, observation_delay
+):
+    """Neither an expired wait nor late completion observation can pass."""
+    import subprocess
+    from types import SimpleNamespace
+
+    real_popen = subprocess.Popen
+
+    def launch(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if observation_delay == "before_wait":
+            # Let the actual cancelled-helper child finish its real30s hang.
+            # Model only the Windows expected-zero branch, never Windows APIs.
+            try:
+                proc.wait(timeout=60)
+            except BaseException:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+        else:
+            real_communicate = proc.communicate
+            delayed = False
+
+            def observe_late(*a, **kw):
+                nonlocal delayed
+                result = real_communicate(*a, **kw)
+                if not delayed:
+                    delayed = True
+                    time.sleep(5.1)
+                return result
+
+            proc.communicate = observe_late
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    fault = None
+    if observation_delay == "before_wait":
+        fault = "cancelled"
+        monkeypatch.setitem(
+            _run_hook_mine_shutdown_probe.__globals__,
+            "os",
+            SimpleNamespace(name="nt", environ=os.environ),
+        )
+    with pytest.raises(
+        pytest.fail.Exception,
+        match="watchdog completion was not observed within shutdown budget",
+    ):
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=fault)
+
+
+def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_path):
+    """If cmd_mine fails AND an atexit handler hangs, watchdog exits with the failure code."""
+    import subprocess
+    import sys
+
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+    palace_dir = tmp_path / "palace"
+    pid_file = tmp_path / "mine_slot.pid"
+
+    script = (
+        "import atexit, os, pathlib, sys, time\n"
+        "from unittest.mock import patch\n"
+        "import mempalace.convo_miner as cm\n"
+        "from mempalace.palace import MineFileErrors\n"
+        "from mempalace.cli import main\n"
+        "pathlib.Path(os.environ['MEMPALACE_MINE_PID_FILE']).write_text(f'{os.getpid()} 1')\n"
+        "def failing_mine_convos(*a, **kw):\n"
+        "    atexit.register(time.sleep, 30)\n"
+        "    raise MineFileErrors(['bad.jsonl'], 1)\n"
+        f"sys.argv = ['mempalace', '--palace', {str(palace_dir)!r}, 'mine', {str(convo_dir)!r}, '--mode', 'convos', '--dry-run', '--direct']\n"
+        "with patch.object(cm, 'mine_convos', side_effect=failing_mine_convos):\n"
+        "    main()\n"
+    )
+    env = os.environ.copy()
+    env["MEMPALACE_MINE_PID_FILE"] = str(pid_file)
+    env["MEMPALACE_HOOK_MINE_EXIT_GRACE_SECONDS"] = "0.1"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == (1 if os.name == "nt" else -9), (
+        f"Expected a failure status, got {proc.returncode}; stderr={proc.stderr!r}"
+    )
+    assert not pid_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #2300: per-chunk room classification & noise routing
+# ---------------------------------------------------------------------------
+
+
+def test_mine_convos_classifies_each_exchange_chunk_independently(tmp_path, capsys):
+    """#2300: exchange mode must score each chunk rather than collapsing the
+    entire transcript (including chunks past char 3000) into the first chunk's room,
+    and terminal dumps must land in 'logs' without dropping verbatim content."""
+    convo_dir = tmp_path / "convos"
+    convo_dir.mkdir()
+
+    # Make chunk 0 pad well past the old 3000-char file prefix so later chunks
+    # would never even have been inspected by per-file content[:3000] scoring.
+    tech_padding = "We refactored the python function and database server query. " * 55
+    transcript = convo_dir / "multi_topic.txt"
+    transcript.write_text(
+        f"> Can we debug this python function and database server error?\n{tech_padding}\n\n"
+        "> How should we structure the service architecture and module interface?\n"
+        "Let's design a clean component layer and schema pattern for the service.\n\n"
+        "> What is the sprint roadmap and milestone deadline for the backlog?\n"
+        "Our priority plan sets the spec scope and requirements for next week.\n\n"
+        "> Why did we switch storage engines in git?\n"
+        "We decided and chose to migrate after weighing the trade-off and alternatives.\n\n"
+        "> Can you share the README documentation and tutorial guide for the API?\n"
+        "Yes, I updated the docs walkthrough and changelog docstring examples.\n\n"
+        "> What did the terminal print during deploy?\n"
+        "\x1b[32mDeploying Metadata...\x1b[0m\n"
+        "\x1b[36mDeploy ID: 0Af8c00000\x1b[0m\n"
+        "-rw-r--r--  1 dev staff  4096 Nov 11 10:00 app.py\n"
+        "drwxr-xr-x  5 dev staff   160 Nov 11 10:00 tests\n",
+        encoding="utf-8",
+    )
+
+    palace_path = str(tmp_path / "palace")
+
+    # Dry-run reports per-chunk room breakdown without mutating disk.
+    mine_convos(str(convo_dir), palace_path, wing="proj", dry_run=True)
+    dry_out = capsys.readouterr().out
+    assert "[DRY RUN] multi_topic.txt ->" in dry_out
+    for expected_room in (
+        "technical",
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ):
+        assert f"{expected_room}:" in dry_out
+
+    # Real mine files every chunk verbatim under its own classified room.
+    mine_convos(str(convo_dir), palace_path, wing="proj")
+    capsys.readouterr()
+
+    col = palace.get_collection(palace_path)
+    stored = col.get(
+        where={"source_file": str(transcript.resolve())},
+        include=["documents", "metadatas"],
+    )
+    drawers = sorted(
+        [
+            (meta["chunk_index"], meta["room"], doc)
+            for doc, meta in zip(stored["documents"], stored["metadatas"])
+            if meta.get("room") != "_registry"
+        ],
+        key=lambda row: row[0],
+    )
+    rooms_in_order = [room for _, room, _ in drawers]
+    assert rooms_in_order[0] == "technical"
+    assert rooms_in_order[-5:] == [
+        "architecture",
+        "planning",
+        "decisions",
+        "documentation",
+        "logs",
+    ]
+    # Verbatim terminal text is preserved inside the 'logs' drawer, never dropped.
+    assert any(
+        room == "logs" and "Deploying Metadata..." in doc and "drwxr-xr-x" in doc
+        for _, room, doc in drawers
+    )

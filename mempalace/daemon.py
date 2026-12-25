@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -23,12 +25,17 @@ from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib import error as urlerror, request as urlrequest
 from urllib.parse import parse_qs, urlparse
 
-from . import paths
+from . import paths, server_registry
 from ._env import env_float, env_int
-from ._proc import kernel32 as _kernel32, pid_alive as _pid_alive
+from ._net import bind_without_reverse_dns
+from ._proc import (
+    kernel32 as _kernel32,
+    pid_alive as _pid_alive,
+    safe_child_env as _safe_child_env,
+    safe_module_argv as _safe_module_argv,
+)
 from .config import MempalaceConfig
 from .fsio import atomic_write_text, read_published_bytes
 from .palace import (
@@ -102,6 +109,34 @@ def _chmod_dir_private(path: Path) -> None:
 
 class DaemonError(RuntimeError):
     """Raised when daemon client operations fail."""
+
+
+class DaemonNotAccepted(DaemonError):
+    """The daemon provably did not act on the request.
+
+    Raised when the listener could not be reached or verified, when sending
+    the request failed (the daemon reads the whole body before it acts), or
+    when the daemon answered with an error status (``/jobs`` answers 202 only
+    after the job is queued). ``status`` is that error status, if any.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class DaemonWaitTimeout(DaemonError):
+    """Raised when a wait runs out before the job it waits on ends.
+
+    The daemon keeps the job and still runs it in turn, so a caller that only
+    waited to report the outcome must not count this as a failure. ``state`` is
+    the job's last seen state, ``queued`` or ``running``.
+    """
+
+    def __init__(self, job_id: str, state: str):
+        super().__init__(f"timed out waiting for job {job_id}")
+        self.job_id = job_id
+        self.state = state
 
 
 def _now() -> str:
@@ -796,7 +831,88 @@ def _close_or_defer_writer_lease(
         writer_lease.close()
 
 
-def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -> None:
+# --- Foreground/lifecycle logging -------------------------------------------
+#
+# run_server (both the foreground in-process path and the detached ``serve``
+# child) emitted no structured output of its own: the HTTP handler's
+# ``log_message`` was a deliberate no-op, so a supervisor capturing the daemon
+# via stdout/stderr (launchd StandardOutPath/StandardErrorPath) saw an empty
+# file for the life of a healthy run.
+#
+# Stream contract for the daemon's own records:
+#   INFO  -> stdout   lifecycle lines (startup/shutdown) + HTTP access lines
+#   ERROR -> stderr   HTTP error lines (http.server.log_error)
+# The background path is unaffected: its stdout/stderr already go to the
+# per-daemon ``daemon.log`` via ``_detached_kwargs`` — this only adds the lines
+# that were previously missing, not a change of destination.
+_LIFECYCLE_LOGGER = logging.getLogger("mempalace.daemon")
+_LIFECYCLE_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_lifecycle_logging_ready = False
+
+
+class _BelowLevel(logging.Filter):
+    """Reject records whose level is at or above ``max_level``.
+
+    ``Handler.setLevel`` is a *floor*, not a range, so it cannot express
+    "INFO+WARNING only" on the stdout handler: an ERROR record (levelno 40)
+    would pass the INFO (20) floor and be emitted by both handlers.
+    ``StreamHandler.emit`` consults ``self.filters`` after the level check,
+    so a handler-level filter is the minimal way to bound the stream from
+    above and keep ERROR/CRITICAL exclusively on stderr.
+    """
+
+    def __init__(self, max_level: int) -> None:
+        super().__init__()
+        self.max_level = max_level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno < self.max_level
+
+
+def _ensure_lifecycle_logging() -> None:
+    """Attach stdout/stderr handlers so daemon lifecycle + HTTP lines are emitted.
+
+    run_server has no logging configuration of its own, so without this the
+    daemon's INFO/ERROR records would fall through to Python's default
+    ``lastResort`` handler (WARNING+ to stderr only) and the INFO access and
+    lifecycle lines a ``StandardOutPath`` capture needs would be dropped.
+
+    ``propagate`` is disabled so the records are not re-emitted by an ancestor
+    logger the embedding application may also configure. Idempotent and
+    thread-safe enough for the single-threaded call sites (foreground
+    start_daemon and the detached child), and reset-able from tests via
+    clearing ``handlers`` and flipping ``_lifecycle_logging_ready``.
+    """
+    global _lifecycle_logging_ready
+    if _lifecycle_logging_ready:
+        return
+
+    formatter = logging.Formatter(_LIFECYCLE_FORMAT)
+
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setLevel(logging.INFO)
+    # ``StreamHandler.emit`` consults ``self.filters`` after the level check,
+    # so a handler-level filter (not a logger filter) bounds the stream from
+    # above: ERROR/CRITICAL pass the INFO *floor* setLevel above but are
+    # rejected here — the stated contract is ERROR+ → stderr ONLY (the
+    # background path merges both fds into one daemon.log, where a
+    # level-floor alone would write every ERROR twice).
+    stdout_handler.addFilter(_BelowLevel(logging.ERROR))
+    stdout_handler.setFormatter(formatter)
+
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(logging.ERROR)
+    stderr_handler.setFormatter(formatter)
+
+    # Replace (rather than append) so a re-init after a test reset doesn't
+    # stack duplicate handlers.
+    _LIFECYCLE_LOGGER.handlers = [stdout_handler, stderr_handler]
+    _LIFECYCLE_LOGGER.setLevel(logging.INFO)
+    _LIFECYCLE_LOGGER.propagate = False
+    _lifecycle_logging_ready = True
+
+
+def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -> None:  # noqa: C901
     palace_path = canonical_palace_path(palace_path)
     previous_env = {
         "MEMPALACE_PALACE_PATH": os.environ.get("MEMPALACE_PALACE_PATH"),
@@ -830,6 +946,10 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 ) from exc
 
         token = ensure_token(palace_path)
+        # A fresh key for this run, written beside the token in the private
+        # endpoint file: clients make the listener prove it holds this key
+        # before they send it the token.
+        listener_key = server_registry.new_listener_key()
         # Backend resolution above is only the ownership decision. Preserve
         # the caller's explicit/implicit distinction in queued payloads:
         # DaemonRuntime historically injects a backend only when one was
@@ -844,13 +964,36 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
         protocol_version = "HTTP/1.1"
         timeout = 10
 
-        def log_message(self, fmt, *args):  # pragma: no cover - stdlib access logging noise
-            return
+        def log_message(self, fmt, *args):
+            # Route access lines to the daemon's stdout handler (INFO); the
+            # previous no-op made a foreground/serve daemon completely silent.
+            _LIFECYCLE_LOGGER.info(fmt, *args)
+
+        def log_error(self, fmt, *args):
+            # Same routing but at ERROR level, so these are the "error lines"
+            # that land in launchd's StandardErrorPath.
+            _LIFECYCLE_LOGGER.error(fmt, *args)
+
+        def _discard_body(self) -> None:
+            # A reply sent before the body is read leaves it unread, and closing
+            # a socket with unread data resets the connection on Windows; the
+            # reset can reach the client before the reply does.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                return
+            if 0 < length <= MAX_BODY_BYTES:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
 
         def _authorized(self) -> bool:
             auth = self.headers.get("Authorization")
             if auth and secrets.compare_digest(auth, f"Bearer {token}"):
                 return True
+            if self.command == "POST":
+                self._discard_body()
             _json_response(self, 401, {"error": "unauthorized"})
             return False
 
@@ -866,7 +1009,33 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8")) if raw else {}
 
+        def _send_proof(self, query: str) -> None:
+            nonce = (parse_qs(query).get("nonce") or [""])[0]
+            if not server_registry.valid_listener_nonce(nonce):
+                _json_response(self, 400, {"error": "invalid nonce"})
+                return
+            proof = server_registry.listener_proof(
+                listener_key,
+                nonce,
+                self.connection.getsockname(),
+                context=server_registry.DAEMON_PROOF_CONTEXT,
+            )
+            body = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header(server_registry.LISTENER_PROOF_HEADER, proof)
+            self.end_headers()
+            self.wfile.write(body)
+            # Kept open: the client sends its authorized request on this
+            # same connection.
+
         def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/proof":
+                # Credential-free: it reveals nothing but proof of the key.
+                self._send_proof(parsed.query)
+                return
             if not self._authorized():
                 return
             try:
@@ -941,33 +1110,41 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 _json_response(self, 202, {"job": job_to_dict(job)})
                 return
             if parsed.path == "/shutdown":
+                self._discard_body()
                 _json_response(self, 200, {"ok": True})
                 runtime.shutdown_event.set()
                 threading.Thread(target=httpd.shutdown, daemon=True).start()
                 return
+            self._discard_body()
             _json_response(self, 404, {"error": "not found"})
 
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
-        allow_reuse_address = True
+        # Windows SO_REUSEADDR lets a second socket bind a port that is already
+        # listening, and that socket then takes connections meant for this one.
+        # Windows gets SO_EXCLUSIVEADDRUSE instead (see server_bind); POSIX keeps
+        # SO_REUSEADDR, which there only allows a rebind past TIME_WAIT.
+        allow_reuse_address = sys.platform != "win32"
+        allow_reuse_port = False
 
         def server_bind(self):
-            # http.server's HTTPServer.server_bind() calls socket.getfqdn(host)
-            # to set server_name — a reverse-DNS lookup. For our 127.0.0.1 bind
-            # that lookup is useless, and on a host with slow or absent reverse
-            # DNS it blocks daemon startup for ~30s (until the resolver times
-            # out), which looks exactly like the daemon never coming up. Bind via
-            # TCPServer directly and set the name from the literal host instead.
-            import socketserver
+            if sys.platform == "win32":
+                import socket
 
-            socketserver.TCPServer.server_bind(self)
-            host, port = self.server_address[:2]
-            self.server_name = host
-            self.server_port = port
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            # Not HTTPServer's bind: that one resolves 127.0.0.1 back to a name,
+            # and on a host with slow or absent reverse DNS it blocked daemon
+            # startup for ~30s, which looked exactly like the daemon never
+            # coming up.
+            bind_without_reverse_dns(self)
 
     # The owner-only umask set above (before DaemonRuntime built the queue DB)
     # covers every file this process creates — queue.sqlite3, its WAL/SHM
     # sidecars, and any future artifact — and is restored in the finally below.
+    # Ensure the daemon's own lifecycle lines actually reach stdout/stderr:
+    # without this a foreground or ``serve`` daemon was silent to any
+    # supervisor that captures those streams.
+    _ensure_lifecycle_logging()
     try:
         with _Server((HOST, port), _Handler) as httpd:
             actual_port = int(httpd.server_address[1])
@@ -980,13 +1157,22 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                 "pid": os.getpid(),
                 "palace_path": palace_path,
                 "started_at": _now(),
+                "listener_key": listener_key,
             }
             _write_private(endpoint_path(palace_path), json.dumps(endpoint, indent=2) + "\n")
             _write_private(pid_path(palace_path), f"{os.getpid()}\n")
+            _LIFECYCLE_LOGGER.info(
+                "daemon listening on %s:%s (pid=%s palace=%s)",
+                HOST,
+                actual_port,
+                os.getpid(),
+                palace_path,
+            )
             runtime.start_worker()
             try:
                 httpd.serve_forever(poll_interval=0.5)
             finally:
+                _LIFECYCLE_LOGGER.info("daemon shutting down")
                 _drain_and_cleanup(runtime, palace_path, previous_env)
     finally:
         _close_or_defer_writer_lease(writer_lease, runtime)
@@ -1042,18 +1228,19 @@ class DaemonClient:
         pid = endpoint.get("pid")
         if pid is not None and not _pid_alive(int(pid)):
             raise DaemonError("daemon endpoint pid is not alive")
+        # A live pid is not enough: a reused pid is alive too, and any process
+        # can take the port of a daemon that died. Every request first makes
+        # the listener prove it holds this run's key (see _verified_connection).
+        key = endpoint.get("listener_key")
+        if not isinstance(key, str) or not key:
+            raise DaemonError(
+                "the daemon endpoint has no listener key (an older MemPalace "
+                "started it); stop that daemon and start it again"
+            )
+        self.listener_key = key
         self.token = read_token(self.palace_path)
         self.host = endpoint.get("host") or HOST
         self.port = int(port)
-        # The daemon is always on 127.0.0.1, so a request must never go through
-        # an HTTP proxy. Building an opener with an empty ProxyHandler bypasses
-        # urllib's proxy discovery entirely. On macOS that discovery
-        # (urllib.request._scproxy, via the SystemConfiguration framework) runs
-        # on the first request to any host and is NOT bounded by the per-request
-        # timeout — on a CI runner with no network it can hang for tens of
-        # seconds, which looks exactly like the daemon never came up. A no-proxy
-        # opener is the correct production choice here and also removes that hang.
-        self._opener = urlrequest.build_opener(urlrequest.ProxyHandler({}))
 
     @property
     def base_url(self) -> str:
@@ -1068,27 +1255,39 @@ class DaemonClient:
         timeout: float = 5.0,
     ) -> dict[str, Any]:
         data = None if body is None else dumps_internal(body).encode("utf-8")
-        req = urlrequest.Request(
-            self.base_url + path,
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-            },
-        )
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        # http.client, not urllib: no proxy discovery (on macOS urllib's runs
+        # unbounded by the timeout), no redirects, and the request goes on the
+        # connection whose listener just proved it is this daemon.
+        transport_errors = (OSError, ValueError, http.client.HTTPException)
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except urlerror.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            conn = self._verified_connection(timeout)
+        except DaemonError:
+            raise
+        except transport_errors as exc:
+            raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+        try:
+            try:
+                conn.request(method, path, body=data, headers=headers)
+            except transport_errors as exc:
+                # The daemon reads the whole body before it acts on it.
+                raise DaemonNotAccepted(str(exc) or type(exc).__name__) from exc
+            try:
+                resp = conn.getresponse()
+                status = resp.status
+                raw = resp.read().decode("utf-8", errors="replace")
+            except transport_errors as exc:
+                # The request was sent: the daemon may have acted on it.
+                raise DaemonError(str(exc) or type(exc).__name__) from exc
+        finally:
+            conn.close()
+        if not 200 <= status < 300:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                payload = {"error": raw or str(exc)}
-            raise DaemonError(str(payload.get("error", exc))) from exc
-        except OSError as exc:
-            raise DaemonError(str(exc)) from exc
+                payload = None
+            error = payload.get("error") if isinstance(payload, dict) else None
+            raise DaemonNotAccepted(str(error or raw or f"HTTP {status}"), status=status)
         if not raw:
             return {}
         try:
@@ -1098,6 +1297,24 @@ class DaemonClient:
             # proxy HTML) shouldn't surface as a bare JSONDecodeError to callers
             # that only know how to handle DaemonError.
             raise DaemonError(f"daemon returned non-JSON response: {raw[:200]!r}") from exc
+
+    def _verified_connection(self, timeout: float) -> http.client.HTTPConnection:
+        """An open connection to the daemon, after it proved it holds this run's key."""
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            server_registry.prove_listener(
+                conn, self.listener_key, "/proof", context=server_registry.DAEMON_PROOF_CONTEXT
+            )
+            return conn
+        except server_registry.ListenerIdentityError as exc:
+            conn.close()
+            raise DaemonNotAccepted(
+                f"the process at {self.base_url} did not prove it is this palace's daemon "
+                f"({exc}); sending it nothing"
+            ) from exc
+        except BaseException:
+            conn.close()
+            raise
 
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         return self.request("GET", "/health", timeout=timeout)
@@ -1141,7 +1358,7 @@ class DaemonClient:
             if stop_on_lock_deferral and job_deferred_by_lock(job):
                 return job
             if time.monotonic() >= deadline:
-                raise DaemonError(f"timed out waiting for job {job_id}")
+                raise DaemonWaitTimeout(job_id, job["state"])
             time.sleep(0.2)
 
     def shutdown(self) -> dict[str, Any]:
@@ -1335,6 +1552,40 @@ def _registration_state(palace_path: str) -> tuple[str, int | None]:
     return "live", pid
 
 
+def _registered_by_older_version(palace_path: str) -> bool:
+    """Whether the registration predates listener keys, so no client can verify it."""
+    try:
+        endpoint = _read_endpoint(palace_path)
+    except (DaemonError, ValueError):
+        return False
+    return isinstance(endpoint, dict) and not endpoint.get("listener_key")
+
+
+def _live_but_unreachable(palace_path: str, pid: int, what: str) -> str:
+    if _registered_by_older_version(palace_path):
+        return (
+            f"daemon pid {pid} was started by an older MemPalace, which clients can no "
+            "longer verify, so it is sent nothing. Stop that process "
+            f"({_stop_hint(pid)}) and start the daemon again."
+        )
+    return what
+
+
+def unreachable_daemon_message(palace_path: str) -> str | None:
+    """Why a registered daemon that is still running cannot be used, or None.
+
+    For callers whose probe failed: None when no live daemon is registered.
+    """
+    state, pid = _registration_state(canonical_palace_path(palace_path))
+    if state != "live" or pid is None:
+        return None
+    return _live_but_unreachable(
+        palace_path,
+        pid,
+        f"daemon pid {pid} is running but did not answer the health probe (busy or wedged)",
+    )
+
+
 def _refuse_live_registration(palace_path: str) -> None:
     """Raise when a registered daemon is alive but did not answer the probe.
 
@@ -1345,10 +1596,14 @@ def _refuse_live_registration(palace_path: str) -> None:
     state, registered_pid = _registration_state(palace_path)
     if state == "live":
         raise DaemonError(
-            f"daemon pid {registered_pid} is running but did not answer the "
-            "health probe (busy or wedged); not starting a second one. "
-            f"Retry later, or stop that process ({_stop_hint(registered_pid)}) "
-            "and start again."
+            _live_but_unreachable(
+                palace_path,
+                registered_pid,
+                f"daemon pid {registered_pid} is running but did not answer the "
+                "health probe (busy or wedged); not starting a second one. "
+                f"Retry later, or stop that process ({_stop_hint(registered_pid)}) "
+                "and start again.",
+            )
         )
 
 
@@ -1479,17 +1734,12 @@ def start_daemon(
     _refuse_live_registration(palace_path)
 
     _remove_registration(palace_path)
-    cmd = [
-        sys.executable,
-        "-m",
-        "mempalace.daemon",
-        "serve",
-        "--palace",
-        palace_path,
-    ]
+    # Started from the caller's cwd, which may be an untrusted checkout: run
+    # the installed module, never one planted in the working directory.
+    cmd = _safe_module_argv("mempalace.daemon", "serve", "--palace", palace_path)
     if backend:
         cmd.extend(["--backend", backend])
-    env = os.environ.copy()
+    env = _safe_child_env()
     if STATE_ROOT_ENV in os.environ:
         env[STATE_ROOT_ENV] = os.environ[STATE_ROOT_ENV]
     kwargs = _detached_kwargs(sd / "daemon.log")
@@ -1588,10 +1838,14 @@ def stop_daemon(palace_path: str) -> bool:
     state, pid = _registration_state(palace_path)
     if state == "live":
         raise DaemonError(
-            f"daemon pid {pid} is registered and running but did not answer the "
-            "health probe (busy or wedged), so it cannot be asked to stop. Wait "
-            f"for it, or stop that process ({_stop_hint(pid)}); its registration "
-            "is kept until it exits."
+            _live_but_unreachable(
+                palace_path,
+                pid,
+                f"daemon pid {pid} is registered and running but did not answer the "
+                "health probe (busy or wedged), so it cannot be asked to stop. Wait "
+                f"for it, or stop that process ({_stop_hint(pid)}); its registration "
+                "is kept until it exits.",
+            )
         )
     if state == "stale":
         # A start in flight replaces the stale files itself; removing them now

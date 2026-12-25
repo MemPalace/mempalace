@@ -16,13 +16,15 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from .. import paths
+from .._source_state import source_fingerprint
 from ..backends import (
     BackendClosedError,
     BackendError,
@@ -41,7 +43,9 @@ from ..collision_scan import CollisionError, assert_no_collisions
 from ..entity_detector import (
     _apply_known_systems_prepass,
     _collapse_long_ascii_runs,
+    _entity_blocklist,
     _get_coca_filter,
+    _use_english_filters,
 )
 from ..metadata_types import coerce_metadata_types
 
@@ -71,6 +75,7 @@ SKIP_DIRS = {
     ".eggs",
     "htmlcov",
     "target",
+    ".worktrees",
 }
 
 _DEFAULT_BACKEND = get_backend("chroma")
@@ -139,9 +144,9 @@ _FRAGMENTS = (
 
 
 def _exec_fragment(filename: str) -> None:
-    path = _FRAGMENT_DIR / filename
-    source = path.read_text(encoding="utf-8")
-    exec(compile(source, str(path), "exec"), globals())
+    from .._fragments import fragment_code
+
+    exec(fragment_code(__name__, _FRAGMENT_DIR / filename), globals())
 
 
 for _fragment in _FRAGMENTS:

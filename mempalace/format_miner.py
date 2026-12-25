@@ -80,11 +80,11 @@ from .miner import (
     chunk_text,
     detect_room,
     load_config,
+    should_skip_dir,
 )
 from .palace import (
     MINE_ABORTS,
     NORMALIZE_VERSION,
-    SKIP_DIRS,
     _validate_palace_fts5_after_mine,
     file_already_mined,
     get_collection,
@@ -432,11 +432,31 @@ def extract_text(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _is_junction(path: Path) -> bool:
+    check = getattr(os.path, "isjunction", None)
+    if check is not None:
+        return check(path)
+    try:
+        # Before 3.12: a junction is a reparse point whose target differs.
+        return path.is_dir() and os.path.realpath(path) != os.path.abspath(path)
+    except OSError:
+        return False
+
+
+def _within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def scan_formats(directory: Union[Path, str]) -> list[Path]:
     """Walk ``directory`` recursively and return supported files, sorted.
 
     Skips:
-      - Hidden / build directories listed in ``palace.SKIP_DIRS``
+      - Directories ``miner.should_skip_dir`` skips (``palace.SKIP_DIRS``,
+        Python environments recognised by their contents, ...)
       - Filenames listed in ``_SKIP_FILENAMES`` (.DS_Store etc.)
       - Symlinks (prevents circular links / processing the same file via
         multiple paths; mirrors ``miner.py`` and ``convo_miner.py``)
@@ -455,10 +475,17 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
 
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        # Mutate dirnames in place to prune the walk. Uses the shared
-        # palace.SKIP_DIRS constant so this stays in sync with the other
-        # miners' skip set.
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        # Mutate dirnames in place to prune the walk. Uses the project
+        # miner's should_skip_dir so both mine modes skip the same
+        # directories.
+        # os.walk does not follow symlinked directories, but on Windows it
+        # descends into NTFS junctions (os.path.islink is False for them), so
+        # prune those too.
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not should_skip_dir(Path(dirpath) / d) and not _is_junction(Path(dirpath) / d)
+        ]
         for name in filenames:
             if name in _SKIP_FILENAMES:
                 continue
@@ -469,6 +496,10 @@ def scan_formats(directory: Union[Path, str]) -> list[Path]:
             if p.is_symlink():
                 continue
             if p.suffix.lower() not in SUPPORTED_FORMATS:
+                continue
+            # A file reached through any other link must still sit under the
+            # root, as the project and conversation miners require.
+            if not _within_root(p, root):
                 continue
             found.append(p)
 
@@ -590,6 +621,7 @@ def _register_file(
             extract_mode="format",
             prune=empty,
             aaak_col=aaak_col,
+            owner="format",
         )
 
 
@@ -688,7 +720,12 @@ def _file_chunks_locked(
             drawer_id = make_drawer_id_from_chunk(wing, room, source_file, chunk["chunk_index"])
             drawers.append((drawer_id, text, meta))
         drawers_added = write_file_drawers(
-            collection, source_file, drawers, extract_mode="format", aaak_col=aaak_col
+            collection,
+            source_file,
+            drawers,
+            extract_mode="format",
+            aaak_col=aaak_col,
+            owner="format",
         )
     return drawers_added, False
 
