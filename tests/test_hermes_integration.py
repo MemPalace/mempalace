@@ -1547,6 +1547,75 @@ def test_session_end_files_turns_sync_never_saw(initialized_provider):
     assert any("second question" in d for d in docs)
 
 
+_HOLD_PALACE_LOCK = """
+import pathlib, sys, time
+from mempalace.palace import mine_palace_lock
+palace, ready, release = sys.argv[1:4]
+with mine_palace_lock(palace):
+    pathlib.Path(ready).touch()
+    deadline = time.monotonic() + 60
+    while not pathlib.Path(release).exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+"""
+
+
+def test_safety_net_waits_out_a_mine_holding_the_palace_lock(
+    initialized_provider, integration_module, tmp_path, monkeypatch
+):
+    """A mine in another process holds the palace lock while session_end
+    files a turn sync_turn never saw: the write waits for the lock instead
+    of dropping the turn."""
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from mempalace.palace import MineAlreadyRunning
+
+    refusals = []
+    real_file = integration_module.file_conversation_exchange
+
+    def spy(*args, **kwargs):
+        try:
+            return real_file(*args, **kwargs)
+        except MineAlreadyRunning:
+            refusals.append(kwargs.get("text", ""))
+            raise
+
+    monkeypatch.setattr(integration_module, "file_conversation_exchange", spy)
+    monkeypatch.setattr(initialized_provider, "LOCK_RETRY_DELAYS", (0.2,) * 50)
+    pre = initialized_provider._collection.count()
+
+    ready, release = tmp_path / "held", tmp_path / "release"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_PALACE_LOCK, initialized_provider._palace_path]
+        + [str(ready), str(release)]
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert holder.poll() is None, "lock holder exited early"
+            assert time.monotonic() < deadline, "lock holder never took the lock"
+            time.sleep(0.05)
+        initialized_provider.on_session_end(
+            [
+                {"role": "user", "content": "asked while a mine ran"},
+                {"role": "assistant", "content": "answered while a mine ran"},
+            ]
+        )
+        threading.Timer(1.0, release.touch).start()
+        initialized_provider._worker_queue.join()
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+
+    assert refusals, "the held lock never refused a write"
+    assert initialized_provider._write_failures == 0
+    assert initialized_provider._collection.count() == pre + 1
+    docs = initialized_provider._collection.get(include=["documents"]).get("documents") or []
+    assert any("asked while a mine ran" in d for d in docs)
+
+
 def test_double_session_end_is_idempotent(initialized_provider):
     # session_end fires more than once in Hermes (best-effort interrupt hook
     # plus real shutdown). Drawers the first pass files carry turn_fp, so
