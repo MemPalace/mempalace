@@ -494,7 +494,7 @@ def mine_source_adapter(
                 if related_drawer_id:
                     source_options["related_drawer_id"] = related_drawer_id
             elif project:
-                # RFC 002 §2.5: the adapter honours an explicit --wing.
+                # RFC 002, routing: the adapter honours an explicit --wing.
                 source_options["wing"] = project
             results = adapter.ingest(
                 source=SourceRef(local_path=source_path, options=source_options),
