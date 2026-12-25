@@ -2650,7 +2650,9 @@ def _cleanup_mine_pid_file() -> None:
 
     Only delete the slot if it claims our own PID; any other PID is left
     alone (it could belong to an unrelated mine that just claimed the
-    same slot via a stale-reclaim race).
+    same slot via a stale-reclaim race). On Windows a virtual environment's
+    ``python.exe`` is a launcher that runs the interpreter as its child, so the
+    PID the hook recorded there is our parent's.
     """
     pid_file_env = os.environ.get("MEMPALACE_MINE_PID_FILE", "")
     if not pid_file_env:
@@ -2665,7 +2667,8 @@ def _cleanup_mine_pid_file() -> None:
         # "{pid}") are also handled: split on whitespace and take the
         # first token as the PID.
         pid_token = recorded.split()[0] if recorded else ""
-        if pid_token and pid_token.isdigit() and int(pid_token) == os.getpid():
+        own_pids = (os.getpid(), os.getppid()) if os.name == "nt" else (os.getpid(),)
+        if pid_token and pid_token.isdigit() and int(pid_token) in own_pids:
             pid_file.unlink()
     except OSError:
         # Best-effort cleanup; never fail the mine over PID bookkeeping.

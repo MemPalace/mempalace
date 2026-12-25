@@ -24,13 +24,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from mempalace import paths, transcript_cursor
 from mempalace._env import env_float, env_str, parse_bool
 from mempalace._proc import pid_alive as _pid_alive
 from mempalace.config import MempalaceConfig, normalize_wing_name
-from mempalace.fsio import decode_source
+from mempalace.fsio import atomic_write_json, decode_source
 from mempalace.normalize import codex_response_message
 from mempalace.timeutil import utc_now_iso
 from mempalace.write_routing import (
@@ -598,10 +598,12 @@ def _claim_mine_slot(cmd: list[str]) -> Optional[Path]:
         return None
 
 
-def _spawn_mine(cmd: list) -> bool:
+def _spawn_mine(cmd: list, prepare: Optional[Callable[[], None]] = None) -> bool:
     """Spawn a mine subprocess if no live mine is already targeting it.
 
-    Returns whether a process was started.
+    Returns whether a process was started. ``prepare`` runs once the slot is
+    claimed and before the child starts, so it can write what the child reads
+    without touching the files of a child that is still running.
 
     The PID slot is claimed atomically *before* the spawn, so two near-
     simultaneous hook fires can't both proceed — the second sees the
@@ -620,6 +622,8 @@ def _spawn_mine(cmd: list) -> bool:
     with open(log_path, "a") as log_f:
         popen_kwargs = _detached_popen_kwargs()
         try:
+            if prepare is not None:
+                prepare()
             try:
                 proc = subprocess.Popen(
                     cmd, stdout=log_f, stderr=log_f, env=child_env, **popen_kwargs
@@ -652,6 +656,200 @@ def _spawn_mine(cmd: list) -> bool:
     return True
 
 
+# Work a detached child has not confirmed yet.
+#
+# A session's last hook has nobody after it to notice that its child was
+# skipped, refused or killed. Two kinds of file under ``STATE_DIR`` keep that
+# work until it is done, and every later hook run starts what is left over:
+#
+# - ``mine_pids/mine_<sha>.request``: a transcript mine a hook asked for. Each
+#   ask writes a new ``id``. A mine notes the id before it reads the transcript
+#   and removes the file only if the id is still the same when it succeeds. A
+#   different id means a hook asked again meanwhile, so the mine starts one
+#   more. A mine that dies leaves the file where it is.
+# - ``diary_checkpoint_<session>.json``: a diary checkpoint, removed once it is
+#   filed.
+#
+# ``attempts`` and ``queued_at`` bound the retries: the first is due at once, the
+# next one waits 10 minutes, and each wait after that is twice as long.
+_UNFINISHED_MAX_ATTEMPTS = 9
+_UNFINISHED_MAX_AGE_SECONDS = 7 * 24 * 3600
+_UNFINISHED_RETRY_SECONDS = 600
+_UNFINISHED_PER_HOOK = 2
+
+# The request this process is mining for, set by ``note_mine_request``.
+_noted_mine_request: Optional[str] = None
+
+
+def _unfinished_record(**fields) -> dict:
+    return {
+        **fields,
+        "id": os.urandom(8).hex(),
+        "palace": str(getattr(MempalaceConfig(), "palace_path", "")),
+        "queued_at": time.time(),
+        "attempts": 1,
+    }
+
+
+def _read_record(path: Path) -> Optional[dict]:
+    """The JSON object in ``path``; None when there is none to read."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _request_file(pid_file: Path) -> Path:
+    return pid_file.with_suffix(".request")
+
+
+def _transcript_mine_command(transcript: str, wing: str) -> list:
+    return _mempalace_command("mine", transcript, "--mode", "convos", "--wing", wing)
+
+
+def _write_mine_request(cmd: list, transcript: str, wing: str) -> None:
+    try:
+        _MINE_PID_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            _request_file(_pid_file_for_cmd(cmd)),
+            _unfinished_record(transcript=transcript, wing=wing),
+        )
+    except OSError as exc:
+        # The mine itself can still run; only its follow-up is lost.
+        _log(f"Transcript ingest request not recorded: {exc}")
+
+
+def note_mine_request() -> None:
+    """Remember which request a hook-spawned mine is about to serve.
+
+    Called when the process starts, and again after a wait for the palace lock,
+    because the transcript is read only once the lock is held.
+    """
+    global _noted_mine_request
+    slot = os.environ.get(_MINE_PID_FILE_ENV)
+    record = _read_record(_request_file(Path(slot))) if slot else None
+    if record is not None:
+        _noted_mine_request = record.get("id")
+
+
+def finish_mine_request(succeeded: bool) -> None:
+    """Settle the request this mine served; start one more mine for a newer one.
+
+    Called after the PID slot is released. A hook writes its request before it
+    looks at the slot, so either it finds the slot free and starts the mine
+    itself, or its request is already here for this check to find.
+    """
+    slot = os.environ.get(_MINE_PID_FILE_ENV)
+    noted = _noted_mine_request
+    # Without a noted id this mine may just have failed on that very request, so
+    # the file is left to the next hook instead of looping here.
+    if not slot or noted is None:
+        return
+    request = _request_file(Path(slot))
+    try:
+        if succeeded:
+            # Moved away before it is judged, so a request written in between
+            # is not deleted unread.
+            taken = request.with_suffix(".done")
+            os.replace(request, taken)
+            if (_read_record(taken) or {}).get("id") == noted:
+                taken.unlink()
+            else:
+                os.replace(taken, request)
+        record = _read_record(request)
+        if record is None or record.get("id") == noted:
+            return
+        transcript = str(record["transcript"])
+        if _spawn_mine(_transcript_mine_command(transcript, str(record["wing"]))):
+            _log(f"Transcript ingest started again for newer turns: {Path(transcript).name}")
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        _log(f"Transcript ingest follow-up failed: {type(exc).__name__}: {exc}")
+
+
+def _unfinished_files() -> list[Path]:
+    """The files that hold unfinished work, least recently tried first."""
+    found = []
+    for path in [
+        *STATE_DIR.glob("diary_checkpoint_*.json"),
+        *_MINE_PID_DIR.glob("mine_*.request"),
+    ]:
+        try:
+            found.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    return [path for _, path in sorted(found)]
+
+
+def _resume_one(path: Path, palace: str) -> bool:
+    """Start a child for one unfinished file, if it is due. True when started."""
+    record = _read_record(path)
+    if record is None:
+        return False
+    tried_at = path.stat().st_mtime
+    attempts = int(record.get("attempts") or 0)
+    age = time.time() - float(record.get("queued_at") or tried_at)
+    if path.suffix == ".request":
+        transcript = str(record.get("transcript") or "")
+        what = f"transcript ingest of {Path(transcript).name}"
+        gone = not Path(transcript).is_file()
+        cmd = _transcript_mine_command(transcript, str(record.get("wing") or ""))
+    else:
+        what, gone, cmd = path.stem, False, _diary_checkpoint_argv(path)
+    if _mine_already_running(cmd):
+        return False
+    if gone or attempts >= _UNFINISHED_MAX_ATTEMPTS or age > _UNFINISHED_MAX_AGE_SECONDS:
+        why = "the transcript is gone" if gone else f"{attempts} attempts in {int(age)}s"
+        _log(f"Giving up on {what}: {why}")
+        path.unlink()
+        return False
+    # Another palace's work waits for a hook of that palace.
+    if record.get("palace") != palace:
+        return False
+    wait = _UNFINISHED_RETRY_SECONDS * 2 ** (attempts - 2) if attempts > 1 else 0
+    if time.time() - tried_at < wait:
+        return False
+    retry = {**record, "attempts": attempts + 1}
+    if not _spawn_mine(cmd, lambda: atomic_write_json(path, retry)):
+        return False
+    _log(f"Resumed {what} (attempt {attempts + 1})")
+    return True
+
+
+def _resume_unfinished_work() -> None:
+    """Start the mines and checkpoints an earlier hook's child did not finish.
+
+    Runs at the end of every hook, so it only reads small files and spawns at
+    most ``_UNFINISHED_PER_HOOK`` detached children. Never raises.
+    """
+    if not _palace_root_exists():
+        return
+    try:
+        files = _unfinished_files()
+        if not files:
+            return
+        config = MempalaceConfig()
+        if not config.hooks_auto_save:
+            return
+        routing = _current_hook_write_routing()
+        if routing.blocked or routing.use_daemon:
+            # These children write directly, which this policy rules out.
+            return
+    except Exception as exc:
+        _log(f"Unfinished work not checked: {type(exc).__name__}: {exc}")
+        return
+    started = 0
+    for path in files:
+        try:
+            started += _resume_one(path, str(config.palace_path))
+        except Exception as exc:
+            _log(f"Could not resume {path.name}: {type(exc).__name__}: {exc}")
+        if started >= _UNFINISHED_PER_HOOK:
+            return
+
+
 # How long a hook-spawned mine waits for a palace lock another writer holds
 # before it gives up. The wait happens only in the detached child, never in
 # the hook process. ``MEMPALACE_HOOK_MINE_LOCK_WAIT_SECONDS=0`` restores the
@@ -676,6 +874,7 @@ def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: s
     PID slot stays claimed during the wait, so later hook fires for the same
     source skip instead of queueing more waiters; the source is read only
     after the lock is held, so the waiter mines whatever those fires added.
+    ``note_mine_request`` then counts their requests as served by this mine.
 
     When the wait runs out, the refusal is written to ``hook.log`` with a
     timestamp and the source file name, and ``MineAlreadyRunning`` propagates.
@@ -710,6 +909,7 @@ def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: s
         if waited:
             elapsed = int(time.monotonic() - started)
             _log(f"{label} got the palace lock after {elapsed}s: {name}")
+            note_mine_request()
         return
 
 
@@ -1232,18 +1432,24 @@ def _diary_checkpoint_argv(payload_path: Path) -> list[str]:
 
 
 def _queue_diary_checkpoint(payload: dict) -> bool:
-    """Detach the diary write. The foreground must not import mcp_server."""
-    from .fsio import atomic_write_json
+    """Detach the diary write. The foreground must not import mcp_server.
 
+    The payload is written only once its slot is claimed, so a running child's
+    payload is not replaced. It stays on disk until the child has filed it.
+    """
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    payload_path = _diary_checkpoint_path(str(payload.get("session_id") or "unknown"))
-    cmd = _diary_checkpoint_argv(payload_path)
-    # Checked before the write so a running child's payload is not replaced.
-    if _mine_already_running(cmd):
-        _log("Skipping diary checkpoint: already running")
+    payload = _unfinished_record(**payload)
+    path = _diary_checkpoint_path(str(payload.get("session_id") or "unknown"))
+    if _spawn_mine(_diary_checkpoint_argv(path), lambda: atomic_write_json(path, payload)):
+        return True
+    if payload.get("exchange_count") is not None:
         return False
-    atomic_write_json(payload_path, payload)
-    return _spawn_mine(cmd)
+    # Session end, while a Stop checkpoint of the same session is still being
+    # filed. No later Stop files these messages, so they get their own payload.
+    end_path = path.with_suffix(".end.json")
+    return _spawn_mine(
+        _diary_checkpoint_argv(end_path), lambda: atomic_write_json(end_path, payload)
+    )
 
 
 # Waits for a palace lock held by another writer: about 30s in all.
@@ -1254,7 +1460,8 @@ def run_detached_diary_checkpoint(payload_path: str) -> None:
     """Child entry: file the checkpoint, then start the mines the hook deferred.
 
     The mines start only after the diary write, so they never hold the palace
-    lock that write needs.
+    lock that write needs. A payload that could not be filed is kept for a later
+    hook run (``_resume_unfinished_work``).
     """
     from .miner import _arm_hook_mine_exit_watchdog, _cleanup_mine_pid_file
 
@@ -1267,13 +1474,13 @@ def run_detached_diary_checkpoint(payload_path: str) -> None:
             _log(f"Diary checkpoint payload unreadable: {type(exc).__name__}")
             payload = None
         try:
-            if payload is not None:
-                _apply_diary_checkpoint(payload)
-        finally:
-            try:
+            if payload is not None and _apply_diary_checkpoint(payload) is False:
+                _log("Diary checkpoint kept for a later hook to retry")
+            else:
                 path.unlink()
-            except OSError:
-                pass
+        except OSError as exc:
+            _log(f"Diary checkpoint payload kept: {type(exc).__name__}: {exc}")
+        finally:
             _cleanup_mine_pid_file()
         if payload is None:
             return
@@ -1344,8 +1551,12 @@ def _diary_write_in_process(arguments: dict) -> dict:
     return result
 
 
-def _apply_diary_checkpoint(payload: dict) -> bool:
+def _apply_diary_checkpoint(payload: dict) -> Optional[bool]:
     """File the checkpoint and write its ack.
+
+    Returns True when it is filed, and False when it is not and can be tried
+    again. None means it must not be tried again: there is nothing to file, or
+    the entry may already be in the palace.
 
     A running ``mempalace serve`` hub holds the palace writer lease for its
     whole lifetime, so an in-process write would be refused for as long as it
@@ -1357,7 +1568,7 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
 
     entry = payload.get("entry")
     if not isinstance(entry, str) or not entry:
-        return False
+        return None
     arguments = {
         "agent_name": str(payload.get("agent_name") or "claude"),
         "entry": entry,
@@ -1369,14 +1580,18 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
     )
     if handled and result is None:
         # The hub took the request but gave no readable answer. The entry may
-        # already be filed, so it is not written again here; the save marker
-        # stays put and the next Stop files a fresh checkpoint.
+        # already be filed, so it is not written again; the save marker stays
+        # put and the next Stop files a fresh checkpoint.
         _log("Diary checkpoint sent to the palace hub, which did not report back")
-        return False
+        return None
     if handled:
         _log("Diary checkpoint forwarded to the palace hub")
     else:
-        result = _diary_write_in_process(arguments)
+        # The key lets a retry recognise an entry filed by a child that died
+        # before it could remove its payload.
+        result = _diary_write_in_process(
+            {**arguments, "idempotency_key": str(payload.get("id") or "")}
+        )
     if not isinstance(result, dict) or result.get("success") is not True:
         # The save marker stays put, so the next Stop files a fresh checkpoint.
         error = result.get("error", "unknown") if isinstance(result, dict) else "invalid result"
@@ -1600,7 +1815,11 @@ def _ingest_transcript(transcript_path: str):
         # transcript should not stack up parallel ingest mines.
         # ``_spawn_mine`` logs its own line when it skips a target that is
         # already being mined, so "started" is only claimed for a real spawn.
-        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+        # That mine may have read the file before its last turns were written,
+        # so it finds this request when it ends and starts one more.
+        cmd = _transcript_mine_command(str(path), wing)
+        _write_mine_request(cmd, str(path), wing)
+        if _spawn_mine(cmd):
             _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
@@ -2244,3 +2463,4 @@ def run_hook(hook_name: str, harness: str):
         sys.exit(1)
 
     handler(data, harness)
+    _resume_unfinished_work()
