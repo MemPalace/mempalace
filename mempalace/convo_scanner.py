@@ -2,9 +2,11 @@
 convo_scanner.py — Parse Claude Code conversation directories into ProjectInfo.
 
 Claude Code stores sessions under ``~/.claude/projects/<slug>/<id>.jsonl``,
-where the ``<slug>`` is the original CWD with ``/`` replaced by ``-``. That
-encoding is lossy: we can't tell whether ``foo-bar`` in a slug is the
-literal project name ``foo-bar`` or two path segments ``foo/bar``.
+where the ``<slug>`` is the original CWD with ``/`` replaced by ``-``. On
+Windows ``:`` and ``\\`` are replaced too, so ``D:\\Code\\foo`` is stored as
+``D--Code-foo``. That encoding is lossy: we can't tell whether ``foo-bar`` in
+a slug is the literal project name ``foo-bar`` or two path segments
+``foo/bar``.
 
 Fortunately, every message record in the JSONL carries a ``cwd`` field with
 the true path. This scanner reads one record per session to recover the
@@ -22,19 +24,44 @@ Public:
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import re
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 from mempalace.project_scanner import ProjectInfo
 
 MAX_HEADER_LINES = 20  # lines to read per session looking for `cwd`
 
+# ``D--Code-foo``: a Windows drive letter, its flattened ``:\``, then a path.
+_DRIVE_SLUG_RE = re.compile(r"[A-Za-z]--.")
+
+
+def _is_project_slug(name: str) -> bool:
+    """Return True if a folder name can be an encoded absolute path."""
+    return name.startswith("-") or _DRIVE_SLUG_RE.match(name) is not None
+
+
+def _is_claude_project_dir(path: Path) -> bool:
+    """Return True if a folder is recognizably a Claude Code project folder.
+
+    A leading ``-`` plus a ``.jsonl`` file is enough. ``a--b`` is also a
+    plausible name for an ordinary folder of datasets, so a drive-letter name
+    needs a session whose ``cwd`` is on that drive.
+    """
+    if not _is_project_slug(path.name):
+        return False
+    sessions = (p for p in path.iterdir() if p.suffix == ".jsonl" and p.is_file())
+    if path.name.startswith("-"):
+        return any(sessions)
+    drive = f"{path.name[0]}:".lower()
+    return any((_extract_cwd_from_session(p) or "").lower().startswith(drive) for p in sessions)
+
 
 def is_claude_projects_root(path: Path) -> bool:
     """Return True if path looks like `.claude/projects/`.
 
-    Heuristic: at least one child dir whose name starts with ``-`` and which
-    contains at least one ``.jsonl`` file.
+    Heuristic: at least one child dir is a Claude Code project folder, see
+    ``_is_claude_project_dir``.
     """
     if not path.is_dir():
         return False
@@ -43,10 +70,8 @@ def is_claude_projects_root(path: Path) -> bool:
     except OSError:
         return False
     for child in children:
-        if not (child.is_dir() and child.name.startswith("-")):
-            continue
         try:
-            if any(p.suffix == ".jsonl" for p in child.iterdir() if p.is_file()):
+            if child.is_dir() and _is_claude_project_dir(child):
                 return True
         except OSError:
             continue
@@ -68,9 +93,10 @@ def _extract_cwd_from_session(session_file: Path) -> Optional[str]:
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
+                    # Not JSON, or a number or nesting too large to parse.
                     continue
-                cwd = obj.get("cwd")
+                cwd = obj.get("cwd") if isinstance(obj, dict) else None
                 if isinstance(cwd, str) and cwd:
                     return cwd
     except OSError:
@@ -111,7 +137,9 @@ def _resolve_project_name(project_dir: Path) -> str:
     for session in sessions:
         cwd = _extract_cwd_from_session(session)
         if cwd:
-            return Path(cwd).name or cwd
+            # Transcripts from Windows are also read on Linux and macOS, where
+            # ``Path`` does not split on ``\``. This class splits on both.
+            return PureWindowsPath(cwd).name or cwd
     return _decode_slug_fallback(project_dir.name)
 
 
@@ -128,7 +156,7 @@ def scan_claude_projects(path: str | Path) -> list[ProjectInfo]:
 
     projects: dict[str, ProjectInfo] = {}
     for sub in sorted(root.iterdir()):
-        if not (sub.is_dir() and sub.name.startswith("-")):
+        if not (sub.is_dir() and _is_project_slug(sub.name)):
             continue
         try:
             sessions = [p for p in sub.iterdir() if p.is_file() and p.suffix == ".jsonl"]

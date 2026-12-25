@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from mempalace.convo_scanner import (
     _decode_slug_fallback,
     _extract_cwd_from_session,
@@ -11,6 +13,7 @@ from mempalace.convo_scanner import (
     is_claude_projects_root,
     scan_claude_projects,
 )
+from mempalace.project_scanner import discover_entities
 
 # ── is_claude_projects_root ─────────────────────────────────────────────
 
@@ -215,3 +218,64 @@ def test_scan_claude_projects_dedup_by_name(tmp_path):
     assert len(result) == 1
     assert result[0].name == "proj"
     assert result[0].user_commits == 2
+
+
+# ── Windows drive folders (``D:\Code\foo`` → ``D--Code-foo``) ───────────
+
+
+def _write_session(root, folder, *records):
+    pdir = root / folder
+    pdir.mkdir()
+    (pdir / "s.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8", newline="\n"
+    )
+    return pdir
+
+
+def test_scan_claude_projects_finds_windows_drive_folders(tmp_path):
+    _write_session(tmp_path, "C--Users-me-code-my-app", {"cwd": "C:\\Users\\me\\code\\my-app"})
+    # The folder and the recorded cwd can differ in the case of the drive letter.
+    _write_session(tmp_path, "p--GitHub-foo", {"cwd": "P:\\GitHub\\foo"})
+    # Once the root is recognized, a session without cwd counts as on POSIX.
+    _write_session(tmp_path, "D--Code-bar", {"type": "summary"})
+
+    assert is_claude_projects_root(tmp_path)
+    assert [p.name for p in scan_claude_projects(tmp_path)] == ["bar", "foo", "my-app"]
+
+
+def test_discover_entities_reports_windows_claude_projects(tmp_path):
+    _write_session(tmp_path, "D--Code-foo", {"cwd": "D:\\Code\\foo"})
+    detected = discover_entities(str(tmp_path))
+    assert [p["name"] for p in detected["projects"]] == ["foo"]
+
+
+@pytest.mark.parametrize(
+    ("folder", "record"),
+    [
+        ("a--b", {"text": "a dataset row"}),
+        ("a--b", ["not", "an", "object"]),
+        ("a--b", {"cwd": "/home/me/b"}),
+        ("a--b", {"cwd": "C:\\b"}),
+        ("ab--c", {"cwd": "A:\\c"}),
+        ("D--", {"cwd": "D:\\"}),
+    ],
+)
+def test_ordinary_folder_with_double_dash_is_not_a_projects_root(tmp_path, folder, record):
+    _write_session(tmp_path, folder, record)
+    assert not is_claude_projects_root(tmp_path)
+    assert scan_claude_projects(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "line", ["not json", "[" * 200_000, "9" * 5000], ids=["text", "deep nesting", "long number"]
+)
+def test_extract_cwd_skips_a_line_that_cannot_be_parsed(tmp_path, line):
+    session = tmp_path / "s.jsonl"
+    session.write_text(line + '\n{"cwd": "/code/foo"}\n', encoding="utf-8")
+    assert _extract_cwd_from_session(session) == "/code/foo"
+
+
+@pytest.mark.parametrize("cwd", ["C:\\code\\foo", "C:/code/foo/", "\\\\server\\share\\foo"])
+def test_resolve_project_name_reads_windows_cwd_on_any_platform(tmp_path, cwd):
+    """A Windows transcript read on Linux or macOS still names its last folder."""
+    assert _resolve_project_name(_write_session(tmp_path, "C--code-foo", {"cwd": cwd})) == "foo"
