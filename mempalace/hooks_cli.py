@@ -1850,13 +1850,14 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
 
     2. FALLBACK — Decode the encoded folder under ``.claude/projects/``.
        Claude Code flattens path separators to dashes (``/Users/me/code/foo``
-       → ``-Users-me-code-foo``), so the original directory boundaries are
-       lost. We strip the platform user-home prefix (``Users-<user>-`` or
-       ``home-<user>-``) and one common parent-dir token (``git-``, ``dev-``,
-       ``projects-``, etc.), then convert the remaining dashes to
-       underscores. Unlike the previous "last token only" heuristic, this
-       never silently truncates a hyphenated project folder name like
-       ``claude-code``, ``react-native``, or ``customer-portal``.
+       → ``-Users-me-code-foo``, ``D:\\Code\\foo`` → ``D--Code-foo``), so the
+       original directory boundaries are lost. We strip the platform user-home
+       prefix (``Users-<user>-`` or ``home-<user>-``) and one common
+       parent-dir token (``git-``, ``dev-``, ``projects-``, etc.), then
+       convert the remaining dashes to underscores. Unlike the previous
+       "last token only" heuristic, this never silently truncates a
+       hyphenated project folder name like ``claude-code``,
+       ``react-native``, or ``customer-portal``.
 
     3. LEGACY — Match an explicit ``-Projects-<name>`` segment for
        transcripts not under the standard Claude Code projects dir.
@@ -1872,9 +1873,9 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
     normalized = transcript_path.replace("\\", "/")
 
     # 2. Fallback — encoded project folder under .claude/projects/
-    match = re.search(r"/\.claude/projects/-([^/]+)", normalized)
+    match = re.search(r"/\.claude/projects/(?:-|([A-Za-z])--)([^/]+)", normalized)
     if match:
-        encoded = match.group(1)
+        drive, encoded = match.groups()
         # "<project>/.claude/worktrees/<wt>" flattens to "-<project>--claude-worktrees-<wt>"
         # and "<project>/.worktrees/<wt>" to "-<project>--worktrees-<wt>" here; collapse
         # both to <project> like _wing_from_jsonl_cwd already does for cwd, or every
@@ -1888,11 +1889,15 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
         m = re.match(r"(?:Users|home)-[^-]+-(.+)", encoded)
         if m:
             encoded = m.group(1)
+        if drive:
+            # Same name as rule 3 below, which has been naming these folders.
+            encoded = f"-{encoded}".partition("-Projects-")[2] or encoded
         # Strip one common parent-dir token if present, keeping the rest as
         # the project path. Hyphens become underscores to preserve
-        # uniqueness for hyphenated project folder names.
+        # uniqueness for hyphenated project folder names. Windows paths ignore
+        # case, so ``D:\Code\foo`` and ``D:\code\foo`` are one project.
         for prefix in _ENCODED_PARENT_PREFIXES:
-            if encoded.startswith(prefix):
+            if re.match(prefix, encoded, re.IGNORECASE if drive else 0):
                 encoded = encoded[len(prefix) :]
                 break
         return _wing_slug(encoded)
