@@ -605,3 +605,28 @@ class TestTopicAndOrderMcp:
             )
         )
         assert patch_res["event"]["topic"] == "feature-patch"
+
+
+def test_exact_text_tools_delete_only_the_requested_source(patched_server):
+    args = {"source": "session-a", "record_id": "prompt"}
+    content = "  exact text\n🦆\n"
+    put = _result(_call(patched_server, "mempalace_exact_text_put", {**args, "content": content}))
+    assert put == {"success": True}
+    got = _result(_call(patched_server, "mempalace_exact_text_get", args))
+    assert got == {"found": True, "content": content}
+    batch = _result(
+        _call(
+            patched_server,
+            "mempalace_exact_text_get_many",
+            {
+                "records": [args, {**args, "source": "missing"}, args],
+            },
+        )
+    )
+    assert batch == {"contents": [content, None, content]}
+    deleted = _result(
+        _call(patched_server, "mempalace_exact_text_delete_source", {"source": "session-a"})
+    )
+    assert deleted == {"success": True, "deleted": 1}
+    gone = _result(_call(patched_server, "mempalace_exact_text_get", args))
+    assert gone == {"found": False, "content": None}

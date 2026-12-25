@@ -247,6 +247,25 @@ def tool_event_ack(
     return {"success": True, "event": event}
 
 
+def tool_exact_text_put(source: str, record_id: str, content: str):
+    _call_logstream(lambda ls: ls.put_exact_text(source, record_id, content))
+    return {"success": True}
+
+
+def tool_exact_text_get(source: str, record_id: str):
+    content = _call_logstream(lambda ls: ls.get_exact_text(source, record_id))
+    return {"found": content is not None, "content": content}
+
+
+def tool_exact_text_get_many(records: list):
+    return {"contents": _call_logstream(lambda ls: ls.get_exact_text_many(records))}
+
+
+def tool_exact_text_delete_source(source: str):
+    deleted = _call_logstream(lambda ls: ls.delete_exact_text_source(source))
+    return {"success": True, "deleted": deleted}
+
+
 def tool_artifact_put(kind: str, content: str, created_by: str, metadata: dict = None):
     """Store exact artifact content (patch, file, log, json, note)."""
     try:

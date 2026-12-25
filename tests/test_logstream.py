@@ -1115,3 +1115,17 @@ class TestTopicAndOrder:
         assert event_matches_watch(event_ui, topics={"auth", "ui"}) is True
         assert event_matches_watch(event_other, topics={"auth", "ui"}) is False
         assert event_matches_watch(event_none, topics={"auth", "ui"}) is False
+
+
+def test_exact_text_is_immutable_and_deletion_is_source_scoped(logstream):
+    content = "  exact\0 text\n🦆\n"
+    logstream.put_exact_text("session-a", "record", content)
+    logstream.put_exact_text("session-a", "record", content)
+    logstream.put_exact_text("session-b", "record", "other")
+    with pytest.raises(ValueError, match="different content"):
+        logstream.put_exact_text("session-a", "record", "replacement")
+    assert logstream.get_exact_text("session-a", "record") == content
+    assert logstream.delete_exact_text_source("session-a") == 1
+    assert logstream.delete_exact_text_source("session-a") == 0
+    assert logstream.get_exact_text("session-a", "record") is None
+    assert logstream.get_exact_text("session-b", "record") == "other"
