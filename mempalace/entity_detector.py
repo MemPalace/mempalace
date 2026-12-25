@@ -297,7 +297,9 @@ READABLE_EXTENSIONS = {
     ".cpp",
     ".hpp",
     ".cc",
+    ".cxx",
     ".hh",
+    ".inl",
     # Mirrors miner.READABLE_EXTENSIONS: Business Central AL and
     # PowerShell, so an AL-only repo still has files to sample.
     ".al",

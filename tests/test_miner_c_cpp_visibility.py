@@ -1,15 +1,15 @@
 """C/C++ sources must not be silently skipped by the project miner.
 
 Same failure class as test_miner_jsonl_visibility.py: scan_project keeps
-only files whose suffix is in READABLE_EXTENSIONS. The whitelist grew
-per-stack (C#, PHP, Swift/Kotlin, LaTeX) but never gained C or C++, so
-mining any C project silently drops every .c/.h file — no warning, no
-log line.
+only files whose suffix is in READABLE_EXTENSIONS, so a missing suffix
+drops the file. The entity detector keeps its own list, and without the
+C/C++ suffixes there ``init`` has nothing to sample in a C-only repo.
 """
 
 import tempfile
 from pathlib import Path
 
+from mempalace import entity_detector
 from mempalace.miner import READABLE_EXTENSIONS, scan_project
 
 C_CPP_EXTENSIONS = {".c", ".h", ".cpp", ".hpp", ".cc", ".hh"}
@@ -32,3 +32,14 @@ class TestCAndCppNotSilentlySkipped:
             )
             found = [p.name for p in scan_project(str(tmpdir))]
             assert "probe.c" in found, f"scan_project silently dropped probe.c. Returned: {found}"
+
+    def test_scan_project_picks_up_hh_file(self, tmp_path):
+        (tmp_path / "probe.hh").write_text("class Probe {};\n", encoding="utf-8")
+        assert [p.name for p in scan_project(str(tmp_path))] == ["probe.hh"]
+
+    def test_entity_detector_samples_the_same_suffixes(self, tmp_path):
+        suffixes = C_CPP_EXTENSIONS | {".cxx", ".inl"}
+        for suffix in suffixes:
+            (tmp_path / f"probe{suffix}").write_text("int probe;\n", encoding="utf-8")
+        found = {p.suffix for p in entity_detector.scan_for_detection(str(tmp_path))}
+        assert found == suffixes
