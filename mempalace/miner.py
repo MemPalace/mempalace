@@ -879,6 +879,10 @@ def chunk_text(
     the slice begins inside that line, or the indentation would take the chunk
     past ``chunk_size``.
 
+    Text shorter than ``min_chunk_size`` as a whole gives no chunk. Inside a
+    longer text nothing but whitespace is left out: a slice below the minimum
+    is skipped only when a neighbouring chunk holds all of it.
+
     ``line_start`` / ``line_end`` are the 1-indexed lines of ``content`` that
     hold the chunk's first and last characters, so pass the text as read:
     stripping it first shifts every number by the blank lines removed.
@@ -927,12 +931,13 @@ def chunk_text(
     # the text, not at its indentation, which could fill the window and leave
     # too little text in it to file.
     content = content.rstrip()
-    if not content:
+    start = len(content) - len(content.lstrip())
+    if not content or len(content) - start < min_chunk_size:
         return []
 
     chunks = []
-    start = len(content) - len(content.lstrip())
     chunk_index = 0
+    filed_to = start  # end of the text in the last chunk
 
     # Running newline tallies for the 1-indexed (line_start, line_end)
     # locators emitted below. These replace the previous per-chunk
@@ -965,14 +970,20 @@ def chunk_text(
                 if newline_pos > start + chunk_size // 2:
                     end = newline_pos
 
+        next_start = end - chunk_overlap if end < len(content) else end
         chunk = content[start:end].strip()
-        if len(chunk) >= min_chunk_size:
-            # Where the text sits in the source. The windows overlap, so many
-            # begin inside a line's indentation: go back to the start of that
-            # line when only whitespace lies between and the chunk stays
-            # within ``chunk_size``.
-            text_start = content.find(chunk, start)
-            text_end = text_start + len(chunk)
+        text_start = content.find(chunk, start)
+        text_end = text_start + len(chunk)
+        # A window can be short of text at the end of a file, or between long
+        # runs of whitespace. File it anyway unless the chunk before it or the
+        # window after it has all of its text.
+        if chunk and (
+            len(chunk) >= min_chunk_size or (filed_to < text_end and text_start < next_start)
+        ):
+            filed_to = text_end
+            # The windows overlap, so many begin inside a line's indentation:
+            # go back to the start of that line when only whitespace lies
+            # between and the chunk stays within ``chunk_size``.
             line_pos = content.rfind("\n", max(end - chunk_size - 1, 0), text_start) + 1
             if line_pos >= end - chunk_size and not content[line_pos:text_start].strip():
                 text_start = line_pos
@@ -1006,7 +1017,7 @@ def chunk_text(
             )
             chunk_index += 1
 
-        start = end - chunk_overlap if end < len(content) else end
+        start = next_start
 
     return chunks
 

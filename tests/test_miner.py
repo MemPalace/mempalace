@@ -3164,9 +3164,10 @@ def _naive_chunk_line_ranges(content, *, chunk_size, chunk_overlap, min_chunk_si
     against.
     """
     content = content.rstrip()
-    if not content:
+    if not content or len(content.strip()) < min_chunk_size:
         return []
     out = []
+    filed_to = 0
     start = content.rfind("\n", 0, len(content) - len(content.lstrip())) + 1
     while start < len(content):
         end = min(start + chunk_size, len(content))
@@ -3179,12 +3180,76 @@ def _naive_chunk_line_ranges(content, *, chunk_size, chunk_overlap, min_chunk_si
                 if newline_pos > start + chunk_size // 2:
                     end = newline_pos
         chunk = content[start:end].strip()
-        if len(chunk) >= min_chunk_size:
-            first = content.index(chunk, start)
-            last = first + len(chunk)
+        first = content.index(chunk, start)
+        last = first + len(chunk)
+        in_a_neighbour = last <= filed_to or (end < len(content) and first >= end - chunk_overlap)
+        if chunk and (len(chunk) >= min_chunk_size or not in_a_neighbour):
+            filed_to = last
             out.append((content.count("\n", 0, first) + 1, content.count("\n", 0, last) + 1))
         start = end - chunk_overlap if end < len(content) else end
     return out
+
+
+_LONG_TEXT = "The pump was replaced on Tuesday and tested twice. " * 3
+
+
+@pytest.mark.parametrize(
+    "content, short_text, overlap",
+    [
+        (_LONG_TEXT + "\n" * 900 + "PIN 4711" + "\n" * 900 + _LONG_TEXT, "PIN 4711", 100),
+        (_LONG_TEXT + " " * 1500 + "Total: 12", "Total: 12", 100),
+        ("x" * 800 + "Signed, Ann", "Signed, Ann", 0),
+    ],
+    ids=["between gaps", "after a gap", "end of file without overlap"],
+)
+def test_chunk_text_files_text_below_the_minimum(content, short_text, overlap):
+    """Only a whole file can be too short; its pieces are always filed."""
+    from mempalace.miner import chunk_text
+
+    chunks = chunk_text(content, "/x.txt", chunk_overlap=overlap)
+    assert short_text in [c["content"] for c in chunks]
+
+
+def test_chunk_text_skips_a_short_window_its_neighbour_holds():
+    """The overlap alone, with whitespace after it, is not worth a drawer."""
+    from mempalace.miner import chunk_text
+
+    first = "a" * 720  # the next window starts at 698 and holds 22 of these
+    chunks = chunk_text(first + "\n" * 900 + "b" * 720, "/x.txt")
+    assert [c["content"] for c in chunks if "a" in c["content"]] == [first]
+
+
+@pytest.mark.parametrize("overlap", [0, 10, 100])
+def test_chunk_text_loses_nothing_but_whitespace(overlap):
+    import random
+
+    from mempalace.miner import chunk_text
+
+    rng = random.Random(7)
+    for _ in range(200):
+        size = rng.choice([200, 800])
+        minimum = rng.choice([0, 20, 50])
+        gap = size + 100
+        words = [f"<{n}>" for n in range(rng.randint(20, 200))]
+        content = "".join(
+            word + rng.choice([" ", " ", " ", " ", "\n", " " * gap, "\n" * gap]) for word in words
+        )
+        chunks = chunk_text(
+            content, "/x.txt", chunk_size=size, chunk_overlap=overlap, min_chunk_size=minimum
+        )
+        filed = [c["content"] for c in chunks]
+        assert all(text.strip() and len(text) <= size for text in filed)
+        if overlap:  # a word cut at the end of one chunk is whole in the next
+            assert all(any(word in text for text in filed) for word in words)
+        else:  # nothing repeated either
+            assert "".join("".join(filed).split()) == "".join(words)
+
+
+def test_chunk_text_still_skips_a_file_below_the_minimum():
+    from mempalace.miner import chunk_text
+
+    assert chunk_text("  just a note\n", "/x.txt") == []
+    assert chunk_text("", "/x.txt") == []
 
 
 def _chunks_before_leading_whitespace_fix(content, chunk_size=800, overlap=100, minimum=50):
