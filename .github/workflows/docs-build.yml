@@ -1,0 +1,40 @@
+name: Docs build
+
+# Deploy Docs builds the site only after a merge, so a broken page or website
+# dependency used to show up there. This runs the same build on the pull
+# request and deploys nothing. Keep the Bun version in step with
+# deploy-docs.yml.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/docs-build.yml"
+      - "website/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.1.38
+
+      - name: Install dependencies
+        working-directory: website
+        run: bun install --frozen-lockfile
+
+      - name: Build docs
+        working-directory: website
+        run: bun run docs:build
