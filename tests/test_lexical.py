@@ -105,3 +105,18 @@ def test_cjk_query_matches_a_longer_run():
     assert scores[1] == 0
     # A short query still matches a run it is only part of.
     assert bm25_scores("授权", ["自建API授权"])[0] > 0
+
+
+def test_cjk_split_keeps_order_beside_other_words():
+    assert tokenize("Plan vector検索v2 done 検索機能 x 가나다") == [
+        "plan",
+        "vector",
+        "検索",
+        "v2",
+        "done",
+        "検索",
+        "索機",
+        "機能",
+        "検索機能",
+        "가나다",
+    ]
