@@ -591,6 +591,34 @@ class TestSweeperTaxonomy:
             assert "wing" not in m, f"blank wing leaked into metadata: {m}"
             assert "room" not in m, f"blank room leaked into metadata: {m}"
 
+    def test_sweep_files_under_the_wing_slug_convo_mining_uses(self, mock_claude_jsonl, tmp_path):
+        """``mine --mode convos --wing My-Project`` files under ``my_project``;
+        a sweep given the same name must not open a second wing beside it."""
+        from mempalace.convo_miner import _resolve_wing
+        from mempalace.palace import get_collection
+        from mempalace.sweeper import sweep
+
+        palace_path = str(tmp_path / "palace")
+        sweep(str(mock_claude_jsonl), palace_path, wing=" My-Project ")
+
+        col = get_collection(palace_path, create=False)
+        wings = {m.get("wing") for m in col.get(include=["metadatas"])["metadatas"]}
+        assert wings == {"my_project"} == {_resolve_wing(tmp_path, "My-Project")}
+
+    @pytest.mark.parametrize("target_kind", ["file", "directory"])
+    def test_sweep_rejects_an_invalid_wing_before_writing(
+        self, mock_claude_jsonl, tmp_path, target_kind
+    ):
+        from mempalace.sweeper import sweep, sweep_directory
+
+        palace = tmp_path / "palace"
+        with pytest.raises(ValueError, match="wing"):
+            if target_kind == "file":
+                sweep(str(mock_claude_jsonl), str(palace), wing="../x")
+            else:
+                sweep_directory(str(mock_claude_jsonl.parent), str(palace), wing="../x")
+        assert not palace.exists()
+
     def test_sweep_directory_threads_wing_and_room(self, mock_claude_jsonl, tmp_path):
         """`sweep <dir> --wing X --room Y` stamps every swept file's drawers."""
         from mempalace.palace import get_collection
@@ -630,7 +658,7 @@ class TestSweeperTaxonomy:
             monkeypatch.setattr(
                 embedding_wrapper,
                 "_embed_texts",
-                lambda texts, *, metadatas=None: [[1.0, 0.0] for _ in texts],
+                lambda texts, **_kwargs: [[1.0, 0.0] for _ in texts],
             )
         return request.param
 
@@ -893,6 +921,24 @@ class TestSweeperCLI:
         cli.main()
         assert captured == {"wing": "cli_wing", "room": "cli_room"}
         assert "--room is ignored without --wing" not in capsys.readouterr().err
+
+    @pytest.mark.parametrize("route", ["--direct", "--daemon"])
+    def test_cli_sweep_invalid_wing_stops_before_either_route(
+        self, mock_claude_jsonl, tmp_path, monkeypatch, capsys, route
+    ):
+        from mempalace import cli
+
+        jobs = []
+        monkeypatch.setattr(cli, "_submit_daemon_cli_job", lambda *a, **k: jobs.append(a))
+        palace = tmp_path / "palace"
+        argv = ["mempalace", "--palace", str(palace), "sweep", str(mock_claude_jsonl)]
+        monkeypatch.setattr("sys.argv", [*argv, "--wing", "../x", route])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+        assert "wing contains invalid path characters" in capsys.readouterr().err
+        assert jobs == []
+        assert not palace.exists()
 
     def test_cli_sweep_room_without_wing_warns_and_skips_taxonomy(
         self, mock_claude_jsonl, tmp_path, monkeypatch, capsys

@@ -45,6 +45,7 @@ import sys
 from pathlib import Path
 from typing import Iterator, Optional
 
+from .config import canonical_wing
 from .fsio import decode_source, encoding_metadata
 from .palace import get_collection
 from .source_identity import source_directory_identity
@@ -197,6 +198,14 @@ def get_palace_cursor(collection, session_id: str) -> Optional[str]:
 _PLACEMENT_KEYS = ("wing", "room")
 
 
+def _canonical_wing_or_none(wing: Optional[str]) -> Optional[str]:
+    """The slug ``mine --mode convos --wing`` files under, or None for a blank wing.
+
+    Raises ``ValueError`` for a name ``sanitize_name`` rejects.
+    """
+    return canonical_wing(wing, "wing") if (wing or "").strip() else None
+
+
 def _placement(metadata: Optional[dict]) -> dict:
     """The wing and room a stored drawer is filed under, keys it lacks left out."""
     return {
@@ -245,7 +254,9 @@ def sweep(
         source_label: Value stored as each drawer's ``source_file`` metadata
             (defaults to ``jsonl_path``).
         wing: When set, classify the drawers this sweep adds under this wing
-            like ``mine --wing`` so they leave the ``?/?`` bucket;
+            like ``mine --wing`` so they leave the ``?/?`` bucket. The name
+            becomes the slug conversation mining uses (``My-Project`` files
+            under ``my_project``) and an invalid one raises ``ValueError``;
             blank/whitespace is treated as unset. When unset, they get no
             wing/room metadata, the historical unclassified behavior. Either
             way a drawer already in the palace keeps the wing and room it has,
@@ -267,6 +278,7 @@ def sweep(
       earlier than what's already stored).
     * ``drawers_upserted`` — total writes = added + already_present.
     """
+    wing = _canonical_wing_or_none(wing)
     collection = get_collection(palace_path, create=True)
 
     # Optional taxonomy: when a wing is given, the drawers this sweep adds are
@@ -274,7 +286,6 @@ def sweep(
     # miners' fallback room "general") so message-level catch-up is searchable
     # instead of stranded as ``?/?`` in status and search. With no wing we stamp
     # nothing, preserving the historical unclassified behavior for existing callers.
-    wing = (wing or "").strip() or None
     room = (room or "").strip() or None
     taxonomy = {"wing": wing, "room": room or "general"} if wing else {}
 
@@ -418,14 +429,16 @@ def sweep_directory(
 ) -> dict:
     """Sweep every .jsonl file in a directory (recursive).
 
-    ``wing`` / ``room`` are forwarded unchanged to each file's :func:`sweep`
-    call, so a whole directory is classified under one wing in a single run.
+    ``wing`` / ``room`` are forwarded to each file's :func:`sweep` call, so a
+    whole directory is classified under one wing in a single run. An invalid
+    wing raises ``ValueError`` here, once, instead of failing every file.
 
     Returns aggregated summary across all files. ``files_attempted``
     includes files that raised, so the count reflects discovery rather
     than only successes; ``files_succeeded`` is the subset that
     completed without error.
     """
+    wing = _canonical_wing_or_none(wing)
     dir_p = Path(dir_path).expanduser().resolve()
     files = sorted(dir_p.rglob("*.jsonl"))
 

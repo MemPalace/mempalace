@@ -510,6 +510,16 @@ def cmd_sweep(args):
     room = getattr(args, "room", None)
     if (room or "").strip() and not (wing or "").strip():
         print("  WARNING: --room is ignored without --wing.", file=sys.stderr)
+    if (wing or "").strip():
+        # The slug conversation mining files the same name under. An invalid
+        # name stops here, before a daemon job is queued or the palace opened.
+        from ..config import canonical_wing
+
+        try:
+            wing = canonical_wing(wing, "wing")
+        except ValueError as exc:
+            print(f"  ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
     # A sweep that names no wing or room passes none on, so it reaches the
     # daemon and the sweeper with the arguments it had before the flags.
     taxonomy = {key: value for key, value in (("wing", wing), ("room", room)) if value is not None}
