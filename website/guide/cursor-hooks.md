@@ -49,7 +49,7 @@ opt-in.
 |------|---------------|--------------|
 | **Wake Hook** | `sessionStart` — when a new Cursor conversation opens | Returns `additional_context` telling the agent to recall scoped to the wing inferred from the workspace root. Cursor-only — Claude Code has no equivalent. |
 | **Save Hook** | `stop` — after every agent turn | Counts stop invocations per conversation. Every 15 (default), emits a `followup_message` telling the agent to file the session into MemPalace and write a diary entry. |
-| **PreCompact Hook** | `preCompact` — right before context compaction | Runs `mempalace mine` synchronously on the transcript before compaction summarises it. Drops a pending-save marker so the next stop forces a save followup. |
+| **PreCompact Hook** | `preCompact` — right before context compaction | Starts `mempalace mine` on the transcript in the background. Drops a pending-save marker so the next stop forces a save followup. |
 
 **Two-layer capture:** the save and precompact hooks both mine the JSONL
 transcript directly into the palace (capturing verbatim tool output — Shell
@@ -230,11 +230,11 @@ is the Cursor equivalent of Claude Code's `stop_hook_active` flag. The
 ```
 Context window near full → Cursor fires preCompact (observational)
                                        ↓
-                Synchronously: mempalace mine <transcript_dir>
+                Background: mempalace mine <transcript_dir>
                                        ↓
                 Drop pending-save marker for this conversation_id
                                        ↓
-                {"user_message": "transcript snapshotted..."}
+                {"user_message": "compaction is starting..."}
                                        ↓
                 Compaction proceeds (we cannot block it)
                                        ↓
@@ -245,18 +245,17 @@ Cursor's `preCompact` is documented as **observational only** — its only
 output field is `user_message`, with no `followup_message` and no way to
 block. That is fundamentally different from Claude Code's `PreCompact`
 which can block until the AI has saved. We work around the limitation by
-mining the verbatim transcript synchronously (zero LLM cost) and queueing
+mining the transcript in the background (zero LLM cost) and queueing
 a save nudge for the next agent turn.
 
-::: tip Why synchronous (and what happens on a slow mine)
-The pre-compaction mine runs **synchronously** on purpose: compaction is
-irreversible, so we must finish ingesting before the hook returns —
-background mining would race the compaction. On a very large transcript
-this can exceed Cursor's per-hook timeout, in which case Cursor kills the
-mine mid-run. That is safe: `mempalace mine` is incremental and
-append-only, so a killed mine resumes cleanly on the next invocation
-rather than corrupting the palace, and the pending-save marker still
-forces a re-mine plus a verbatim save nudge on the next `stop`.
+::: tip Why the mine runs in the background
+Cursor kills a hook that outlives its timeout, and killing a mine while
+it writes the vector index can damage that index. The hook therefore
+starts the mine and returns at once. Compaction shortens the model's
+context, not the transcript file, so a mine that finishes later still
+reads everything said before it. If the mine fails, the reason is in
+`cursor_hook.log`, and the next save that mines picks the transcript up
+again.
 :::
 
 ## Cursor-only extras

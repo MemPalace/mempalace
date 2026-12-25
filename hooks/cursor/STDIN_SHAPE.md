@@ -100,9 +100,9 @@ There is **no** `followup_message` and **no** `decision: block` on
 this event — unlike Claude Code's `PreCompact`. MemPalace works
 around this by:
 
-1. Running `mempalace mine` synchronously inside the hook so the
-   verbatim transcript lands in the palace before compaction
-   summarises it.
+1. Starting `mempalace mine` in the background. The transcript file
+   outlives the compaction, so the mine can finish after it, and
+   Cursor's hook timeout cannot kill the mine halfway.
 2. Dropping a `cursor_<conversation_id>.pending` marker that the next
    `stop` invocation reads and uses to force a save followup
    regardless of its counter.

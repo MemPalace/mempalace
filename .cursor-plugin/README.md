@@ -120,7 +120,7 @@ What you get:
 |----------------|-------------------------------------------------------------------------------------------------------|
 | `sessionStart` | Injects an `additional_context` recap of relevant memories scoped to the workspace wing               |
 | `stop`         | Counts agent turns; every N turns, emits a `followup_message` instructing a memory checkpoint         |
-| `preCompact`   | Synchronously mines the transcript before compaction, drops a marker so the next `stop` saves a diary |
+| `preCompact`   | Mines the transcript in the background, drops a marker so the next `stop` saves a diary               |
 
 Full details: [`website/guide/cursor-hooks.md`](../website/guide/cursor-hooks.md) and [`hooks/cursor/README.md`](../hooks/cursor/README.md).
 
