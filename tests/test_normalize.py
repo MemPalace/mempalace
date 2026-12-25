@@ -170,6 +170,34 @@ def test_aider_md_own_output_is_not_a_user_turn(tmp_path):
         assert f"→ {logged}" in lines
 
 
+def test_aider_md_heading_in_reply_is_not_a_user_turn(tmp_path):
+    """Aider ends its prompt lines in two spaces; a heading in a reply has none."""
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "\n#### Plan the change  \n####   \n#### Keep it short  \n"
+        "\n#### Step 1\n\nSplit the router.\n\n####\n\n#### Step 2\n\nAdd tests.\n\n"
+        "\n#### Thanks  \n\nWelcome.\n\n"
+    )
+    lines = [line.rstrip() for line in normalize(str(f)).split("\n")]
+    assert [line for line in lines if line.startswith(">")] == ["> Plan the change", "> Thanks"]
+    assert lines[1:3] == ["", "Keep it short"]
+    assert [line for line in lines if line.startswith("####")] == [
+        "#### Step 1",
+        "####",
+        "#### Step 2",
+    ]
+
+
+def test_aider_md_reply_to_empty_prompt_is_kept(tmp_path):
+    f = tmp_path / ".aider.chat.history.md"
+    f.write_text(
+        "\n#### First  \n\nReply one.\n\n"
+        "\n####   \n\nReply to nothing.\n\n"
+        "\n#### Last  \n\nReply two.\n\n"
+    )
+    assert normalize(str(f)) == ("> First\nReply one.\n\nReply to nothing.\n\n> Last\nReply two.\n")
+
+
 def test_aider_conversations_rejects_generic_md(tmp_path):
     """A regular .md file with #### headings passes through unparsed."""
     f = tmp_path / "CONTRIBUTING.md"

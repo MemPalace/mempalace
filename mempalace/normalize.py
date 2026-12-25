@@ -270,8 +270,12 @@ def _try_aider_md(content: str) -> Optional[str]:
     ``> `` lines that end in two spaces. They get the ``→ `` prefix tool output
     has in other formats, so they do not read as user turns. A ``> `` line
     without the two spaces is a quote in the reply and stays as written.
+
+    Prompt lines end in two spaces as well, so where any does, a ``#### `` line
+    without them is a heading in the reply.
     """
     lines = content.split("\n")
+    hard_breaks = any(line.startswith("#### ") and line.endswith("  ") for line in lines)
     messages = []
     preamble = []
     prompt_lines = None
@@ -281,12 +285,14 @@ def _try_aider_md(content: str) -> Optional[str]:
         prompt = "\n".join(prompt_lines).strip()
         if prompt:
             messages.append(("user", prompt))
-            assistant_text = "\n".join(assistant_lines).strip()
-            if assistant_text:
-                messages.append(("assistant", assistant_text))
+        # A reply to an empty prompt is still kept.
+        assistant_text = "\n".join(assistant_lines).strip()
+        if assistant_text:
+            messages.append(("assistant", assistant_text))
 
     for line in lines:
-        if line.startswith("#### ") or line == "####":
+        is_prompt = line.startswith("#### ") or line == "####"
+        if is_prompt and (line.endswith("  ") or not hard_breaks):
             # Aider writes each line of a multi-line prompt as its own
             # "#### " line. Lines with no reply between them are one prompt.
             if prompt_lines is not None and not "\n".join(assistant_lines).strip():
