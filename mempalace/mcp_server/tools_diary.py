@@ -570,13 +570,56 @@ def _tool_reconnect_locked():
         return {"success": False, "error": str(e)}
 
 
+def _without_trailing_space(text):
+    """``text`` minus line-ending style, trailing spaces and outer blank lines.
+
+    Indentation and inner spacing stay: in code, YAML and lists they carry
+    meaning, so two texts that differ there are not the same memory.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip("\n")
+
+
+def _drawer_with_same_text(wing, room, content, matches):
+    """Return the id of the drawer in ``wing``/``room`` that holds ``content``.
+
+    Looks only at ``matches`` from ``tool_check_duplicate`` and compares the
+    whole logical drawer, never one chunk of it. ``tool_add_drawer`` finds the
+    byte-identical case by id whatever the matches say; this adds text that
+    differs in trailing whitespace and drawers filed under another id recipe.
+    Returns ``None`` when nothing matches or a drawer cannot be read, so the
+    item is filed.
+    """
+    try:
+        wing = canonical_wing(wing, "wing")
+        room = sanitize_name(room, "room")
+        wanted = _without_trailing_space(strip_lone_surrogates(content))
+        col = _get_collection()
+        seen = set()
+        for match in matches:
+            if match.get("wing") != wing or match.get("room") != room:
+                continue
+            record = _logical_drawer_record(col, match["id"])
+            parent_id = _logical_parent_id(record["metadata"]) if record else None
+            if parent_id in seen:
+                continue
+            if parent_id:
+                seen.add(parent_id)
+                record = _logical_drawer_record(col, parent_id)
+            if record and _without_trailing_space(record["content"]) == wanted:
+                return record["drawer_id"]
+    except Exception:
+        logger.debug("checkpoint text comparison failed; filing the item", exc_info=True)
+    return None
+
+
 def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
     """Batch session save in a single call.
 
-    Semantic-dedups each item, files the non-duplicates as drawers, then
-    writes one diary entry. Collapses the per-item ``check_duplicate`` /
-    ``add_drawer`` / ``diary_write`` sequence into one MCP request so the
-    host UI renders a single tool-call card (and keeps its spinner up for
+    Files each item as a drawer unless that wing and room already hold the
+    same text, then writes one diary entry. Collapses the per-item
+    ``check_duplicate`` / ``add_drawer`` / ``diary_write`` sequence into one
+    MCP request so the host UI renders a single tool-call card (and keeps its spinner up for
     the whole save) instead of one card per underlying call.
 
     ``items`` is a list of ``{"wing", "room", "content"}`` dicts. ``diary``
@@ -584,8 +627,12 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
     ``added_by`` attributes the filed drawers; when omitted it falls back to
     the diary's ``agent_name`` (and then to ``"checkpoint"``), so the agent
     that filed the session is recorded instead of a generic label.
-    Reuses the existing single-item handlers so dedup/idempotency/WAL
-    behaviour is identical to calling them directly.
+
+    Similarity never decides what is stored. An embedding scores a moved date,
+    a changed port or a flipped setting above 0.9, so skipping on it loses the
+    new fact. Drawers scoring ``dedup_threshold`` or more are listed under
+    ``similar`` on the filed item instead. An item lands in ``duplicates`` only
+    when ``drawer_id`` there already holds its text.
     """
     from ..embedding import suspend_embedding_section_hook
 
@@ -630,20 +677,26 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
                 {"item": item, "error": "wing, room, content must be non-empty strings"}
             )
             continue
-        dup = tool_check_duplicate(content, threshold=dedup_threshold)
-        if dup.get("is_duplicate"):
-            out["duplicates"].append({"room": room, "matches": dup.get("matches", [])})
-            continue
-        # On a dedup error (genuine index failure — content is guaranteed a
-        # string by the guard above) we still file rather than drop the
-        # memory: verbatim recall is the priority and add_drawer's own
-        # idempotency blocks exact duplicates.
+        # A failed check (index error, vector search off) has no matches. The
+        # item is still filed: verbatim recall is the priority and
+        # add_drawer's own idempotency blocks exact duplicates.
+        matches = tool_check_duplicate(content, threshold=dedup_threshold).get("matches") or []
         # The duplicate decision stays valid until publication. Query embedding
         # above can yield before that decision, and the diary below can yield
         # independently after the item has committed.
         with suspend_embedding_section_hook():
-            res = tool_add_drawer(wing=wing, room=room, content=content, added_by=resolved_added_by)
-        if res.get("success"):
+            held_id = _drawer_with_same_text(wing, room, content, matches)
+            if held_id is None:
+                res = tool_add_drawer(
+                    wing=wing, room=room, content=content, added_by=resolved_added_by
+                )
+                if res.get("reason") == "already_exists":
+                    held_id = res["drawer_id"]
+        if held_id is not None:
+            out["duplicates"].append({"room": room, "drawer_id": held_id, "matches": matches})
+        elif res.get("success"):
+            if matches:
+                res["similar"] = matches
             out["added"].append(res)
         else:
             out["errors"].append(res)

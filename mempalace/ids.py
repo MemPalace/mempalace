@@ -68,7 +68,7 @@ def make_drawer_id_from_chunk(wing: str, room: str, source_file: str, chunk_inde
     )
 
 
-def make_drawer_id_from_content(wing: str, room: str, content: str) -> str:
+def make_drawer_id_from_content(wing: str, room: str, content: str, copy: int = 0) -> str:
     """Drawer ID for the MCP ``add_drawer`` tool path.
 
     Hash input is ``f"{wing}|{room}|{content}"`` — the delimiters prevent
@@ -76,8 +76,12 @@ def make_drawer_id_from_content(wing: str, room: str, content: str) -> str:
     (architecturally identical defect class to the chunk-index sites,
     even though astronomically rare in practice since content is large
     freeform text).
+
+    ``copy`` is for a drawer whose usual ID is still held by a drawer that was
+    edited or moved after it was filed. ``0`` is the usual ID.
     """
-    return f"drawer_{wing}_{room}_{_delimited_sha256((wing, room, content), _HASH_TRUNC_DRAWER)}"
+    parts = (wing, room, content, copy) if copy else (wing, room, content)
+    return f"drawer_{wing}_{room}_{_delimited_sha256(parts, _HASH_TRUNC_DRAWER)}"
 
 
 def make_convo_drawer_id(

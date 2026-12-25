@@ -427,31 +427,26 @@ class TestWriteTools:
         assert all(a["success"] for a in result["added"])
         assert result["diary"]["success"] is True
 
-    def test_checkpoint_skips_semantic_duplicates(self, monkeypatch, config, kg):
+    def test_checkpoint_files_similar_items_and_reports_the_match(self, monkeypatch, config, kg):
         from mempalace import mcp_server
 
+        match = {"id": "x", "wing": "w", "room": "r", "similarity": 0.95, "content": "known"}
         monkeypatch.setattr(
             mcp_server,
             "tool_check_duplicate",
-            lambda content, threshold=0.9: {
-                "is_duplicate": True,
-                "matches": [{"id": "x", "similarity": 0.95}],
-            },
+            lambda content, threshold=0.9: {"is_duplicate": True, "matches": [match]},
         )
-        called = {"add": False}
-
-        def _fail_add(**_kwargs):
-            called["add"] = True
-            return {"success": True}
-
-        monkeypatch.setattr(mcp_server, "tool_add_drawer", _fail_add)
+        # The matching drawer cannot be read, so nothing proves the text is held.
+        monkeypatch.setattr(mcp_server, "_get_collection", lambda *a, **k: None)
+        monkeypatch.setattr(
+            mcp_server, "tool_add_drawer", lambda **_k: {"success": True, "drawer_id": "d1"}
+        )
 
         result = mcp_server.tool_checkpoint(
-            items=[{"wing": "w", "room": "r", "content": "already known"}]
+            items=[{"wing": "w", "room": "r", "content": "almost known"}]
         )
-        assert result["added"] == []
-        assert len(result["duplicates"]) == 1
-        assert called["add"] is False
+        assert result["added"] == [{"success": True, "drawer_id": "d1", "similar": [match]}]
+        assert result["duplicates"] == []
 
     def test_checkpoint_reports_malformed_items(self, monkeypatch, config, kg):
         from mempalace import mcp_server

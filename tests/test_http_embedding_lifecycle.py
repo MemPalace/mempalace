@@ -319,12 +319,12 @@ def test_overlapping_checkpoints_keep_the_duplicate_decision_valid(
     acquired, reason = mcp._acquire_mcp_writer_lock()
     assert acquired, reason
 
-    def run(room):
+    def run(caller):
         try:
-            results[room] = mcp._http_dispatch(
+            results[caller] = mcp._http_dispatch(
                 {
                     "jsonrpc": "2.0",
-                    "id": room,
+                    "id": caller,
                     "method": "tools/call",
                     "params": {
                         "name": "mempalace_checkpoint",
@@ -332,7 +332,7 @@ def test_overlapping_checkpoints_keep_the_duplicate_decision_valid(
                             "items": [
                                 {
                                     "wing": "project",
-                                    "room": room,
+                                    "room": "decisions",
                                     "content": "The launch date is Tuesday.",
                                 }
                             ],
@@ -343,7 +343,7 @@ def test_overlapping_checkpoints_keep_the_duplicate_decision_valid(
         except Exception as exc:
             errors.append(exc)
         finally:
-            if room == "second":
+            if caller == "second":
                 peer_done.set()
 
     first = threading.Thread(target=run, args=("first",), name="first", daemon=True)
