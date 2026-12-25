@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A palace swapped in while a process holds it open is picked up again.**
+  Moving a rebuilt palace into place while an MCP server or a mine had a write
+  in flight left that process on the old, moved-away database: the stat taken
+  after its own write recorded the new file as its own, so searches kept
+  returning the old drawers and every write failed with `attempt to write a
+  readonly database` until a restart. A changed inode is no longer recorded
+  as an own write, and the next call reopens the palace.
+  ([#1533](https://github.com/MemPalace/mempalace/issues/1533))
+
 - **`mempalace-native` finds the palace of an XDG install.** `stats`, `bench`
   and `search` defaulted `--db` to `~/.mempalace/palace/sqlite_exact.sqlite3`,
   so on an install whose config lives under `$XDG_CONFIG_HOME/mempalace` the

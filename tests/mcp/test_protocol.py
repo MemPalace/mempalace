@@ -941,6 +941,44 @@ class TestCacheInvalidation:
 
     @pytest.mark.skipif(
         sys.platform == "win32",
+        reason="Windows cannot rename a directory whose chroma.sqlite3 is open",
+    )
+    def test_palace_swapped_during_a_write_is_reopened(
+        self, monkeypatch, config, palace_path, tmp_path, kg
+    ):
+        """A palace swapped in mid-write is noticed by the next call (#1533)."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        def file_drawer(col, drawer_id):
+            col.upsert(
+                ids=[drawer_id],
+                documents=[drawer_id],
+                metadatas=[{"wing": "w", "room": "r"}],
+                embeddings=[[1.0] * 384],
+            )
+
+        rebuilt = tmp_path / "rebuilt"
+        builder = mcp_server.ChromaBackend()
+        file_drawer(
+            builder.get_collection(str(rebuilt), config.collection_name, create=True), "rebuilt"
+        )
+        builder.close()
+
+        col = mcp_server._get_collection(create=True)
+        file_drawer(col, "old")
+        os.rename(palace_path, tmp_path / "aside")
+        os.rename(rebuilt, palace_path)
+        # SQLite refuses to write a database file that was moved away.
+        with pytest.raises(Exception, match="readonly database"):
+            file_drawer(col, "lost")
+
+        assert mcp_server._get_collection().get().ids == ["rebuilt"]
+        file_drawer(mcp_server._get_collection(create=True), "after-swap")
+        assert sorted(mcp_server._get_collection().get().ids) == ["after-swap", "rebuilt"]
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
         reason="Windows holds chroma.sqlite3 open while the client is cached, blocking os.remove",
     )
     def test_missing_db_invalidates_cache(self, monkeypatch, config, palace_path, kg):

@@ -747,6 +747,62 @@ def test_chroma_restamp_ignores_uncached_palace(tmp_path):
     assert str(palace_path) not in backend._freshness
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows cannot rename a directory whose chroma.sqlite3 is open",
+)
+def test_chroma_palace_swapped_under_a_held_collection_is_reopened(tmp_path):
+    """A write on a handle taken before a swap must not hide the swap (#1533).
+
+    The restamp after that write used to record the new file's inode as our own
+    doing. The client stayed on the old, moved-away database: every later open
+    served the old drawers and every write was refused until a restart.
+    """
+    palace_path = tmp_path / "palace"
+    rebuilt_path = tmp_path / "rebuilt"
+
+    def fill(backend, path, drawer_id):
+        path.mkdir()
+        col = backend.get_collection(str(path), "mempalace_drawers", create=True)
+        col.upsert(
+            ids=[drawer_id],
+            documents=[drawer_id],
+            metadatas=[{"wing": "w"}],
+            embeddings=[[1.0, 0.0]],
+        )
+        return col
+
+    def file_drawer(col, drawer_id):
+        col.upsert(
+            ids=[drawer_id],
+            documents=[drawer_id],
+            metadatas=[{"wing": "w"}],
+            embeddings=[[0.0, 1.0]],
+        )
+
+    builder = ChromaBackend()
+    fill(builder, rebuilt_path, "rebuilt")
+    builder.close()
+
+    backend = ChromaBackend()
+    try:
+        held = fill(backend, palace_path, "old")
+
+        palace_path.rename(tmp_path / "aside")
+        rebuilt_path.rename(palace_path)
+
+        # SQLite refuses to write a database file that was moved away.
+        with pytest.raises(Exception, match="readonly database"):
+            file_drawer(held, "lost")
+
+        reopened = backend.get_collection(str(palace_path), "mempalace_drawers")
+        assert reopened.get().ids == ["rebuilt"]
+        file_drawer(reopened, "after-swap")
+        assert sorted(reopened.get().ids) == ["after-swap", "rebuilt"]
+    finally:
+        backend.close()
+
+
 def test_chroma_client_rebuild_closes_displaced_client(tmp_path, monkeypatch):
     """A rebuild must close the client it replaces, not just drop the reference.
 
