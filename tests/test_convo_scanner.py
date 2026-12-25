@@ -266,6 +266,15 @@ def test_ordinary_folder_with_double_dash_is_not_a_projects_root(tmp_path, folde
     assert scan_claude_projects(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    "line", ["not json", "[" * 200_000, "9" * 5000], ids=["text", "deep nesting", "long number"]
+)
+def test_extract_cwd_skips_a_line_that_cannot_be_parsed(tmp_path, line):
+    session = tmp_path / "s.jsonl"
+    session.write_text(line + '\n{"cwd": "/code/foo"}\n', encoding="utf-8")
+    assert _extract_cwd_from_session(session) == "/code/foo"
+
+
 @pytest.mark.parametrize("cwd", ["C:\\code\\foo", "C:/code/foo/", "\\\\server\\share\\foo"])
 def test_resolve_project_name_reads_windows_cwd_on_any_platform(tmp_path, cwd):
     """A Windows transcript read on Linux or macOS still names its last folder."""

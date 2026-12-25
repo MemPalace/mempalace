@@ -93,7 +93,8 @@ def _extract_cwd_from_session(session_file: Path) -> Optional[str]:
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
+                    # Not JSON, or a number or nesting too large to parse.
                     continue
                 cwd = obj.get("cwd") if isinstance(obj, dict) else None
                 if isinstance(cwd, str) and cwd:
