@@ -1093,6 +1093,7 @@ def _normalize_convo_conversations(
         return None
 
     if not any(c.strip() for c in conversations):
+        print(f"  - {filepath.name[:50]}: no conversation text, nothing to file")
         if not dry_run:
             _register_file(
                 collection,

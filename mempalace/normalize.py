@@ -210,7 +210,7 @@ def normalize(filepath: str) -> str:
     # other formats pass through verbatim.
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         normalized = _try_normalize_json(content)
-        if normalized:
+        if normalized is not None:
             return normalized
 
     return content
@@ -256,7 +256,7 @@ def _split_conversations(content: str, filepath: str) -> list:
 
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         split = _try_normalize_json_split(content)
-        if split:
+        if split is not None:
             return split
 
     return [content]
@@ -331,11 +331,14 @@ def _attempt(parser, source):
 def _try_normalize_json_split(content: str) -> Optional[list]:
     """Try all known JSON chat schemas, returning each conversation found as
     a separate list entry (bundle formats) or a single-element list.
+
+    An empty list is a known chat format that holds no conversation text;
+    None means no parser knows the content.
     """
 
     normalized = _attempt(_try_claude_code_jsonl, content)
-    if normalized:
-        return [normalized]
+    if normalized is not None:
+        return _bundle([normalized])
 
     normalized = _attempt(_try_codex_jsonl, content)
     if normalized:
@@ -357,12 +360,12 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
             )
 
     normalized = _attempt(_try_gemini_jsonl, content)
-    if normalized:
-        return [normalized]
+    if normalized is not None:
+        return _bundle([normalized])
 
     normalized = _attempt(_try_pi_jsonl, content)
-    if normalized:
-        return [normalized]
+    if normalized is not None:
+        return _bundle([normalized])
 
     try:
         data = json.loads(content)
@@ -374,7 +377,7 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
         return [normalized]
 
     split = _attempt(_try_claude_ai_json_split, data)
-    if split:
+    if split is not None:
         return split
 
     split = _attempt(_try_chatgpt_export_json_split, data)
@@ -383,9 +386,32 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
 
     for parser in (_try_chatgpt_json, _try_continue_json, _try_slack_json):
         normalized = _attempt(parser, data)
-        if normalized:
-            return [normalized]
+        if normalized is not None:
+            return _bundle([normalized])
 
+    return None
+
+
+def _transcript(messages: list, known_format: bool) -> Optional[str]:
+    """The transcript of one conversation, or None when the parser that
+    collected ``messages`` cannot claim the source.
+
+    Two messages are evidence enough. Below that the caller vouches for the
+    format with ``known_format``, from a marker unrelated JSON does not carry:
+    a chat with one message is then a transcript like any other, and one with
+    none is ``""``.
+    """
+    if known_format or len(messages) >= 2:
+        return _messages_to_transcript(messages)
+    return None
+
+
+def _bundle(transcripts: list) -> Optional[list]:
+    """The conversations of a source, given what its parser made of each:
+    ``[]`` when every one is known to be empty, None when none was read."""
+    found = [t for t in transcripts if t]
+    if found or (transcripts and None not in transcripts):
+        return found
     return None
 
 
@@ -393,6 +419,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
     """Claude Code JSONL sessions."""
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
+    is_session = False
     tool_use_map = {}  # tool_use_id → tool_name
 
     for line in lines:
@@ -409,6 +436,14 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
         if not isinstance(message, dict):
             continue
         msg_content = message.get("content", "")
+        # Qwen Code logs the same rows with the text under "parts", which is
+        # not read here, so a row without "content" says nothing.
+        if (
+            msg_type in ("human", "user", "assistant")
+            and isinstance(entry.get("sessionId"), str)
+            and isinstance(message.get("content"), (str, list))
+        ):
+            is_session = True
 
         # Build tool_use_map from assistant messages
         if msg_type == "assistant" and isinstance(msg_content, list):
@@ -450,9 +485,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
                 else:
                     messages.append(("assistant", text))
 
-    if len(messages) >= 2:
-        return _messages_to_transcript(messages)
-    return None
+    return _transcript(messages, known_format=is_session)
 
 
 def _try_codex_jsonl(content: str) -> Optional[str]:
@@ -665,9 +698,11 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
         else:  # "gemini"
             messages.append(("assistant", joined))
 
-    if len(messages) >= 2 and has_session_metadata:
-        return _messages_to_transcript(messages)
-    return None
+    if not has_session_metadata:
+        return None
+    # Only a file with nothing but its header is known to be empty: any other
+    # line may hold text this parser does not read.
+    return _transcript(messages, known_format=bool(messages) or len(lines) == 1)
 
 
 def _try_pi_jsonl(content: str) -> Optional[str]:
@@ -716,9 +751,11 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
         elif role == "assistant" and text:
             messages.append(("assistant", text))
 
-    if len(messages) >= 2 and has_session_header:
-        return _messages_to_transcript(messages)
-    return None
+    if not has_session_header:
+        return None
+    # Only a file with nothing but its header is known to be empty: any other
+    # line may hold text this parser does not read.
+    return _transcript(messages, known_format=bool(messages) or len(lines) == 1)
 
 
 def _try_gemini_json(data) -> Optional[str]:
@@ -823,37 +860,38 @@ def _try_claude_ai_json_split(data) -> Optional[list]:
     """Same as ``_try_claude_ai_json`` but keeps each conversation in a
     privacy export as its own list entry instead of joining them.
     """
+    key = "messages"
     if isinstance(data, dict):
-        data = data.get("messages", data.get("chat_messages", []))
+        if "messages" not in data and "chat_messages" in data:
+            key = "chat_messages"
+        data = data.get(key, [])
     if not isinstance(data, list):
         return None
 
     # Privacy export: array of conversation objects, each containing its own
     # message list under "chat_messages" or "messages" (both variants seen in the wild).
     if data and isinstance(data[0], dict) and ("chat_messages" in data[0] or "messages" in data[0]):
-        transcripts = []
-        for convo in data:
-            if not isinstance(convo, dict):
-                continue
-            chat_msgs = convo.get("chat_messages") or convo.get("messages", [])
-            transcript = _attempt(_claude_conversation, chat_msgs)
-            if transcript:
-                transcripts.append(transcript)
-        if transcripts:
-            return transcripts
-        return None
+        return _bundle(
+            [_attempt(_claude_conversation, convo) for convo in data if isinstance(convo, dict)]
+        )
 
     # Flat messages list
-    transcript = _claude_conversation(data)
-    return [transcript] if transcript else None
+    return _bundle([_claude_conversation({key: data})])
 
 
-def _claude_conversation(chat_msgs) -> Optional[str]:
-    """The transcript of one Claude.ai message list, or None below two turns."""
+def _claude_conversation(convo: dict) -> Optional[str]:
+    """The transcript of one Claude.ai conversation object.
+
+    Only the privacy export calls its list ``chat_messages``; one lone
+    ``{role, content}`` item under ``messages`` could be anything.
+    """
+    chat_msgs = convo.get("chat_messages") or convo.get("messages", [])
     messages = _collect_claude_messages(chat_msgs)
-    if len(messages) >= 2:
-        return _messages_to_transcript(messages)
-    return None
+    # Messages without text may still carry it in an attachment, so only an
+    # empty list is known to be an empty conversation.
+    return _transcript(
+        messages, known_format="chat_messages" in convo and bool(messages or not chat_msgs)
+    )
 
 
 def _collect_claude_messages(items) -> list:
@@ -895,9 +933,19 @@ def _try_chatgpt_json(data) -> Optional[str]:
     # The branch the conversation ended on, so drafts and regenerations the
     # user moved away from are not filed. Without a usable current_node, the
     # first-child walk from the root.
-    messages = _attempt(
-        _chatgpt_conversation, _chatgpt_active_path(mapping, data.get("current_node"))
-    ) or _attempt(_chatgpt_conversation, _chatgpt_root_path(mapping))
+    active_path = _chatgpt_active_path(mapping, data.get("current_node"))
+    messages = (
+        _attempt(_chatgpt_conversation, active_path)
+        or _attempt(_chatgpt_conversation, _chatgpt_root_path(mapping))
+        or _attempt(_chatgpt_messages, active_path)
+    )
+    if not messages:
+        # No usable current_node and no exchange either way. A lone message is
+        # the conversation only when the tree holds no other one.
+        everything = _attempt(
+            _chatgpt_messages, [node for node in mapping.values() if isinstance(node, dict)]
+        )
+        messages = everything if len(everything) == 1 else None
     if messages:
         return _messages_to_transcript(messages)
     return None
@@ -1009,13 +1057,8 @@ def _try_chatgpt_export_json_split(data) -> Optional[list]:
     if not isinstance(data, list):
         return None
 
-    transcripts = []
-    for convo in data:
-        transcript = _attempt(_try_chatgpt_json, convo)
-        if transcript:
-            transcripts.append(transcript)
     # None, not [], so an array of other JSON still reaches the later parsers.
-    return transcripts or None
+    return _bundle([_attempt(_try_chatgpt_json, convo) for convo in data])
 
 
 def _try_slack_json(data) -> Optional[str]:
@@ -1034,6 +1077,7 @@ def _try_slack_json(data) -> Optional[str]:
     messages = []
     seen_users = {}
     last_role = None
+    has_timestamp = False
     for item in data:
         if not isinstance(item, dict) or item.get("type") != "message":
             continue
@@ -1061,11 +1105,15 @@ def _try_slack_json(data) -> Optional[str]:
         last_role = seen_users[user_id]
         # Prefix with speaker ID so the original author is preserved
         messages.append((seen_users[user_id], f"[{user_id}] {text}"))
-    if len(messages) >= 2:
-        _record("speaker_role_assignment")
-        _record("synthesized_marker")
-        return _messages_to_transcript(messages) + _SLACK_PROVENANCE_FOOTER
-    return None
+        has_timestamp = has_timestamp or isinstance(item.get("ts"), str)
+    # Slack writes one file per channel and day, so one message is common. Its
+    # "ts" tells a lone one from other JSON with a "type": "message".
+    transcript = _transcript(messages, known_format=has_timestamp)
+    if transcript is None:
+        return None
+    _record("speaker_role_assignment")
+    _record("synthesized_marker")
+    return transcript + _SLACK_PROVENANCE_FOOTER
 
 
 def _try_continue_json(data) -> Optional[str]:
@@ -1125,9 +1173,12 @@ def _try_continue_json(data) -> Optional[str]:
             # System and other roles are not filed.
             _record("conversations.content_block_drop")
 
-    if len(messages) >= 2:
-        return _messages_to_transcript(messages)
-    return None
+    # Without a sessionId a short "history" could belong to any program, and an
+    # item this parser could not read is not an empty session.
+    return _transcript(
+        messages,
+        known_format=isinstance(data.get("sessionId"), str) and bool(messages or not history),
+    )
 
 
 def _extract_content(content, tool_use_map: dict = None) -> str:

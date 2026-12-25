@@ -696,14 +696,13 @@ def test_gemini_jsonl_skips_message_update():
     assert "input" not in result
 
 
-def test_gemini_jsonl_too_few_messages():
-    """Mirror codex/claude_code behavior: < 2 conversational messages = None."""
+def test_gemini_jsonl_single_message():
+    """The session_metadata line identifies the format, so one message is enough."""
     lines = [
         json.dumps({"type": "session_metadata"}),
         json.dumps({"type": "user", "content": [{"text": "only one msg"}]}),
     ]
-    result = _try_gemini_jsonl("\n".join(lines))
-    assert result is None
+    assert _try_gemini_jsonl("\n".join(lines)) == "> only one msg\n"
 
 
 def test_gemini_jsonl_multi_block_content():
@@ -1117,8 +1116,9 @@ def test_claude_ai_privacy_export_per_conversation():
 
 
 def test_claude_ai_privacy_export_skips_empty_conversations():
-    """Conversations with <2 messages are skipped."""
+    """A conversation without messages is skipped; one with a single message is kept."""
     data = [
+        {"chat_messages": []},
         {
             "chat_messages": [
                 {"role": "human", "content": "lonely message"},
@@ -1131,10 +1131,7 @@ def test_claude_ai_privacy_export_skips_empty_conversations():
             ],
         },
     ]
-    result = _try_claude_ai_json(data)
-    assert result is not None
-    assert "lonely message" not in result
-    assert "> Q1" in result
+    assert _try_claude_ai_json(data) == "> lonely message\n\n\n> Q1\nA1\n"
 
 
 # ── _try_chatgpt_json ─────────────────────────────────────────────────
@@ -1215,7 +1212,7 @@ def test_chatgpt_json_fallback_root():
     assert result is not None
 
 
-def test_chatgpt_json_too_few_messages():
+def test_chatgpt_json_single_message():
     data = {
         "mapping": {
             "root": {
@@ -1233,8 +1230,7 @@ def test_chatgpt_json_too_few_messages():
             },
         }
     }
-    result = _try_chatgpt_json(data)
-    assert result is None
+    assert _try_chatgpt_json(data) == "> Only one\n"
 
 
 # ── _try_chatgpt_export_json_split ────────────────────────────────────
@@ -1332,7 +1328,7 @@ def test_chatgpt_export_array_yields_none_when_every_conversation_is_empty():
                     "parent": "root",
                     "message": {
                         "author": {"role": "user"},
-                        "content": {"parts": ["only one turn"]},
+                        "content": {"parts": []},
                     },
                     "children": [],
                 },
@@ -2328,14 +2324,13 @@ def test_pi_jsonl_skips_tool_results():
     assert "tool output" not in result
 
 
-def test_pi_jsonl_under_two_messages_returns_none():
-    """A session with fewer than 2 captured turns is not considered valid."""
+def test_pi_jsonl_single_message():
+    """The session header identifies the format, so one message is enough."""
     lines = [
         json.dumps({"type": "session", "version": "1"}),
         json.dumps({"type": "message", "message": {"role": "user", "content": "Q"}}),
     ]
-    result = _try_pi_jsonl("\n".join(lines))
-    assert result is None
+    assert _try_pi_jsonl("\n".join(lines)) == "> Q\n"
 
 
 def test_pi_jsonl_invalid_lines_skipped():
