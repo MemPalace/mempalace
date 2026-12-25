@@ -14,7 +14,7 @@ mempalace mine ~/projects/myapp
 
 Each file is split into drawers of up to 800 characters (`chunk_size`), tagged with a wing (project name) and room (topic). A file under 50 characters (`min_chunk_size`) is skipped. Rooms are auto-detected from your folder structure during `mempalace init`.
 
-Neighbouring drawers from one file overlap: each starts with about the last 100 characters of the one before, so text near a cut keeps some context on both sides. Both can match the same search, which looks like a duplicate but is not one. [`chunk_overlap`](/guide/configuration#global-config) sets the length. `0` turns the overlap off, but then a last piece of a file under 50 characters is not stored.
+Neighbouring drawers from one file overlap: each starts with about the last 100 characters of the one before, so text near a cut keeps some context on both sides. Both can match the same search, which looks like a duplicate but is not one. [`chunk_overlap`](/guide/configuration#global-config) sets the length. `0` turns the overlap off.
 
 Options:
 ```bash

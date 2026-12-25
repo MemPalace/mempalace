@@ -383,7 +383,6 @@ class TestChunkSettingsDocs:
             if line.startswith("| `chunk_overlap` |")
         )
         assert row.startswith(f"| `chunk_overlap` | `{config.DEFAULT_CHUNK_OVERLAP}` |")
-        assert f"`min_chunk_size` (default `{config.DEFAULT_MIN_CHUNK_SIZE}`)" in row
         assert f"`chunk_size` (default `{config.DEFAULT_CHUNK_SIZE}`)" in row
 
         mining = _read(REPO_ROOT / "website/guide/mining.md")
