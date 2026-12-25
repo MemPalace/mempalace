@@ -8,6 +8,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Upgrade every hook install together.** Conversation and project re-mines
+  now write only the drawers that changed and keep each source's
+  `chunk_total`, snapshot and completion state in one record per source
+  (`source_state.sqlite3` in the palace directory) instead of on every drawer
+  (#3055). A drawer whose text and metadata are unchanged is not rewritten,
+  so it keeps its old per-row `source_fingerprint`, `chunk_total`, `filed_at`
+  and `authored_at`. An older binary reads those per-row stamps: for a
+  source that was touched but not changed, they name an older snapshot than
+  the file on disk, so it re-mines the source once as a snapshot mismatch.
+  For an edited source it sees the kept drawers' old stamps next to the
+  rewritten ones, reads an incomplete set and re-files once. Either way that
+  is one redundant re-file, never data loss. `file_already_mined`,
+  `prefetch_mined_set` and `prefetch_complete_mtimes` read the palace's
+  record for project and conversation sources even when called without
+  `source_state`; only a collection whose palace path is unknown falls back
+  to the per-row stamps, and then reads such a source as not mined. Other
+  producers (the format miner) keep no record, so their checks never open
+  `source_state.sqlite3`. `mempalace_delete_by_source` also deletes the
+  source's records.
+- **Each record is bound to the drawer text it proves.** Every drawer a
+  project or conversation re-mine writes now carries `text_sha256`, the
+  SHA-256 of its text, and a complete record stores a digest of those
+  hashes, each bound to its drawer's chunk index, line range and content
+  date. Unlike the `content_sha256` key an earlier draft wrote and nobody
+  read, this one has a reader: the mined-set checks fold the same digest
+  from the metadata they already scan and trust the record only when it
+  matches. Restoring
+  `chroma.sqlite3` from a backup without `source_state.sqlite3` therefore no
+  longer leaves a file's edited text unindexed, nor moved text indexed at
+  its old chunk index or line range: the rolled-back drawers no longer match
+  their record and the next mine files the file again. A
+  record without a digest (backfilled from drawers filed before records)
+  never decides alone; the per-row stamps do, as before, so an existing
+  palace is not rewritten to add the hash. A drawer filed before the hash
+  gets it as a one-key metadata update only when its file is re-filed anyway.
+
+
+### Performance
+
+- **A re-mine writes only the drawers that changed (#3055).** New drawers are
+  added. Drawers whose text changed are rewritten, a conversation
+  transcript's after its prior text is journaled. Drawers whose metadata
+  changed get a metadata-only update; a difference only in the file-wide
+  stamps (`filed_at`, `authored_at`, `added_by`, `source_mtime`,
+  `source_fingerprint`, `transforms`, `source_encoding`) is not a change.
+  Unchanged drawers are not written at all. A touched but unchanged source
+  now re-mines with zero Chroma writes, so the post-mine `quick_check` and
+  the conversation miner's hallway recompute are skipped; the project miner
+  recomputes hallways on every mine, as before. A project file keeps its
+  closets, LLM-generated ones included, unless its drawers changed, or the
+  first drawer's date or line range (the one a closet pointer quotes) did,
+  and they are rebuilt before its record says it is mined. A kept drawer
+  whose stored `source_mtime` or `chunk_total` is not a number gets fresh
+  stamps, so its source does not read as unfiled on every mine. A project
+  file whose `content_date` falls back to its mtime still gets a metadata
+  update when touched to another day, because that date really changed, and its closets are rebuilt
+  with it, since their pointers quote that date.
+- **Unchanged drawers keep their original `authored_at` and `filed_at` on
+  re-mine.** A re-mine no longer restamps drawers whose text did not change,
+  so within one transcript those values can now differ from drawer to
+  drawer. The ranking tie-break and the Layer 1 wake-up read them per drawer.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
