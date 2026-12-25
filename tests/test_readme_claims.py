@@ -371,6 +371,27 @@ class TestNoUnlistedTools:
         assert sorted(listed) == sorted(_tools_dict_keys())
 
 
+class TestChunkSettingsDocs:
+    """The guides state the chunk defaults the miner uses."""
+
+    def test_guides_state_the_chunk_defaults(self):
+        from mempalace import config
+
+        row = next(
+            line
+            for line in _read(REPO_ROOT / "website/guide/configuration.md").splitlines()
+            if line.startswith("| `chunk_overlap` |")
+        )
+        assert row.startswith(f"| `chunk_overlap` | `{config.DEFAULT_CHUNK_OVERLAP}` |")
+        assert f"`min_chunk_size` (default `{config.DEFAULT_MIN_CHUNK_SIZE}`)" in row
+        assert f"`chunk_size` (default `{config.DEFAULT_CHUNK_SIZE}`)" in row
+
+        mining = _read(REPO_ROOT / "website/guide/mining.md")
+        assert f"up to {config.DEFAULT_CHUNK_SIZE} characters (`chunk_size`)" in mining
+        assert f"under {config.DEFAULT_MIN_CHUNK_SIZE} characters (`min_chunk_size`)" in mining
+        assert f"the last {config.DEFAULT_CHUNK_OVERLAP} characters" in mining
+
+
 # ---------------------------------------------------------------------------
 # 4. Closets collection exists — palace.py has get_closets_collection()
 # ---------------------------------------------------------------------------
