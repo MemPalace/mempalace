@@ -33,7 +33,7 @@ mempalace init .                     # initialize from the current directory
 |---------|------------------------------------------------------------------------------|
 | `<dir>` | **Required.** Project directory to scan. Pass `.` for the current directory. |
 | `--yes` | Auto-accept all detected entities                                            |
-| `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
+| `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~80 MB download), `embeddinggemma2` or `openai-compat` |
 
 What it does:
 
@@ -262,13 +262,14 @@ Run hook logic for Claude Code / Codex integration.
 ```bash
 mempalace hook run --hook stop --harness claude-code
 mempalace hook run --hook precompact --harness claude-code
+mempalace hook run --hook session-end --harness claude-code
 mempalace hook run --hook session-start --harness codex
 ```
 
 | Option | Values | Description |
 |--------|--------|-------------|
-| `--hook` | `session-start`, `stop`, `precompact` | Hook name |
-| `--harness` | `claude-code`, `codex` | Harness type |
+| `--hook` | `session-start`, `stop`, `session-end`, `precompact` | Hook name |
+| `--harness` | `claude-code`, `codex`, `dsh` | Harness type |
 
 ## `mempalace instructions`
 

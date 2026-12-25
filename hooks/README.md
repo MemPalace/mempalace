@@ -25,11 +25,11 @@ the interpreter, so keep the four scripts together.
 
 | Hook | When It Fires | What Happens |
 |------|--------------|-------------|
-| **Save Hook** | Every 15 human messages | Auto-mines transcript (tool output included), then blocks the AI to save topics/decisions/quotes |
+| **Save Hook** | Every 15 human messages | Saves a diary checkpoint and mines the transcript (tool output included), without blocking the AI |
 | **SessionEnd Hook** | Clean session exit | Backgrounds a final transcript mine (when a transcript exists) so short sessions aren't lost; returns immediately so teardown is never delayed. A lightweight diary checkpoint is written in the detached child. |
-| **PreCompact Hook** | Right before context compaction | Auto-mines transcript, then emergency save — forces the AI to save EVERYTHING before losing context |
+| **PreCompact Hook** | Right before context compaction | Mines the transcript; never blocks compaction |
 
-**Two-layer capture:** Hooks auto-mine the JSONL transcript directly into the palace (capturing raw tool output — Bash results, search findings, build errors). They also block the AI with a reason message telling it to save verbatim tool output and key context. Belt and suspenders — tool output gets stored even if the AI summarizes instead of quoting.
+The hooks mine the JSONL transcript directly into the palace, so raw tool output (Bash results, search findings, build errors) is stored without the AI having to repeat it. With `hooks.silent_save` set to `false` in `~/.mempalace/config.json`, the Save Hook also blocks the AI with a message asking it to file verbatim tool output and key context.
 
 ## Install — Claude Code
 
@@ -129,9 +129,9 @@ behavior. `mempalace hook run` owns that:
 - **`MEMPAL_PYTHON`** — Interpreter used by every hook wrapper, legacy and plugin. Resolution (`mempal_hook_run.sh`): `$MEMPAL_PYTHON`, then `mempalace` on `PATH`, then `python3`, then `python`, taking the first that can import mempalace. When none can, the legacy hooks print `{}` and exit 0; the Claude Code and Codex plugin hooks exit 1 so the harness reports the failure.
 - **`MEMPAL_VERBOSE`** — No longer read by the legacy Stop wrapper. To have the Stop hook block and ask the AI to save instead of saving silently, set `hooks.silent_save` to `false` in `~/.mempalace/config.json`.
 
-### Disabling Auto-Save (Silent Mode)
+### Disabling Auto-Save
 
-To keep hooks installed but disable auto-save blocking entirely, set `hooks.auto_save` to `false` in your config:
+To keep the hooks installed but stop them saving, set `hooks.auto_save` to `false` in your config:
 
 **Option 1 — config file** (`~/.mempalace/config.json`):
 ```json
@@ -147,7 +147,7 @@ To keep hooks installed but disable auto-save blocking entirely, set `hooks.auto
 export MEMPALACE_HOOKS_AUTO_SAVE=false
 ```
 
-When disabled, both the stop hook and precompact hook pass through without blocking. You can still save manually with `mempalace mine <dir> --mode convos`.
+When disabled, the stop, session-end and precompact hooks do nothing. You can still save manually with `mempalace mine <dir> --mode convos`.
 
 ### mempalace CLI
 
@@ -162,9 +162,11 @@ The legacy wrappers find `mempal_hook_run.sh` next to themselves, so they work w
 
 ## How It Works (Technical)
 
-`mempal_save_hook.sh` and `mempal_precompact_hook.sh` forward the harness
-JSON on stdin to `mempalace hook run --hook stop` or `--hook precompact`
-through `mempal_hook_run.sh`.
+`mempal_save_hook.sh`, `mempal_session_end_hook.sh` and
+`mempal_precompact_hook.sh` forward the harness JSON on stdin to
+`mempalace hook run --hook stop`, `--hook session-end` or `--hook precompact`
+through `mempal_hook_run.sh`. The SessionEnd wrapper does so in the
+background.
 The Python command counts messages, mines the transcript file (not its
 parent directory) behind a per-file PID guard, and applies write-routing.
 Prefer the plugin in `.claude-plugin/`, which calls the same command.
@@ -215,4 +217,4 @@ This only needs to be done once — after that, the hooks auto-mine each session
 
 ## Cost
 
-**Zero extra tokens.** The hooks notify the AI that saves happened in the background — the AI doesn't need to write anything in the chat. All filing is handled automatically. Previous versions asked the AI to write diary entries and drawer content in the chat window, which cost ~$1/session in retransmitted tokens.
+**No extra tokens by default.** The AI doesn't need to write anything in the chat. All filing is handled automatically. Previous versions asked the AI to write diary entries and drawer content in the chat window, which cost ~$1/session in retransmitted tokens.

@@ -107,7 +107,7 @@ def main():
         help=(
             "Embedding model to record in config.json for this palace. "
             "embeddinggemma is multilingual (~300 MB download); minilm is "
-            "English-only (~30 MB). Left unset, the configured or default model applies."
+            "English-only (~80 MB). Left unset, the configured or default model applies."
         ),
     )
     p_init.add_argument(

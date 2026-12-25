@@ -210,9 +210,19 @@ messages between machines.
   server is running it owns the palace's writer lease, so the CLI (and the
   save hooks, which spawn it) automatically detect the live server and hand
   the mine to it over HTTP instead of being refused. This needs nothing from
-  you — the server records its endpoint under `~/.mempalace/server/` at
-  startup. Set `MEMPALACE_HUB_FORWARD=0` to force direct mines (they will be
-  refused while the server holds the lease).
+  you when they run under the same user account as the server — it records its
+  endpoint under that account's `~/.mempalace/server/` at startup. Set
+  `MEMPALACE_HUB_FORWARD=0` to force direct mines (they will be refused while
+  the server holds the lease).
+- **A server under its own account is not found by other users' clients.**
+  Local clients look for the record in their own home directory. When the
+  server runs as a dedicated user (the systemd template's `mempalace` user) or
+  in a container, the CLI, save hooks and stdio `mempalace-mcp` servers of
+  other users on the same machine do not see it: they open whatever palace
+  their own configuration names, normally one in their home directory, and
+  what they save there does not reach the server. Connect those
+  users' MCP clients to the server's `/mcp` URL with the token, as in
+  [step 4](#_4-connect-a-client).
 - **Which directories the hub mines.** A mine files every readable file under
   its source as drawers that search returns verbatim, so the source decides
   what a caller can read. `mempalace_mine` never mines MemPalace's own data:

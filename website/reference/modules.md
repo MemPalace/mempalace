@@ -37,7 +37,9 @@ mempalace/
 │   └── convomem_bench.py      ← ConvoMem runner
 ├── hooks/                     ← Claude Code auto-save hooks
 │   ├── mempal_save_hook.sh    ← save every N messages
-│   └── mempal_precompact_hook.sh ← emergency save
+│   ├── mempal_session_end_hook.sh ← save when a session exits
+│   ├── mempal_precompact_hook.sh ← save before compaction
+│   └── mempal_hook_run.sh     ← finds the interpreter for the three above
 ├── examples/                  ← usage examples
 │   ├── basic_mining.py
 │   ├── convo_import.py

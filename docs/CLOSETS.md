@@ -59,8 +59,8 @@ Query → vector search over mempalace_drawers (the floor; see the fallback belo
     (0.40 / 0.25 / 0.15 / 0.08 / 0.04 off the distance for the top five
      closet ranks; closets with cosine distance > 1.5 give no boost)
          ↓
-    boosted hits are re-rendered from their source file: the drawer with the
-    most query-term overlap, plus its neighbours on each side
+    boosted hits keep their own drawer text; the chunks on either side of it
+    are attached as `context`
          ↓
     BM25 hybrid re-rank (vector 0.6 / BM25 0.4 by default; configurable)
          ↓
@@ -69,7 +69,7 @@ Query → vector search over mempalace_drawers (the floor; see the fallback belo
 
 The boost is keyed by **source file**, not by the drawer IDs in the pointer lines. Search does not follow the `→drawer_id` pointers.
 
-Every hit carries `matched_via`: `"drawer"` for a plain vector hit, `"drawer+closet"` when a closet boosted it. Boosted hits also carry `closet_boost` and a `closet_preview` field showing the closet line that matched. `similarity` is always the raw vector score; the boost changes only the ordering (`effective_distance`, on the cosine scale whatever metric the palace uses).
+Every hit carries `matched_via`: `"drawer"` for a plain vector hit, `"drawer+closet"` when a closet boosted it. Boosted hits also carry `closet_boost` and a `closet_preview` field showing the closet line that matched. When the source file has more than one drawer, they also carry `drawer_index`, `total_drawers` and `context` (the neighbouring chunks, cut at 10,000 characters). `text` is always the matched drawer, verbatim. `similarity` is always the raw vector score; the boost changes only the ordering (`effective_distance`, on the cosine scale whatever metric the palace uses).
 
 With no closets (palace created before this feature, or a conversation-only palace), search is plain drawer search plus the BM25 re-rank. Closets are created on the next project mine.
 
@@ -96,7 +96,7 @@ Closet functions live in `mempalace.palace` (`mempalace/palace/collection.py` an
 
 The closet boost lives in `mempalace.searcher` (`mempalace/searcher/`):
 - `_closet_boosts()` (`query.py`) — query closets, keep the best rank per source file
-- `_enrich_closet_hits()` (`candidates.py`) — re-render boosted hits from their source file's drawers
+- `_enrich_closet_hits()` (`candidates.py`) — attach neighbouring chunks to boosted hits, leaving their `text` as stored
 - `_extract_drawer_ids_from_closet()` (`filters.py`) — parse `→drawer_a,drawer_b` pointers out of a closet document (search does not currently use it)
 
 Note: only the project miner (`miner.py::process_file`) and diary ingest (`diary_ingest.py`) build closets today. Conversation-mined wings (Claude Code JSONL, ChatGPT export, etc.) get no closet boost and are searched through their drawers only.
