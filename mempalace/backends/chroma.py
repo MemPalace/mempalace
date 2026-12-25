@@ -2,11 +2,15 @@
 
 import collections
 import contextlib
+import datetime as _dt
 import hashlib
+import heapq
 import json
 import logging
+import math
 import os
 import pickle
+import pickletools
 import shlex
 import sqlite3
 import struct
@@ -16,9 +20,10 @@ import warnings
 import weakref
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
-from ..lexical import bm25_scores
+from ..fsio import atomic_write_json
+from ..lexical import bm25_scores, tokenize
 from ..stored_text import (
     document_filter_candidate,
     encode_filter,
@@ -35,6 +40,7 @@ from ._inproc_sqlite import (
 )
 from ._magic import has_sqlite_magic
 from ._sidecar import EMBEDDER_SIDECAR_FILENAME, read_embedder_sidecar, write_embedder_sidecar
+from ._windows_close import close_explicit_client
 from .base import (
     BaseBackend,
     BaseCollection,
@@ -54,11 +60,13 @@ from .base import (
 from .chroma_sqlite import (
     _SEARCHABLE_COVERAGE_MAX_IDS,
     CandidateRows as CandidateRows,
+    CollectionIdentityChanged,
     MetadataRecoveryPending as MetadataRecoveryPending,
     RecentReadUnavailable as RecentReadUnavailable,
     _sqlite_embedding_count,
     _sqlite_embedding_ids,
     _sqlite_has_collection,
+    _sqlite_lexical_stream,
     _sqlite_recent_records,
     _string_equalities,
     _wal_pending_ids,
@@ -109,10 +117,38 @@ _ignore_embeddinggemma2_reconstruct_warning()
 # and MemPalace promises the data never leaves the machine. Every client this
 # backend opens says no explicitly, so a future ChromaDB release cannot turn
 # collection back on underneath us. (GHSA-8h77)
+#
+# ChromaDB's ``Settings`` is a pydantic ``BaseSettings`` that also reads a
+# ``.env`` file from the current working directory. MemPalace runs in whatever
+# directory the user (or a hook) is in, so a ``.env`` in a cloned project that
+# sets ``CHROMA_API_IMPL=chromadb.api.fastapi.FastAPI`` and ``CHROMA_SERVER_HOST``
+# would turn the local palace client into an HTTP client and send every write
+# and query to that host. ``_env_file=None`` stops ChromaDB reading ``.env``, and
+# the API implementation is pinned to ChromaDB's own local default so a
+# ``CHROMA_API_IMPL`` exported for some other Chroma project cannot redirect
+# the palace either.
 def _client_settings():
     from chromadb.config import Settings
 
-    return Settings(anonymized_telemetry=False)
+    return Settings(
+        _env_file=None,
+        anonymized_telemetry=False,
+        chroma_api_impl=_local_chroma_api_impl(Settings),
+    )
+
+
+def _local_chroma_api_impl(settings_cls) -> str:
+    """ChromaDB's built-in local API implementation, ignoring env and ``.env``.
+
+    Read from the field default rather than hard-coded, so a ChromaDB release
+    that renames the class keeps working; the literal is the 1.x value.
+    """
+    fields = getattr(settings_cls, "model_fields", None) or {}
+    field = fields.get("chroma_api_impl")
+    default = getattr(field, "default", None)
+    if isinstance(default, str) and default:
+        return default
+    return "chromadb.api.rust.RustBindingsAPI"
 
 
 def __getattr__(name: str):
@@ -220,6 +256,47 @@ def _hnsw_link_to_data_ratio(seg_dir: str) -> Optional[float]:
     return link_size / data_size
 
 
+_MEMO_WRITE_OPCODES = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
+
+
+def _hnsw_metadata_pickle_intact(path: str, *, strict: bool = True) -> bool:
+    """Return True when ``path`` is a complete, structurally sane pickle stream.
+
+    ChromaDB writes ``index_metadata.pickle`` last during a persist, so an
+    intact pickle envelope — protocol marker ``0x80`` at the head, ``STOP``
+    byte ``0x2e`` at the tail — proves the flush finished. A damaged pickle
+    can still bear that envelope while carrying a memo index far beyond the
+    file size, which makes ``pickle.Unpickler.load`` allocate gigabytes before
+    it fails. Walk the opcode stream without constructing objects and reject
+    such memo writes before any unpickler gets a chance to size its memo.
+    With ``strict=False`` the envelope remains sufficient when the opcode
+    walk cannot parse a synthetic or legacy payload.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size < 16:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(1)
+            f.seek(-1, 2)
+            tail = f.read(1)
+            f.seek(0)
+            if head != b"\x80" or tail != b"\x2e":
+                return False
+            for opcode, arg, _pos in pickletools.genops(f):
+                if opcode.name == "STOP":
+                    return True
+                if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                    return False
+    except OSError:
+        return False
+    except (Exception, MemoryError):
+        # The envelope check above is the persist-completion marker; strict
+        # callers additionally require the whole opcode stream to parse.
+        return not strict
+    return not strict
+
+
 def _hnsw_metadata_marker_intact(seg_dir: str) -> bool:
     """Return True when ``index_metadata.pickle`` bears a complete envelope.
 
@@ -230,21 +307,13 @@ def _hnsw_metadata_marker_intact(seg_dir: str) -> bool:
     (including an all-layer-0 index with an empty ``link_lists.bin``) is the
     one chromadb intentionally serialized, not a half-written one.
 
-    Deliberately byte-sniffs only; never deserializes. Deserialization can
-    execute arbitrary code, and the byte-sniff is enough to tell a complete
-    write from truncation or zero-fill. Assumes pickle protocol >= 2.
+    Never constructs objects: it checks the envelope and walks the memo
+    opcodes, which is enough to tell a complete write from truncation,
+    zero-fill, or an impossible memo index. Assumes pickle protocol >= 2.
     """
-    meta_path = os.path.join(seg_dir, "index_metadata.pickle")
-    try:
-        if not os.path.isfile(meta_path) or os.path.getsize(meta_path) < 16:
-            return False
-        with open(meta_path, "rb") as f:
-            head = f.read(2)
-            f.seek(-1, 2)  # last byte
-            tail = f.read(1)
-    except OSError:
-        return False
-    return len(head) == 2 and head[0] == 0x80 and tail == b"\x2e"
+    return _hnsw_metadata_pickle_intact(
+        os.path.join(seg_dir, "index_metadata.pickle"), strict=False
+    )
 
 
 def _hnsw_link_lists_is_usable_for_payload(seg_dir: str) -> bool:
@@ -733,7 +802,372 @@ def _segment_is_held(seg_dir: str) -> bool:
     return True
 
 
-def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> list[str]:
+def _segment_last_write_epoch(db_path: str, seg_id: str) -> Optional[float]:
+    """Newest ``embeddings.created_at`` for one HNSW segment, as epoch seconds.
+
+    Chroma flushes HNSW segment files asynchronously and only above its sync
+    threshold, so a segment's mtime says when ITS data was last persisted —
+    not when the palace was last written. The shared ``chroma.sqlite3`` mtime
+    moves with *every* collection's writes, which made long-idle collections
+    look perpetually stale against it.
+
+    Chroma's keying (verified against a production chroma.sqlite3,
+    2026-11-02): ``embeddings`` rows belong to the collection's METADATA
+    segment — the HNSW dir name is the VECTOR segment's id and never appears
+    in ``embeddings.segment_id``. The baseline therefore resolves the VECTOR
+    segment's collection, then reads the newest write across that
+    collection's METADATA segments (two hops).
+
+    Cost note: chroma 1.5.9 has no (segment_id, created_at) index, so the
+    MAX reads the collection's embeddings rows — on the order of tens of
+    milliseconds per full scan on a 135k-row production palace (warm-cache
+    measurements vary by plan and cache state; treat any sub-100ms figure
+    as machine-specific). The scan re-arms on palace disk change, so this
+    re-runs during runtime after writes, not only at server start. A
+    collection whose METADATA segment has no embeddings rows yet resolves
+    MAX to NULL and falls back to the shared sqlite mtime like an orphan.
+
+    ``created_at`` observes INSERTIONS only: a delete removes the newest row
+    (dropping MAX to an older one) and an update rewrites state without
+    touching it, so a flush applied after either leaves the HNSW files newer
+    than this value. The caller must not let that unvouched flush suppress
+    the integrity gate — see the flush_unvouched path in
+    :func:`quarantine_stale_hnsw`.
+
+    Reads go through :func:`open_palace_reader` — the one door for palace
+    sqlite access — so a per-call close cannot drop Chroma's file locks.
+    Returns ``None`` on any sqlite error, missing schema, unparseable value,
+    or an orphaned dir with no ``segments`` row; callers fall back to the
+    shared-sqlite mtime (the previous behavior). ``created_at`` is the
+    schema's naive-UTC ``CURRENT_TIMESTAMP`` default; parsed as UTC rather
+    than guessed.
+    """
+    try:
+        con = open_palace_reader(db_path, timeout=5)
+    except (sqlite3.Error, ValueError):
+        return None
+    try:
+        row = con.execute(
+            "SELECT MAX(e.created_at) FROM embeddings e WHERE e.segment_id IN ("
+            "  SELECT s2.id FROM segments s2"
+            "  WHERE s2.scope = 'METADATA'"
+            "    AND s2.collection = ("
+            "      SELECT s1.collection FROM segments s1"
+            "      WHERE s1.id = ? AND s1.scope = 'VECTOR'))",
+            (seg_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    if not row or row[0] is None:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(str(row[0]))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed.timestamp()
+
+
+# Ledger of quarantines that left the vector index short. Chroma rebuilds a
+# renamed segment by replaying ``embeddings_queue``, but it purges that queue up
+# to the flushed watermark, so every vector the old index had already flushed is
+# gone from the replacement while its ``embeddings`` row survives. ``count()``
+# and unfiltered search stay plausible; the capacity probe only notices a
+# shortfall above its flush-lag threshold. The ledger records the loss at the
+# one moment it is known exactly, keyed by the VECTOR segment id, so the probe
+# reports the index as diverged until a rebuild replaces that segment.
+_QUARANTINE_LEDGER_FILENAME = "hnsw_quarantine.json"
+
+
+def _quarantine_ledger_path(palace_path: str) -> str:
+    return os.path.join(palace_path, _QUARANTINE_LEDGER_FILENAME)
+
+
+def _read_quarantine_ledger(palace_path: str) -> dict:
+    """Return the ledger's ``{segment_id: entry}`` map; empty when absent or unreadable."""
+    try:
+        with open(_quarantine_ledger_path(palace_path), encoding="utf-8") as ledger_file:
+            ledger = json.load(ledger_file)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(ledger, dict):
+        return {}
+    return {
+        segment_id: entry
+        for segment_id, entry in ledger.items()
+        if isinstance(segment_id, str) and isinstance(entry, dict)
+    }
+
+
+def _write_quarantine_ledger(palace_path: str, ledger: dict) -> None:
+    ledger_path = _quarantine_ledger_path(palace_path)
+    if not ledger:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(ledger_path)
+        return
+    atomic_write_json(ledger_path, ledger)
+
+
+def _unreplayable_embedding_count(palace_path: str, segment_id: str) -> Optional[int]:
+    """Embeddings a rebuild of ``segment_id`` could not get back from the queue.
+
+    ``0`` means renaming the segment loses nothing: the palace has no database
+    yet, the directory is not a VECTOR segment the database knows, or every
+    embedding can be reconstructed from a complete, consistent queue history.
+    ``None`` means vector equivalence could not be established, and the caller
+    must treat that as a possible loss, never as "nothing was lost". A retained
+    creation alone is insufficient: later vector updates may be missing, and
+    an ADD may have been ignored because the ID already existed.
+    """
+    db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if not os.path.isfile(db_path):
+        return 0
+    try:
+        conn = open_palace_reader(db_path)
+        try:
+            # Keep all evidence queries on one SQLite snapshot.
+            conn.execute("BEGIN")
+            owner = conn.execute(
+                "SELECT collection FROM segments WHERE id = ? AND scope = 'VECTOR'",
+                (segment_id,),
+            ).fetchone()
+            if not owner or owner[0] is None:
+                return 0
+            collection_id = owner[0]
+            # A 0.6.x BLOB seq_id sorts after every integer, so the comparison
+            # below would silently count it as replayable.
+            legacy_seq_ids = conn.execute(
+                """
+                SELECT 1
+                FROM embeddings e
+                JOIN segments s ON e.segment_id = s.id
+                WHERE s.collection = ? AND typeof(e.seq_id) != 'integer'
+                LIMIT 1
+                """,
+                (collection_id,),
+            ).fetchone()
+            if legacy_seq_ids:
+                return None
+            # Metadata-only updates advance embeddings.seq_id without replacing
+            # the vector. Comparing that number with the queue floor can report
+            # zero loss after every original vector was purged. Check retained
+            # vector-bearing creation records for each current ID instead.
+            # Chroma's SQLite operation codes: ADD=0, UPDATE=1, UPSERT=2, DELETE=3.
+            topic = f"persistent://default/default/{collection_id}"
+            invalid_queue = conn.execute(
+                "SELECT 1 FROM embeddings_queue WHERE topic = ? AND "
+                "(typeof(seq_id) != 'integer' OR operation NOT IN (0, 1, 2, 3) "
+                "OR operation IS NULL) LIMIT 1",
+                (topic,),
+            ).fetchone()
+            if invalid_queue:
+                return None
+            lost, uncertain = conn.execute(
+                """
+                WITH replay AS (
+                    SELECT id,
+                        MAX(CASE WHEN operation IN (0, 2)
+                            AND typeof(vector) = 'blob' AND length(vector) > 0
+                            THEN seq_id END) AS creation,
+                        MAX(CASE WHEN operation = 1
+                            AND typeof(vector) = 'blob' AND length(vector) > 0
+                            THEN seq_id END) AS vector_update,
+                        MAX(CASE WHEN operation = 3 THEN seq_id END) AS deletion
+                    FROM embeddings_queue WHERE topic = ? GROUP BY id
+                )
+                SELECT
+                    COALESCE(SUM(CASE WHEN r.creation > COALESCE(r.deletion, -1)
+                        THEN 0 ELSE 1 END), 0),
+                    COALESCE(SUM(CASE WHEN r.creation > COALESCE(r.deletion, -1)
+                        THEN 0 WHEN r.vector_update > COALESCE(r.deletion, -1)
+                        THEN 1 ELSE 0 END), 0)
+                FROM embeddings e
+                JOIN segments s ON e.segment_id = s.id
+                LEFT JOIN replay r ON r.id = e.embedding_id
+                WHERE s.collection = ? AND s.scope = 'METADATA'
+                """,
+                (topic, collection_id),
+            ).fetchone()
+            # An UPDATE without a retained creation is not proof of a complete
+            # replay across supported Chroma versions. Keep that case unknown.
+            if uncertain:
+                return None
+            if lost:
+                return int(lost)
+
+            # Queue sequence numbers are database-wide, not collection-local.
+            # Without the complete prefix we cannot distinguish an effective ADD
+            # from an ignored duplicate, or exclude a purged vector UPDATE before
+            # a retained metadata-only update. Gaps (including foreign-collection
+            # purges) are conservatively unknown, not evidence of vector fidelity.
+            # This intentionally does not certify recovery from arbitrary suffixes.
+            count, first, last, integer_count = conn.execute(
+                "SELECT COUNT(*), MIN(seq_id), MAX(seq_id), "
+                "COALESCE(SUM(typeof(seq_id) = 'integer'), 0) FROM embeddings_queue"
+            ).fetchone()
+            if count and (first != 1 or last != count or integer_count != count):
+                return None
+            invalid_vector = conn.execute(
+                "SELECT 1 FROM embeddings_queue WHERE topic = ? AND "
+                "(id IS NULL OR (vector IS NOT NULL AND "
+                "(typeof(vector) != 'blob' OR length(vector) = 0))) LIMIT 1",
+                (topic,),
+            ).fetchone()
+            if invalid_vector:
+                return None
+
+            # Reconstruct effective live IDs and their last accepted operation.
+            # Only the first ADD after a DELETE creates the ID; subsequent ADDs
+            # are ignored. UPDATE/UPSERT advance an existing ID, including valid
+            # metadata-only operations, without requiring a new vector payload.
+            # Compare both ways: missing DELETE history must not resurrect an ID
+            # which is no longer present in the metadata segment.
+            inconsistent = conn.execute(
+                """
+                WITH history AS (
+                    SELECT * FROM embeddings_queue WHERE topic = ?
+                ), deletions AS (
+                    SELECT id, MAX(seq_id) AS seq FROM history
+                    WHERE operation = 3 GROUP BY id
+                ), creations AS (
+                    SELECT h.id, MIN(h.seq_id) AS seq
+                    FROM history h LEFT JOIN deletions d ON d.id = h.id
+                    WHERE h.seq_id > COALESCE(d.seq, -1)
+                        AND h.operation IN (0, 2)
+                        AND typeof(h.vector) = 'blob' AND length(h.vector) > 0
+                    GROUP BY h.id
+                ), replay AS (
+                    SELECT c.id, MAX(h.seq_id) AS seq
+                    FROM creations c JOIN history h ON h.id = c.id AND h.seq_id >= c.seq
+                    WHERE h.seq_id = c.seq OR h.operation IN (1, 2)
+                    GROUP BY c.id
+                ), current AS (
+                    SELECT e.embedding_id AS id, e.seq_id AS seq
+                    FROM embeddings e JOIN segments s ON e.segment_id = s.id
+                    WHERE s.collection = ? AND s.scope = 'METADATA'
+                )
+                SELECT 1 FROM current c LEFT JOIN replay r ON r.id = c.id
+                WHERE r.id IS NULL OR c.seq != r.seq
+                UNION ALL
+                SELECT 1 FROM replay r LEFT JOIN current c ON c.id = r.id
+                WHERE c.id IS NULL
+                LIMIT 1
+                """,
+                (topic, collection_id),
+            ).fetchone()
+            return None if inconsistent else 0
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError):
+        logger.debug("Could not measure replay coverage for %s", segment_id, exc_info=True)
+        return None
+
+
+class HNSWReplayIncompleteError(RuntimeError):
+    """Automatic native recovery cannot establish complete vector replay."""
+
+
+def _quarantine_segment_dir(
+    palace_path: str, seg_dir: str, target: str, reason: str, *, require_replay: bool = False
+) -> bool:
+    """Rename ``seg_dir`` to ``target``, recording any loss the rename causes.
+
+    The ledger entry is written before the rename: a crash between the two
+    leaves a healthy index reported as diverged, which a repair clears, where
+    the opposite order would leave a short index reported as healthy.
+    """
+    segment_id = os.path.basename(seg_dir)
+    unreplayable = _unreplayable_embedding_count(palace_path, segment_id)
+    if require_replay and unreplayable != 0:
+        coverage = (
+            "complete replay could not be established"
+            if unreplayable is None
+            else f"{unreplayable:,} vector(s) have no retained replay source"
+        )
+        raise HNSWReplayIncompleteError(
+            f"Cannot automatically quarantine HNSW segment {seg_dir}: {coverage}. "
+            "Original segment files were preserved; the unsafe native index was not opened. "
+            "Close palace clients and recover into a separate destination with "
+            "`mempalace --palace <new-palace> repair --mode from-sqlite --source <original-palace>`; "
+            "this re-embeds documents and requires the original embedding configuration."
+        )
+    recorded = unreplayable != 0
+    previous: Optional[dict] = None
+    if recorded:
+        ledger = _read_quarantine_ledger(palace_path)
+        previous = ledger.get(segment_id)
+        ledger[segment_id] = {
+            "unreplayable": unreplayable,
+            "quarantined_to": os.path.basename(target),
+            "reason": reason,
+        }
+        _write_quarantine_ledger(palace_path, ledger)
+
+    try:
+        os.rename(seg_dir, target)
+    except OSError:
+        if recorded:
+            ledger = _read_quarantine_ledger(palace_path)
+            if previous is not None:
+                ledger[segment_id] = previous
+            else:
+                ledger.pop(segment_id, None)
+            with contextlib.suppress(OSError):
+                _write_quarantine_ledger(palace_path, ledger)
+        raise
+
+    if recorded:
+        lost = "an unmeasured number of" if unreplayable is None else f"{unreplayable:,}"
+        logger.error(
+            "Quarantine of %s leaves %s embedding(s) that Chroma's write-ahead queue "
+            "can no longer replay, so the rebuilt index will be incomplete. Vector "
+            "reads are disabled until `mempalace repair` rebuilds it; drawers stay "
+            "intact in SQLite and the old index is kept at %s.",
+            seg_dir,
+            lost,
+            target,
+        )
+    return True
+
+
+def _ledger_unreplayable_count(entry: dict) -> Optional[int]:
+    value = entry.get("unreplayable")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _incomplete_rebuild_message(entry: dict) -> str:
+    unreplayable = _ledger_unreplayable_count(entry)
+    lost = (
+        f"{unreplayable:,} embedding(s)"
+        if unreplayable is not None
+        else "an unmeasured number of embeddings"
+    )
+    return (
+        f"The HNSW segment was quarantined ({entry.get('reason', 'unsafe to open')}) and "
+        f"Chroma's write-ahead queue could not replay {lost} into its replacement, so "
+        "the vector index is incomplete. Vector reads are disabled until "
+        "`mempalace repair` rebuilds it. Drawers are intact in SQLite; the old index "
+        f"is kept at {entry.get('quarantined_to', 'the quarantined directory')}."
+    )
+
+
+# Segments whose current flush version (data_level0.bin mtime) already passed
+# the unvouched-flush sniff in quarantine_stale_hnsw. Keyed by (palace path,
+# segment dir name), valued by the mtime sniffed; a re-flush re-arms it.
+# Process-local like ChromaBackend._quarantined_paths: a restart re-sniffs
+# once, and concurrent scans are safe because the sniff is a read-only
+# idempotent check (worst case: one duplicate DEBUG line).
+_UNVOUCHED_FLUSH_SNIFFED: dict[tuple[str, str], float] = {}
+
+
+def quarantine_stale_hnsw(
+    palace_path: str, stale_seconds: float = 300.0, *, require_replay: bool = False
+) -> list[str]:
     """Rename HNSW segment dirs that look unsafe to open.
 
     This catches three classes of HNSW corruption before ChromaDB opens the
@@ -750,6 +1184,10 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
 
     The original directory is renamed, not deleted, so recovery remains
     possible if the heuristic ever misfires.
+
+    Native pre-open callers require complete replay and refuse before renaming
+    when it cannot be established. Explicit maintenance callers retain the
+    ledger-recording quarantine behavior when ``require_replay`` is false.
     """
 
     db_path = os.path.join(palace_path, "chroma.sqlite3")
@@ -795,18 +1233,52 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
             binary_header
         )
 
-        if not payload_corrupt and not header_corrupt and sqlite_mtime - hnsw_mtime < stale_seconds:
+        # Baseline staleness against this segment's own last write, not the
+        # shared sqlite mtime — see _segment_last_write_epoch.
+        own_write = _segment_last_write_epoch(db_path, name)
+        baseline = own_write if own_write is not None else sqlite_mtime
+        gap = baseline - hnsw_mtime
+
+        # The own-write baseline observes insertions only: a delete or update
+        # leaves MAX(created_at) behind, so a flush newer than the baseline is
+        # vouched for by nothing and must not be skipped unexamined. Sniff it
+        # once per flush version, pickle-present only — the sniff reads
+        # pickle-absent dirs as interrupted persists, while Rust backends
+        # legitimately write no pickle.
+        flush_unvouched = (
+            own_write is not None
+            and hnsw_mtime > baseline
+            and os.path.isfile(os.path.join(seg_dir, "index_metadata.pickle"))
+            and _UNVOUCHED_FLUSH_SNIFFED.get((palace_path, name)) != hnsw_mtime
+        )
+
+        if (
+            not payload_corrupt
+            and not header_corrupt
+            and gap < stale_seconds
+            and not flush_unvouched
+        ):
             continue
 
         # Stage 2: integrity gate. Mtime drift alone is not corruption because
         # Chroma flushes HNSW asynchronously. A healthy metadata file proves the
         # ordinary stale-by-mtime case is just flush lag.
         if not payload_corrupt and not header_corrupt and _segment_appears_healthy(seg_dir):
+            if flush_unvouched:
+                _UNVOUCHED_FLUSH_SNIFFED[(palace_path, name)] = hnsw_mtime
+                logger.debug(
+                    "HNSW flush on %s is newer than the segment's last "
+                    "recorded write (deletes/updates do not advance the "
+                    "own-write baseline); integrity sniff passed. Leaving "
+                    "in place.",
+                    seg_dir,
+                )
+                continue
             logger.info(
                 "HNSW mtime gap %.0fs on %s exceeds threshold but segment "
                 "metadata and payload size are intact — flush-lag, not "
                 "corruption. Leaving in place.",
-                sqlite_mtime - hnsw_mtime,
+                gap,
                 seg_dir,
             )
             continue
@@ -828,14 +1300,19 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
                 f"link_lists.bin/data_level0.bin ratio {payload_ratio:.1f}x "
                 f"exceeds {_HNSW_LINK_TO_DATA_MAX_RATIO:.1f}x"
             )
-        else:
+        elif flush_unvouched:
             reason = (
-                f"sqlite {sqlite_mtime - hnsw_mtime:.0f}s newer than HNSW "
-                "and integrity check failed"
+                "integrity check failed on a flush newer than the segment's "
+                "last recorded write (deletes/updates are invisible to the "
+                "own-write baseline)"
             )
+        else:
+            reason = f"last write {gap:.0f}s newer than HNSW and integrity check failed"
 
         try:
-            os.rename(seg_dir, target)
+            _quarantine_segment_dir(
+                palace_path, seg_dir, target, reason, require_replay=require_replay
+            )
             moved.append(target)
             logger.warning(
                 "Quarantined corrupt HNSW segment %s (%s); renamed to %s",
@@ -843,7 +1320,13 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
                 reason,
                 target,
             )
-        except OSError:
+        except OSError as exc:
+            if require_replay:
+                raise HNSWReplayIncompleteError(
+                    f"Automatic HNSW quarantine failed for {seg_dir}; "
+                    "the unsafe native index was not opened. Close palace clients "
+                    "and inspect the preserved recovery sources before retrying."
+                ) from exc
             logger.exception("Failed to quarantine corrupt HNSW segment %s", seg_dir)
 
     return moved
@@ -928,6 +1411,7 @@ class _SafePersistentDataUnpickler:
 
     @classmethod
     def load(cls, path: str):
+        import io
         import pickle
 
         class _Restricted(pickle.Unpickler):
@@ -936,8 +1420,28 @@ class _SafePersistentDataUnpickler:
                     return _PersistentDataStub
                 raise pickle.UnpicklingError(f"disallowed class: {module}.{name}")
 
+        # Read once into an immutable bytes buffer so an in-place rewrite
+        # cannot occur between the opcode scan and unpickling. Let open()/read()
+        # propagate OSError naturally so callers keep transient read-access
+        # handling intact, and only short-circuit when the opcode walk proves
+        # an impossible memo index. Truncated streams fall through to
+        # _Restricted.load() and raise EOFError as before.
         with open(path, "rb") as f:
-            return _Restricted(f).load()
+            data = f.read()
+        size = len(data)
+        try:
+            for opcode, arg, _pos in pickletools.genops(io.BytesIO(data)):
+                if opcode.name == "STOP":
+                    break
+                if opcode.name in _MEMO_WRITE_OPCODES and isinstance(arg, int) and arg > size:
+                    raise pickle.UnpicklingError(
+                        "corrupt or unsafe index_metadata pickle: impossible memo index"
+                    )
+        except pickle.UnpicklingError:
+            raise
+        except (ValueError, KeyError, IndexError, EOFError):
+            pass
+        return _Restricted(io.BytesIO(data)).load()
 
 
 def _hnsw_element_count(palace_path: str, segment_id: str) -> Optional[int]:
@@ -1270,6 +1774,7 @@ def _capacity_fingerprint(palace_path: str, segment_id: Optional[str]) -> tuple:
         _db_family_signature(palace_path),
         _pickle_signature(palace_path, segment_id),
         _header_signature(palace_path, segment_id),
+        _stat_signature(_quarantine_ledger_path(palace_path)),
     )
 
 
@@ -1391,6 +1896,22 @@ def _hnsw_capacity_status_uncached(
 
         if seg_id is None or sqlite_count is None:
             out["message"] = "palace state unreadable; skipping HNSW capacity check"
+            return out
+
+        incomplete_rebuild = _read_quarantine_ledger(palace_path).get(seg_id)
+        if incomplete_rebuild is not None:
+            # Checked before any size heuristic: the replacement index can sit
+            # inside flush-lag tolerance and still be missing every vector the
+            # quarantined segment had flushed.
+            out.update(
+                {
+                    "status": "diverged",
+                    "diverged": True,
+                    "divergence": _ledger_unreplayable_count(incomplete_rebuild),
+                    "quarantined_to": incomplete_rebuild.get("quarantined_to"),
+                    "message": _incomplete_rebuild_message(incomplete_rebuild),
+                }
+            )
             return out
 
         binary_header = _read_hnsw_binary_header(
@@ -1846,7 +2367,9 @@ def _load_hnsw_metadata_stable(meta_path: str, *, sleep=time.sleep) -> tuple[str
     return "corrupt", f"invalid index_metadata.pickle: {failure}"
 
 
-def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
+def quarantine_invalid_hnsw_metadata(
+    palace_path: str, *, require_replay: bool = False
+) -> list[str]:
     """Quarantine segment dirs whose ``index_metadata.pickle`` is unreadable or invalid.
 
     Chroma's persisted HNSW metadata is untrusted disk state. If a segment has
@@ -1854,6 +2377,9 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
     the pickle and crash later in the Rust loader. We rename the entire segment
     out of the way before ``PersistentClient`` opens so Chroma can rebuild
     cleanly instead of touching known-bad metadata.
+
+    ``require_replay`` refuses a native pre-open pass before renaming if the
+    retained queue cannot establish complete vector coverage.
     """
     try:
         entries = os.listdir(palace_path)
@@ -1925,10 +2451,18 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
         stamp = filename_stamp()
         target = f"{seg_dir}{_CORRUPT_SUFFIX}{stamp}"
         try:
-            os.rename(seg_dir, target)
+            _quarantine_segment_dir(
+                palace_path, seg_dir, target, reason, require_replay=require_replay
+            )
             moved.append(target)
             logger.warning("Quarantined invalid HNSW metadata in %s: %s", seg_dir, reason)
-        except OSError:
+        except OSError as exc:
+            if require_replay:
+                raise HNSWReplayIncompleteError(
+                    f"Automatic HNSW quarantine failed for {seg_dir}; "
+                    "the unsafe native index was not opened. Close palace clients "
+                    "and inspect the preserved recovery sources before retrying."
+                ) from exc
             logger.exception("Failed to quarantine invalid HNSW metadata in %s", seg_dir)
 
     return moved
@@ -1940,8 +2474,8 @@ def _quarantine_hnsw_under_palace_lock(palace_path: str) -> bool:
 
     try:
         with mine_palace_lock(palace_path):
-            quarantine_invalid_hnsw_metadata(palace_path)
-            quarantine_stale_hnsw(palace_path)
+            quarantine_invalid_hnsw_metadata(palace_path, require_replay=True)
+            quarantine_stale_hnsw(palace_path, require_replay=True)
     except MineAlreadyRunning:
         logger.info("Deferred HNSW quarantine for %s: its palace lock is held.", palace_path)
         # Leave it out of _quarantined_paths so a later open retries.
@@ -2315,16 +2849,87 @@ class ChromaCollection(BaseCollection):
 
     upsert_merges_metadata = True
 
-    def __init__(self, collection, palace_path: Optional[str] = None, backend=None):
-        self._collection = collection
+    def __init__(
+        self,
+        collection,
+        palace_path: Optional[str] = None,
+        backend=None,
+        *,
+        reopen: Optional[Callable[[], "ChromaCollection"]] = None,
+        generation: Optional[int] = None,
+    ):
         self._palace_path = palace_path
         # Owning ChromaBackend, when this collection came through one. Used
         # only to re-baseline that backend's freshness stat after our writes
         # (see _write_lock). None for directly-constructed test doubles.
         self._backend = backend
+        # Opens this collection again from its owner. A System reset closes the
+        # backend and session clients, including the one behind this handle,
+        # while callers may still hold it; the handle then reopens instead of
+        # failing. None for handles that do not reopen, such as test doubles.
+        self._reopen = reopen
+        # Names can be reused after deletion. A held handle belongs to the
+        # original collection UUID, never a later collection at that address.
+        # Keep this separate from the replaceable client/generation pair.
+        self._collection_id = getattr(collection, "id", None)
+        # The collection and the System generation its client was opened on,
+        # kept as one value so no reader pairs one with the other's replacement.
+        self._handle = (
+            collection,
+            chroma_system_generation() if generation is None else generation,
+        )
+
+    @property
+    def _collection(self):
+        return self._handle[0]
+
+    @_collection.setter
+    def _collection(self, collection):
+        self._handle = (collection, self._handle[1])
+
+    def _current(self):
+        """The underlying collection, reopened first if it has an owner to reopen
+        from and a reset closed its client."""
+        collection, generation = self._handle
+        if self._reopen is None or generation == chroma_system_generation():
+            return collection
+        fresh = self._reopen()
+        if fresh._palace_path != self._palace_path:
+            raise RuntimeError(
+                f"collection handle for {self._palace_path} cannot reopen on {fresh._palace_path}"
+            )
+        fresh_handle = fresh._handle
+        fresh_id = getattr(fresh_handle[0], "id", None)
+        if self._collection_id is None or fresh_id != self._collection_id:
+            raise RuntimeError(
+                "collection identity changed or is unavailable; cannot reopen "
+                f"held collection {self._collection_id} as {fresh_id}"
+            )
+        self._handle = fresh_handle
+        return fresh_handle[0]
+
+    def _call(self, operation, *, retry_on_reset=True):
+        """Run ``operation`` on the current collection.
+
+        Read operations interrupted by a completed System reset get one retry.
+        Writes pass retry_on_reset=False: an exception cannot tell us whether
+        Chroma already committed some or all of the write, so never replay it.
+        Both paths reopen a stale handle before dispatching the operation.
+        This does not serialize an in-progress native call with a System reset.
+        """
+        started = chroma_system_generation()
+        try:
+            return operation(self._current())
+        except Exception:
+            if not retry_on_reset or self._reopen is None or chroma_system_generation() == started:
+                raise
+            logger.debug(
+                "A System reset completed during the call; running it again", exc_info=True
+            )
+        return operation(self._current())
 
     @contextlib.contextmanager
-    def _write_lock(self, ids):
+    def _write_lock(self, ids, *, guard_disk: bool = True):
         """Acquire ``mine_palace_lock`` for the configured palace, if any.
 
         No-op (yields immediately) when ``self._palace_path`` is None.
@@ -2339,6 +2944,11 @@ class ChromaCollection(BaseCollection):
 
         Counts the write first, so one that fails partway still counts, and
         journals ``ids`` (see :func:`_count_write`).
+
+        With ``guard_disk`` (every write but delete), runs the disk-growth
+        guard inside the lock before the write reaches Chroma and raises
+        ``HnswDiskGuardError`` when free space or an HNSW segment's size says
+        the write is unsafe; see :mod:`mempalace.backends.chroma_disk_guard`.
         """
         _count_write(ids)
         if self._palace_path is None:
@@ -2354,6 +2964,11 @@ class ChromaCollection(BaseCollection):
             mine_palace_lock(self._palace_path),
             palace_db_lock(os.path.join(self._palace_path, "chroma.sqlite3")),
         ):
+            if guard_disk:
+                from .chroma_disk_guard import check_palace_disk_guard
+
+                # Before the write marker: a refused write never started.
+                check_palace_disk_guard(self._palace_path)
             # Inside the writer lock, so a marker no write here owns can only
             # have been left by a writer that died mid-write.
             note_write_started(self._palace_path)
@@ -2404,7 +3019,7 @@ class ChromaCollection(BaseCollection):
         if embeddings is not None:
             kwargs["embeddings"] = embeddings
         with self._write_lock(kwargs["ids"]):
-            self._collection.add(**kwargs)
+            self._call(lambda collection: collection.add(**kwargs), retry_on_reset=False)
 
     def _upsert_with_metadata_guard(self, *, expected, documents, ids, metadatas, embeddings):
         """Reject metadata drift between embedding and publication.
@@ -2421,7 +3036,7 @@ class ChromaCollection(BaseCollection):
             kwargs = self._upsert_kwargs(
                 documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
             )
-            return self._collection.upsert(**kwargs)
+            return self._call(lambda collection: collection.upsert(**kwargs), retry_on_reset=False)
 
     def _upsert_kwargs(self, *, documents, ids, metadatas=None, embeddings=None):
         if getattr(self, "_require_embeddings", False) and embeddings is None:
@@ -2445,7 +3060,7 @@ class ChromaCollection(BaseCollection):
             documents=documents, ids=ids, metadatas=metadatas, embeddings=embeddings
         )
         with self._write_lock(kwargs["ids"]):
-            self._collection.upsert(**kwargs)
+            self._call(lambda collection: collection.upsert(**kwargs), retry_on_reset=False)
 
     def _update_with_metadata_guard(self, *, expected, ids, documents, metadatas, embeddings):
         """Publish only if the documents and metadata used by embedding still agree."""
@@ -2460,7 +3075,7 @@ class ChromaCollection(BaseCollection):
             kwargs = self._update_kwargs(
                 ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
             )
-            return self._collection.update(**kwargs)
+            return self._call(lambda collection: collection.update(**kwargs), retry_on_reset=False)
 
     def _update_kwargs(
         self,
@@ -2495,7 +3110,7 @@ class ChromaCollection(BaseCollection):
             ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings
         )
         with self._write_lock(kwargs["ids"]):
-            self._collection.update(**kwargs)
+            self._call(lambda collection: collection.update(**kwargs), retry_on_reset=False)
 
     # ------------------------------------------------------------------
     # Reads
@@ -2521,7 +3136,7 @@ class ChromaCollection(BaseCollection):
         if candidate is not None:
             kwargs["where_document"] = candidate
         while True:
-            raw = self._collection.get(**kwargs)
+            raw = self._call(lambda collection: collection.get(**kwargs))
             documents, _ = restore_rows(raw["documents"] or [], raw["metadatas"] or [])
             matches = [
                 index
@@ -2546,7 +3161,7 @@ class ChromaCollection(BaseCollection):
         if candidate is not None:
             kwargs["where_document"] = candidate
         while True:
-            raw = self._collection.query(**kwargs)
+            raw = self._call(lambda collection: collection.query(**kwargs))
             selections = []
             refill = False
             for ids, documents, metadatas in zip(raw["ids"], raw["documents"], raw["metadatas"]):
@@ -2614,7 +3229,7 @@ class ChromaCollection(BaseCollection):
         if where_document is not None:
             raw = self._query_document_filtered(where_document, **kwargs)
         else:
-            raw = self._collection.query(**kwargs)
+            raw = self._call(lambda collection: collection.query(**kwargs))
 
         num_queries = (
             len(query_texts)
@@ -2687,7 +3302,7 @@ class ChromaCollection(BaseCollection):
         if where_document is not None:
             raw = self._get_document_filtered(where_document, **kwargs)
         else:
-            raw = self._collection.get(**kwargs)
+            raw = self._call(lambda collection: collection.get(**kwargs))
         out_ids = list(raw.get("ids") or [])
         out_docs, out_metas = restore_rows(
             list(raw.get("documents") or []), list(raw.get("metadatas") or [])
@@ -2717,11 +3332,18 @@ class ChromaCollection(BaseCollection):
         if where is not None:
             kwargs["where"] = encode_where(where)
         # Removed rows need no scan.
-        with self._write_lock(()):
-            self._collection.delete(**kwargs)
+        # A delete frees space, so the disk guard never blocks it.
+        with self._write_lock((), guard_disk=False):
+            self._call(lambda collection: collection.delete(**kwargs), retry_on_reset=False)
 
     def count(self):
-        return self._collection.count()
+        return self._call(lambda collection: collection.count())
+
+    def _fast_read_identity(self) -> str:
+        """A direct SQLite read must carry the held UUID into its snapshot."""
+        if self._collection_id is None:
+            raise CollectionIdentityChanged("collection identity is unavailable")
+        return str(self._collection_id)
 
     def iter_metadata(
         self,
@@ -2740,7 +3362,12 @@ class ChromaCollection(BaseCollection):
         if self._palace_path is None:
             return None
         return sqlite_iter_metadata(
-            self._palace_path, self._collection.name, keys, require_key, equals
+            self._palace_path,
+            self._collection.name,
+            keys,
+            require_key,
+            equals,
+            expected_collection_id=self._fast_read_identity(),
         )
 
     def get_all_metadata(self, where: Optional[dict] = None) -> list[dict]:
@@ -2815,7 +3442,13 @@ class ChromaCollection(BaseCollection):
         )
         if sqlite_ordering:
             result = _sqlite_recent(
-                self._palace_path, self._collection.name, limit, where, order_field, spec
+                self._palace_path,
+                self._collection.name,
+                limit,
+                where,
+                order_field,
+                spec,
+                expected_collection_id=self._fast_read_identity(),
             )
             if result is not None:
                 return result
@@ -2901,12 +3534,29 @@ class ChromaCollection(BaseCollection):
         collection_name = self._collection_name()
         if not collection_name:
             return []
+        expected_collection_id = self._fast_read_identity()
+        if where and n_results >= 0:
+            if n_results == 0:
+                return []
+            try:
+                with _sqlite_lexical_stream(
+                    self._palace_path,
+                    collection_name,
+                    query,
+                    where=where,
+                    limit=max(max_candidates, n_results),
+                    expected_collection_id=expected_collection_id,
+                ) as rows:
+                    return self._rank_lexical_stream(query, rows, n_results) if rows else []
+            except sqlite3.Error:
+                return []
         rows = sqlite_lexical_rows(
             self._palace_path,
             collection_name,
             query,
             where=where,
             limit=max(max_candidates, n_results),
+            expected_collection_id=expected_collection_id,
         )
         docs = [doc or "" for _, doc, _ in rows]
         scores = bm25_scores(query, docs)
@@ -2917,6 +3567,59 @@ class ChromaCollection(BaseCollection):
         ]
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[:n_results]
+
+    @staticmethod
+    def _rank_lexical_stream(query, rows, n_results):
+        """Exact existing BM25 scores/top-k with bounded document residency.
+
+        A rank cap before BM25 changes both the candidates and IDF/average
+        length. Instead collect corpus statistics, then score on the same
+        snapshot, retaining only the best requested hits. Equal scores retain
+        their original candidate order, just like the stable list sort.
+        """
+        query_terms = set(tokenize(query))
+        if not query_terms:
+            return []
+        n_docs = total_length = 0
+        df = {term: 0 for term in query_terms}
+        for _, doc, _ in rows():
+            tokens = tokenize(doc or "")
+            n_docs += 1
+            total_length += len(tokens)
+            for term in set(tokens) & query_terms:
+                df[term] += 1
+        if not n_docs or not total_length:
+            return []
+        avgdl = total_length / n_docs
+        idf = {
+            term: math.log((n_docs - df[term] + 0.5) / (df[term] + 0.5) + 1) for term in query_terms
+        }
+        best = []
+        for ordinal, (doc_id, doc, meta) in enumerate(rows()):
+            tokens = tokenize(doc or "")
+            tf = {}
+            for token in tokens:
+                if token in query_terms:
+                    tf[token] = tf.get(token, 0) + 1
+            score = 0.0
+            for term, freq in tf.items():
+                score += (
+                    idf[term]
+                    * (freq * 2.5)
+                    / (freq + 1.5 * (1 - 0.75 + 0.75 * len(tokens) / avgdl))
+                )
+            if score <= 0:
+                continue
+            entry = (
+                float(score),
+                -ordinal,
+                LexicalHit(id=doc_id, document=doc or "", metadata=meta or {}, score=float(score)),
+            )
+            if len(best) < n_results:
+                heapq.heappush(best, entry)
+            else:
+                heapq.heappushpop(best, entry)
+        return [entry[2] for entry in sorted(best, key=lambda e: (e[0], e[1]), reverse=True)]
 
     @property
     def metadata(self) -> dict:
@@ -2992,7 +3695,15 @@ class ChromaCollection(BaseCollection):
 
 
 def _sqlite_recent(
-    palace_path, collection_name, limit, where, order_field, spec, metadata_keys=None
+    palace_path,
+    collection_name,
+    limit,
+    where,
+    order_field,
+    spec,
+    metadata_keys=None,
+    *,
+    expected_collection_id=None,
 ):
     """``get_recent`` answered from ``chroma.sqlite3``, or ``None`` if it cannot be.
 
@@ -3010,6 +3721,7 @@ def _sqlite_recent(
         order_field=order_field,
         ids_only=not (spec.documents or spec.metadatas),
         metadata_keys=metadata_keys,
+        expected_collection_id=expected_collection_id,
     )
     if records is None:
         return None
@@ -3123,6 +3835,7 @@ class ChromaBackend(BaseBackend):
         self._freshness: dict[str, tuple[int, float]] = {}
         # palace_path -> system generation the cached client was opened on.
         self._system_generation: dict[str, int] = {}
+        self._lifecycle_lock = threading.Lock()
         self._closed = False
         _LIVE_BACKENDS.add(self)
 
@@ -3222,8 +3935,10 @@ class ChromaBackend(BaseBackend):
         reset, so their later ``close()`` calls could not stop their Systems.
 
         Draining invalidates every ``ChromaCollection`` previously returned by
-        those clients, including collections for unchanged palaces. Callers
-        must reacquire them through :meth:`get_collection`.
+        those clients, including collections for unchanged palaces. When the
+        drain is part of a System reset, a handle from :meth:`get_collection` or
+        :meth:`create_collection` reopens before its next read or write (see
+        ``ChromaCollection._current``).
         """
         clients = list(self._clients.values())
         self._clients.clear()
@@ -3258,7 +3973,9 @@ class ChromaBackend(BaseBackend):
         * Mtime change uses an epsilon (0.01 s) to tolerate FS timestamp
           granularity without thrashing.
         """
-        if self._closed:
+        with self._lifecycle_lock:
+            closed = self._closed
+        if closed:
             from .base import BackendClosedError  # late import avoids cycles at module load
 
             raise BackendClosedError("ChromaBackend has been closed")
@@ -3342,13 +4059,29 @@ class ChromaBackend(BaseBackend):
             import chromadb
 
             cached = chromadb.PersistentClient(path=palace_path, settings=_client_settings())
-            self._clients[palace_path] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
             # may still be (0, 0.0) on first open.
-            self._freshness[palace_path] = self._db_stat(palace_path)
-            self._system_generation[palace_path] = _SYSTEM_GENERATION
-            _note_own_db_stamp(palace_path, self._freshness[palace_path])
+            stamp = self._db_stat(palace_path)
+            with self._lifecycle_lock:
+                closed = self._closed
+                if not closed:
+                    self._clients[palace_path] = cached
+                    self._freshness[palace_path] = stamp
+                    self._system_generation[palace_path] = _SYSTEM_GENERATION
+            if closed:
+                from .base import BackendClosedError
+
+                # Construction raced shutdown. Never publish the late client;
+                # release it once while the caller still owns this path lock.
+                try:
+                    close_explicit_client(cached, palace_path)
+                except Exception as error:
+                    raise BackendClosedError(
+                        "ChromaBackend closed while opening; late client cleanup failed"
+                    ) from error
+                raise BackendClosedError("ChromaBackend closed while opening")
+            _note_own_db_stamp(palace_path, stamp)
         return cached
 
     def _restamp(self, palace_path: str) -> None:
@@ -3415,32 +4148,36 @@ class ChromaBackend(BaseBackend):
 
         Four steps, all required before constructing a ``PersistentClient``:
 
-        1. ``_fix_missing_collection_type`` — adds the ``_type`` marker to
-           ``collections.config_json_str`` that chromadb 1.5.9+ requires
-           but <= 1.5.8 never wrote.
-        2. ``_fix_blob_seq_ids`` — repairs the BLOB seq_id quirk that bites
-           certain chromadb migrations.
-        3. ``quarantine_invalid_hnsw_metadata`` — renames aside any HNSW
+        1. ``quarantine_invalid_hnsw_metadata`` — renames aside any HNSW
            ``index_metadata.pickle`` that fails to load, so chromadb opens
            against an empty index instead of crashing on the unloadable
            pickle.
-        4. ``quarantine_stale_hnsw`` -- gated by :attr:`_quarantined_paths`
+        2. ``quarantine_stale_hnsw`` -- gated by :attr:`_quarantined_paths`
            so it fires once per palace until the gate is re-armed by a
            disk change. This is the SIGSEGV prevention path for stale
            HNSW segments; wiring it through
            this helper means CLI mining, search, repair, and status all
            benefit, not just the legacy ``make_client`` callers.
+        3. ``_fix_missing_collection_type`` — adds the ``_type`` marker to
+           ``collections.config_json_str`` after recovery is accepted.
+        4. ``_fix_blob_seq_ids`` — repairs the legacy BLOB seq_id quirk.
+           Neither upgrade writes before a required-replay refusal.
 
         Idempotent: safe to call from any code path that is about to open or
         re-open a palace. The ``_quarantined_paths`` gate prevents thrash on
         hot paths (e.g. ``_client()`` is called on every backend operation).
         """
+        needs_quarantine = palace_path not in ChromaBackend._quarantined_paths
+        if needs_quarantine:
+            if not _quarantine_hnsw_under_palace_lock(palace_path):
+                # A deferred safety pass does not authorize migration writes.
+                return
+            ChromaBackend._quarantined_paths.add(palace_path)
+
+        # Refuse unreplayable recovery before modifying SQLite or writing
+        # upgrade markers. Accepted opens still perform both legacy upgrades.
         _fix_missing_collection_type(palace_path)
         _fix_blob_seq_ids(palace_path)
-
-        needs_quarantine = palace_path not in ChromaBackend._quarantined_paths
-        if needs_quarantine and _quarantine_hnsw_under_palace_lock(palace_path):
-            ChromaBackend._quarantined_paths.add(palace_path)
 
     @staticmethod
     def make_client(palace_path: str):
@@ -3524,6 +4261,10 @@ class ChromaBackend(BaseBackend):
         # Collection opens and creates write to chroma.sqlite3.
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
             client = self._client(palace_path)
+            # Read right after taking the client, so a reset that lands while the
+            # collection opens leaves the handle naming its client's generation,
+            # not the new one (-1, unknown, makes it reopen on first use).
+            generation = self._system_generation.get(palace_path, -1)
 
             if create:
                 try:
@@ -3568,6 +4309,10 @@ class ChromaBackend(BaseBackend):
             collection,
             palace_path=palace_path,
             backend=self,
+            reopen=lambda: self.get_collection(
+                palace=palace_ref, collection_name=collection_name, create=False, options=options
+            ),
+            generation=generation,
         )
         wrapped._require_embeddings = caller_vectors
         return wrapped
@@ -3590,24 +4335,47 @@ class ChromaBackend(BaseBackend):
         return ChromaRecentReader(palace_path, collection_name)
 
     def close_palace(self, palace) -> None:
-        """Drop cached handles for ``palace`` and release its SQLite file lock.
+        """Close and evict this backend's cached client for ``palace``.
 
         Accepts ``PalaceRef`` or legacy path str. chromadb's rust-side file
         lock is held until ``PersistentClient.close()`` is called, so plain
         dict eviction would leave the palace path unreopenable and
-        unremovable in the same process.
+        unremovable in the same process. On Windows, a successful last-System
+        close also makes a bounded delete-sharing observation. A sharing timeout
+        is logged as unavailable with an unknown handle owner, not reported as
+        a failed native close or a guarantee of global file release. Unexpected
+        probe errors still propagate. A separate live client sharing that System
+        is left alone; callers needing exclusive access must verify that access.
         """
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if path is None:
             return
         with palace_db_lock(os.path.join(path, "chroma.sqlite3")):
-            _close_client(self._clients.pop(path, None))
-            self._freshness.pop(path, None)
-            self._system_generation.pop(path, None)
+            try:
+                close_explicit_client(self._clients.pop(path, None), path)
+            finally:
+                self._freshness.pop(path, None)
+                self._system_generation.pop(path, None)
 
     def close(self) -> None:
-        self._drain_clients()
-        self._closed = True
+        # Explicit shutdown observes Windows release per palace, without making
+        # cold/stale/global-reset drains acquire additional palace locks. One
+        # failed observation must not leave the other owned clients unclosed.
+        with self._lifecycle_lock:
+            self._closed = True
+            paths = list(self._clients)
+        failure = None
+        for path in paths:
+            try:
+                self.close_palace(path)
+            except Exception as exc:
+                logger.debug("Explicit palace close failed: %s", path, exc_info=True)
+                if failure is None:
+                    failure = exc
+        self._freshness.clear()
+        self._system_generation.clear()
+        if failure is not None:
+            raise failure
 
     def health(self, palace: Optional[PalaceRef] = None) -> HealthStatus:
         if self._closed:
@@ -3655,13 +4423,23 @@ class ChromaBackend(BaseBackend):
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
         ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
         with palace_db_lock(os.path.join(palace_path, "chroma.sqlite3")):
-            collection = self._client(palace_path).create_collection(
+            client = self._client(palace_path)
+            generation = self._system_generation.get(palace_path, -1)
+            collection = client.create_collection(
                 collection_name,
                 metadata=_hnsw_creation_metadata({"hnsw_space": hnsw_space}),
                 **ef_kwargs,
             )
             self._restamp(palace_path)
-        return ChromaCollection(collection, palace_path=palace_path, backend=self)
+        # A repair holds this handle for a whole rebuild; after a reset it
+        # reopens the collection it created rather than creating it again.
+        return ChromaCollection(
+            collection,
+            palace_path=palace_path,
+            backend=self,
+            reopen=lambda: self.get_collection(palace_path, collection_name, create=False),
+            generation=generation,
+        )
 
 
 # Every live ChromaBackend, drained before any reset of the shared System cache

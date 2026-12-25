@@ -328,6 +328,16 @@ DEFAULT_MAX_BACKUPS = 10
 # site-packages.
 DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
 DEFAULT_HYBRID_BM25_WEIGHT = 0.4
+DEFAULT_HYBRID_RANK_FUSION = "weighted_linear"
+_HYBRID_RANK_FUSIONS = frozenset({"weighted_linear", "rrf"})
+
+
+class InvalidHybridRankFusionError(ValueError):
+    """``hybrid_rank_fusion`` / ``MEMPALACE_HYBRID_FUSION`` names no strategy.
+
+    Raised rather than falling back: someone who set ``rrf`` and misspelled it
+    would otherwise get the default ranking with nothing telling them so.
+    """
 
 
 def normalize_milvus_consistency_level(value) -> str:
@@ -867,8 +877,12 @@ class MempalaceConfig:
 
     @property
     def milvus_token(self):
-        """Token for the opt-in ``milvus`` backend, if configured."""
-        env_val = os.environ.get("MEMPALACE_MILVUS_TOKEN")
+        """Token for the opt-in ``milvus`` backend, if configured.
+
+        ``MEMPALACE_MILVUS_TOKEN_FILE`` names a file holding the token, as an
+        alternative to the env var (see :mod:`mempalace.secret_env`).
+        """
+        env_val = read_secret_env("MEMPALACE_MILVUS_TOKEN")
         if env_val:
             return env_val
         value = self._file_config.get("milvus_token")
@@ -907,9 +921,11 @@ class MempalaceConfig:
 
         Defaults to a localhost DSN so selecting pgvector never silently sends
         memory to a remote database. Point at a LAN or cloud Postgres via config
-        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen.
+        or ``MEMPALACE_PGVECTOR_DSN`` only when deliberately chosen. The DSN can
+        carry a password, so ``MEMPALACE_PGVECTOR_DSN_FILE`` may name a file
+        holding it instead (see :mod:`mempalace.secret_env`).
         """
-        env_val = os.environ.get("MEMPALACE_PGVECTOR_DSN")
+        env_val = read_secret_env("MEMPALACE_PGVECTOR_DSN")
         if env_val:
             return env_val.strip()
         return str(
@@ -1147,6 +1163,29 @@ class MempalaceConfig:
         _make_config_dir(self._config_dir)
         self._persist_file_config()
         return normalized
+
+    @property
+    def mine_allowed_roots(self):
+        """Directories a hub other machines can reach may mine, from ``config.json``.
+
+        ``MEMPALACE_MINE_ALLOWED_ROOTS`` overrides it (see ``mempalace.mine_scope``).
+        Only strings are kept; there is deliberately no MCP setter, so a hub
+        client cannot widen its own reach.
+        """
+        cfg = self._file_config.get("mine_allowed_roots")
+        if cfg is None:
+            return []
+        if isinstance(cfg, str):
+            return [cfg] if cfg.strip() else []
+        if isinstance(cfg, list):
+            # Non-string items stay as text so mine_scope refuses them as invalid
+            # rather than silently leaving mines unconfined.
+            return [
+                s if isinstance(s, str) else repr(s)
+                for s in cfg
+                if not (isinstance(s, str) and not s.strip())
+            ]
+        return [repr(cfg)]
 
     @property
     def embedding_device(self):
@@ -1399,6 +1438,32 @@ class MempalaceConfig:
             DEFAULT_HYBRID_BM25_WEIGHT,
         )
 
+    @property
+    def hybrid_rank_fusion(self) -> str:
+        """Fusion strategy for the hybrid re-rank.
+
+        Read from env ``MEMPALACE_HYBRID_FUSION`` first (a blank value counts
+        as unset), then ``hybrid_rank_fusion`` in ``config.json``, then
+        ``"weighted_linear"``, which is the ranking search used before the
+        setting existed. Values are stripped and lower-cased.
+
+        Raises :class:`InvalidHybridRankFusionError` for any other value,
+        naming where it came from and the accepted values. Search reports
+        that error instead of silently ranking with the default.
+        """
+        source = "MEMPALACE_HYBRID_FUSION"
+        raw = env_str(source)
+        if raw is None:
+            source = "hybrid_rank_fusion"
+            raw = self._file_config.get(source, DEFAULT_HYBRID_RANK_FUSION)
+        value = raw.strip().lower() if isinstance(raw, str) else None
+        if value in _HYBRID_RANK_FUSIONS:
+            return value
+        allowed = ", ".join(sorted(_HYBRID_RANK_FUSIONS))
+        raise InvalidHybridRankFusionError(
+            f"{source}={raw!r} is not a hybrid-rank fusion strategy; use one of: {allowed}"
+        )
+
     def set_embedding_model(self, model: str) -> None:
         """Persist the embedding-model choice to ``config.json``.
 
@@ -1485,11 +1550,18 @@ class MempalaceConfig:
     def embedding_api_key(self):
         """Optional bearer token / API key for the embeddings endpoint.
 
-        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` first, then
+        Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` (or the file
+        ``MEMPALACE_EMBEDDING_API_KEY_FILE`` names) first, then
         ``embedding_api_key`` in ``config.json``; ``None`` when unset (for
         local endpoints that need no auth).
         """
-        return self._resolve_str_setting("MEMPALACE_EMBEDDING_API_KEY", "embedding_api_key")
+        env_val = read_secret_env("MEMPALACE_EMBEDDING_API_KEY")
+        if env_val and env_val.strip():
+            return env_val.strip()
+        cfg_val = self._file_config.get("embedding_api_key")
+        if isinstance(cfg_val, str) and cfg_val.strip():
+            return cfg_val.strip()
+        return None
 
     @property
     def topic_tunnel_min_count(self):
@@ -1538,6 +1610,34 @@ class MempalaceConfig:
         return max(1, parsed)
 
     @property
+    def hallway_auto_max_wing_drawers(self) -> int:
+        """Largest wing whose hallways a mine recomputes on its own.
+
+        After filing, the project and conversation miners recompute hallways
+        for the wing they filed into. That recompute reads every drawer in
+        the wing, however few the mine just added, so on a large wing every
+        auto-save hook pays for the whole wing in time and memory. Above this
+        many drawers (every drawer of the wing, with entities or not, on
+        every backend) the mine leaves the wing's hallways as they were and
+        prints one line naming the wing, this setting and the rebuild command;
+        ``mempalace hallways --rebuild`` ignores the cap. ``0`` means no
+        cap. Reads ``MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS`` env first,
+        then the ``hallway_auto_max_wing_drawers`` config-file value, then
+        ``100000``. Negative or unparseable values fall through to the next
+        source.
+        """
+        default = 100_000
+        parsed = env_int("MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS")
+        if parsed is not None and parsed >= 0:
+            return parsed
+        cfg_val = self._file_config.get("hallway_auto_max_wing_drawers")
+        try:
+            parsed = int(cfg_val) if cfg_val is not None else default
+        except (TypeError, ValueError):
+            parsed = default
+        return parsed if parsed >= 0 else default
+
+    @property
     def post_mine_integrity_check(self) -> str:
         """``"scoped"`` (default) or ``"full"``: what a writing mine checks at its end.
 
@@ -1580,6 +1680,37 @@ class MempalaceConfig:
             if value >= 0 and value == value and value != float("inf"):
                 return value
         return 24.0
+
+    @property
+    def min_free_disk_mb(self) -> float:
+        """Free space (MiB) the palace volume must keep for a Chroma write to proceed.
+
+        Reads ``MEMPALACE_MIN_FREE_DISK_MB`` env first, then
+        ``min_free_disk_mb`` in ``config.json``, then 1024. ``0`` turns the
+        check off. Negative or non-numeric values fall back to the default.
+        See :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_MIN_FREE_DISK_MB
+
+        return self._resolve_float_setting(
+            "MEMPALACE_MIN_FREE_DISK_MB", "min_free_disk_mb", DEFAULT_MIN_FREE_DISK_MB
+        )
+
+    @property
+    def hnsw_max_link_ratio(self) -> float:
+        """Largest ``link_lists.bin`` / ``data_level0.bin`` ratio a Chroma write accepts.
+
+        Reads ``MEMPALACE_HNSW_MAX_LINK_RATIO`` env first, then
+        ``hnsw_max_link_ratio`` in ``config.json``, then 10 (the same limit
+        the open-time segment quarantine uses). ``0`` turns the check off.
+        Negative or non-numeric values fall back to the default. See
+        :mod:`mempalace.backends.chroma_disk_guard`.
+        """
+        from .backends.chroma_disk_guard import DEFAULT_HNSW_MAX_LINK_RATIO
+
+        return self._resolve_float_setting(
+            "MEMPALACE_HNSW_MAX_LINK_RATIO", "hnsw_max_link_ratio", DEFAULT_HNSW_MAX_LINK_RATIO
+        )
 
     @property
     def max_backups(self) -> int:
