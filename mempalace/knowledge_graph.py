@@ -732,8 +732,7 @@ class KnowledgeGraph:
                 (obj_id, obj),
             )
 
-            # Only an open assertion can repeat an open row. Matching a closed
-            # one here would drop its period and report success.
+            # A historical import must not backfill or reuse the current fact.
             existing = None
             if valid_to is None:
                 existing = conn.execute(
