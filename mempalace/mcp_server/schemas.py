@@ -761,6 +761,10 @@ TOOLS = {
                     "type": "string",
                     "description": "Alias for 'entry' — accepted because add_drawer uses 'content'. Provide either 'entry' or 'content'; 'entry' wins if both are given.",
                 },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional key for a retried write: the same entry with the same key is filed once",
+                },
             },
             # 'entry' (or its alias 'content') is enforced at dispatch, not via a
             # top-level anyOf: Anthropic rejects schemas with a top-level

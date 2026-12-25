@@ -70,6 +70,11 @@ through `settings.local.json` (above) the `timeout` can raise that budget;
 the bundled plugin cannot, which is why the hook backgrounds rather than
 mining in the foreground.
 
+If that background work cannot finish (the palace is locked, or the machine
+shuts down), it stays under `~/.mempalace/hook_state/` and the next hook of any
+session starts it again: up to 9 attempts within 7 days. `hook.log` records each
+retry, and says so when MemPalace gives up.
+
 Make them executable:
 ```bash
 chmod +x hooks/mempal_save_hook.sh hooks/mempal_session_end_hook.sh hooks/mempal_precompact_hook.sh hooks/mempal_hook_run.sh

@@ -19,6 +19,14 @@ def _reconfigure_stdio_utf8_on_windows():
     reconfigure_stdio_utf8_on_windows(stdout_errors="replace", stderr_errors="replace")
 
 
+def _note_hook_mine(hook_mine: bool) -> None:
+    """Let a mine that a save hook started remember which request it answers."""
+    if hook_mine:
+        from ..hooks_cli import note_mine_request
+
+        note_mine_request()
+
+
 def main():
     """CLI entry point for the ``mempalace`` console script.
 
@@ -1262,7 +1270,9 @@ def main():
         "update": cmd_update,
     }
     exit_code = 0
+    hook_mine = args.command == "mine" and bool(os.environ.get("MEMPALACE_MINE_PID_FILE"))
     try:
+        _note_hook_mine(hook_mine)
         dispatch[args.command](args)
     except SystemExit as exc:
         if exc.code is None:
@@ -1279,7 +1289,10 @@ def main():
         exit_code = 1
         raise
     finally:
-        if args.command == "mine" and os.environ.get("MEMPALACE_MINE_PID_FILE"):
+        if hook_mine:
+            from ..hooks_cli import finish_mine_request
             from ..miner import _arm_hook_mine_exit_watchdog
 
+            # Releases the PID slot, so the follow-up can claim it.
             _arm_hook_mine_exit_watchdog(exit_code=exit_code)
+            finish_mine_request(exit_code == 0)

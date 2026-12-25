@@ -515,6 +515,7 @@ Write to your personal agent diary.
 | `agent_name` | string | **Yes** | Your name — each agent gets its own wing |
 | `entry` | string | **Yes** | Diary entry (in AAAK format recommended) |
 | `topic` | string | No | Topic tag (default: "general") |
+| `idempotency_key` | string | No | Key for a retried write: the same entry with the same key is filed once |
 
 **Returns:** `{ success, entry_id, agent, topic, timestamp }`
 

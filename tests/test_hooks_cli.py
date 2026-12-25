@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -2029,6 +2030,35 @@ def test_spawn_mine_retries_without_breakaway_when_job_refuses(tmp_path, monkeyp
     assert not (second & breakaway)
     assert second & 0x08000000
     assert any("retrying without CREATE_BREAKAWAY_FROM_JOB" in m for m in logs)
+
+
+def test_child_output_does_not_overwrite_lines_logged_after_the_spawn(tmp_path, monkeypatch):
+    """hook.log is shared: a child must append to it, not write where it stood."""
+    monkeypatch.setattr(hooks_cli_mod, "PALACE_ROOT", tmp_path)
+    monkeypatch.setattr(hooks_cli_mod, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(hooks_cli_mod, "_MINE_PID_DIR", tmp_path / "mine_pids")
+    go, log = tmp_path / "go", tmp_path / "hook.log"
+    child = (
+        "import pathlib, sys, time\n"
+        "end = time.time() + 60\n"
+        "while not pathlib.Path(sys.argv[1]).exists() and time.time() < end: time.sleep(0.02)\n"
+        "print('child output ' * 20 + 'END')\n"
+    )
+    hooks_cli_mod._log("before the spawn")
+    assert hooks_cli_mod._spawn_mine([sys.executable, "-c", child, str(go)])
+    hooks_cli_mod._log("Resumed something (attempt 2)")
+    go.touch()
+    end = time.time() + 60
+    while "END" not in log.read_text() and time.time() < end:
+        time.sleep(0.02)
+
+    # A job that allows no breakaway makes the spawn retry, which logs a line.
+    first, second, third = (
+        line for line in log.read_text().splitlines() if "CREATE_BREAKAWAY_FROM_JOB" not in line
+    )
+    assert first.endswith("] before the spawn")
+    assert second.endswith("] Resumed something (attempt 2)")
+    assert third == "child output " * 20 + "END"
 
 
 def test_spawn_mine_reraises_when_no_breakaway_flag_to_drop(tmp_path):

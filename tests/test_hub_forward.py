@@ -1221,7 +1221,8 @@ class TestForwardDiaryWriteToHub:
 
         monkeypatch.setattr(hooks_cli, "_diary_write_locked", refuse_local_write)
 
-        assert hooks_cli._apply_diary_checkpoint(_checkpoint_payload()) is False
+        # Not False, which would keep the payload for another try.
+        assert hooks_cli._apply_diary_checkpoint(_checkpoint_payload()) is None
         assert not (tmp_path / "last_checkpoint").exists()
 
 
