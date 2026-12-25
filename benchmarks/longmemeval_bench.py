@@ -59,9 +59,9 @@ def dcg(relevances, k):
 
 
 def ndcg(rankings, correct_ids, corpus_ids, k):
-    """Normalized DCG."""
+    """Normalized DCG using the ideal ranking over the full corpus."""
     relevances = [1.0 if corpus_ids[idx] in correct_ids else 0.0 for idx in rankings[:k]]
-    ideal = sorted(relevances, reverse=True)
+    ideal = sorted([1.0 if cid in correct_ids else 0.0 for cid in corpus_ids], reverse=True)
     idcg = dcg(ideal, k)
     if idcg == 0:
         return 0.0
@@ -2860,7 +2860,12 @@ def llm_rerank(
             with urllib.request.urlopen(req, timeout=120 if backend == "ollama" else 20) as resp:
                 result = json.loads(resp.read())
             if backend == "ollama":
-                msg = result["choices"][0]["message"]
+                choice = result["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    # Cut off at max_tokens: the last number in a truncated
+                    # reply or reasoning trace is not the model's pick.
+                    break
+                msg = choice["message"]
                 # Reasoning models (e.g. minimax-m2.7) may emit final answer in "content"
                 # or embed it in "reasoning". Try content first, fall back to reasoning.
                 raw = (msg.get("content") or "").strip()

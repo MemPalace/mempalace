@@ -1,16 +1,13 @@
 """__init__-level guards that must take effect before transitive imports."""
 
 import os
-import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
+from pathlib import Path
 
 import pytest
-
-import mempalace
-
 
 _LEAK_PREFIX = "/__mempalace_leak_test_sentinel__"
 
@@ -192,54 +189,71 @@ def test_init_strips_foreign_paths_beneath_the_running_prefix(location):
     assert "DEPENDENCY_IMPORTED: pydantic_core" in result.stdout, diag
 
 
-def test_init_keeps_the_directory_it_was_actually_loaded_from(tmp_path):
-    """A detached venv (a standalone interpreter with PYTHONPATH pointing at
-    a virtualenv's site-packages instead of running from that venv's own
-    bin/python, e.g. a package manager that "activates" purely via
-    PYTHONPATH) makes sysconfig report the wrong "own" paths: this package,
-    and whatever sits beside it, loaded from the PYTHONPATH entry, not from
-    the running interpreter's purelib/platlib (#2613).
+@pytest.mark.parametrize("path_form", ["direct", "trailing", "relative", "symlink"])
+@pytest.mark.parametrize("foreign_form", ["absolute", "relative", "symlink"])
+def test_init_keeps_the_directory_it_was_actually_loaded_from(tmp_path, path_form, foreign_form):
+    """Keep the selected detached provider, not other PYTHONPATH directories.
 
-    Builds a standalone copy of the real ``mempalace`` package plus a
-    sibling dependency stub under one directory that is NOT on the running
-    interpreter's sysconfig paths, and puts only that directory on
-    PYTHONPATH. A genuinely unrelated directory is included too, as the
-    control: it must still be stripped.
+    Exercise the real initializer in a fresh interpreter, outside the checkout.
+    Copy only its two dependency-free modules, not an environment or package tree.
+    The unrelated entry precedes the provider and poisons the sibling import if
+    the foreign-path defense is accidentally disabled.
     """
-    detached = tmp_path / "detached"
-    detached.mkdir()
-    shutil.copytree(
-        os.path.dirname(mempalace.__file__),
-        detached / "mempalace",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    (detached / "dep_stub.py").write_text("IMPORTED = True\n")
-    foreign = tmp_path / "unrelated-foreign-dir"
+    provider = tmp_path / "detached environment" / "site-packages"
+    package = provider / "mempalace"
+    package.mkdir(parents=True)
+    original = Path(__file__).resolve().parents[1] / "mempalace"
+    for name in ("__init__.py", "version.py"):
+        (package / name).write_bytes((original / name).read_bytes())
+    (provider / "provider_sibling.py").write_text("value = 'selected'\n", encoding="utf-8")
+    foreign = tmp_path / "foreign"
     foreign.mkdir()
-
+    (foreign / "provider_sibling.py").write_text(
+        "raise AssertionError('foreign dependency shadow survived')\n", encoding="utf-8"
+    )
+    neutral = tmp_path / "neutral"
+    neutral.mkdir()
+    selected = str(provider)
+    if path_form == "trailing":
+        selected += os.sep
+    elif path_form == "relative":
+        selected = os.path.relpath(provider, neutral)
+    elif path_form == "symlink":
+        alias = tmp_path / "provider alias"
+        try:
+            alias.symlink_to(provider, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+        selected = str(alias)
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(detached) + os.pathsep + str(foreign)
+    foreign_entry = str(foreign)
+    if foreign_form == "relative":
+        foreign_entry = os.path.relpath(foreign, neutral)
+    elif foreign_form == "symlink":
+        foreign_alias = tmp_path / "foreign alias"
+        try:
+            foreign_alias.symlink_to(foreign, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+        foreign_entry = os.path.relpath(foreign_alias, neutral)
+    env["PYTHONPATH"] = foreign_entry + os.pathsep + selected
     code = (
-        "import mempalace, os, sys; "
-        f"detached = {str(detached)!r}; foreign = {str(foreign)!r}; "
-        "norm = lambda p: os.path.normcase(os.path.normpath(os.path.realpath(p))); "
-        "print('LOADED_FROM_DETACHED:', "
-        "norm(os.path.dirname(os.path.dirname(mempalace.__file__))) == norm(detached)); "
-        "print('DETACHED_IN_PATH:', any(norm(p) == norm(detached) for p in sys.path if p)); "
-        "print('FOREIGN_IN_PATH:', any(norm(p) == norm(foreign) for p in sys.path if p)); "
-        "import dep_stub; print('DEP_STUB_IMPORTED:', dep_stub.IMPORTED)"
+        "import os, sys; from pathlib import Path; "
+        "before = os.environ['PYTHONPATH']; "
+        "import mempalace; "
+        f"assert Path(mempalace.__file__).resolve().parent == Path({str(package)!r}).resolve(); "
+        "import provider_sibling; assert provider_sibling.value == 'selected'; "
+        f"assert Path(provider_sibling.__file__).resolve().parent == Path({str(provider)!r}).resolve(); "
+        f"assert all(Path(p).resolve() != Path({str(foreign)!r}).resolve() for p in sys.path if p); "
+        "assert os.environ['PYTHONPATH'] == before; "
+        "assert '' in sys.path"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-B", "-c", code],
+        cwd=neutral,
         env=env,
-        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=30,
     )
-    diag = f"stdout={result.stdout!r}; stderr={result.stderr!r}"
-    assert result.returncode == 0, diag
-    assert "LOADED_FROM_DETACHED: True" in result.stdout, diag
-    assert "DETACHED_IN_PATH: True" in result.stdout, diag
-    assert "FOREIGN_IN_PATH: False" in result.stdout, diag
-    assert "DEP_STUB_IMPORTED: True" in result.stdout, diag
+    assert result.returncode == 0, f"stdout={result.stdout!r}; stderr={result.stderr!r}"
