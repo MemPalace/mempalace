@@ -160,6 +160,70 @@ def test_removing_the_moved_text_does_not_move_its_neighbour(project, move):
     assert {meta["wing"] for _, meta in rows} == {"acme-app"}
 
 
+HAND_WRITTEN = "Decision: we chose the 4 bar seal because the 3 bar one leaked."
+
+
+@pytest.mark.parametrize("text", [HAND_WRITTEN, (HAND_WRITTEN + " ") * 40], ids=["short", "long"])
+def test_a_drawer_moved_and_rewritten_is_left_alone(project, move, text):
+    drawer_id, wing, room = _find(project.palace, "bravo050")
+    move(drawer_id, wing="decisions", content=text)
+
+    def mine():
+        project.mine()
+        rows = _rows(project.palace, project.doc)
+        ours = [row for row in rows.values() if row[1]["wing"] == "decisions"]
+        ours.sort(key=lambda row: row[1]["chunk_index"])
+        assert "".join(doc for doc, _ in ours) == text
+        chunks = chunk_text(project.doc.read_text(encoding="utf-8"), str(project.doc))
+        assert sorted(doc for doc, meta in rows.values() if meta["wing"] == wing) == sorted(
+            chunk["content"] for chunk in chunks
+        )
+        return rows
+
+    project.write("alpha", "bravo", "charlie", "delta", "echo")
+    filed = mine()
+    assert mine() == filed
+    project.write("alpha", "sierra", "charlie", "delta")
+    mine()
+    # The original text is filed under an id the hand-written drawer does not answer to.
+    from mempalace.mcp_server import tool_get_drawer
+
+    assert tool_get_drawer(drawer_id)["content"] == text
+
+
+def test_a_small_correction_by_hand_is_not_replaced_by_the_similar_source_text(project, move):
+    drawer_id, wing, room = _find(project.palace, "bravo050")
+    corrected = _rows(project.palace)[drawer_id][0].replace("bravo050", "bravo-fifty")
+    move(drawer_id, wing="decisions", content=corrected)
+    project.write("alpha", "bravo", "charlie", "delta", "echo")
+    project.mine()
+    assert _find(project.palace, "bravo-fifty") == (drawer_id, "decisions", room)
+    assert _find(project.palace, "bravo050")[1:] == (wing, room)
+
+    # Once the source says the same, the text is the source's again.
+    text = project.doc.read_text(encoding="utf-8").replace("bravo050", "bravo-fifty")
+    _write(project.doc, text)
+    project.mine()
+    project.assert_whole()
+
+
+def test_text_rewritten_before_rewrites_were_stamped_is_journaled(project):
+    """An older version left no sign that the text was not the source's."""
+    from mempalace.revisions import load_drawer_revisions
+
+    drawer_id, _, _ = _find(project.palace, "bravo050")
+    get_collection(project.palace, create=False).update(
+        ids=[drawer_id], documents=[HAND_WRITTEN], metadatas=[{"wing": "decisions"}]
+    )
+    project.write("alpha", "bravo", "charlie", "delta", "echo")
+    project.mine()
+
+    project.assert_whole()
+    (revision,) = load_drawer_revisions(project.palace)
+    assert (revision["drawer_id"], revision["content"]) == (drawer_id, HAND_WRITTEN)
+    assert revision["metadata"]["wing"] == "decisions"
+
+
 def test_migrate_wings_then_mining_under_the_old_spelling(project):
     """A name such as ``acme-app`` in mempalace.yaml is used as written."""
     from mempalace.migrate import migrate_wing_names
@@ -180,6 +244,31 @@ def test_migrate_wings_then_mining_under_the_old_spelling(project):
     project.mine()
     project.assert_whole()
     assert {meta["wing"] for _, meta in _rows(project.palace, project.doc).values()} == {"acme_app"}
+
+
+def test_a_moved_format_drawer_is_journaled_when_its_file_is_emptied(palace_path, move):
+    from mempalace import format_miner
+    from mempalace.revisions import load_drawer_revisions
+
+    col = get_collection(palace_path)
+    source = "/src/report.docx"
+    chunks = [
+        {"content": f"Text of section {n} of the report.", "chunk_index": n} for n in range(3)
+    ]
+    format_miner._file_chunks_locked(
+        col, source, chunks, "acme", "documents", "mempalace", palace_path=palace_path
+    )
+    ids = {n: _find(palace_path, f"section {n} ")[0] for n in range(3)}
+    move(ids[1], wing="decisions")
+    move(ids[2], wing="decisions", content=HAND_WRITTEN)
+
+    format_miner._register_file(
+        col, source, "acme", "mempalace", empty=True, palace_path=palace_path
+    )
+    assert _find(palace_path, HAND_WRITTEN)[0] == ids[2]
+    assert set(_rows(palace_path)) == {ids[2]}
+    revisions = load_drawer_revisions(palace_path, ids[1])
+    assert [row["content"] for row in revisions] == [chunks[1]["content"]]
 
 
 # -- conversations -------------------------------------------------------------
@@ -296,6 +385,49 @@ def test_a_moved_conversation_drawer_stays_put_through_later_mines(sessions, mov
     assert _find(sessions.palace, "Question 90:")[1] == wing
 
 
+def test_a_conversation_drawer_moved_and_rewritten_is_left_alone(sessions, move):
+    drawer_id, wing, room = _find(sessions.palace, "Question 1:")
+    move(drawer_id, wing="decisions", content=HAND_WRITTEN)
+    _write(sessions.alpha, "".join(map(_exchange, range(6))))
+    sessions.mine()
+    assert _find(sessions.palace, HAND_WRITTEN) == (drawer_id, "decisions", room)
+    assert _find(sessions.palace, "Question 1:")[1] == wing
+    before = _rows(sessions.palace)
+    sessions.mine()
+    assert _rows(sessions.palace) == before
+
+
+@pytest.mark.parametrize("room", [None, "elsewhere"])
+def test_a_drawer_moved_out_of_a_wing_with_a_longer_name_is_not_taken(tmp_path, palace_path, room):
+    """``drawer_api_v2_...`` starts like an id of the wing ``api``."""
+    source = tmp_path / "chats" / "s.txt"
+    _write(source, "".join(map(_exchange, range(4))))
+    for wing in ("api", "api_v2"):
+        mine_convos(str(source.parent), palace_path, wing=wing)
+
+    def of_wing(wing):
+        return {i: row for i, row in _rows(palace_path).items() if row[1]["wing"] == wing}
+
+    (taken,) = [i for i, row in of_wing("api_v2").items() if "Question 1:" in row[0]]
+    where = {"wing": "decisions", **({"room": room} if room else {})}
+    get_collection(palace_path, create=False).update(ids=[taken], metadatas=[where])
+    moved = of_wing("decisions")
+    own = of_wing("api")
+
+    text = "".join(map(_exchange, range(5))).replace("4 bar", "4 bar (or maybe 5 bar)")
+    _write(source, text)
+    mine_convos(str(source.parent), palace_path, wing="api")
+    assert of_wing("decisions") == moved
+    assert of_wing("api").keys() > own.keys()
+    assert len(of_wing("api")) == 5
+
+    # The wing it was filed to does recognise it.
+    mine_convos(str(source.parent), palace_path, wing="api_v2")
+    assert len(of_wing("api_v2")) == 4
+    ((doc, _),) = of_wing("decisions").values()
+    assert "or maybe 5 bar" in doc
+
+
 def test_a_wing_named_on_purpose_still_gets_its_own_copy_after_a_split(sessions):
     sessions.split()
     before = _rows(sessions.palace)
@@ -336,6 +468,30 @@ def test_a_moved_diary_entry_does_not_stop_the_next_ingest(tmp_path, palace_path
     assert _find(palace_path, "entry number 2,")[1] != "decisions"
 
 
+def test_a_diary_closet_points_at_its_entry_around_a_moved_drawer(tmp_path, palace_path, move):
+    from mempalace.diary_ingest import ingest_diaries
+    from mempalace.palace import get_closets_collection
+
+    day = tmp_path / "diary" / "2026-04-13.md"
+    old = "## Entry one\nThe text of the first diary entry, long enough.\n"
+    new = "## Entry zero\nSomething that happened before the first entry.\n"
+    _write(day, "# 2026-04-13\n\n" + old)
+    ingest_diaries(str(day.parent), palace_path)
+    move(_find(palace_path, "first diary entry")[0], wing="decisions")
+    _write(day, "# 2026-04-13\n\n" + new + "\n" + old)
+    ingest_diaries(str(day.parent), palace_path)
+
+    lines = "\n".join(get_closets_collection(palace_path).get()["documents"]).splitlines()
+    pointers = {
+        name: {line.rpartition("→")[2] for line in lines if name.lower() in line.lower()}
+        for name in ("Entry zero", "Entry one")
+    }
+    assert pointers == {
+        "Entry zero": {_find(palace_path, "before the first entry")[0]},
+        "Entry one": {_find(palace_path, "first diary entry")[0]},
+    }
+
+
 # -- each backend --------------------------------------------------------------
 
 
@@ -361,7 +517,7 @@ def test_text_is_refiled_around_a_moved_drawer(tmp_path, backend):
             meta = {"wing": "w", "room": "r", "source_file": source, "chunk_index": index}
             meta["normalize_version"] = 2
             drawers.append((make_drawer_id_from_chunk("w", "r", source, index), text, meta))
-        write_file_drawers(col, source, drawers, owner="project")
+        write_file_drawers(col, source, drawers, owner="project", palace_path=str(tmp_path))
         got = col.get(include=["documents", "metadatas"])
         assert {meta["chunk_total"] for meta in got["metadatas"]} == {len(texts)}
         return {
@@ -382,6 +538,21 @@ def test_text_is_refiled_around_a_moved_drawer(tmp_path, backend):
     # Its text is gone from the source: no other text takes its place.
     filed = refile("first text", "inserted text", "third text")
     assert {wing for _, wing, _ in filed.values()} == {"w"}
+
+    # Rewritten by hand as well: no re-file touches it, not even an empty one.
+    col.update(
+        ids=[filed["third text"][0]],
+        documents=["my own text"],
+        metadatas=[{"wing": "elsewhere", "rewritten_at": "2026-01-01T00:00:00+00:00"}],
+    )
+    own = col.get(where={"wing": "elsewhere"}, include=["documents", "metadatas"])
+    drawer = (make_drawer_id_from_chunk("w", "r", source, 0), "first text")
+    meta = {"wing": "w", "room": "r", "source_file": source, "chunk_index": 0}
+    meta["normalize_version"] = 2
+    for drawers in ([(*drawer, meta)], []):
+        write_file_drawers(col, source, drawers, owner="project", palace_path=str(tmp_path))
+        assert col.count() == 1 + len(drawers)
+        assert col.get(where={"wing": "elsewhere"}, include=["documents", "metadatas"]) == own
 
 
 # -- real collisions -----------------------------------------------------------

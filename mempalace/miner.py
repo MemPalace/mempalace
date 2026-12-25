@@ -1883,6 +1883,7 @@ def process_file(
     max_chunks_per_file: Optional[int] = None,
     mined_mtimes: Optional[dict] = None,
     aaak_col=None,
+    palace_path: Optional[str] = None,
 ) -> tuple:
     """Read, chunk, route, and file one file.
 
@@ -2054,6 +2055,7 @@ def process_file(
                 drawers,
                 aaak_col=aaak_col,
                 owner="project",
+                palace_path=palace_path,
                 before_complete=rebuild_closets,
             )
         except (StaleDrawerPurgeFailed, CollisionError) as exc:
@@ -2468,6 +2470,7 @@ def _mine_impl(
                     dry_run=dry_run,
                     closets_col=closets_col,
                     aaak_col=aaak_col,
+                    palace_path=palace_path,
                     chunk_size=cfg_chunk_size,
                     chunk_overlap=cfg_chunk_overlap,
                     min_chunk_size=cfg_min_chunk_size,

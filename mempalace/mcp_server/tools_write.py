@@ -1692,6 +1692,8 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                 new_meta["room"] = room
 
         new_meta["last_modified"] = utc_now_iso()
+        if new_doc != old_doc and is_mined(old_meta):
+            new_meta[REWRITTEN_KEY] = new_meta["last_modified"]
 
         chunk_size = max(1, int(getattr(_config, "chunk_size", 800) or 800))
         should_chunk = bool(record.get("chunked")) or len(new_doc) > chunk_size

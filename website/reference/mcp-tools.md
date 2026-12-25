@@ -291,6 +291,8 @@ Update an existing drawer's content and/or metadata (wing, room). Fetches the ex
 
 Before the overwrite, the replaced text and metadata are appended verbatim to `drawer_revisions.jsonl` in the palace directory. If that append fails, the update is refused. Revisions are kept across updates and are not capped. Deleting the drawer (`mempalace_delete_drawer`, `mempalace_delete_drawers` or `mempalace_delete_by_source`) removes them.
 
+A mined drawer you move stays where you put it when its source is mined again, and follows edits of its text in the source. If you also replace its `content`, later mines leave it alone and file the source's text beside it. A mined drawer you rewrite without moving gets the source's text back when the source changes.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `drawer_id` | string | **Yes** | ID of the drawer to update |
