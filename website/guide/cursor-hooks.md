@@ -148,13 +148,16 @@ where they overlap.
   is always mined regardless — `MEMPAL_DIR` is purely additive.
 - **`MEMPAL_PYTHON`** — path to a Python 3 interpreter. The hook's own
   JSON parsing and the install script's JSON merge use this. Resolution
-  order: `$MEMPAL_PYTHON` → `command -v python3` → bare `python3`. Set
-  this when Cursor is launched from a GUI on macOS and the inherited
-  PATH lacks the Python where you installed MemPalace.
+  order: `$MEMPAL_PYTHON` → `command -v python3` → bare `python3`. On
+  Windows the Microsoft Store placeholder for `python3` is passed over for
+  a `python3`, `python` or `py` on `PATH` that runs. Set this
+  when Cursor is launched from a GUI on macOS and the inherited PATH lacks
+  the Python where you installed MemPalace.
 - **`MEMPAL_DISABLE_HOOK=1`** — emergency kill switch. Disables all
   three hooks; they emit `{}` and exit 0.
 - **`MEMPALACE_HOOKS_AUTO_SAVE=false`** — same effect as
-  `MEMPAL_DISABLE_HOOK=1`. Also honoured via `~/.mempalace/config.json`:
+  `MEMPAL_DISABLE_HOOK=1`. Also honoured via your `config.json`
+  (`~/.mempalace/`, or `~/.config/mempalace/` on newer installs):
 
   ```json
   { "hooks": { "auto_save": false } }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,7 @@ def _run_install(
     *args: str,
     target: Path,
     home: Path | None = None,
+    extra_env: dict | None = None,
     expected_rc: int = 0,
 ) -> tuple[str, str]:
     """Invoke install.sh with --scope project --target <target>.
@@ -51,6 +53,7 @@ def _run_install(
         "HOME": str(home) if home else "/tmp/mempal-install-test-home",
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "MEMPAL_PYTHON": sys.executable,
+        **(extra_env or {}),
     }
     cmd = [
         "bash",
@@ -154,6 +157,11 @@ class TestDryRun:
         assert not install_dir.exists(), (
             "--dry-run must not copy any hook scripts to the install dir"
         )
+
+    def test_dry_run_creates_no_state_directory(self, tmp_path):
+        """The installer sources the hooks' library, which creates one for the hooks."""
+        _run_install("--dry-run", target=tmp_path, home=tmp_path)
+        assert not (tmp_path / ".mempalace").exists()
 
     def test_dry_run_emits_full_variant_by_default(self, tmp_path):
         stdout, _ = _run_install("--dry-run", target=tmp_path, home=tmp_path)
@@ -467,3 +475,28 @@ class TestInstallDirAbsolutePath:
             f"absolute --install-dir must be preserved verbatim; "
             f"got {stop_cmd!r} for input {abs_install_dir!s}"
         )
+
+
+# ── interpreter resolution ─────────────────────────────────────────
+
+
+def test_store_placeholder_python3_does_not_stop_the_install(tmp_path):
+    """Windows often has only the Microsoft Store placeholder as ``python3``."""
+    store = tmp_path / "Microsoft" / "WindowsApps"
+    real = tmp_path / "bin"
+    for path, body in (
+        (store / "python3", "exit 49"),
+        (real / "python", f'exec {shlex.quote(sys.executable)} "$@"'),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    _run_install(
+        target=tmp_path,
+        home=tmp_path,
+        extra_env={
+            "MEMPAL_PYTHON": "",
+            "PATH": os.pathsep.join([str(store), str(real), os.environ["PATH"]]),
+        },
+    )
+    assert "stop" in json.loads(_hooks_file(tmp_path).read_text())["hooks"]

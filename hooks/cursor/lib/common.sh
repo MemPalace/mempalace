@@ -7,7 +7,8 @@
 # user who already debugs one knows how to debug the other:
 #
 #   * STATE_DIR layout under ~/.mempalace/hook_state/
-#   * MEMPAL_PYTHON resolution order (override → $PATH → bare python3)
+#   * MEMPAL_PYTHON resolution order (override → $PATH → bare python3,
+#     minus the Microsoft Store python3 placeholder on Windows)
 #   * MEMPALACE_HOOKS_AUTO_SAVE=false kill switch (config.json fallback)
 #   * sentinel-guarded Python parser via `sed -n 'Np'` (bash 3.2 safe)
 #   * fail-open on internal errors: emit `{}` and log, never crash the
@@ -51,10 +52,19 @@ runpy.run_module("mempalace", run_name="__main__", alter_sys=True)' mine --hook-
 
 # ── Python interpreter resolution ─────────────────────────────────────
 #
-# Same contract as the Claude Code hooks:
+# These helpers only need the standard library, so any Python 3 will do:
 #   1. $MEMPAL_PYTHON        — explicit user override (absolute path)
 #   2. $(command -v python3) — first python3 on the hook's PATH
-#   3. bare "python3"        — last-resort fallback
+#   3. when 2 finds nothing, or a python3 in Microsoft's WindowsApps
+#      folder: the first python3, python or py elsewhere on PATH that
+#      runs as Python 3
+#   4. the WindowsApps python3, else bare "python3" — last resort
+#
+# Windows ships a python3 in WindowsApps that only advertises the Store.
+# Python installed from the Store uses the same path, so 4 still takes
+# it. It is not test-run: the placeholder takes longer to fail than
+# Python takes to start, and hooks run on a time budget. A python3 found
+# by 2 costs no extra process.
 mempal_resolve_python() {
     local p="${MEMPAL_PYTHON:-}"
     if [ -n "$p" ] && [ -x "$p" ]; then
@@ -62,11 +72,20 @@ mempal_resolve_python() {
         return 0
     fi
     p="$(command -v python3 2>/dev/null || true)"
-    if [ -n "$p" ]; then
-        printf '%s' "$p"
-        return 0
-    fi
-    printf '%s' "python3"
+    case "$p" in
+        ''|*/WindowsApps/*)
+            local other IFS=$'\n'
+            for other in $(type -aP python3 python py 2>/dev/null); do
+                case "$other" in */WindowsApps/*) continue ;; esac
+                if "$other" -c 'import sys; sys.exit(sys.version_info[0] != 3)' \
+                    </dev/null >/dev/null 2>&1; then
+                    printf '%s' "$other"
+                    return 0
+                fi
+            done
+            ;;
+    esac
+    printf '%s' "${p:-python3}"
 }
 MEMPAL_PYTHON_BIN="$(mempal_resolve_python)"
 
@@ -105,9 +124,45 @@ mempal_log() {
 # Disabled if ANY of:
 #   * MEMPAL_DISABLE_HOOK is a truthy string (Cursor-prompt addition)
 #   * MEMPALACE_HOOKS_AUTO_SAVE is false/0/no (Claude Code convention)
-#   * ~/.mempalace/config.json has hooks.auto_save == false
+#   * the active config.json has hooks.auto_save == false
 #
 # Returns 0 (true in shell) when disabled, 1 when enabled.
+
+# Expand a leading "~" the way Path.expanduser() does for the current user.
+mempal_expand_home() {
+    case "$1" in
+        "~") printf '%s' "$HOME" ;;
+        "~/"*) printf '%s' "$HOME/${1#"~/"}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Print the path of the config.json in force, found in the order
+# mempalace.paths.config_dir uses: $MEMPALACE_CONFIG_DIR, a ~/.mempalace
+# that holds settings, $XDG_CONFIG_HOME/mempalace (absolute values only),
+# ~/.config/mempalace. A palace in ~/.mempalace without settings has no
+# auto_save to offer, so it does not hide the XDG file here.
+mempal_config_file() {
+    case "${MEMPALACE_CONFIG_DIR:-}" in
+        *[![:space:]]*)
+            printf '%s/config.json' "$(mempal_expand_home "$MEMPALACE_CONFIG_DIR")"
+            return 0
+            ;;
+    esac
+    local legacy="$HOME/.mempalace"
+    if [ -f "$legacy/config.json" ] || [ -f "$legacy/people_map.json" ]; then
+        printf '%s/config.json' "$legacy"
+        return 0
+    fi
+    local xdg
+    xdg="$(mempal_expand_home "${XDG_CONFIG_HOME:-}")"
+    case "$xdg" in
+        /*|[A-Za-z]:[\\/]*) ;;
+        *) xdg="$HOME/.config" ;;
+    esac
+    printf '%s/mempalace/config.json' "$xdg"
+}
+
 mempal_is_disabled() {
     case "${MEMPAL_DISABLE_HOOK:-}" in
         1|true|yes|on) return 0 ;;
@@ -115,7 +170,8 @@ mempal_is_disabled() {
     case "${MEMPALACE_HOOKS_AUTO_SAVE:-}" in
         false|0|no|off) return 0 ;;
     esac
-    local cfg="$HOME/.mempalace/config.json"
+    local cfg
+    cfg="$(mempal_config_file)"
     if [ -f "$cfg" ]; then
         local result
         # Use python -c '...' with the config path as argv[1] rather
@@ -128,7 +184,7 @@ import sys
 if sys.path and sys.path[0] == "": del sys.path[0]
 import json
 try:
-    with open(sys.argv[1]) as f:
+    with open(sys.argv[1], encoding="utf-8-sig") as f:
         cfg = json.load(f)
     print(str(cfg.get("hooks", {}).get("auto_save", True)).lower())
 except Exception:
