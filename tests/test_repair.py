@@ -1,22 +1,25 @@
 """Tests for mempalace.repair — scan, prune, and rebuild HNSW index."""
 
 import errno
+import logging
 import os
+import shutil
 import sqlite3
+import stat
 import sys
 from contextlib import closing
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-
 from _chroma_palace_helper import make_minimal_chroma_sqlite
 
 from mempalace import repair
 
 # Mirrors the guard test_backups declares; test_non_regular_file_guards carries
-# a root-only variant because its cases already sit under posix_only. Neither
-# root nor Windows is stopped by a directory's permission bits, so a test that
-# removes them proves nothing there.
+# a root-only variant because every use of it there also carries a marker that
+# excludes Windows (posix_only or needs_fifo). Neither root nor Windows is
+# stopped by a directory's permission bits, so a test that removes them proves
+# nothing there.
 needs_unprivileged_posix = pytest.mark.skipif(
     os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="directory permission bits gate neither root nor Windows",
@@ -30,6 +33,12 @@ needs_posix_path_errno = pytest.mark.skipif(
 needs_posix_filenames = pytest.mark.skipif(
     os.name == "nt",
     reason="Windows filenames are UTF-16; a byte that is not valid UTF-8 cannot name a directory",
+)
+
+
+needs_posix_symlink_loop_errno = pytest.mark.skipif(
+    os.name == "nt",
+    reason="the loop is proven by errno.ELOOP, which only POSIX specifies for this shape",
 )
 
 
@@ -946,6 +955,161 @@ def test_status_default_uses_configured_drawer_collection(tmp_path):
     assert capacity_status.call_args_list[1].args == (str(tmp_path), "mempalace_closets")
 
 
+def _palace_with_a_readable_database(tmp_path, name="palace"):
+    """A palace whose ``chroma.sqlite3`` ``repair.status`` can really count.
+
+    Built through ``ChromaBackend`` rather than a hand-rolled table, because
+    ``sqlite_drawer_count`` joins ``embeddings``/``segments``/``collections``
+    and answers ``None`` for anything else. On a stand-in schema the reported
+    count is ``(unreadable)`` whatever the permissions are, and an assertion
+    about reachability made against one would hold in both worlds.
+    """
+    palace = tmp_path / name
+    palace.mkdir()
+    _seed_palace(palace, repair._drawers_collection_name(), [("d1", "a drawer", {"wing": "w"})])
+    return palace
+
+
+def _reported_drawer_count(printed):
+    """The count printed under ``[drawers]``, or the literal printed in its place.
+
+    Scoped to that block rather than taking the first match: ``status`` prints
+    one ``sqlite count:`` line per collection, so a change of print order would
+    otherwise turn every assertion here into one about closets.
+    """
+    in_drawers = False
+    for line in printed.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_drawers = stripped == "[drawers]"
+        elif in_drawers and "sqlite count:" in line:
+            return line.split("sqlite count:", 1)[1].strip()
+    return None
+
+
+@needs_unprivileged_posix
+def test_status_does_not_call_an_unreachable_palace_uninitialized(tmp_path, capsys):
+    """Losing the right to look is not evidence the palace never had a database.
+
+    ``os.path.isfile`` folds the ``EACCES`` from the directory into False, and
+    the answer built on it — "exists but has no chroma.sqlite3 yet" — is a
+    statement about the palace that nothing measured (#2293).
+
+    The same palace is read twice, once reachable and once not, so the reported
+    count is what separates the two worlds. Without the first half the second
+    proves nothing: a palace whose schema ``sqlite_drawer_count`` cannot read
+    prints ``(unreadable)`` with its permissions untouched.
+    """
+    palace = _palace_with_a_readable_database(tmp_path)
+
+    repair.status(palace_path=str(palace))
+    assert _reported_drawer_count(capsys.readouterr().out) == "1"
+
+    os.chmod(palace, 0o000)
+    try:
+        result = repair.status(palace_path=str(palace))
+    finally:
+        os.chmod(palace, 0o755)
+
+    printed = capsys.readouterr().out
+    assert "has no chroma.sqlite3 yet" not in printed
+    assert result.get("status") != "uninitialized"
+    assert "drawers" in result and "closets" in result
+    assert _reported_drawer_count(printed) == "(unreadable)"
+
+    # Nothing about the database changed between the two reads. Asked of
+    # sqlite directly rather than by calling status a third time, because
+    # hnsw_capacity_status caches a fully-measured verdict per palace and
+    # would serve the first read's answer back without touching the file.
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0] == 1
+
+
+def test_status_does_not_call_a_dangling_symlink_uninitialized(tmp_path, capsys):
+    """A name that now points at nothing is damage, not a palace awaiting its
+    first write. ``os.path.isfile`` follows the link and reports False (#2293).
+    """
+    palace = _palace_with_a_readable_database(tmp_path)
+    (palace / "chroma.sqlite3").rename(palace / "moved-away.sqlite3")
+    _symlink_or_skip(palace / "chroma.sqlite3", palace / "gone.sqlite3")
+
+    result = repair.status(palace_path=str(palace))
+
+    printed = capsys.readouterr().out
+    assert "has no chroma.sqlite3 yet" not in printed
+    assert result.get("status") != "uninitialized"
+    assert "drawers" in result and "closets" in result
+    # The read must not bring the link's target into existence.
+    assert not (palace / "gone.sqlite3").exists()
+    assert (palace / "moved-away.sqlite3").stat().st_size > 0
+
+
+@needs_posix_symlink_loop_errno
+def test_status_does_not_call_a_symlink_loop_uninitialized(tmp_path, capsys):
+    """``ELOOP`` is another failure to reach, and reaches the same wrong answer.
+
+    The loop is asserted before the call: a platform that resolves this name
+    some other way would leave the test passing on a state it never built. That
+    ``stat`` is also the one this file makes of ``_is_a_named_pipe``'s failure
+    branch, which answers False and lets the read report the loop.
+    """
+    palace = _palace_with_a_readable_database(tmp_path)
+    (palace / "chroma.sqlite3").rename(palace / "moved-away.sqlite3")
+    _symlink_or_skip(palace / "chroma.sqlite3", palace / "chroma.sqlite3")
+
+    try:
+        os.stat(palace / "chroma.sqlite3")
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+    else:
+        pytest.fail("the symlink loop was not built: stat() resolved the name")
+
+    result = repair.status(palace_path=str(palace))
+
+    printed = capsys.readouterr().out
+    assert "has no chroma.sqlite3 yet" not in printed
+    assert result.get("status") != "uninitialized"
+    assert "drawers" in result and "closets" in result
+
+
+def test_status_does_not_call_a_directory_named_chroma_sqlite3_uninitialized(tmp_path, capsys):
+    """A directory under that name is damage too, and it reads as damage.
+
+    No special case handles it: ``stat`` succeeds and says "not a FIFO", so it
+    goes to the read like every other state, which reports what it found.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").mkdir()
+
+    result = repair.status(palace_path=str(palace))
+
+    printed = capsys.readouterr().out
+    assert "has no chroma.sqlite3 yet" not in printed
+    assert result.get("status") != "uninitialized"
+    # Not asserting the printed literal: what sqlite says when handed a
+    # directory is its own business and is only measured here on Linux.
+    assert "drawers" in result and "closets" in result
+
+
+def test_status_reads_a_database_reached_through_a_symlink(tmp_path, capsys):
+    """The common legitimate shape must survive the move off ``os.path.isfile``.
+
+    ``isfile`` followed symlinks; absence is now proven with ``lstat``, which
+    does not. A palace whose database lives on another volume and is linked
+    into place has to keep being read, and that is the regression this pins.
+    """
+    palace = _palace_with_a_readable_database(tmp_path)
+    elsewhere = tmp_path / "elsewhere.sqlite3"
+    (palace / "chroma.sqlite3").rename(elsewhere)
+    _symlink_or_skip(palace / "chroma.sqlite3", elsewhere)
+
+    repair.status(palace_path=str(palace))
+
+    assert _reported_drawer_count(capsys.readouterr().out) == "1"
+
+
 @patch("mempalace.repair._copy_file_no_follow")
 @patch("mempalace.repair.ChromaBackend")
 def test_rebuild_index_aborts_on_truncation_signal(mock_backend_cls, mock_copy, tmp_path):
@@ -1513,7 +1677,7 @@ def test_max_seq_id_detects_poison_rows(tmp_path):
         seg["closets_vec"],
         seg["closets_meta"],
     }
-    for sid, val in found:
+    for _sid, val in found:
         assert val > repair.MAX_SEQ_ID_SANITY_THRESHOLD
     assert "seg-clean" not in ids
 
@@ -1667,6 +1831,167 @@ def test_max_seq_id_backup_created(tmp_path):
     assert rows[seg["drawers_meta"]] == seg["poisoned_values"][seg["drawers_meta"]]
 
 
+def _max_seq_rows(palace):
+    with closing(sqlite3.connect(os.path.join(palace, "chroma.sqlite3"))) as conn:
+        return dict(conn.execute("SELECT segment_id, seq_id FROM max_seq_id").fetchall())
+
+
+def test_max_seq_id_refuses_while_another_writer_holds_the_palace(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    import mempalace.palace as palace_pkg
+
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    before = _max_seq_rows(palace)
+
+    @contextmanager
+    def held(_path):
+        raise palace_pkg.MineAlreadyRunning("held by PID 4242 (mine notes)")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(palace_pkg, "mine_palace_lock", held)
+    result = repair.repair_max_seq_id(palace, assume_yes=True)
+
+    assert result["aborted"] is True
+    assert result["reason"] == "writer-active"
+    assert result["segment_repaired"] == []
+    assert _max_seq_rows(palace) == before
+    assert not [n for n in os.listdir(palace) if "max-seq-id-backup" in n]
+
+
+def test_max_seq_id_rewrites_only_under_the_palace_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    import mempalace.palace as palace_pkg
+
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    held = []
+    real_lock = palace_pkg.mine_palace_lock
+
+    @contextmanager
+    def recording_lock(path):
+        with real_lock(path):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    seen_held = []
+    real_close = repair._close_chroma_handles
+    monkeypatch.setattr(palace_pkg, "mine_palace_lock", recording_lock)
+    monkeypatch.setattr(
+        repair,
+        "_close_chroma_handles",
+        lambda *a, **k: (seen_held.append(bool(held)), real_close(*a, **k)),
+    )
+
+    result = repair.repair_max_seq_id(palace, assume_yes=True)
+
+    assert result["segment_repaired"]
+    assert seen_held == [True]
+
+
+def test_max_seq_id_backup_keeps_an_uncheckpointed_wal(tmp_path):
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    db_path = os.path.join(palace, "chroma.sqlite3")
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE late_write(v TEXT)")
+        writer.execute("INSERT INTO late_write VALUES ('still in the WAL')")
+        writer.commit()
+
+        result = repair.repair_max_seq_id(palace, assume_yes=True)
+    finally:
+        writer.close()
+
+    with closing(sqlite3.connect(result["backup"])) as conn:
+        assert conn.execute("SELECT v FROM late_write").fetchall() == [("still in the WAL",)]
+
+
+def _plan_changes_under_lock(monkeypatch, second_plan):
+    """Return the real plan for the report, then ``second_plan(real)`` under the lease."""
+    real_plan = repair._plan_max_seq_id_repair
+    calls = []
+
+    def plan(db_path, **kwargs):
+        poisoned, steps = real_plan(db_path, **kwargs)
+        calls.append(steps)
+        if len(calls) == 1:
+            return poisoned, steps
+        return poisoned, second_plan(steps)
+
+    monkeypatch.setattr(repair, "_plan_max_seq_id_repair", plan)
+
+
+def test_max_seq_id_clears_the_report_when_nothing_is_left_under_the_lock(tmp_path, monkeypatch):
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    before = _max_seq_rows(palace)
+    _plan_changes_under_lock(monkeypatch, lambda steps: [])
+
+    result = repair.repair_max_seq_id(palace, assume_yes=True)
+
+    assert result["segment_repaired"] == []
+    assert result["before"] == {} and result["after"] == {}
+    assert result["plan_changed"] is True
+    assert result["backup"] is None
+    assert _max_seq_rows(palace) == before
+
+
+def test_max_seq_id_reports_a_plan_that_changed_under_the_lock(tmp_path, monkeypatch):
+    palace = str(tmp_path / "palace")
+    seg = _seed_poisoned_max_seq_id(palace)
+    _plan_changes_under_lock(
+        monkeypatch, lambda steps: [(sid, old, new + 5) for sid, old, new in steps]
+    )
+    lines = []
+
+    result = repair.repair_max_seq_id(palace, assume_yes=True, progress=lines.append)
+
+    expected = seg["drawers_meta_max"] + 5
+    assert result["plan_changed"] is True
+    assert result["after"][seg["drawers_meta"]] == expected
+    assert _max_seq_rows(palace)[seg["drawers_meta"]] == expected
+    changed_at = lines.index("  The plan changed once the palace was locked; applying:")
+    assert any(f"->  {expected}" in line for line in lines[changed_at:])
+
+
+def test_max_seq_id_reports_through_the_progress_callback(tmp_path, capsys):
+    palace = str(tmp_path / "palace")
+    _seed_poisoned_max_seq_id(palace)
+    lines = []
+
+    repair.repair_max_seq_id(palace, assume_yes=True, progress=lines.append)
+
+    assert capsys.readouterr().out == ""
+    assert any("max_seq_id Un-poison" in line for line in lines)
+    assert any("Repair complete" in line for line in lines)
+
+
+def test_paginate_ids_fallback_skips_ids_from_earlier_offset_pages():
+    first_page = [f"id-{i}" for i in range(1000)]
+
+    class Col:
+        def get(self, where=None, include=None, limit=None, offset=None):
+            if offset == 0:
+                return {"ids": first_page}
+            if offset is not None:
+                raise RuntimeError("offset broken")
+            # The no-offset fallback re-reads the head of the collection.
+            return {"ids": first_page[1:] + ["id-late"]}
+
+        def count(self):
+            return 1001
+
+    assert repair._paginate_ids(Col()) == first_page + ["id-late"]
+
+
 def test_max_seq_id_backup_pruned_to_max_backups(tmp_path, monkeypatch):
     """Old max-seq-id backups beyond MEMPALACE_MAX_BACKUPS are pruned after a repair.
 
@@ -1756,6 +2081,30 @@ def test_sqlite_integrity_errors_returns_empty_for_healthy_db(tmp_path):
     assert repair.sqlite_integrity_errors(str(palace)) == []
 
 
+def test_sqlite_integrity_errors_reads_a_wal_palace_without_sidecars(tmp_path):
+    """A healthy WAL palace nothing holds open must not read as corrupt (#2489).
+
+    chroma removes the ``-wal``/``-shm`` sidecars when its last connection
+    closes cleanly, and a read-only connection may not recreate the index they
+    hold. On SQLite builds that enforce this, the probe failed with "unable to
+    open database file" and the gate then refused every tool.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    db_path = palace / "chroma.sqlite3"
+    setup = sqlite3.connect(str(db_path))
+    setup.execute("PRAGMA journal_mode=WAL")
+    setup.execute("CREATE TABLE t (x INTEGER)")
+    setup.execute("INSERT INTO t VALUES (1)")
+    setup.commit()
+    setup.close()
+    for sidecar in (f"{db_path}-wal", f"{db_path}-shm"):
+        if os.path.exists(sidecar):
+            os.unlink(sidecar)
+
+    assert repair.sqlite_integrity_errors(str(palace)) == []
+
+
 def test_sqlite_integrity_errors_uses_bounded_contention_timeout(tmp_path, monkeypatch):
     """Integrity checks wait out routine writers without a real-time sleep.
 
@@ -1792,6 +2141,10 @@ def test_sqlite_integrity_errors_uses_bounded_contention_timeout(tmp_path, monke
         calls.append(("connect", database, kwargs))
         return _Connection()
 
+    # Pin the plain open: on Linux an anchor connection opens first.
+    from mempalace.backends import _inproc_sqlite
+
+    monkeypatch.setattr(_inproc_sqlite, "_ANCHORED", False)
     monkeypatch.setattr(repair.sqlite3, "connect", _connect)
 
     assert repair.sqlite_integrity_errors(str(palace)) == []
@@ -1820,6 +2173,89 @@ def test_sqlite_integrity_errors_reports_unreadable_sqlite_file(tmp_path):
 
     assert errors
     assert "quick_check failed" in errors[0]
+    assert "named pipe" not in errors[0]
+
+
+class _ReadOnlyQuickCheck:
+    """Connection stand-in whose ``PRAGMA quick_check`` hits SQLite's write refusal.
+
+    FTS5 validation can need a write on SQLite builds where the read-only probe
+    cannot give one; the refusal reads ``attempt to write a readonly database``
+    although nothing is wrong with the file (#2627).
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def execute(self, sql, *args):
+        if sql.strip().lower() == "pragma quick_check":
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        return self._real.execute(sql, *args)
+
+    def close(self):
+        self._real.close()
+
+
+def _force_read_only_quick_check_refusal(monkeypatch):
+    real_open = repair.open_palace_reader
+    monkeypatch.setattr(
+        repair,
+        "open_palace_reader",
+        lambda *a, **kw: _ReadOnlyQuickCheck(real_open(*a, **kw)),
+    )
+
+
+def test_sqlite_integrity_errors_retries_a_readonly_refusal_on_a_writable_connection(
+    tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn:
+        conn.execute("CREATE TABLE dummy(id INTEGER PRIMARY KEY)")
+        conn.commit()
+    _force_read_only_quick_check_refusal(monkeypatch)
+
+    assert repair.sqlite_integrity_errors(str(palace)) == []
+
+
+def test_sqlite_integrity_errors_does_not_call_a_readonly_refusal_corruption(tmp_path, monkeypatch):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn:
+        conn.execute("CREATE TABLE dummy(id INTEGER PRIMARY KEY)")
+        conn.commit()
+    _force_read_only_quick_check_refusal(monkeypatch)
+    real_open_writer = repair.open_palace_writer
+
+    def refusing_writer(*a, **kw):
+        conn = real_open_writer(*a, **kw)
+        return _ReadOnlyQuickCheck(conn)
+
+    monkeypatch.setattr(repair, "open_palace_writer", refusing_writer)
+
+    errors = repair.sqlite_integrity_errors(str(palace))
+
+    assert len(errors) == 1
+    assert "could not run" in errors[0]
+    assert "mode=rw" in errors[0]
+    assert f"SQLite {sqlite3.sqlite_version}" in errors[0]
+    assert "quick_check failed" not in errors[0]
+
+
+def test_print_sqlite_integrity_abort_does_not_recommend_recovery_when_the_probe_could_not_run(
+    tmp_path, capsys
+):
+    errors = [
+        f"quick_check could not run (mode=rw, SQLite {sqlite3.sqlite_version}): "
+        "attempt to write a readonly database"
+    ]
+
+    repair.print_sqlite_integrity_abort(str(tmp_path), errors)
+
+    out = capsys.readouterr().out
+    assert "corruption" not in out
+    assert ".recover" not in out
+    assert "could not run" in out
 
 
 def test_sqlite_integrity_status_reports_a_verdict_for_a_healthy_database(tmp_path):
@@ -1869,7 +2305,7 @@ def test_sqlite_integrity_status_asks_about_absence_once(tmp_path, monkeypatch):
     through it would put the same question twice. A file unlinked between the
     two would answer ``[]`` the second time, and an empty list beside
     ``checked=True`` is the clean bill of health this function exists to
-    withhold. Past the gate, only an open attempt may answer.
+    withhold. Past the gate, only ``_quick_check_errors`` may answer.
 
     The counter is the point: it fails on the second call rather than on the
     verdict, so the test names the cause instead of waiting for a race to show
@@ -1900,6 +2336,7 @@ def test_sqlite_integrity_status_asks_about_absence_once(tmp_path, monkeypatch):
     assert status.checked is True
     assert status.errors
     assert "quick_check failed" in status.errors[0]
+    assert "named pipe" not in status.errors[0]
 
 
 def test_sqlite_integrity_errors_does_not_raise_on_a_path_it_cannot_stat(tmp_path):
@@ -1916,6 +2353,7 @@ def test_sqlite_integrity_errors_does_not_raise_on_a_path_it_cannot_stat(tmp_pat
 
     assert errors
     assert "quick_check failed" in errors[0]
+    assert "named pipe" not in errors[0]
 
 
 @needs_posix_filenames
@@ -1927,8 +2365,8 @@ def test_sqlite_integrity_errors_reports_a_path_python_cannot_encode(tmp_path):
     Absence is not proven for it, which routes it to the probe.
 
     What happens there depends on the interpreter, measured on 3.9, 3.11, 3.12,
-    3.13 and 3.14: up to 3.12 ``pathname2url`` raises ``UnicodeEncodeError``
-    while building the URI, before SQLite is reached, and from 3.13 it
+    3.13 and 3.14: up to 3.11 ``pathname2url`` raises ``UnicodeEncodeError``
+    while building the URI, before SQLite is reached, and from 3.12 it
     percent-encodes the byte and the database opens normally. The first is a
     ``ValueError`` subclass, and the absence gate's docstring promises callers
     never see one; ``palace._validate_palace_fts5_after_mine`` and
@@ -1966,8 +2404,9 @@ def test_sqlite_integrity_errors_reports_a_path_python_cannot_encode(tmp_path):
     errors = repair.sqlite_integrity_errors(palace)
 
     assert all("quick_check failed" in error for error in errors)
+    assert not any("named pipe" in error for error in errors)
     assert repair.sqlite_integrity_status(palace).checked is True
-    if sys.version_info < (3, 13):
+    if sys.version_info < (3, 12):
         assert errors, "pathname2url raises here, and the probe has to report that"
 
 
@@ -1992,6 +2431,7 @@ def test_sqlite_integrity_status_reports_a_path_component_that_is_a_file(tmp_pat
     assert status.checked is True
     assert status.errors
     assert "quick_check failed" in status.errors[0]
+    assert "named pipe" not in status.errors[0]
 
 
 def test_sqlite_integrity_status_reports_a_dangling_symlink_as_an_error(tmp_path):
@@ -2009,6 +2449,25 @@ def test_sqlite_integrity_status_reports_a_dangling_symlink_as_an_error(tmp_path
     assert status.checked is True
     assert status.errors
     assert "quick_check failed" in status.errors[0]
+    assert "named pipe" not in status.errors[0]
+
+
+def test_sqlite_integrity_status_reports_a_directory_named_chroma_sqlite3_as_an_error(tmp_path):
+    """A directory under that name cannot be read as a database, and it is not a named pipe.
+
+    The named-pipe error shares the ``quick_check failed`` prefix these tests
+    check for, so each of them also checks that no pipe is named.
+    """
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").mkdir()
+
+    status = repair.sqlite_integrity_status(str(palace))
+
+    assert status.checked is True
+    assert len(status.errors) == 1
+    assert "quick_check failed" in status.errors[0]
+    assert "named pipe" not in status.errors[0]
 
 
 @needs_unprivileged_posix
@@ -2035,6 +2494,7 @@ def test_sqlite_integrity_status_reports_an_unreachable_directory_as_an_error(tm
     assert status.checked is True
     assert status.errors
     assert "quick_check failed" in status.errors[0]
+    assert "named pipe" not in status.errors[0]
 
 
 @patch("mempalace.repair._copy_file_no_follow")
@@ -2577,6 +3037,147 @@ def test_rebuild_from_sqlite_in_place_archives_when_opted_in(tmp_path):
     assert rebuilt.count() == 15
 
 
+def test_rebuild_from_sqlite_in_place_releases_own_handles_before_archiving(tmp_path, monkeypatch):
+    """The archive rename must not race this process's own open Chroma
+    handles: a mine no longer closes them on its way out, and on
+    Windows an open chroma.sqlite3 makes renaming the palace fail."""
+    from mempalace.palace import _DEFAULT_BACKEND
+
+    palace = tmp_path / "palace"
+    _seed_palace(palace, "mempalace_drawers", [("d1", "body", {"wing": "w", "room": "r"})])
+    _DEFAULT_BACKEND.get_collection(str(palace), "mempalace_drawers").count()
+
+    events = []
+    real_close, real_rename = repair._close_chroma_handles, os.rename
+
+    def close(path, backend=None):
+        events.append(("close", os.path.abspath(path), backend))
+        return real_close(path, backend=backend)
+
+    def rename(src, dst):
+        events.append(("rename", os.path.abspath(src), None))
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(repair, "_close_chroma_handles", close)
+    monkeypatch.setattr(repair.os, "rename", rename)
+    counts = repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+    assert counts["mempalace_drawers"] == 1
+
+    archived = events.index(("rename", str(palace), None))
+    assert ("close", str(palace), _DEFAULT_BACKEND) in events[:archived]
+
+
+def _seed_palace_with_logstream_event(palace):
+    from mempalace.logstream import Logstream
+
+    rows = [(f"d{i}", f"body {i}", {"wing": "w", "room": "r"}) for i in range(3)]
+    _seed_palace(palace, "mempalace_drawers", rows)
+    with Logstream(db_path=str(palace / "logstream.sqlite3")) as ls:
+        return ls.append_event(
+            type="task.request",
+            stream="project/garden",
+            room="delegation",
+            from_agent="alice",
+            body="Water the tomatoes before nine.",
+        )
+
+
+def test_rebuild_from_sqlite_in_place_keeps_logstream_events(tmp_path):
+    """An in-place rebuild re-embeds drawers; it must not leave the
+    coordination log behind in the archive (#2746)."""
+    from mempalace.logstream import Logstream
+
+    palace = tmp_path / "palace"
+    event = _seed_palace_with_logstream_event(palace)
+
+    counts = repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+    assert counts["mempalace_drawers"] == 3
+
+    with Logstream(db_path=str(palace / "logstream.sqlite3")) as ls:
+        events = ls.list_events()
+    assert [e["id"] for e in events] == [event["id"]]
+    assert events[0]["body"] == "Water the tomatoes before nine."
+
+
+def test_rebuild_from_sqlite_in_place_keeps_replica_id(tmp_path):
+    """The replica id names this machine's copy of the palace and must not
+    be re-minted by a rebuild (#2746)."""
+    from mempalace.replica import get_replica_id
+
+    palace = tmp_path / "palace"
+    _seed_palace_with_logstream_event(palace)
+    replica_before = get_replica_id(str(palace))
+
+    repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+
+    assert get_replica_id(str(palace)) == replica_before
+
+
+def test_preserve_logstream_and_replica_folds_open_wal_and_copies_replica(tmp_path):
+    """An open writer's WAL is folded into one consistent logstream.sqlite3
+    via the SQLite backup API without copying torn -wal/-shm sidecars."""
+    src = tmp_path / "source"
+    dest = tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+
+    ls = sqlite3.connect(str(src / "logstream.sqlite3"))
+    ls.execute("PRAGMA journal_mode=WAL")
+    ls.execute("PRAGMA wal_autocheckpoint=0")
+    ls.execute("CREATE TABLE t (v TEXT)")
+    ls.execute("INSERT INTO t VALUES ('only in the wal')")
+    ls.commit()
+    (src / "replica.json").write_text('{"replica_id": "rep-1"}', encoding="utf-8")
+    try:
+        copied = repair._preserve_logstream_and_replica(str(src), str(dest))
+    finally:
+        ls.close()
+
+    assert copied == ["logstream.sqlite3", "replica.json"]
+    assert not (dest / "logstream.sqlite3-wal").exists()
+    assert not (dest / "logstream.sqlite3-shm").exists()
+    with closing(sqlite3.connect(str(dest / "logstream.sqlite3"))) as conn:
+        assert conn.execute("SELECT v FROM t").fetchone() == ("only in the wal",)
+    assert (dest / "replica.json").read_text(encoding="utf-8") == '{"replica_id": "rep-1"}'
+
+
+def test_rebuild_from_sqlite_in_place_keeps_peers(tmp_path):
+    """peers.json is the sync membership of this replica; a rebuild that keeps
+    the replica id and the logstream must keep it too."""
+    from mempalace.transport import load_peers
+
+    palace = tmp_path / "palace"
+    _seed_palace_with_logstream_event(palace)
+    (palace / "peers.json").write_text(
+        '{"peers": [{"name": "laptop", "url": "https://laptop.example", "token": "t"}]}',
+        encoding="utf-8",
+    )
+
+    repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+
+    assert load_peers(str(palace)) == [
+        {"name": "laptop", "url": "https://laptop.example", "token": "t"}
+    ]
+
+
+def test_preserve_logstream_and_replica_unreadable_fallback_and_symlink_skip(tmp_path):
+    """Unreadable logstream bytes fall back to raw copy; symlinks are skipped."""
+    src = tmp_path / "source"
+    dest = tmp_path / "dest"
+    src.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("secret", encoding="utf-8")
+
+    (src / "logstream.sqlite3").write_text("ls-raw-bytes", encoding="utf-8")
+    (src / "replica.json").symlink_to(outside)
+
+    copied = repair._preserve_logstream_and_replica(str(src), str(dest))
+
+    assert copied == ["logstream.sqlite3"]
+    assert (dest / "logstream.sqlite3").read_text(encoding="utf-8") == "ls-raw-bytes"
+    assert not (dest / "replica.json").exists()
+
+
 def test_rebuild_from_sqlite_in_place_refuses_without_archive_flag(tmp_path):
     """Source == dest without archive flag must abort untouched. The
     most catastrophic possible regression of this code path is silently
@@ -2711,7 +3312,7 @@ def test_preview_legacy_repair_leaves_the_palace_byte_identical(tmp_path, capsys
     assert [p for p in tmp_path.iterdir() if p.name.endswith(".backup")] == []
     out = capsys.readouterr().out
     assert "holds 6 rows" in out
-    assert "#1208 truncation guard" in out
+    assert "(the truncation guard)" in out
 
 
 def test_cmd_repair_dry_run_leaves_a_real_palace_byte_identical(tmp_path, capsys):
@@ -2842,7 +3443,7 @@ def test_preview_legacy_repair_reports_the_truncation_guard_as_disabled(tmp_path
 
     out = capsys.readouterr().out
     assert counts == {"mempalace_drawers": 3}
-    assert "#1208 truncation guard is DISABLED" in out
+    assert "the truncation guard is DISABLED" in out
     assert "the difference would be destroyed" in out
     assert "abort without changes" not in out
 
@@ -3211,6 +3812,81 @@ def test_errors_are_isolated_fts5_classification():
     assert not repair._errors_are_isolated_fts5([fts_new, page])
 
 
+def test_errors_are_isolated_fts5_declines_checksum_mismatch():
+    """`fts5: checksum mismatch` must NOT authorize a rebuild.
+
+    The canonical predicate already declines this; the test pins that it stays
+    declined, because widening the predicate to the whole `fts5:` prefix — the
+    obvious way to cover a new SQLite wording — would accept it.
+
+    It says the index and the content table disagree, not which of the two is
+    damaged, and a rebuild reads FROM content. Measured on SQLite 3.51.2:
+    editing eight bytes inside `%_content` (same length, same token count, so
+    `%_docsize` and the totals record stay valid) produces exactly this
+    message while the inverted index still holds the original token, and
+    single-byte damage to an index leaf produces the same string for nearly
+    every flip that registers at all. Accepting it would rebuild the index
+    from whichever side is damaged and leave quick_check clean either way.
+    """
+    assert not repair._errors_are_isolated_fts5(
+        ['fts5: checksum mismatch for table "embedding_fulltext_search"']
+    )
+    # Nor does it become acceptable next to a wording that is.
+    assert not repair._errors_are_isolated_fts5(
+        [
+            "malformed inverted index for FTS5 table main.embedding_fulltext_search",
+            'fts5: checksum mismatch for table "embedding_fulltext_search"',
+        ]
+    )
+
+
+def test_errors_are_isolated_fts5_rejects_non_fts5_and_probe_failure():
+    """Everything quick_check did not report against the index keeps aborting.
+
+    The probe-failure row matters most: sqlite_integrity_errors returns
+    ``PRAGMA quick_check failed: ...`` when the check could not run at all.
+    Classifying that as an isolated FTS5 fault would rebuild an index over a
+    database whose state was never established, so the match is anchored and
+    a wrapped copy of a known phrasing no longer slips through.
+    """
+    assert not repair._errors_are_isolated_fts5(
+        ["PRAGMA quick_check failed: database disk image is malformed"]
+    )
+    assert not repair._errors_are_isolated_fts5(
+        ["PRAGMA quick_check failed: file is not a database"]
+    )
+    # Anchoring: the probe's own failure carrying a known phrasing inside it.
+    assert not repair._errors_are_isolated_fts5(
+        [
+            "PRAGMA quick_check failed: malformed inverted index for FTS5 table "
+            "main.embedding_fulltext_search"
+        ]
+    )
+    assert not repair._errors_are_isolated_fts5(
+        ['PRAGMA quick_check failed: fts5: corruption found reading blob 1 from table "x"']
+    )
+    # The multi-line b-tree report quick_check emits for page damage.
+    assert not repair._errors_are_isolated_fts5(
+        ["*** in database main ***\nTree 4 page 89 cell 51: Offset 48879 out of range 144..4092"]
+    )
+    assert not repair._errors_are_isolated_fts5(["database disk image is malformed"])
+    # "fts5" has to be the module prefix, not an incidental mention.
+    assert not repair._errors_are_isolated_fts5(["row 3 missing from index fts5_shadow_idx"])
+    # Two more rows real SQLite emits for a damaged chroma palace, neither of
+    # which a rebuild could fix: dropping a shadow table yields the first on
+    # 3.45.1 and the second when the vtable constructor fails without a message
+    # of its own. Both must keep aborting.
+    assert not repair._errors_are_isolated_fts5(
+        [
+            "unable to validate the inverted index for FTS5 table "
+            "main.embedding_fulltext_search: SQL logic error"
+        ]
+    )
+    assert not repair._errors_are_isolated_fts5(
+        ["PRAGMA quick_check failed: vtable constructor failed: embedding_fulltext_search"]
+    )
+
+
 def test_maybe_autoheal_fts5_index_heals_isolated_corruption(tmp_path):
     palace = _make_fts5_palace(tmp_path, corrupt=True)
     sqlite_path = tmp_path / "chroma.sqlite3"
@@ -3238,6 +3914,289 @@ def test_maybe_autoheal_fts5_index_leaves_non_fts5_errors_untouched(tmp_path):
         remaining = repair.maybe_autoheal_fts5_index(palace, page_errors, progress=lambda *_: None)
     assert remaining == page_errors
     lock.assert_not_called()
+
+
+def test_maybe_autoheal_fts5_index_declines_checksum_mismatch_without_writing(tmp_path):
+    """The checksum-mismatch wording must not reach the rebuild.
+
+    Canonical declines this too; the guard pins that no future widening of the
+    predicate lets it through. The wording is passed explicitly rather than
+    read back from quick_check, because the builds measured here produce it
+    only from 3.51.2: that is what makes this hold on a runner linked against
+    any SQLite instead of one.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=True)
+    errors = ['fts5: checksum mismatch for table "embedding_fulltext_search"']
+
+    with patch("mempalace.palace.mine_palace_lock") as lock:
+        remaining = repair.maybe_autoheal_fts5_index(palace, errors, progress=lambda *_: None)
+
+    assert remaining == errors
+    lock.assert_not_called()
+
+
+def test_maybe_autoheal_fts5_index_reports_why_it_declined(tmp_path):
+    """Declining used to be silent, which is why this class stayed invisible."""
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+    page_errors = ["Page 4 of B-tree 12345: database disk image is malformed"]
+
+    messages: list[str] = []
+    with patch("mempalace.palace.mine_palace_lock") as lock:
+        remaining = repair.maybe_autoheal_fts5_index(palace, page_errors, progress=messages.append)
+
+    assert remaining == page_errors
+    lock.assert_not_called()
+    joined = "\n".join(messages)
+    assert "Not auto-healing" in joined
+    # The build that produced the verdict is named, so a bug report carries it.
+    assert sqlite3.sqlite_version in joined
+
+
+def test_maybe_autoheal_fts5_index_does_not_claim_quick_check_reported(tmp_path):
+    """A probe that could not run did not "report an error".
+
+    sqlite_integrity_errors returns ``PRAGMA quick_check failed: ...`` when the
+    check itself raised. A decline message that says quick_check reported
+    something is false there, and a diagnostic that guesses is worth less than
+    none.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+    probe_failure = ["PRAGMA quick_check failed: database disk image is malformed"]
+
+    messages: list[str] = []
+    assert (
+        repair.maybe_autoheal_fts5_index(palace, probe_failure, progress=messages.append)
+        == probe_failure
+    )
+    joined = "\n".join(messages)
+    assert "Not auto-healing" in joined
+    assert "quick_check reported" not in joined
+
+
+def test_maybe_autoheal_fts5_index_explains_a_missing_database(tmp_path):
+    """The accepted-but-no-database path used to return silently too.
+
+    The errors are passed in rather than produced by deleting the file:
+    ``sqlite_integrity_errors`` leaves its connection open, and Windows
+    refuses to unlink a file another handle still holds.
+    """
+    errors = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+    assert repair._errors_are_isolated_fts5(errors), "must reach the missing-database branch"
+
+    messages: list[str] = []
+    with patch("mempalace.palace.mine_palace_lock") as lock:
+        remaining = repair.maybe_autoheal_fts5_index(
+            str(tmp_path), errors, progress=messages.append
+        )
+
+    assert remaining == errors
+    lock.assert_not_called()
+    joined = "\n".join(messages)
+    assert "Not auto-healing" in joined
+    assert "not there to rebuild" in joined
+
+
+def test_maybe_autoheal_fts5_index_says_nothing_when_there_is_nothing_to_heal(tmp_path):
+    """An empty error list is not a declined heal, so it must not claim one."""
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+
+    messages: list[str] = []
+    assert repair.maybe_autoheal_fts5_index(palace, [], progress=messages.append) == []
+    assert messages == []
+
+
+def test_maybe_autoheal_fts5_index_clean_verdict_names_the_sqlite_build(tmp_path):
+    """The heal's own "clean" is a verdict, and nothing else on this path names
+    the build that produced it: a successful heal prints no abort banner.
+
+    #2240 asks for exactly this. A build that cannot detect a given FTS5 fault
+    reports the same clean as one that can, so "quick_check is clean" without a
+    version is the claim the issue says cannot be evaluated.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=True)
+    errors = repair.sqlite_integrity_errors(palace)
+
+    messages: list[str] = []
+    assert repair.maybe_autoheal_fts5_index(palace, errors, progress=messages.append) == []
+
+    joined = "\n".join(messages)
+    assert "quick_check is clean" in joined
+    assert sqlite3.sqlite_version in joined
+
+
+def test_maybe_autoheal_fts5_index_dirty_after_rebuild_names_the_sqlite_build(
+    tmp_path, monkeypatch
+):
+    """So does the opposite outcome, and for the reason #2240 raises third:
+    a rebuild issued by one SQLite can leave state another build rejects, so
+    which build rebuilt and re-checked is the fact that makes the verdict
+    actionable.
+
+    The re-check is stubbed rather than reproduced: leaving an index dirty
+    through a real rebuild is the very asymmetry the issue reports and could
+    not be reproduced here.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=True)
+    errors = repair.sqlite_integrity_errors(palace)
+    assert repair._errors_are_isolated_fts5(errors), "must reach the rebuild"
+
+    monkeypatch.setattr(repair, "sqlite_integrity_errors", lambda _path: list(errors))
+
+    messages: list[str] = []
+    remaining = repair.maybe_autoheal_fts5_index(palace, errors, progress=messages.append)
+
+    assert remaining == errors
+    joined = "\n".join(messages)
+    assert "did not clear quick_check" in joined
+    assert sqlite3.sqlite_version in joined
+
+
+def test_vacuum_and_rebuild_fts5_strict_clean_verdict_names_the_sqlite_build(tmp_path):
+    """The post-recovery check states a clean verdict too, and it is the only
+    integrity evidence a `--mode from-sqlite` run prints."""
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute(
+            "CREATE VIRTUAL TABLE embedding_fulltext_search"
+            " USING fts5(string_value, tokenize='unicode61')"
+        )
+        conn.execute("INSERT INTO embedding_fulltext_search(string_value) VALUES('hello world')")
+        conn.commit()
+
+    messages: list[str] = []
+    repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=messages.append)
+
+    joined = "\n".join(messages)
+    assert "quick_check is clean" in joined
+    assert sqlite3.sqlite_version in joined
+
+
+def test_vacuum_and_rebuild_fts5_strict_dirty_verdict_names_the_sqlite_build(tmp_path, monkeypatch):
+    """The failing half of that check names the build too.
+
+    Reaching this branch with a genuinely damaged database is not practical:
+    the rebuild this function runs first leaves quick_check clean whichever
+    side was damaged — the same property that keeps `fts5: checksum mismatch`
+    out of the classifier. The probe is stubbed instead, so what is under test
+    is the message, which a caller renders verbatim.
+    """
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute(
+            "CREATE VIRTUAL TABLE embedding_fulltext_search"
+            " USING fts5(string_value, tokenize='unicode61')"
+        )
+        conn.commit()
+
+    real_connect = sqlite3.connect
+
+    class _Rows:
+        def fetchall(self):
+            return [("*** in database main *** Page 4: btreeInitPage() returns error code 11",)]
+
+    class _Conn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args):
+            if sql.strip().lower().startswith("pragma quick_check"):
+                return _Rows()
+            return self._inner.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(repair.sqlite3, "connect", lambda *a, **kw: _Conn(real_connect(*a, **kw)))
+
+    with pytest.raises(sqlite3.DatabaseError) as excinfo:
+        repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=lambda _m: None)
+
+    message = str(excinfo.value)
+    assert "post-recovery quick_check failed" in message
+    assert sqlite3.sqlite_version in message
+    assert "btreeInitPage" in message
+
+
+def test_resolve_preflight_dry_run_preview_names_the_sqlite_build(tmp_path):
+    """The accepted preview predicts a heal off the same classifier, so it is
+    worth no more than the build that classified. Both dry-run branches name it
+    or neither is trustworthy."""
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+    fts_errors = ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+
+    messages: list[str] = []
+    assert (
+        repair.resolve_repair_preflight_errors(
+            palace, fts_errors, dry_run=True, progress=messages.append
+        )
+        == []
+    )
+
+    joined = "\n".join(messages)
+    assert "DRY RUN" in joined
+    assert sqlite3.sqlite_version in joined
+
+
+def test_resolve_preflight_dry_run_explains_a_declined_heal(tmp_path):
+    """A preview explains the same decision without reading as the run itself.
+
+    Both paths must speak — that is the gap this change closes — but a preview
+    that is byte-for-byte the run it predicts defeats ``--dry-run``: the
+    operator cannot tell from the output whether anything happened.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+    page_errors = ["Page 4 of B-tree 12345: database disk image is malformed"]
+
+    preview: list[str] = []
+    remaining = repair.resolve_repair_preflight_errors(
+        palace, page_errors, dry_run=True, progress=preview.append
+    )
+    real: list[str] = []
+    repair.resolve_repair_preflight_errors(palace, page_errors, dry_run=False, progress=real.append)
+
+    assert remaining == page_errors
+    preview_text = "".join(preview)
+    real_text = "".join(real)
+    assert "DRY RUN" in preview_text
+    assert "DRY RUN" not in real_text
+    assert preview_text != real_text
+    for text in (preview_text, real_text):
+        assert "auto-heal" in text
+        assert "confined" in text
+        assert sqlite3.sqlite_version in text
+
+
+def test_declined_heal_message_renders_as_one_log_record(tmp_path, caplog):
+    """The decline text is shared with ``progress=logger.warning`` (#2240).
+
+    ``_validate_palace_fts5_after_mine`` passes ``logger.warning`` as
+    ``progress`` so the MCP process does not print into its JSON-RPC stream. A
+    message that opens with a newline renders there as a bare
+    ``WARNING:mempalace.mcp_server:`` header above an empty line, which reads as a
+    truncated record rather than an explanation.
+    """
+    palace = _make_fts5_palace(tmp_path, corrupt=False)
+    page_errors = ["Page 4 of B-tree 12345: database disk image is malformed"]
+
+    logger = logging.getLogger("mempalace.mcp_server")
+    with caplog.at_level(logging.WARNING, logger="mempalace"):
+        repair.maybe_autoheal_fts5_index(palace, page_errors, progress=logger.warning)
+
+    assert caplog.records, "the decline must be logged, not swallowed"
+    message = caplog.records[-1].getMessage()
+    assert not message.startswith("\n")
+    assert message.splitlines()[0].strip().startswith("Not auto-healing")
+
+
+def test_print_sqlite_integrity_abort_names_the_sqlite_build(tmp_path, capsys):
+    """A clean-vs-dirty verdict is only as good as the linked SQLite (#2240)."""
+    repair.print_sqlite_integrity_abort(
+        str(tmp_path),
+        ["malformed inverted index for FTS5 table main.embedding_fulltext_search"],
+    )
+    out = capsys.readouterr().out
+    assert sqlite3.sqlite_version in out
+    assert "ABORT: SQLite-layer corruption detected" in out
 
 
 def test_maybe_autoheal_fts5_index_skips_when_palace_is_being_mined(tmp_path):
@@ -3635,17 +4594,321 @@ def test_rebuild_from_sqlite_preserves_knowledge_graph_sidecar(tmp_path):
     src.mkdir()
     dest.mkdir()
 
+    kg = sqlite3.connect(str(src / "knowledge_graph.sqlite3"))
+    kg.execute("PRAGMA journal_mode=WAL")
+    kg.execute("PRAGMA wal_autocheckpoint=0")
+    kg.execute("CREATE TABLE t (v TEXT)")
+    kg.execute("INSERT INTO t VALUES ('only in the wal')")
+    kg.commit()
+    try:
+        copied = repair._preserve_knowledge_graph_sqlite(str(src), str(dest))
+    finally:
+        kg.close()
+
+    # One consistent file: the open writer's WAL is folded in, not copied.
+    assert copied == ["knowledge_graph.sqlite3"]
+    assert not (dest / "knowledge_graph.sqlite3-wal").exists()
+    with closing(sqlite3.connect(str(dest / "knowledge_graph.sqlite3"))) as conn:
+        assert conn.execute("SELECT v FROM t").fetchone() == ("only in the wal",)
+
+
+def test_preserve_knowledge_graph_copies_an_unreadable_file_as_bytes(tmp_path):
+    src = tmp_path / "source"
+    dest = tmp_path / "dest"
+    src.mkdir()
     (src / "knowledge_graph.sqlite3").write_text("kg-db", encoding="utf-8")
-    (src / "knowledge_graph.sqlite3-wal").write_text("kg-wal", encoding="utf-8")
-    (src / "knowledge_graph.sqlite3-shm").write_text("kg-shm", encoding="utf-8")
 
-    copied = repair._preserve_knowledge_graph_sqlite(str(src), str(dest))
-
-    assert copied == [
-        "knowledge_graph.sqlite3",
-        "knowledge_graph.sqlite3-wal",
-        "knowledge_graph.sqlite3-shm",
+    assert repair._preserve_knowledge_graph_sqlite(str(src), str(dest)) == [
+        "knowledge_graph.sqlite3"
     ]
     assert (dest / "knowledge_graph.sqlite3").read_text(encoding="utf-8") == "kg-db"
-    assert (dest / "knowledge_graph.sqlite3-wal").read_text(encoding="utf-8") == "kg-wal"
-    assert (dest / "knowledge_graph.sqlite3-shm").read_text(encoding="utf-8") == "kg-shm"
+
+
+def _fts5_check_errors(palace_path) -> list:
+    """Run FTS5's own integrity-check; return its errors ([] when clean).
+
+    Deliberately NOT ``PRAGMA integrity_check``/``quick_check``: whether those
+    walk the FTS5 shadow tables varies by SQLite build (3.43.2 does not,
+    3.53.1 does), so they cannot be the assertion a fix is pinned to. This
+    probe reports what FTS5 itself says on every build.
+    """
+    with closing(sqlite3.connect(os.path.join(str(palace_path), "chroma.sqlite3"))) as conn:
+        try:
+            conn.execute(
+                "INSERT INTO embedding_fulltext_search(embedding_fulltext_search)"
+                " VALUES('integrity-check')"
+            )
+        except sqlite3.DatabaseError as exc:
+            return [str(exc)]
+    return []
+
+
+def _corrupt_fts5_data_leaf(palace_path) -> int:
+    """Garbage one leaf page of the FTS5 *inverted index* b-tree.
+
+    Reproduces the reporter's fault (``malformed inverted index for FTS5
+    table main.embedding_fulltext_search``) while leaving the content table
+    intact, which is what makes it recoverable by ``rebuild``. Pages are
+    located with ``dbstat`` rather than assumed, and the root page (3) is
+    skipped so the whole b-tree does not come apart.
+    """
+    sqlite_path = os.path.join(str(palace_path), "chroma.sqlite3")
+    with closing(sqlite3.connect(sqlite_path)) as conn:
+        pages = [
+            row[0]
+            for row in conn.execute(
+                "SELECT pageno FROM dbstat WHERE name = 'embedding_fulltext_search_data'"
+            )
+        ]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    # Skip the root (3) and keep to the interior/leaf pages after it.
+    pages = sorted(p for p in pages if p > 3)
+    if not pages:
+        pytest.skip("FTS5 inverted index is a single page; nothing to corrupt in isolation")
+    target = pages[len(pages) // 2]
+    with open(sqlite_path, "r+b") as handle:
+        handle.seek((target - 1) * page_size + 64)
+        handle.write(b"\xde\xad\xbe\xef" * 20)
+    return target
+
+
+def test_vacuum_and_rebuild_fts5_strict_uses_the_fts5_check(tmp_path):
+    """#2707: the strict gate must run FTS5's own check, not just quick_check.
+
+    ``PRAGMA quick_check`` covers the FTS5 shadow tables on some SQLite builds
+    and not others (3.43.2 reports a malformed inverted index as ``ok``;
+    3.53.1 reports it). The recovery path gates success on this function, so a
+    build-blind gate lets a palace the server will refuse be reported as
+    repaired -- the pair of outcomes the issue says must not both be possible.
+
+    Asserting the *call* rather than a resulting corruption keeps this
+    deterministic across builds: which corruption survives to the gate depends
+    on the build and on where in the sequence it lands (VACUUM regenerates the
+    index, so damage before it does not survive), and a test pinned to one
+    build's behaviour would silently pass on the other.
+    """
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE VIRTUAL TABLE embedding_fulltext_search"
+            " USING fts5(string_value, tokenize='trigram')"
+        )
+        conn.execute("INSERT INTO embedding_fulltext_search(rowid, string_value) VALUES (1, 'hi')")
+        conn.commit()
+
+    statements = []
+    real_check = repair._fts5_integrity_check_errors
+    real_open_writer = repair.open_palace_writer
+
+    def _recording_check(conn):
+        statements.append("fts5-integrity-check")
+        return real_check(conn)
+
+    def _recording_writer(*args, **kwargs):
+        conn = real_open_writer(*args, **kwargs)
+
+        class _RecordingConn:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            def execute(self, sql, *rest):
+                if "quick_check" in sql.lower():
+                    statements.append("quick-check")
+                return conn.execute(sql, *rest)
+
+        return _RecordingConn()
+
+    with patch.object(repair, "_fts5_integrity_check_errors", _recording_check):
+        with patch.object(repair, "open_palace_writer", _recording_writer):
+            repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=lambda *_: None)
+
+    assert "fts5-integrity-check" in statements, (
+        "the strict gate never ran FTS5's own integrity check; a malformed "
+        f"inverted index would pass it on a build-blind SQLite. Ran: {statements}"
+    )
+    # Still ordered before quick_check: the FTS5 verdict is the one that
+    # answers for the index this function just rebuilt.
+    assert statements.index("fts5-integrity-check") < statements.index("quick-check"), statements
+
+
+def test_vacuum_and_rebuild_fts5_strict_fails_loudly_on_a_malformed_index(tmp_path):
+    """#2707: a malformed index must make the strict gate raise, not pass.
+
+    Feeds the gate a malformed index by making the FTS5 check observe one
+    regardless of where the damage lands, so the assertion holds on every
+    SQLite build. The raising path is what stops the caller printing
+    "Rebuild complete" over a palace the server will refuse.
+    """
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE VIRTUAL TABLE embedding_fulltext_search"
+            " USING fts5(string_value, tokenize='trigram')"
+        )
+        conn.execute("INSERT INTO embedding_fulltext_search(rowid, string_value) VALUES (1, 'hi')")
+        conn.commit()
+
+    def _always_malformed(_conn):
+        return ["malformed inverted index for FTS5 table main.embedding_fulltext_search"]
+
+    with patch.object(repair, "_fts5_integrity_check_errors", _always_malformed):
+        with pytest.raises(sqlite3.DatabaseError) as excinfo:
+            repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=lambda *_: None)
+
+    # The refusal must name the FTS5-specific check. Naming quick_check would
+    # send an operator to a check this fault is known to pass on some builds.
+    message = str(excinfo.value)
+    assert "FTS5 integrity-check" in message, message
+
+
+def test_vacuum_and_rebuild_fts5_without_an_fts5_table_skips_the_check(tmp_path):
+    """A palace with no FTS5 index has nothing to verify and must not be failed.
+
+    ``INSERT ... VALUES('integrity-check')`` against a missing table raises
+    ``OperationalError``, which is a ``DatabaseError`` subclass -- the same
+    class the check treats as "malformed". Without the table census gating it,
+    every palace that simply has no FTS5 index would be refused.
+    """
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=lambda *_: None)
+
+
+def test_vacuum_and_rebuild_fts5_strict_check_reads_the_file_cold(tmp_path):
+    """#2707: the strict verdict must be taken on a fresh connection.
+
+    SQLite keeps a warm page cache for pages a connection has touched, so the
+    writer that just rebuilt the index can report "clean" for damage that is
+    already on disk -- measured directly, the same corruption reads clean
+    through the writer and malformed through a fresh handle. A verdict taken
+    through the writer is therefore a statement about that connection's view,
+    not about the bytes the caller is handed back.
+
+    Forces exactly that shape: damage lands after the final VACUUM while the
+    writing connection is still open. A gate that reuses that connection
+    accepts the palace; a gate that reopens the file refuses it.
+    """
+    sqlite_path = tmp_path / "chroma.sqlite3"
+    with closing(sqlite3.connect(str(sqlite_path))) as conn:
+        conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE VIRTUAL TABLE embedding_fulltext_search"
+            " USING fts5(string_value, tokenize='trigram')"
+        )
+        rows = [(i, f"drawer {i} some content words here") for i in range(1, 4001)]
+        conn.executemany(
+            "INSERT INTO embedding_fulltext_search(rowid, string_value) VALUES(?, ?)", rows
+        )
+        conn.commit()
+        try:
+            conn.execute("SELECT 1 FROM dbstat LIMIT 1")
+        except sqlite3.OperationalError:
+            pytest.skip("this SQLite build has no dbstat virtual table to locate the leaf")
+
+    real_open_writer = repair.open_palace_writer
+    damage = []
+
+    def _open_writer_then_damage(*args, **kwargs):
+        conn = real_open_writer(*args, **kwargs)
+
+        class _DamagingConn:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            def execute(self, sql, *rest):
+                result = conn.execute(sql, *rest)
+                # After the last write the function makes on this connection.
+                if sql.strip() == "VACUUM" and not damage:
+                    conn.commit()
+                    damage.append(_corrupt_fts5_data_leaf(tmp_path))
+                return result
+
+        return _DamagingConn()
+
+    with patch.object(repair, "open_palace_writer", _open_writer_then_damage):
+        with pytest.raises(sqlite3.DatabaseError) as excinfo:
+            repair._vacuum_and_rebuild_fts5(str(tmp_path), strict=True, progress=lambda *_: None)
+
+    assert damage, "the VACUUM never ran; the test proved nothing"
+    assert "FTS5 integrity-check failed" in str(excinfo.value), str(excinfo.value)
+    assert _fts5_check_errors(tmp_path) != [], "the palace really was left malformed"
+
+
+# ── journal + .mempalace/ carried into rebuilt palaces (#3053) ───────────────
+
+
+def _seed_palace_with_journal(palace):
+    rows = [(f"d{i}", f"body {i}", {"wing": "w", "room": "r"}) for i in range(3)]
+    _seed_palace(palace, "mempalace_drawers", rows)
+    journal = palace / "drawer_revisions.jsonl"
+    journal.write_text('{"drawer_id": "d0", "content": "prior text"}\n', encoding="utf-8")
+    journal.chmod(0o600)
+    (palace / ".mempalace").mkdir(exist_ok=True)
+    (palace / ".mempalace" / "origin.json").write_text('{"kind": "x"}', encoding="utf-8")
+    palace.chmod(0o755)
+    return journal
+
+
+def _assert_carried(palace):
+    journal = palace / "drawer_revisions.jsonl"
+    assert "prior text" in journal.read_text(encoding="utf-8")
+    assert (palace / ".mempalace" / "origin.json").read_text(encoding="utf-8") == '{"kind": "x"}'
+    if os.name != "nt":
+        assert stat.S_IMODE(palace.stat().st_mode) == 0o700
+        assert stat.S_IMODE((palace / ".mempalace").stat().st_mode) == 0o700
+        assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+
+
+def test_rebuild_from_sqlite_in_place_carries_journal_and_state_dir(tmp_path):
+    """--archive-existing in place (what ``repair rebuild-index`` runs)."""
+    palace = tmp_path / "palace"
+    _seed_palace_with_journal(palace)
+
+    repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+
+    _assert_carried(palace)
+
+
+def test_rebuild_from_sqlite_source_carries_journal_and_state_dir(tmp_path):
+    """--source <palace> into a fresh dest dir."""
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    _seed_palace_with_journal(src)
+
+    repair.rebuild_from_sqlite(str(src), str(dest))
+
+    _assert_carried(dest)
+    assert (src / "drawer_revisions.jsonl").exists()
+
+
+def test_rebuild_from_sqlite_skips_symlinked_journal_and_state_dir(tmp_path):
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    _seed_palace(src, "mempalace_drawers", [("d0", "body", {"wing": "w", "room": "r"})])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("s", encoding="utf-8")
+    journal_link = src / "drawer_revisions.jsonl"
+    if not journal_link.exists() and not journal_link.is_symlink():
+        journal_link.symlink_to(outside / "secret")
+    state_dir = src / ".mempalace"
+    # Seeding writes through Chroma, which leaves write markers in a real
+    # state dir; swap it for the link so the skip is actually exercised.
+    if state_dir.is_dir() and not state_dir.is_symlink():
+        shutil.rmtree(state_dir)
+    if not state_dir.exists() and not state_dir.is_symlink():
+        state_dir.symlink_to(outside, target_is_directory=True)
+    assert state_dir.is_symlink()
+
+    repair.rebuild_from_sqlite(str(src), str(dest))
+
+    assert not (dest / "drawer_revisions.jsonl").exists()
+    # The rebuild's own writes may create a fresh state dir; nothing may be
+    # copied through the link.
+    assert not (dest / ".mempalace").is_symlink()
+    assert not (dest / ".mempalace" / "secret").exists()

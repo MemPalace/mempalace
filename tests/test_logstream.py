@@ -8,6 +8,7 @@ immutability, and size-limit errors.
 """
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
@@ -241,6 +242,176 @@ class TestFilters:
         _append(logstream, body="first")
         newest = _append(logstream, body="second")
         assert logstream.latest_event_id() == newest["id"]
+
+
+class TestSelectivePageIndexes:
+    @pytest.mark.parametrize(
+        ("filters", "index_name", "statement_count"),
+        [
+            ({"type": "task.request"}, "events_type_rowid_idx", 1),
+            ({"topic": "coordination"}, "events_topic_rowid_idx", 1),
+            ({"correlation_id": "task_123"}, "events_correlation_rowid_idx", 1),
+            ({"to_agent": "windows-codex"}, "events_to_agent_rowid_idx", 2),
+        ],
+    )
+    def test_newest_pages_follow_append_order_without_a_sqlite_sort(
+        self, logstream, filters, index_name, statement_count
+    ):
+        for index in range(20):
+            _append(
+                logstream, topic="coordination", to_agent="*" if index % 5 == 0 else "windows-codex"
+            )
+        conn = logstream._conn()
+        statements = []
+
+        def capture(statement):
+            if statement.startswith("SELECT rowid, * FROM events"):
+                statements.append(statement)
+
+        conn.set_trace_callback(capture)
+        try:
+            logstream.list_events(order="desc", limit=5, **filters)
+        finally:
+            conn.set_trace_callback(None)
+
+        assert len(statements) == statement_count
+        for statement in statements:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN " + statement, [None] * statement.count("?")
+            ).fetchall()
+            details = [row[3] for row in plan]
+            assert any(index_name in detail for detail in details)
+            assert not any("TEMP B-TREE" in detail for detail in details)
+
+    def test_indexed_pages_are_byte_identical_without_selective_indexes(self, logstream):
+        for index in range(64):
+            _append(
+                logstream,
+                type="task.request" if index % 3 else "patch.ready",
+                stream="project/mempalace" if index % 2 else "shared_agent_brain",
+                room="delegation" if index % 3 else "patches",
+                topic="coordination" if index % 4 else "release",
+                to_agent="*" if index % 7 == 0 else "windows-codex" if index % 2 else "mac-codex",
+                correlation_id="task_123" if index % 5 else "task_other",
+                status="ready" if index % 2 else "open",
+                body=f"event {index}: héllo 中文",
+            )
+        all_events = logstream.list_events(limit=64)
+        queries = [
+            {"type": "task.request", "order": "desc", "limit": 7},
+            {"topic": "coordination", "order": "asc", "limit": 9},
+            {"topic": "coordination", "order": "desc", "limit": 9},
+            {"to_agent": "windows-codex", "order": "asc", "limit": 8},
+            {"to_agent": "windows-codex", "order": "desc", "limit": 8},
+            {
+                "to_agent": "windows-codex",
+                "since_event_id": all_events[10]["id"],
+                "order": "desc",
+                "limit": 8,
+            },
+            {
+                "to_agent": "windows-codex",
+                "before_event_id": all_events[50]["id"],
+                "order": "asc",
+                "limit": 8,
+            },
+            {"to_agent": "*", "order": "desc", "limit": 6},
+            {"correlation_id": "task_123", "order": "desc", "limit": 7},
+            {
+                "type": "task.request",
+                "to_agent": "windows-codex",
+                "since_created_at": all_events[20]["created_at"],
+                "order": "desc",
+                "limit": 7,
+            },
+            {"order": "desc", "limit": 7},
+            {"stream": "project/mempalace", "room": "delegation", "limit": 7},
+        ]
+
+        def reference_page(query):
+            query = dict(query)
+            limit = query.pop("limit")
+            order = query.pop("order", "asc")
+            since_event_id = query.pop("since_event_id", None)
+            before_event_id = query.pop("before_event_id", None)
+            since_created_at = query.pop("since_created_at", None)
+            to_agent = query.pop("to_agent", None)
+            events = all_events
+            if since_event_id is not None:
+                anchor = next(event["seq"] for event in events if event["id"] == since_event_id)
+                events = [event for event in events if event["seq"] > anchor]
+            if before_event_id is not None:
+                anchor = next(event["seq"] for event in events if event["id"] == before_event_id)
+                events = [event for event in events if event["seq"] < anchor]
+            if since_created_at is not None:
+                events = [event for event in events if event["created_at"] >= since_created_at]
+            for column, value in query.items():
+                events = [event for event in events if event[column] == value]
+            if to_agent is not None:
+                events = [event for event in events if event["to_agent"] in (to_agent, "*")]
+            if order == "desc":
+                events = list(reversed(events))
+            return events[:limit]
+
+        def render(events):
+            return json.dumps(events, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        expected_pages = [render(reference_page(query)) for query in queries]
+        assert [render(logstream.list_events(**query)) for query in queries] == expected_pages
+
+        conn = logstream._conn()
+        for index_name in (
+            "events_correlation_rowid_idx",
+            "events_to_agent_rowid_idx",
+            "events_topic_rowid_idx",
+            "events_type_rowid_idx",
+        ):
+            conn.execute(f"DROP INDEX {index_name}")
+        assert [render(logstream.list_events(**query)) for query in queries] == expected_pages
+
+    def test_reopen_replaces_created_at_indexes(self, logstream):
+        for index in range(10):
+            _append(
+                logstream, topic="coordination", to_agent="*" if index % 4 == 0 else "windows-codex"
+            )
+        expected = logstream.list_events(to_agent="windows-codex", order="desc", limit=5)
+        db_path = logstream.db_path
+        logstream.close()
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                DROP INDEX events_correlation_rowid_idx;
+                DROP INDEX events_to_agent_rowid_idx;
+                DROP INDEX events_topic_rowid_idx;
+                DROP INDEX events_type_rowid_idx;
+                CREATE INDEX events_correlation_idx ON events(correlation_id, created_at);
+                CREATE INDEX events_to_agent_idx ON events(to_agent, created_at);
+                CREATE INDEX events_topic_created_idx ON events(topic, created_at);
+                CREATE INDEX events_type_idx ON events(type, created_at);
+            """)
+
+        reopened = Logstream(db_path=db_path)
+        try:
+            indexes = {
+                row[1]: row[2]
+                for row in reopened._conn().execute(
+                    "SELECT * FROM sqlite_master WHERE type = 'index'"
+                )
+            }
+            assert "events_correlation_idx" not in indexes
+            assert "events_to_agent_idx" not in indexes
+            assert "events_topic_created_idx" not in indexes
+            assert "events_type_idx" not in indexes
+            for index_name, column in (
+                ("events_correlation_rowid_idx", "correlation_id"),
+                ("events_to_agent_rowid_idx", "to_agent"),
+                ("events_topic_rowid_idx", "topic"),
+                ("events_type_rowid_idx", "type"),
+            ):
+                columns = reopened._conn().execute(f"PRAGMA index_info({index_name})").fetchall()
+                assert [row[2] for row in columns] == [column]
+            assert reopened.list_events(to_agent="windows-codex", order="desc", limit=5) == expected
+        finally:
+            reopened.close()
 
 
 # ── Wait ──────────────────────────────────────────────────────────────────
@@ -628,22 +799,22 @@ class TestWatchEvents:
 
 class TestWatchCursorFile:
     def test_roundtrip(self, tmp_path):
-        from mempalace.logstream import read_watch_cursor, write_watch_cursor
+        from mempalace.logstream import WATCH_STATE_OK, read_watch_state, write_watch_cursor
 
         path = str(tmp_path / "nested" / "cursor.json")
         write_watch_cursor(path, "evt_abc", agent="mac-claude")
-        assert read_watch_cursor(path) == "evt_abc"
+        assert read_watch_state(path) == ("evt_abc", WATCH_STATE_OK)
 
     def test_missing_or_corrupt_file_is_not_fatal(self, tmp_path):
         """A truncated state file costs a replay; refusing to start costs
         every event after it."""
-        from mempalace.logstream import read_watch_cursor
+        from mempalace.logstream import WATCH_STATE_ABSENT, WATCH_STATE_CORRUPT, read_watch_state
 
-        assert read_watch_cursor(str(tmp_path / "absent.json")) is None
+        assert read_watch_state(str(tmp_path / "absent.json")) == (None, WATCH_STATE_ABSENT)
         corrupt = tmp_path / "corrupt.json"
         corrupt.write_text("{not json", encoding="utf-8")
-        assert read_watch_cursor(str(corrupt)) is None
-        assert read_watch_cursor(None) is None
+        assert read_watch_state(str(corrupt)) == (None, WATCH_STATE_CORRUPT)
+        assert read_watch_state(None) == (None, WATCH_STATE_ABSENT)
 
     def test_write_leaves_no_temp_file_behind(self, tmp_path):
         from mempalace.logstream import write_watch_cursor
@@ -659,12 +830,12 @@ class TestWatchCursorFile:
         AttributeError, which would stop the watcher from starting — the
         exact opposite of the recovery contract.
         """
-        from mempalace.logstream import read_watch_cursor
+        from mempalace.logstream import WATCH_STATE_CORRUPT, read_watch_state
 
         for payload in ("null", "[]", '"evt_abc"', "42"):
             path = tmp_path / f"cursor_{abs(hash(payload))}.json"
             path.write_text(payload, encoding="utf-8")
-            assert read_watch_cursor(str(path)) is None
+            assert read_watch_state(str(path)) == (None, WATCH_STATE_CORRUPT)
 
     def test_conditions_distinguish_absent_empty_and_corrupt(self, tmp_path):
         """ "No cursor" is four facts; only ``absent`` may start at the tip."""
@@ -718,14 +889,16 @@ class TestWatchCursorFile:
         assert read_watch_state(str(as_dir)) == (None, WATCH_STATE_CORRUPT)
 
         # Permission denied, simulated so the test is platform-independent.
-        real_open = open
+        from mempalace import logstream
 
-        def denied(path, *a, **k):
+        real_read = logstream.read_published_bytes
+
+        def denied(path):
             if str(path).endswith("locked.json"):
                 raise PermissionError(13, "Permission denied")
-            return real_open(path, *a, **k)
+            return real_read(path)
 
-        monkeypatch.setattr("builtins.open", denied)
+        monkeypatch.setattr(logstream, "read_published_bytes", denied)
         assert read_watch_state(str(tmp_path / "locked.json")) == (None, WATCH_STATE_CORRUPT)
 
         # A genuinely missing file is still absent, i.e. a real first run.
@@ -738,6 +911,7 @@ class TestWatchCursorFile:
         For the first checkpoint of a fresh watch it costs a skip instead, so
         that one must surface the failure.
         """
+        from mempalace import logstream
         from mempalace.logstream import write_watch_cursor
 
         target = str(tmp_path / "sub" / "cursor.json")
@@ -745,9 +919,199 @@ class TestWatchCursorFile:
         def denied(path, *a, **k):
             raise PermissionError(13, "Permission denied")
 
-        monkeypatch.setattr("builtins.open", denied)
+        monkeypatch.setattr(logstream, "atomic_publish", denied)
         # Ordinary checkpoint: swallowed, the watcher keeps running.
         write_watch_cursor(target, "evt_abc")
         # Initial checkpoint: raised, so the caller can refuse to start.
         with pytest.raises(OSError):
             write_watch_cursor(target, "evt_abc", required=True)
+
+
+# ── Topic routing, query ordering, and migration ──────────────────────────
+
+
+class TestTopicAndOrder:
+    def test_migration_pre_topic_db(self, palace_path):
+        """Pre-topic database upgrades idempotently and preserves existing rows."""
+        db_path = os.path.join(palace_path, "logstream.sqlite3")
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+            CREATE TABLE events (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                stream TEXT NOT NULL,
+                room TEXT NOT NULL,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT,
+                correlation_id TEXT,
+                branch TEXT,
+                base_commit TEXT,
+                status TEXT,
+                body TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE artifacts (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE event_artifacts (
+                event_id TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                PRIMARY KEY (event_id, artifact_id)
+            );
+            INSERT INTO events (id, type, stream, room, from_agent, created_at)
+            VALUES ('evt_pre_migration', 'task.request', 'project/legacy', 'delegation', 'agent-old', '2026-08-01T12:00:00Z');
+        """)
+        conn.commit()
+        conn.close()
+
+        ls = Logstream(db_path=db_path)
+        try:
+            events = ls.list_events(stream="project/legacy")
+            assert len(events) == 1
+            assert events[0]["id"] == "evt_pre_migration"
+            assert events[0]["topic"] is None
+
+            # Topic column and index exist
+            raw_conn = sqlite3.connect(db_path)
+            cols = {r[1] for r in raw_conn.execute("PRAGMA table_info(events)").fetchall()}
+            assert "topic" in cols
+            indices = {
+                r[1]
+                for r in raw_conn.execute(
+                    "SELECT * FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            assert "events_topic_rowid_idx" in indices
+            raw_conn.close()
+
+            # Appending topic-bearing event works
+            new_evt = _append(ls, topic="auth-upgrade")
+            assert new_evt["topic"] == "auth-upgrade"
+            filtered = ls.list_events(topic="auth-upgrade")
+            assert len(filtered) == 1
+            assert filtered[0]["id"] == new_evt["id"]
+        finally:
+            ls.close()
+
+        # Reopen is idempotent
+        reopened = Logstream(db_path=db_path)
+        try:
+            all_events = reopened.list_events(limit=10)
+            assert len(all_events) == 2
+        finally:
+            reopened.close()
+
+    def test_topic_append_and_list_filtering(self, logstream):
+        e1 = _append(logstream, topic="auth-v2", body="Auth work")
+        e2 = _append(logstream, topic="ui-v2", body="UI work")
+        e3 = _append(logstream, topic=None, body="General work")
+
+        assert e1["topic"] == "auth-v2"
+        assert e2["topic"] == "ui-v2"
+        assert e3["topic"] is None
+
+        auth_events = logstream.list_events(topic="auth-v2")
+        assert [e["id"] for e in auth_events] == [e1["id"]]
+
+        ui_events = logstream.list_events(topic="ui-v2")
+        assert [e["id"] for e in ui_events] == [e2["id"]]
+
+        none_events = logstream.list_events(topic="nonexistent")
+        assert none_events == []
+
+    def test_ack_topic_inheritance_and_override(self, logstream):
+        e = _append(logstream, topic="compiler-team")
+        ack1 = logstream.ack_event(e["id"], from_agent="windows-codex", status="claimed")
+        assert ack1["topic"] == "compiler-team"
+
+        ack2 = logstream.ack_event(
+            e["id"], from_agent="windows-codex", status="claimed", topic="custom-override"
+        )
+        assert ack2["topic"] == "custom-override"
+
+    def test_submit_patch_with_topic(self, logstream):
+        res = logstream.submit_patch(
+            content="diff --git a/a b/b\n",
+            from_agent="agent-a",
+            stream="project/mempalace",
+            topic="fast-path",
+        )
+        assert res["event"]["topic"] == "fast-path"
+        assert logstream.list_events(topic="fast-path")[0]["id"] == res["event"]["id"]
+
+    def test_order_asc_and_desc(self, logstream):
+        e1 = _append(logstream, body="First")
+        e2 = _append(logstream, body="Second")
+        e3 = _append(logstream, body="Third")
+
+        asc = logstream.list_events(order="asc")
+        assert [e["id"] for e in asc] == [e1["id"], e2["id"], e3["id"]]
+
+        desc = logstream.list_events(order="desc")
+        assert [e["id"] for e in desc] == [e3["id"], e2["id"], e1["id"]]
+
+        tail = logstream.list_events(order="desc", limit=2)
+        assert [e["id"] for e in tail] == [e3["id"], e2["id"]]
+
+        with pytest.raises(ValueError, match="order='sideways'"):
+            logstream.list_events(order="sideways")
+
+    def test_since_event_id_cursor_invariance_with_order(self, logstream):
+        e1 = _append(logstream, body="1")
+        e2 = _append(logstream, body="2")
+        e3 = _append(logstream, body="3")
+
+        # since_event_id is strictly after e1 (rowid > e1["rowid"])
+        asc = logstream.list_events(since_event_id=e1["id"], order="asc")
+        assert [e["id"] for e in asc] == [e2["id"], e3["id"]]
+
+        desc = logstream.list_events(since_event_id=e1["id"], order="desc")
+        assert [e["id"] for e in desc] == [e3["id"], e2["id"]]
+
+    def test_before_event_id_filtering(self, logstream):
+        e1 = _append(logstream, body="1")
+        e2 = _append(logstream, body="2")
+        e3 = _append(logstream, body="3")
+
+        before_asc = logstream.list_events(before_event_id=e3["id"], order="asc")
+        assert [e["id"] for e in before_asc] == [e1["id"], e2["id"]]
+
+        before_desc = logstream.list_events(before_event_id=e3["id"], order="desc")
+        assert [e["id"] for e in before_desc] == [e2["id"], e1["id"]]
+
+        with pytest.raises(ValueError, match="before_event_id 'evt_nope' not found"):
+            logstream.list_events(before_event_id="evt_nope")
+
+    def test_watch_topic_spec_and_matching(self):
+        from mempalace.logstream import (
+            event_matches_watch,
+            pushdown_watch_filters,
+            sanitize_watch_spec,
+        )
+
+        spec = sanitize_watch_spec({"topics": {" auth ", "ui "}})
+        assert spec["topics"] == {"auth", "ui"}
+
+        pushdown_single = pushdown_watch_filters({"topics": {"auth"}})
+        assert pushdown_single == {"topic": "auth"}
+
+        pushdown_multi = pushdown_watch_filters({"topics": {"auth", "ui"}})
+        assert "topic" not in pushdown_multi
+
+        event_auth = {"stream": "p", "room": "r", "topic": "auth", "from_agent": "a"}
+        event_ui = {"stream": "p", "room": "r", "topic": "ui", "from_agent": "a"}
+        event_other = {"stream": "p", "room": "r", "topic": "other", "from_agent": "a"}
+        event_none = {"stream": "p", "room": "r", "topic": None, "from_agent": "a"}
+
+        assert event_matches_watch(event_auth, topics={"auth", "ui"}) is True
+        assert event_matches_watch(event_ui, topics={"auth", "ui"}) is True
+        assert event_matches_watch(event_other, topics={"auth", "ui"}) is False
+        assert event_matches_watch(event_none, topics={"auth", "ui"}) is False
