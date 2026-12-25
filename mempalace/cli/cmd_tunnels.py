@@ -17,27 +17,38 @@ def _sibling_palace_wings(tunnel_file, palace_path):
 
     The file sits beside the palace, so every palace in that folder uses it.
     ``None`` instead of wings means they cannot be listed (a remote backend,
-    an unreadable or empty database). Backups that repair and migrate made of
+    a damaged or empty database). Backups that repair and migrate made of
     this palace are skipped: they hold its own old wings.
     """
+    import re
+
     from ..backends.registry import detect_backends_for_path
+    from ..backends.sqlite_exact import _DB_FILENAME
 
     own_name = os.path.basename(os.path.normpath(palace_path))
-    own_backups = tuple(
-        own_name + suffix for suffix in (".backup", ".pre-migrate.", ".pre-rebuild-", ".old.")
+    # The timestamp is required, so a palace named "<own>.old.project" counts.
+    own_backup = re.compile(
+        re.escape(own_name) + r"\.(backup|(old\.|pre-migrate\.|pre-rebuild-)\d{8}[-_]\d{6}.*)"
     )
     siblings = {}
     with os.scandir(os.path.dirname(tunnel_file) or ".") as entries:
         for entry in sorted(entries, key=lambda e: e.name):
             if (
                 not entry.is_dir()
-                or entry.name.startswith(own_backups)
+                or own_backup.fullmatch(entry.name)
                 or os.path.samefile(entry.path, palace_path)
-                or not detect_backends_for_path(entry.path)
             ):
                 continue
-            wings = _wings_from_sqlite(MempalaceConfig(palace_path=entry.path), entry.path)
-            siblings[entry.name] = wings or None
+            if detect_backends_for_path(entry.path):
+                wings = _wings_from_sqlite(MempalaceConfig(palace_path=entry.path), entry.path)
+                siblings[entry.name] = wings or None
+            elif any(
+                os.path.exists(os.path.join(entry.path, db))
+                for db in ("chroma.sqlite3", _DB_FILENAME)
+            ):
+                # Detection needs an intact SQLite header. A palace whose
+                # database lost it can still be repaired, so it counts.
+                siblings[entry.name] = None
     return siblings
 
 

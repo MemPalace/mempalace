@@ -216,6 +216,54 @@ def test_cmd_prune_keeps_dangling_tunnels_when_a_sibling_cannot_be_read(tmp_path
     assert tunnel_file.read_bytes() == before
 
 
+@pytest.mark.parametrize("content", [bytes(8192), b""], ids=["damaged-header", "truncated"])
+@pytest.mark.parametrize("db_name", ["chroma.sqlite3", "sqlite_exact.sqlite3"])
+def test_cmd_prune_keeps_tunnels_of_a_sibling_with_a_damaged_database(
+    tmp_path, capsys, db_name, content
+):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api", "a_db"])
+    # Backend detection needs a readable SQLite header, so it does not see
+    # this palace. It may still be repaired and must not lose its tunnels.
+    (tmp_path / "beta").mkdir()
+    (tmp_path / "beta" / db_name).write_bytes(content)
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([_tunnel("b_api", "b_db"), _tunnel("a_api", "a_db")]))
+    before = tunnel_file.read_bytes()
+
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=alpha))
+    out = capsys.readouterr().out
+    assert "0 of 2 tunnels are artifacts" in out
+    assert "b_api/decisions <-> b_db/decisions" in out and "palace 'beta'" in out
+    assert tunnel_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "name, is_backup",
+    [
+        ("alpha.backup", True),
+        ("alpha.old.20260101_000000.4242", True),
+        ("alpha.pre-migrate.20260101_000000", True),
+        ("alpha.pre-rebuild-20260101-000000", True),
+        ("alpha.backup-server", False),
+        ("alpha.old.project", False),
+        ("alpha.pre-migrate.notes", False),
+        ("alpha.pre-rebuild-notes", False),
+    ],
+)
+def test_cmd_prune_skips_only_backups_of_this_palace(tmp_path, name, is_backup):
+    import mempalace.cli as cli
+
+    alpha = _palace(tmp_path / "alpha", ["a_api"])
+    _palace(tmp_path / name, ["b_api", "b_db"])
+    tunnel_file = tmp_path / "tunnels.json"
+    tunnel_file.write_text(json.dumps([_tunnel("b_api", "b_db")]))
+
+    cli.cmd_tunnels(Namespace(tunnels_action="prune", yes=True, palace=alpha))
+    assert len(json.loads(tunnel_file.read_text())) == (0 if is_backup else 1)
+
+
 def test_cmd_tunnels_propose_prune_and_dispatch(tmp_path, monkeypatch, capsys):
     import mempalace.cli as cli
     import mempalace.palace_graph as pg
