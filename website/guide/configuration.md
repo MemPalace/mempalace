@@ -16,6 +16,7 @@ Located at `~/.mempalace/config.json`:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
+| `project_wings` | `{}` | Folder → wing name, e.g. `{"~/dev/console": "nodeum-console"}`. The save hooks file sessions started in that folder or below it into the named wing instead of one named after the folder; the longest matching folder wins. A session in a linked git worktree is matched by its main checkout. Applies to new saves by the hooks only: existing drawers do not move, and `mempalace mine` does not read it. |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
 | `max_backups` | `10` | How many timestamped palace backups to keep before the oldest are pruned. Applies to `mempalace migrate` (`<palace>.pre-migrate.*`) and `mempalace repair max-seq-id` (`chroma.sqlite3.max-seq-id-backup-*`), which each write a full copy every run. Set to `0` to keep every backup (e.g. when an external retention policy manages cleanup). |

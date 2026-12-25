@@ -1245,6 +1245,32 @@ def test_wing_from_transcript_path_cwd_uses_project_wings_override(tmp_path, mon
     assert _wing_from_transcript_path(str(other)) == "console_old"
 
 
+def test_project_wings_longest_match_wins(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"project_wings": {"/srv/acme/app": "app-code", "/srv/acme/": "acme"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    for cwd, wing in (("/srv/acme/docs", "acme"), ("/srv/acme/app/src", "app_code")):
+        transcript = tmp_path / "session.jsonl"
+        transcript.write_text(json.dumps({"type": "user", "cwd": cwd}) + "\n", encoding="utf-8")
+        assert _wing_from_transcript_path(str(transcript)) == wing
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows paths ignore case")
+@pytest.mark.parametrize("key", ["D:\\Projects\\Acme\\", "D:/Projects/Acme", "d:/projects/acme"])
+def test_project_wings_ignores_path_case_on_windows(tmp_path, monkeypatch, key):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"project_wings": {key: "acme"}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "cwd": "d:\\projects\\Acme\\app"}) + "\n", encoding="utf-8"
+    )
+    assert _wing_from_transcript_path(str(transcript)) == "acme"
+
+
 def test_wing_from_transcript_path_uses_cwd_from_jsonl(tmp_path):
     """When the JSONL records ``cwd``, the leaf segment of cwd is the wing —
     even if the encoded folder name would have produced a different (and

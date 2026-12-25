@@ -1488,15 +1488,19 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
 def _project_wing_override(cwd_norm: str) -> Optional[str]:
     """Configured project name (``project_wings``) for ``cwd_norm``, or ``None``.
 
-    The longest configured directory containing ``cwd_norm`` wins.
+    The longest configured directory containing ``cwd_norm`` wins. Windows
+    paths compare without regard to case: sessions record the drive letter
+    and folder names in whatever case the shell used.
     """
+    cwd_key = os.path.normcase(cwd_norm).replace("\\", "/")
     try:
         overrides = MempalaceConfig().project_wings
     except Exception:
         return None
     best = None
     for directory, name in overrides.items():
-        if cwd_norm == directory or cwd_norm.startswith(directory + "/"):
+        dir_key = os.path.normcase(directory).replace("\\", "/")
+        if cwd_key == dir_key or cwd_key.startswith(dir_key + "/"):
             if best is None or len(directory) > len(best[0]):
                 best = (directory, name)
     return best[1] if best else None
