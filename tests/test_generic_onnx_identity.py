@@ -21,25 +21,46 @@ def forbidden(*args, **kwargs):
 GenericONNXEmbedding._lazy_load = forbidden
 GenericONNXEmbedding._embed = forbidden
 path, action, recorded, backend, collection_name = sys.argv[1:]
-if action == "seed":
+if action in ("seed", "verify-recorded"):
     backend_class = SQLiteExactBackend if backend == "sqlite_exact" else ChromaBackend
     col = backend_class().get_collection(
         palace=PalaceRef(id=path, local_path=path),
-        collection_name=collection_name, create=True,
+        collection_name=collection_name, create=action == "seed",
     )
-    if recorded != "unknown":
-        col.set_embedder_identity(EmbedderIdentity(recorded, 4))
-    col.add(ids=["a"], documents=["original"], metadatas=[{}], embeddings=[[1., 0., 0., 0.]])
+    if action == "seed":
+        if recorded != "unknown":
+            col.set_embedder_identity(EmbedderIdentity(recorded, 384))
+        col.add(ids=["a"], documents=["original"], metadatas=[{}], embeddings=[[1.] + [0.] * 383])
+    else:
+        assert col.get_stored_embedder_identity().model_name == recorded
+        assert col.get(ids=["a"]).ids == ["a"]
 elif action == "create":
     col = palace.get_collection(path, backend=backend, collection_name=collection_name, create=True)
     assert col.get_stored_embedder_identity().model_name == embedding.current_model_name()
-    col.add(ids=["a"], documents=["original"], metadatas=[{}], embeddings=[[1., 0., 0., 0.]])
-elif action in ("baseline", "same"):
-    if action == "baseline":
-        assert embedding.current_model_name() == "e5-small"
+    assert embedding.current_model_name().startswith("generic-onnx:")
+    col.add(ids=["a"], documents=["original"], metadatas=[{}], embeddings=[[1.] + [0.] * 383])
+elif action == "same":
     for create in (False, True):
         col = palace.get_collection(path, backend=backend, collection_name=collection_name, create=create)
         assert col.get(ids=["a"]).ids == ["a"]
+elif action == "record-e5-via-cli":
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from mempalace.cli import main
+
+    sys.argv = ["mempalace", "--palace", path, "palace", "set-embedder", "--model", "e5-small"]
+    try:
+        main()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("an ambiguous stored label must require explicit --force")
+    sys.argv.append("--force")
+    output = StringIO()
+    with redirect_stdout(output):
+        main()
+    assert "MEMPALACE_EMBEDDING_MODEL=e5-small " in output.getvalue()
+    assert "MEMPALACE_EMBEDDING_MODEL=generic-onnx:" not in output.getvalue()
 else:
     for create in (False, True):
         try:
@@ -114,9 +135,24 @@ def test_legacy_generic_refused_before_embedding(tmp_path, recorded, backend):
 
 
 @pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
-def test_e5_historical_identity_reopens(tmp_path, backend):
+def test_legacy_e5_label_refused_as_e5_without_relabelling(tmp_path, backend):
     _worker(tmp_path, "seed", model="e5-small", recorded="e5-small", backend=backend)
-    _worker(tmp_path, "baseline", model="e5-small", backend=backend)
+    _worker(tmp_path, "refuse", model="e5-small", backend=backend)
+    _worker(tmp_path, "same", model="minilm", backend=backend)
+    _worker(tmp_path, "verify-recorded", recorded="e5-small", backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
+def test_new_e5_identity_reopens_in_new_process(tmp_path, backend):
+    _worker(tmp_path, "create", model="e5-small", backend=backend)
+    _worker(tmp_path, "same", model="e5-small", backend=backend)
+    _worker(tmp_path, "refuse", model="minilm", backend=backend)
+
+
+def test_set_embedder_cli_records_e5_digest_and_prints_config_name(tmp_path):
+    _worker(tmp_path, "seed", recorded="e5-small")
+    _worker(tmp_path, "record-e5-via-cli", model="minilm")
+    _worker(tmp_path, "same", model="e5-small")
 
 
 def test_current_generic_identity_uses_cached_snapshot(monkeypatch):
@@ -130,7 +166,9 @@ def test_current_generic_identity_uses_cached_snapshot(monkeypatch):
     monkeypatch.setenv("MEMPALACE_EMBEDDING_DEVICE", "cpu")
     assert embedding.current_model_name() == ef.identity
     assert embedding._normalize_stored_model_name(ef.identity) == ef.identity
-    assert embedding.current_model_name("e5-small") == "e5-small"
+    e5_identity = embedding.current_model_name("e5-small")
+    assert e5_identity.startswith("generic-onnx:")
+    assert e5_identity != ef.identity
 
 
 @pytest.mark.parametrize("failure", ["read", "rows", "record"])

@@ -1482,7 +1482,8 @@ def _normalize_stored_model_name(name) -> str:
     # Generic vector-space digests must never fall through to legacy MiniLM.
     if stored.startswith(("embeddinggemma2:", "generic-onnx:")):
         return stored
-    if stored in _KNOWN_EMBEDDING_MODELS and stored != "embeddinggemma2":
+    # A bare E5 label predates the pinned identity and cannot prove E5 vectors.
+    if stored in _KNOWN_EMBEDDING_MODELS and stored not in ("embeddinggemma2", "e5-small"):
         return stored
     return "minilm"
 
@@ -1731,8 +1732,8 @@ def current_model_name(model: Optional[str] = None) -> str:
     This is the configured ``embedding_model`` (``"minilm"`` /
     ``"embeddinggemma"`` / ...), not the embedding function's internal
     ``name()`` (which is spoofed to ``"default"`` for ChromaDB compatibility).
-    Generic ONNX returns its cached EF snapshot identity without loading weights.
-    E5 retains the historical ``"e5-small"`` palace identity.
+    Generic ONNX and the E5 preset return the cached EF's vector-space identity
+    without loading weights.
     Unrecognized names resolve to ``"minilm"``, the model that embeds them,
     and near misses raise :class:`UnknownEmbeddingModelError`.
     """
@@ -1742,7 +1743,7 @@ def current_model_name(model: Optional[str] = None) -> str:
         name = MempalaceConfig().embedding_model  # already resolved
     else:
         name = _resolve_embedding_model(model)
-    if name in ("embeddinggemma2", "generic-onnx"):
+    if name in ("embeddinggemma2", "generic-onnx", "e5-small"):
         # Identity belongs to the cached EF snapshot, not freshly read config.
         return get_embedding_function(model=name).identity
     return name

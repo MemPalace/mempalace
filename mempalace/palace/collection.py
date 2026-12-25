@@ -153,7 +153,7 @@ def _enforce_embedder_identity(
         except Exception as exc:
             from ..config import MempalaceConfig
 
-            if MempalaceConfig().embedding_model == "generic-onnx":
+            if MempalaceConfig().embedding_model in ("generic-onnx", "e5-small"):
                 raise EmbedderIdentityMismatchError(
                     "Cannot resolve the configured generic ONNX embedder identity."
                 ) from exc
@@ -183,10 +183,13 @@ def _enforce_embedder_identity(
         )
     unrecorded = False
     if core_embedder and stored is not None and getattr(stored, "model_name", ""):
-        normalized = _normalize_legacy_identity(collection, stored, create=create)
+        # Older releases interpret this label as MiniLM, but a locally patched
+        # build may have recorded it for real E5. Preserve the original label.
+        rewrite = create and stored.model_name.strip().lower() != "e5-small"
+        normalized = _normalize_legacy_identity(collection, stored, create=rewrite)
         # A read open compares with the normalized name but does not write it;
         # stay out of the cache so the next write open records it.
-        unrecorded = normalized is not stored and not create
+        unrecorded = normalized is not stored and not rewrite
         stored = normalized
     try:
         state = check_embedder_identity(stored, current)
@@ -536,6 +539,8 @@ def set_palace_embedder_identity(
             model_name=current_model_name(target),
             dimension=get_embedding_function(model=target).dimension,
         )
+    elif core_embedder and target == "e5-small":
+        new = EmbedderIdentity(model_name=current_model_name(target), dimension=0)
     else:
         # Explicit override of a non-configured model: record the name only,
         # never load a foreign model (which can be a large download) just to

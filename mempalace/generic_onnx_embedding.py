@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import posixpath
 import threading
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 _GENERIC_ONNX_BATCH_SIZE = 32
 
 _E5_SMALL_REPO = "intfloat/multilingual-e5-small"
+_E5_SMALL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
 _E5_SMALL_ONNX = "model.onnx"  # fp32; the fp16 export (model_O4) is slower on CPU EPs
 _E5_SMALL_MAX_LEN = 512
 
@@ -71,6 +73,7 @@ class GenericONNXEmbedding:
         repo: str,
         onnx_file: str,
         *,
+        revision: str | None = None,
         subfolder: str = "onnx",
         tokenizer_file: str = "tokenizer.json",
         max_len: int = 512,
@@ -91,6 +94,7 @@ class GenericONNXEmbedding:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         self._repo = repo
         self._onnx_file = onnx_file
+        self._revision = revision
         self._subfolder = subfolder
         self._tokenizer_file = tokenizer_file
         self._max_len = max_len
@@ -129,6 +133,9 @@ class GenericONNXEmbedding:
             "normalize": self._normalize,
             "ef_name": self._ef_name,
         }
+        # Preserve existing identities for models without a pinned revision.
+        if self._revision is not None:
+            settings["revision"] = self._revision
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
         return f"generic-onnx:{digest}"
 
@@ -151,7 +158,12 @@ class GenericONNXEmbedding:
             try:
                 import numpy as np
                 import onnxruntime as ort
-                from huggingface_hub import hf_hub_download
+                from huggingface_hub import (
+                    _CACHED_NO_EXIST,
+                    hf_hub_download,
+                    try_to_load_from_cache,
+                )
+                from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
                 from tokenizers import Tokenizer
             except ImportError as e:
                 raise ImportError(
@@ -161,37 +173,72 @@ class GenericONNXEmbedding:
                     "Reinstall with: pip install --upgrade --force-reinstall mempalace"
                 ) from e
 
-            from .embedding import _intra_op_session_options, _preload_cuda_dlls
+            from .embedding import (
+                _co_locate_external_data,
+                _intra_op_session_options,
+                _preload_cuda_dlls,
+                _prepare_tokenizer,
+            )
 
-            def dl(filename):
-                kwargs = {"filename": filename}
-                if self._subfolder and self._subfolder != ".":
-                    kwargs["subfolder"] = self._subfolder
-                return hf_hub_download(self._repo, **kwargs)
+            subfolder = self._subfolder or None
+            if subfolder == ".":
+                subfolder = None
+
+            def dl(filename, folder=subfolder):
+                return hf_hub_download(
+                    self._repo, filename=filename, subfolder=folder, revision=self._revision
+                )
+
+            def cached_absence(filename):
+                path = posixpath.join(subfolder or "", filename)
+                try:
+                    return (
+                        try_to_load_from_cache(self._repo, path, revision=self._revision)
+                        is _CACHED_NO_EXIST
+                    )
+                except OSError:
+                    return False
 
             logger.info("Downloading %s/%s (cached after first run)…", self._repo, self._onnx_file)
             model_path = dl(self._onnx_file)
+            data_file = self._onnx_file + "_data"
+            download_error = None
             try:
-                # External-data ONNX exports keep weights in a sibling file;
-                # best-effort because single-file exports simply don't have one.
-                dl(self._onnx_file + "_data")
-            except Exception:
+                data_path = dl(data_file)
+            except LocalEntryNotFoundError as exc:
+                # Offline can also mean the file was never cached.
+                if not cached_absence(data_file):
+                    download_error = exc
+            except EntryNotFoundError:
                 pass
-            from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+            except Exception as exc:
+                download_error = exc
+            else:
+                model_path = _co_locate_external_data(model_path, data_path)
+            if download_error is not None:
+                # The graph itself may be a valid single-file export.
+                logger.warning(
+                    "Could not fetch optional ONNX external data %s from %s at revision %s (%s): %s",
+                    posixpath.join(subfolder or "", data_file),
+                    self._repo,
+                    self._revision or "main",
+                    type(download_error).__name__,
+                    download_error,
+                )
 
             try:
                 tokenizer_path = dl(self._tokenizer_file)
             except LocalEntryNotFoundError:
-                # Offline/cache misses can mean a network failure, not a
-                # missing remote file. Never silently choose another tokenizer.
-                raise
-            except EntryNotFoundError:
-                if not self._subfolder or self._subfolder == ".":
+                if not subfolder or not cached_absence(self._tokenizer_file):
                     raise
-                tokenizer_path = hf_hub_download(self._repo, filename=self._tokenizer_file)
-            tokenizer = Tokenizer.from_file(tokenizer_path)
-            tokenizer.enable_truncation(max_length=self._max_len)
-            tokenizer.enable_padding()
+                tokenizer_path = dl(self._tokenizer_file, None)
+            except EntryNotFoundError:
+                if not subfolder:
+                    raise
+                tokenizer_path = dl(self._tokenizer_file, None)
+            tokenizer = _prepare_tokenizer(
+                Tokenizer.from_file(tokenizer_path), max_length=self._max_len
+            )
 
             options = _intra_op_session_options(self._intra_op_num_threads) or ort.SessionOptions()
             # Avoid retaining the largest batch's CPU allocation for the session lifetime.
@@ -225,7 +272,11 @@ class GenericONNXEmbedding:
             from .embedding import _run_guard
 
             with _run_guard(self._providers, self._run_lock):
-                hidden = self._session.run(None, feed)[0]  # (batch, seq, hidden)
+                hidden = self._session.run(None, feed)[0]
+            if hidden.ndim != 3:
+                raise ValueError(
+                    f"ONNX encoder expected output of shape (batch, seq, hidden), got {hidden.shape}"
+                )
             if self._pooling == "cls":
                 vec = hidden[:, 0]
             else:
@@ -265,6 +316,7 @@ def e5_small_ef(preferred_providers=None, intra_op_num_threads: int = 0) -> Gene
     return GenericONNXEmbedding(
         repo=_E5_SMALL_REPO,
         onnx_file=_E5_SMALL_ONNX,
+        revision=_E5_SMALL_REVISION,
         max_len=_E5_SMALL_MAX_LEN,
         pooling="mean",
         doc_prefix="query: ",

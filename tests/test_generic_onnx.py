@@ -276,6 +276,7 @@ def test_file_config_onnx_overrides_route_cli_and_proxies(
     [
         ("repo", "other/model"),
         ("onnx_file", "other.onnx"),
+        ("revision", "a" * 40),
         ("subfolder", "exports"),
         ("tokenizer_file", "other.json"),
         ("max_len", 256),
@@ -293,6 +294,182 @@ def test_identity_captures_every_vector_setting(field, value):
 
 
 # --- embedding behavior against the fake model ---
+
+
+def test_tokenizers_1_compiles_with_truncation_and_padding(offline_model, monkeypatch):
+    from types import SimpleNamespace
+
+    session, compiled = offline_model
+    compiled._max = 3
+
+    class TokenizerV1:
+        def compile(self):
+            assert self.truncation.max_length == 3
+            assert vars(self.padding) == {}
+            return compiled
+
+    tokenizer = TokenizerV1()
+    monkeypatch.setattr("tokenizers.Tokenizer.from_file", staticmethod(lambda path: tokenizer))
+    monkeypatch.setattr("tokenizers.Truncation", SimpleNamespace, raising=False)
+    monkeypatch.setattr("tokenizers.Padding", SimpleNamespace, raising=False)
+    assert _make_ef(max_len=3)(["abcdef", "x"])
+    assert session.seen_feeds[0]["attention_mask"].tolist() == [[1, 1, 1], [1, 0, 0]]
+
+
+@pytest.mark.parametrize("pooling", ["mean", "cls"])
+def test_rank_two_output_rejected_even_when_batch_equals_sequence(
+    offline_model, monkeypatch, pooling
+):
+    session, _ = offline_model
+
+    def run(_, feed):
+        assert feed["input_ids"].shape == (3, 3)
+        return [np.arange(24, dtype=np.float32).reshape(3, 8)]
+
+    monkeypatch.setattr(session, "run", run)
+    with pytest.raises(ValueError, match=r"expected.*\(batch, seq, hidden\).*\(3, 8\)"):
+        _make_ef(pooling=pooling, normalize=False)(["a", "bb", "ccc"])
+
+
+def test_rank_three_output_pools_each_text(offline_model):
+    vectors = _make_ef(normalize=False)(["a", "bb", "ccc"])
+    assert vectors == [[1.0] * 8, [1.5] * 8, [2.0] * 8]
+
+
+def test_split_hub_shards_are_colocated_before_session(offline_model, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    hub = tmp_path / "hub"
+    snapshot = hub / "models--acme--test-model" / "snapshots" / "rev" / "onnx"
+    snapshot.mkdir(parents=True)
+    for filename, shard, content in (
+        ("model.onnx", "aa", b"graph"),
+        ("model.onnx_data", "bb", b"weights"),
+    ):
+        blob = hub / "blobs" / shard / "digest"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(content)
+        try:
+            (snapshot / filename).symlink_to(blob)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink unavailable: {exc}")
+
+    def open_session(path, **kwargs):
+        model = Path(path)
+        assert model.name == "model.onnx"
+        data = model.with_name("model.onnx_data")
+        assert model.resolve().parent == data.resolve().parent
+        assert model.read_bytes() == b"graph"
+        assert data.read_bytes() == b"weights"
+        return offline_model[0]
+
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda repo, filename, **kw: str(snapshot / filename)
+    )
+    monkeypatch.setattr("onnxruntime.InferenceSession", open_session)
+    assert _make_ef()(["x"])
+
+
+@pytest.mark.parametrize(
+    "error_name,absence_cached,expect_warning",
+    [
+        ("EntryNotFoundError", False, False),
+        ("LocalEntryNotFoundError", True, False),
+        ("LocalEntryNotFoundError", False, True),
+        ("GatedRepoError", False, True),
+        ("OSError", False, True),
+    ],
+)
+def test_optional_data_errors_preserve_single_file_models(
+    offline_model, monkeypatch, caplog, error_name, absence_cached, expect_warning
+):
+    from unittest.mock import Mock
+
+    from huggingface_hub import _CACHED_NO_EXIST, utils
+
+    error_type = getattr(utils, error_name) if error_name != "OSError" else OSError
+    error_kwargs = {"response": Mock(headers={})} if error_name == "GatedRepoError" else {}
+
+    def download(repo, filename, **kwargs):
+        if filename == "model.onnx_data":
+            raise error_type("cause of external data lookup failure", **error_kwargs)
+        return f"/cached/{filename}"
+
+    def cache(repo, filename, *, revision):
+        assert (repo, filename, revision) == ("acme/test-model", "onnx/model.onnx_data", "test-rev")
+        return _CACHED_NO_EXIST if absence_cached else None
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", cache)
+    assert _make_ef(revision="test-rev")(["x"])
+    assert ("cause of external data lookup failure" in caplog.text) is expect_warning
+
+
+@pytest.mark.parametrize("cache_result", ["known-absent", None, "/cached/unnamed-tokenizer"])
+def test_offline_root_tokenizer_requires_exact_negative_cache_entry(
+    offline_model, monkeypatch, cache_result
+):
+    from huggingface_hub import _CACHED_NO_EXIST
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    calls = []
+
+    def download(repo, filename, *, revision, subfolder=None):
+        calls.append((repo, filename, revision, subfolder))
+        if filename == "custom.json" and subfolder:
+            raise LocalEntryNotFoundError("offline")
+        return f"/cached/{filename}"
+
+    def cache(repo, filename, *, revision):
+        assert (repo, filename, revision) == ("acme/test-model", "nested/onnx/custom.json", "rev")
+        return _CACHED_NO_EXIST if cache_result == "known-absent" else cache_result
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", cache)
+    ef = _make_ef(subfolder="nested/onnx", tokenizer_file="custom.json", revision="rev")
+    root_call = ("acme/test-model", "custom.json", "rev", None)
+    if cache_result == "known-absent":
+        assert ef(["x"])
+        assert calls[-1] == root_call
+    else:
+        with pytest.raises(LocalEntryNotFoundError, match="offline"):
+            ef(["x"])
+        assert root_call not in calls
+
+
+def test_e5_downloads_all_files_at_pinned_revision(offline_model, monkeypatch):
+    calls = []
+
+    def download(repo, filename, **kwargs):
+        calls.append((repo, filename, kwargs))
+        return f"/cached/{filename}"
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    ef = embedding.get_embedding_function(model="e5-small", device="cpu")
+    assert ef(["x"])
+    kwargs = {"subfolder": "onnx", "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3"}
+    assert calls == [
+        ("intfloat/multilingual-e5-small", filename, kwargs)
+        for filename in ("model.onnx", "model.onnx_data", "tokenizer.json")
+    ]
+
+
+@pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
+def test_e5_palace_write_and_query_keep_symmetric_prefix(
+    offline_model, tmp_path, monkeypatch, backend
+):
+    from mempalace import palace
+
+    _, tokenizer = offline_model
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "e5-small")
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_DEVICE", "cpu")
+    path = str(tmp_path / "palace")
+    col = palace.get_collection(path, backend=backend, create=True)
+    col.add(ids=["a"], documents=["документ"], metadatas=[{}])
+    assert tokenizer.encoded_texts == ["query: документ"]
+    col = palace.get_collection(path, backend=backend, create=False)
+    assert col.query(query_texts=["запрос"], n_results=1).ids == [["a"]]
+    assert tokenizer.encoded_texts == ["query: документ", "query: запрос"]
 
 
 def test_prefixes_split_by_path(offline_model):
