@@ -14,8 +14,10 @@ commands do not cold-load a private copy of a large HNSW index per process.
 import argparse
 import builtins
 import http.client
+import io
 import json
 import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -24,6 +26,28 @@ import pytest
 from mempalace import cli, hub_client, server_registry
 from mempalace.config import MempalaceConfig
 from tests._hub_fakes import LISTENER_KEY, ProvingHub, answer_healthz
+
+_LEGACY_E5_FINGERPRINT = "1199f1b7ac5fc158c1bc5843c3e3e2bf5d8a1b717c69ccd82412a0b160468b05"
+
+
+@pytest.fixture
+def e5_config_file(isolated_home, monkeypatch):
+    from mempalace.generic_onnx_embedding import GenericONNXEmbedding
+
+    config_dir = isolated_home / ".mempalace"
+    config_dir.mkdir(exist_ok=True)
+    config_path = config_dir / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {"embedding_model": "e5-small", "embedding_device": "cpu", "embedding_threads": 2}
+        )
+    )
+    monkeypatch.setattr(
+        GenericONNXEmbedding,
+        "_lazy_load",
+        lambda _self: pytest.fail("The E5 compatibility probe loaded the model"),
+    )
+    return config_path
 
 
 @pytest.fixture
@@ -316,6 +340,131 @@ def _disown_record(palace):
     assert server_registry._pid_alive(parent_pid)
     record["pid"] = parent_pid
     path.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize("entry", ["thin", "light", "full"])
+@pytest.mark.parametrize(
+    "hub_version, forwards",
+    [("legacy", False), ("missing", False), ("pinned", True), ("minilm-missing", True)],
+)
+def test_stdio_entry_points_check_e5_before_forwarding(
+    entry, hub_version, forwards, isolated_home, e5_config_file, fake_hub, monkeypatch
+):
+    from _mcp_server_helpers import _keep_server_command_line_state
+
+    from mempalace import mcp_light_server, mcp_proxy, mcp_server, update_awareness
+
+    if hub_version == "minilm-missing":
+        e5_config_file.write_text('{"embedding_model": "minilm"}')
+    palace = str(isolated_home / "palace")
+    fingerprint = _LEGACY_E5_FINGERPRINT if hub_version == "legacy" else None
+    _register_hub(palace, fake_hub, search_config_fingerprint=fingerprint)
+    _disown_record(palace)
+    if hub_version.endswith("missing"):
+        path = server_registry.serverinfo_path(palace)
+        record = json.loads(path.read_text())
+        del record["search_config_fingerprint"]
+        path.write_text(json.dumps(record))
+
+    _keep_server_command_line_state(monkeypatch)
+    monkeypatch.setattr(mcp_server, "_config", MempalaceConfig())
+    for name in (
+        "_restore_stdout",
+        "_startup_preflight",
+        "_install_shutdown_signal_handlers",
+        "_maybe_eager_warmup_embedder",
+        "_start_idle_exit_watchdog",
+        "_start_write_stall_watchdog",
+    ):
+        monkeypatch.setattr(mcp_server, name, lambda: None)
+    monkeypatch.setattr(mcp_light_server, "_restore_stdout", lambda: None)
+    monkeypatch.setattr(update_awareness, "schedule_update_check", lambda: None)
+    monkeypatch.setenv("PYTHONPATH", "")
+
+    local_calls = []
+
+    def handle_local(request):
+        local_calls.append(request["params"]["name"])
+        return {
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"content": [{"type": "text", "text": '{"results": []}'}]},
+        }
+
+    monkeypatch.setattr(mcp_server, "handle_request", handle_local)
+    requests = [
+        {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
+    ]
+    for req_id, (target, args) in enumerate(
+        (("search", {"query": "needle"}), ("check_duplicate", {"content": "needle"})), start=12
+    ):
+        params = (
+            {"name": "palace_query", "arguments": {"target": target, **args}}
+            if entry == "light"
+            else {"name": f"mempalace_{target}", "arguments": args}
+        )
+        requests.append({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params})
+    monkeypatch.setattr(sys, "stdin", io.StringIO("".join(json.dumps(r) + "\n" for r in requests)))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    args = ["mempalace-light-mcp" if entry == "light" else "mempalace-mcp", "--palace", palace]
+    if entry == "full":
+        args.append("--read-only")  # The console script delegates to full stdio.
+    monkeypatch.setattr(sys, "argv", args)
+
+    (mcp_light_server.main if entry == "light" else mcp_proxy.main)()
+
+    tools = ["mempalace_search", "mempalace_check_duplicate"]
+    hub_tools = [r["params"]["name"] for r in fake_hub.requests if r["method"] == "tools/call"]
+    assert hub_tools == (tools if forwards else [])
+    assert local_calls == ([] if forwards else tools)
+    replies = list(map(json.loads, output.getvalue().splitlines()))
+    assert [r["id"] for r in replies] == [10, 11, 12, 13]
+    assert all("result" in r for r in replies)
+    if entry == "light":
+        assert len(replies[1]["result"]["tools"]) == 3
+    else:
+        assert [r["method"] for r in fake_hub.requests[:2]] == ["initialize", "tools/list"]
+
+
+def test_light_stdio_rechecks_e5_when_the_hub_restarts(isolated_home, e5_config_file, monkeypatch):
+    from mempalace import mcp_light_server
+
+    palace = str(isolated_home / "palace")
+    current = MempalaceConfig(palace_path=palace).search_config_fingerprint
+    old = hub_client.HubClient(
+        palace, {"port": 8765, "listener_key": "old", "search_config_fingerprint": current}
+    )
+    restart = hub_client.HubClient(
+        palace,
+        {"port": 8765, "listener_key": "new", "search_config_fingerprint": _LEGACY_E5_FINGERPRINT},
+    )
+    proxy = mcp_light_server._LightHubProxy(old, palace)
+    monkeypatch.setattr(hub_client.HubClient, "discover", classmethod(lambda cls, _path: restart))
+
+    def offline(_request):
+        raise hub_client.HubIdentityError("Hub restarted")
+
+    sent = []
+    monkeypatch.setattr(old, "post", offline)
+    monkeypatch.setattr(restart, "post", sent.append)
+    monkeypatch.setattr(proxy, "_fallback_local", lambda _request, **kwargs: kwargs)
+
+    response = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "palace_query",
+                "arguments": {"target": "search", "query": "needle"},
+            },
+        }
+    )
+
+    assert sent == []
+    assert response == {"local_only": True}
 
 
 class TestForwardMineToHub:
@@ -773,6 +922,47 @@ class TestForwardSearchToHub:
 
         assert cli._forward_search_to_hub(_search_args(), palace) is True
         assert len(fake_hub.requests) == 1
+
+    @pytest.mark.parametrize("legacy_hub", [True, False], ids=["legacy-hub", "pinned-hub"])
+    def test_cmd_search_checks_e5_vector_space(
+        self, isolated_home, fake_hub, monkeypatch, legacy_hub
+    ):
+        from mempalace import searcher
+        from mempalace.generic_onnx_embedding import GenericONNXEmbedding
+
+        palace = str(isolated_home / "palace")
+        config_dir = isolated_home / ".mempalace"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.json").write_text(
+            json.dumps(
+                {"embedding_model": "e5-small", "embedding_device": "cpu", "embedding_threads": 2}
+            )
+        )
+
+        def unexpected_model_load(_self):
+            pytest.fail("Checking the E5 fingerprint loaded the model")
+
+        monkeypatch.setattr(GenericONNXEmbedding, "_lazy_load", unexpected_model_load)
+        # Captured from the pre-pin Hub with the same file configuration.
+        legacy_fingerprint = "1199f1b7ac5fc158c1bc5843c3e3e2bf5d8a1b717c69ccd82412a0b160468b05"
+        _register_hub(
+            palace, fake_hub, search_config_fingerprint=legacy_fingerprint if legacy_hub else None
+        )
+        direct_calls = []
+        monkeypatch.setattr(searcher, "search", lambda **kwargs: direct_calls.append(kwargs))
+        args = _search_args(palace=palace)
+        assert cli._search_args_forwardable(args)
+
+        cli.cmd_search(args)
+
+        if legacy_hub:
+            assert fake_hub.requests == []
+            (call,) = direct_calls
+            assert call["palace_path"] == palace
+        else:
+            assert direct_calls == []
+            (request,) = fake_hub.requests
+            assert request["params"]["name"] == "mempalace_search"
 
     def test_hub_start_environment_drift_keeps_direct_path(
         self, isolated_home, fake_hub, monkeypatch
@@ -1596,6 +1786,73 @@ class TestServeHttpRegistersServerinfo:
         assert observed["served_key"] == observed["during"]["listener_key"]
         # After shutdown the record is gone — no stale forwarding target.
         assert server_registry.read_live_serverinfo(palace) is None
+
+    @pytest.mark.parametrize("startup_model", ["e5-small", "minilm"])
+    def test_registered_hub_refuses_forwarded_search_after_e5_config_drift(
+        self, isolated_home, e5_config_file, startup_model, monkeypatch
+    ):
+        from mempalace import mcp_server
+
+        palace = str(isolated_home / "palace")
+        e5_config_file.write_text(json.dumps({"embedding_model": startup_model}))
+        monkeypatch.setattr(mcp_server, "_config", MempalaceConfig(palace_path=palace))
+        monkeypatch.setattr(mcp_server, "_start_peer_sync_thread", lambda: None)
+        httpd = mcp_server._build_http_server("127.0.0.1", 0)
+        monkeypatch.setattr(mcp_server, "_build_http_server", lambda *_args: httpd)
+        monkeypatch.setattr(
+            mcp_server, "_http_dispatch", lambda req: {"id": req["id"], "result": {}}
+        )
+        serve = httpd.serve_forever
+        responses = {}
+
+        def verify_while_serving(poll_interval):
+            server = threading.Thread(target=serve, kwargs={"poll_interval": poll_interval})
+            server.start()
+            try:
+                info = server_registry.read_live_serverinfo(palace)
+                hub = hub_client.HubClient(palace, info)
+                responses["before"] = hub.call_tool("mempalace_search", {"query": "needle"})
+                changed_model = "minilm" if startup_model == "e5-small" else "e5-small"
+                e5_config_file.write_text(json.dumps({"embedding_model": changed_model}))
+                responses["after"] = hub.call_tool("mempalace_search", {"query": "needle"})
+                responses["ping"] = hub.post({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+                # Direct HTTP clients choose the remote server's own settings.
+                conn = http.client.HTTPConnection(*httpd.server_address)
+                try:
+                    conn.request(
+                        "POST",
+                        "/mcp",
+                        body=json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "mempalace_search",
+                                    "arguments": {"query": "needle"},
+                                },
+                            }
+                        ),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {httpd.auth_token}",
+                        },
+                    )
+                    responses["direct"] = json.loads(conn.getresponse().read())
+                finally:
+                    conn.close()
+            finally:
+                httpd.shutdown()
+                server.join()
+
+        monkeypatch.setattr(httpd, "serve_forever", verify_while_serving)
+        mcp_server._serve_http("127.0.0.1", 0)
+
+        assert responses["before"]["result"] == {}
+        assert responses["after"]["error"]["code"] == -32000
+        assert "restart" in responses["after"]["error"]["message"].lower()
+        assert responses["ping"]["result"] == {}
+        assert responses["direct"]["result"] == {}
 
 
 class TestCmdMineIntegration:

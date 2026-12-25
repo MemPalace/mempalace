@@ -123,7 +123,8 @@ def _enforce_embedder_identity(
     :class:`~mempalace.backends.base.EmbedderIdentityRecordError` when a write
     open cannot record a brand-new collection's identity (writing on would
     leave it unprotected against a later model swap); every other error is
-    swallowed.
+    swallowed. Generic ONNX fails closed when identity cannot be resolved,
+    read or recorded, or an unlabelled collection cannot be proven empty.
     """
     import warnings
 
@@ -149,7 +150,13 @@ def _enforce_embedder_identity(
     else:
         try:
             model_name = current_model_name()
-        except Exception:
+        except Exception as exc:
+            from ..config import MempalaceConfig
+
+            if MempalaceConfig().embedding_model in ("generic-onnx", "e5-small"):
+                raise EmbedderIdentityMismatchError(
+                    "Cannot resolve the configured generic ONNX embedder identity."
+                ) from exc
             return
         if not model_name:
             return  # nameless embedder — cannot enforce identity
@@ -162,15 +169,27 @@ def _enforce_embedder_identity(
 
     try:
         stored = collection.get_stored_embedder_identity()
-    except Exception:
+    except Exception as exc:
+        if model_name.startswith("generic-onnx:"):
+            raise EmbedderIdentityMismatchError(
+                "Cannot read the collection identity for the generic ONNX embedder."
+            ) from exc
         logger.debug("embedder-identity read failed for %s", collection_name, exc_info=True)
         return
+    if core_embedder and stored is not None and stored.model_name == "generic-onnx":
+        raise EmbedderIdentityMismatchError(
+            "Legacy generic-onnx identity does not identify its vector space. "
+            "Run `mempalace repair rebuild-index` before opening this collection."
+        )
     unrecorded = False
     if core_embedder and stored is not None and getattr(stored, "model_name", ""):
-        normalized = _normalize_legacy_identity(collection, stored, create=create)
+        # Older releases interpret this label as MiniLM, but a locally patched
+        # build may have recorded it for real E5. Preserve the original label.
+        rewrite = create and stored.model_name.strip().lower() != "e5-small"
+        normalized = _normalize_legacy_identity(collection, stored, create=rewrite)
         # A read open compares with the normalized name but does not write it;
         # stay out of the cache so the next write open records it.
-        unrecorded = normalized is not stored and not create
+        unrecorded = normalized is not stored and not rewrite
         stored = normalized
     try:
         state = check_embedder_identity(stored, current)
@@ -179,8 +198,13 @@ def _enforce_embedder_identity(
     except Exception:
         return
 
-    if state == "unknown" and stored is None:
+    if state == "unknown" and (stored is None or not stored.model_name):
         has_rows = _collection_has_rows(collection, palace_path, collection_name)
+        if model_name.startswith("generic-onnx:") and has_rows is not False:
+            raise EmbedderIdentityMismatchError(
+                f"collection {collection_name!r} has no recorded generic ONNX identity "
+                "and cannot be proven empty. Run `mempalace repair rebuild-index`."
+            )
         if has_rows is False:
             # A read open of an empty, unrecorded collection records nothing;
             # stay out of the cache so the next write open in this process
@@ -191,7 +215,11 @@ def _enforce_embedder_identity(
                     collection.set_embedder_identity(current)
                 except EmbedderIdentityRecordError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if model_name.startswith("generic-onnx:"):
+                        raise EmbedderIdentityRecordError(
+                            "Cannot record the generic ONNX collection identity."
+                        ) from exc
                     logger.debug("embedder-identity record failed", exc_info=True)
         elif has_rows:
             if model_name.startswith("embeddinggemma2:"):
@@ -511,6 +539,8 @@ def set_palace_embedder_identity(
             model_name=current_model_name(target),
             dimension=get_embedding_function(model=target).dimension,
         )
+    elif core_embedder and target == "e5-small":
+        new = EmbedderIdentity(model_name=current_model_name(target), dimension=0)
     else:
         # Explicit override of a non-configured model: record the name only,
         # never load a foreign model (which can be a large download) just to

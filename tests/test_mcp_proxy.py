@@ -27,6 +27,7 @@ class _Hub:
     """A live hub for the proxy to forward to: ``post`` hands each request to ``forward``."""
 
     base_url = "http://hub"
+    info = {}
 
     def __init__(self, forward=None):
         self._forward = forward

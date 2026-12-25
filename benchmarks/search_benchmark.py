@@ -411,10 +411,12 @@ class HubSearchClient:
 
 
 def _live_hub_search(palace_path: str):
-    from mempalace.hub_client import HubClient
+    from mempalace.hub_client import HubClient, search_fingerprint_matches
 
     hub = HubClient.discover(palace_path)
-    return None if hub is None else HubSearchClient(hub)
+    if hub is None or not search_fingerprint_matches(hub.info, palace_path, e5_only=True):
+        return None
+    return HubSearchClient(hub)
 
 
 class _SourceAlgorithm:

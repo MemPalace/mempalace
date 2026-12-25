@@ -913,6 +913,37 @@ def _http_dispatch_light(request):
     return _dispatch_light_request(request, _http_dispatch, read_lock=_HTTP_REQUEST_LOCK.read_lock)
 
 
+def _registered_hub_dispatch(palace_path, fingerprint, *, startup_e5):
+    """Keep automatic forwarding consistent with the Hub's advertised settings."""
+    from ..hub_client import is_search_request, search_fingerprint_matches
+
+    info = {"search_config_fingerprint": fingerprint}
+
+    def dispatch(request):
+        if is_search_request(request) and not search_fingerprint_matches(
+            info, palace_path, e5_only=not startup_e5
+        ):
+            req_id = request.get("id")
+            if req_id is None:
+                return None
+            return _json_rpc_error(
+                req_id,
+                -32000,
+                "E5 search settings changed. Restart the palace hub before retrying.",
+            )
+        return _http_dispatch(request)
+
+    return dispatch
+
+
+def _http_dispatcher(handler, path):
+    if path == _HTTP_LIGHT_MCP_PATH:
+        return _http_dispatch_light
+    if handler.headers.get(EXACT_WIRE_HEADER) == "1":
+        return getattr(handler.server, "forwarded_dispatch", _http_dispatch)
+    return _http_dispatch
+
+
 def _http_mcp_method_not_allowed(handler) -> None:
     """Answer a non-POST request to an MCP endpoint with 405 ``Allow: POST``.
 
@@ -1784,8 +1815,7 @@ def _build_http_server(host: str, port: int):
             # what a caller on another machine may read from the host.
             network_flag = _mine_network_request.set(_http_request_may_be_remote(self))
             try:
-                dispatch = _http_dispatch_light if path == _HTTP_LIGHT_MCP_PATH else _http_dispatch
-                response = dispatch(request)
+                response = _http_dispatcher(self, path)(request)
             except Exception:
                 # Without this the exception escaped into BaseHTTPRequestHandler,
                 # which closes the connection with no reply at all -- the client
@@ -1881,6 +1911,12 @@ def _serve_http(host: str, port: int) -> None:
             from .. import server_registry
 
             httpd.listener_key = server_registry.new_listener_key()
+            search_fingerprint = _config.search_config_fingerprint
+            httpd.forwarded_dispatch = _registered_hub_dispatch(
+                _registered_palace,
+                search_fingerprint,
+                startup_e5=_config._configured_embedding_model() == "e5-small",
+            )
             server_registry.write_serverinfo(
                 _registered_palace,
                 host=host,
@@ -1895,7 +1931,7 @@ def _serve_http(host: str, port: int) -> None:
                     "search_lexical",
                     "list_drawers_recent",
                 ],
-                search_config_fingerprint=_config.search_config_fingerprint,
+                search_config_fingerprint=search_fingerprint,
                 listener_key=httpd.listener_key,
             )
             import atexit

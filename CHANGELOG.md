@@ -229,6 +229,7 @@ changes.
   unit. A LaunchAgent with no `ProcessType` is CPU and I/O throttled by
   launchd, which presents as a slow server rather than as a launchd policy.
   ([#2507](https://github.com/MemPalace/mempalace/pull/2507))
+- **Config-driven local ONNX embedding models.** `generic-onnx` selects a HuggingFace ONNX encoder through `embedding_onnx_*` settings. The `e5-small` preset pins a revision of multilingual-e5-small (384 dimensions, approximately 470 MB fp32) with its historical symmetric query prefix and EF name. Palace APIs enforce a digest of the resolved vector-space settings, including the E5 revision. A legacy bare `e5-small` label is insufficient to open a palace with the E5 preset. Direct Chroma clients use the legacy EF protocol and must enforce compatibility themselves. Generic sessions disable the CPU memory arena and serialize DirectML runs. Restart after ONNX configuration changes and rebuild the index when changing vector spaces. No new dependencies. (#1563, #1261, #1663, #2280)
 - **The HTTP hub serves the three-tool lightweight catalog at `/mcp/light`.**
   HTTP-capable clients connect to the running hub (`mempalace serve`)
   directly instead of starting a `mempalace-light-mcp` stdio process per

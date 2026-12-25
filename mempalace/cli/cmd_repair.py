@@ -50,10 +50,17 @@ def cmd_palace_set_embedder(args):
     # configured model. If they differ, the next normal open would mismatch —
     # tell the user how to align them.
     configured = config.embedding_model
-    if new.model_name and configured and new.model_name != configured:
+    target = new.model_name
+    if (
+        target
+        and (model or configured or "").strip().lower() == "e5-small"
+        and target.startswith("generic-onnx:")
+    ):
+        target = "e5-small"
+    if target and configured and target != configured:
         print(
             f"  ⚠ configured model is {configured!r}; set MEMPALACE_EMBEDDING_MODEL="
-            f"{new.model_name} (or embedding_model in config.json) so normal opens of this palace match."
+            f"{target} (or embedding_model in config.json) so normal opens of this palace match."
         )
 
 

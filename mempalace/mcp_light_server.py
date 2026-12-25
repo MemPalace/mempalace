@@ -40,6 +40,7 @@ from .hub_client import (  # noqa: E402
     SEARCH_TOOL_NAMES,
     HubClient,
     proxy_error_response,
+    search_fingerprint_matches,
     search_settings_overridden,
     sent_nothing,
     tool_result,
@@ -1293,9 +1294,11 @@ class _LightHubProxy:
         for key in wing_keys:
             params[key] = _match_fuzzy_wing(params[key], known)
 
-    def _fallback_local(self, request: Dict[str, Any], *, degraded: bool = False):
+    def _fallback_local(
+        self, request: Dict[str, Any], *, degraded: bool = False, local_only: bool = False
+    ):
+        srv = _get_mcp_server()
         if not self._local_initialized:
-            srv = _get_mcp_server()
             srv._apply_server_flags(palace=self.palace_path or None)
             for start in (srv._start_idle_exit_watchdog, srv._start_write_stall_watchdog):
                 try:
@@ -1303,7 +1306,10 @@ class _LightHubProxy:
                 except Exception:
                     logger.debug("watchdog did not start", exc_info=True)
             self._local_initialized = True
-        resp = dispatch_light_stdio_request(request)
+        if local_only:
+            resp = _dispatch_light_request(request, srv.handle_request)
+        else:
+            resp = dispatch_light_stdio_request(request)
         if degraded:
             from .mcp_proxy import _annotate_degraded
 
@@ -1392,13 +1398,18 @@ class _LightHubProxy:
             return _unknown_target_error(request.get("id"))
 
         if underlying in SEARCH_TOOL_NAMES and search_settings_overridden():
-            return self._fallback_local(request, degraded=False)
+            return self._fallback_local(request, local_only=True)
 
         if self.hub is None:
             rediscovered = HubClient.discover(self.palace_path) if self.palace_path else None
             if rediscovered is None:
                 return self._fallback_local(request, degraded=True)
             self._set_hub(rediscovered)
+
+        if underlying in SEARCH_TOOL_NAMES and not search_fingerprint_matches(
+            self.hub.info, self.palace_path, e5_only=True
+        ):
+            return self._fallback_local(request, local_only=True)
 
         try:
             forwarded, taxonomy_wing, resp = self._dispatch_to_hub(
@@ -1420,6 +1431,10 @@ class _LightHubProxy:
                 restarted.base_url != failed_url or restarted.info.get("listener_key") != failed_key
             ):
                 self._set_hub(restarted)
+                if underlying in SEARCH_TOOL_NAMES and not search_fingerprint_matches(
+                    restarted.info, self.palace_path, e5_only=True
+                ):
+                    return self._fallback_local(request, local_only=True)
                 try:
                     forwarded, taxonomy_wing, resp = self._dispatch_to_hub(
                         request, tool_name, query_target, underlying, parsed
