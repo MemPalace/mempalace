@@ -1074,8 +1074,8 @@ def _load_known_entities_raw() -> dict:
     ``{"category": ["Name1", ...], ...}``. Cached by mtime.
 
     Consumed by modules (e.g., fact_checker) that need to reason about
-    categories rather than a flat name set. Never returns a mutable
-    reference to the cache — callers get a shallow copy.
+    categories rather than a flat name set. The copy is shallow: nested
+    lists and dicts still belong to the cache, so copy them before editing.
     """
     _refresh_known_entities_cache()
     return dict(_ENTITY_REGISTRY_CACHE["raw"])
