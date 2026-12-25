@@ -2564,24 +2564,7 @@ def _mine_impl(
             for name in mined_wings:
                 _compute_hallways_after_mine(name, collection, graph_config)
 
-            # Cross-wing entity tunnels: derived from the hallway records
-            # materialized just above. When an entity appears in hallways of
-            # this wing AND another wing, a tunnel bridges them. Runs in
-            # parallel with topic tunnels — both kinds coexist via
-            # ``kind="entity"`` / ``kind="topic"``. Same fault-tolerance
-            # pattern: never fail a mine over a derived analytic.
-            try:
-                entity_tunnels_added = sum(
-                    _compute_entity_tunnels_for_wing(name, config=graph_config)
-                    for name in mined_wings
-                )
-                if entity_tunnels_added:
-                    print(f"\n  Entity tunnels: +{entity_tunnels_added} cross-wing entity link(s)")
-            except Exception as e:
-                print(
-                    f"\n  WARNING: entity tunnel computation skipped — {e}",
-                    file=sys.stderr,
-                )
+            _compute_entity_tunnels_after_mine(mined_wings, graph_config)
 
             _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
@@ -2660,6 +2643,22 @@ def _mine_impl(
 
     # After the summary, so the operator still sees what was filed.
     raise_if_files_failed(files_failed, files_processed)
+
+
+def _compute_entity_tunnels_after_mine(wings, graph_config) -> None:
+    """Link each mined wing to the other wings that share one of its entities.
+
+    Derived from the hallway records, so it runs after they are computed. An
+    entity in the hallways of two wings gets a tunnel between them. These
+    coexist with topic tunnels via ``kind="entity"`` / ``kind="topic"``. Like
+    those, a failure here must never fail a mine.
+    """
+    try:
+        added = sum(_compute_entity_tunnels_for_wing(name, config=graph_config) for name in wings)
+        if added:
+            print(f"\n  Entity tunnels: +{added} cross-wing entity link(s)")
+    except Exception as e:
+        print(f"\n  WARNING: entity tunnel computation skipped — {e}", file=sys.stderr)
 
 
 def _print_other_wings(other_wings: dict, files: list, wing: str, keep_filed: bool) -> None:
