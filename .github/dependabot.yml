@@ -27,7 +27,7 @@ updates:
     directory: "/website"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 3
     groups:
-      website:
-        patterns: ["*"]
+      website-minor-and-patch:
+        update-types: ["minor", "patch"]
