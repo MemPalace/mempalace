@@ -29,7 +29,7 @@ def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
     """Query the knowledge graph for an entity's relationships."""
     try:
         entity = sanitize_kg_lookup(entity, "entity")
-        as_of = sanitize_iso_temporal(as_of, "as_of")
+        as_of = sanitize_iso_temporal(as_of, "as_of") or None
     except ValueError as e:
         return {"error": str(e)}
 
