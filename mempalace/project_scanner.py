@@ -121,12 +121,19 @@ class PersonInfo:
 # ==================== MANIFEST PARSING ====================
 
 
-def _parse_package_json(path: Path) -> Optional[str]:
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _read_package_json(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (json.JSONDecodeError, OSError):
-        return None
-    name = data.get("name")
+        return _as_dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+    except (ValueError, OSError):
+        return {}
+
+
+def _parse_package_json(path: Path) -> Optional[str]:
+    name = _read_package_json(path).get("name")
     return name if isinstance(name, str) and name else None
 
 
@@ -136,22 +143,22 @@ def _parse_toml(path: Path) -> dict:
     try:
         with open(path, "rb") as f:
             return tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):  # not TOML, or not UTF-8
         return {}
 
 
 def _parse_pyproject(path: Path) -> Optional[str]:
     data = _parse_toml(path)
-    name = data.get("project", {}).get("name")
+    name = _as_dict(data.get("project")).get("name")
     if isinstance(name, str) and name:
         return name
-    name = data.get("tool", {}).get("poetry", {}).get("name")
+    name = _as_dict(_as_dict(data.get("tool")).get("poetry")).get("name")
     return name if isinstance(name, str) and name else None
 
 
 def _parse_cargo(path: Path) -> Optional[str]:
     data = _parse_toml(path)
-    name = data.get("package", {}).get("name")
+    name = _as_dict(data.get("package")).get("name")
     return name if isinstance(name, str) and name else None
 
 
@@ -174,7 +181,7 @@ def _xml_local_name(tag: str) -> str:
 def _parse_pom(path: Path) -> Optional[str]:
     try:
         root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError):
+    except (ET.ParseError, OSError, ValueError, LookupError):  # the last two: encoding
         return None
     for child in root:
         if isinstance(child.tag, str) and _xml_local_name(child.tag) == "artifactId":
@@ -258,53 +265,50 @@ JAVA_MANIFESTS = {
 # ==================== DEPENDENCIES ====================
 
 
-def _is_registry_version(spec) -> bool:
+def _is_registry_version(spec) -> Optional[bool]:
     """Whether a dependency is fetched from a package registry.
 
-    One that comes from a path, a workspace, a git repo or a URL may be the
-    user's own project, so it does not count as somebody else's library.
+    False for one that comes from a path, a workspace, a git repo or a URL: it
+    may be the user's own project. None when ``spec`` does not say, like
+    Cargo's ``workspace = true``.
     """
     if isinstance(spec, dict):  # Cargo.toml, Poetry
-        return "version" in spec and not {"path", "git", "url"} & spec.keys()
+        if {"path", "file", "git", "url"} & spec.keys():
+            return False
+        return True if "version" in spec else None
     if not isinstance(spec, str):
-        return False
-    return spec.startswith(("npm:", "catalog:")) or not re.search(r"[:/]", spec)
+        return None
+    return spec.startswith(("npm:", "catalog:", "patch:")) or not re.search(r"[:/]", spec)
 
 
-def _as_dict(value) -> dict:
-    return value if isinstance(value, dict) else {}
-
-
-def _registry_names(tables) -> list[str]:
+def _dependency_origins(tables) -> list[tuple[str, Optional[bool]]]:
     return [
-        name
+        (name, _is_registry_version(spec))
         for table in tables
         for name, spec in _as_dict(table).items()
-        if _is_registry_version(spec)
     ]
 
 
-def _npm_dependencies(path: Path) -> list[str]:
-    try:
-        data = _as_dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
-    except (json.JSONDecodeError, OSError):
-        return []
-    return _registry_names(
+def _npm_dependencies(path: Path) -> list[tuple[str, Optional[bool]]]:
+    data = _read_package_json(path)
+    return _dependency_origins(
         data.get(key) for key in ("dependencies", "devDependencies", "peerDependencies")
     )
 
 
-def _cargo_dependencies(path: Path) -> list[str]:
+def _cargo_dependencies(path: Path) -> list[tuple[str, Optional[bool]]]:
     data = _parse_toml(path)
     sections = [data, data.get("workspace"), *_as_dict(data.get("target")).values()]
-    return _registry_names(
+    tables = [
         _as_dict(section).get(key)
         for section in sections
         for key in ("dependencies", "dev-dependencies", "build-dependencies")
-    )
+    ]
+    # ``[patch.crates-io]`` swaps a registry crate for a local one.
+    return _dependency_origins([*tables, *_as_dict(data.get("patch")).values()])
 
 
-def _python_dependencies(path: Path) -> list[str]:
+def _python_dependencies(path: Path) -> list[tuple[str, Optional[bool]]]:
     data = _parse_toml(path)
     project, tool = _as_dict(data.get("project")), _as_dict(data.get("tool"))
     requirement_lists = [
@@ -312,19 +316,24 @@ def _python_dependencies(path: Path) -> list[str]:
         *_as_dict(project.get("optional-dependencies")).values(),
         *_as_dict(data.get("dependency-groups")).values(),
     ]
-    names = []
+    origins = []
     for requirements in requirement_lists:
         for requirement in requirements if isinstance(requirements, list) else ():
-            if isinstance(requirement, str) and "@" not in requirement:  # "name @ url"
-                names += re.findall(r"^\s*([\w.-]+)", requirement)
+            name = re.match(r"\s*([\w.-]+)", requirement) if isinstance(requirement, str) else None
+            if name:
+                origins.append((name[1], "@" not in requirement))  # "name @ url"
 
     poetry = _as_dict(tool.get("poetry"))
     groups = [poetry, *_as_dict(poetry.get("group")).values()]
-    names += _registry_names(_as_dict(group).get("dependencies") for group in groups)
+    origins += _dependency_origins(_as_dict(group).get("dependencies") for group in groups)
 
     # uv keeps the path or git location of a dependency in a table of its own.
-    sources = _as_dict(_as_dict(tool.get("uv")).get("sources"))
-    return [name for name in names if name not in sources]
+    # ``index`` there names another registry.
+    for name, source in _as_dict(_as_dict(tool.get("uv")).get("sources")).items():
+        for entry in source if isinstance(source, list) else [source]:
+            if {"path", "git", "url", "workspace"} & _as_dict(entry).keys():
+                origins.append((name, False))
+    return origins
 
 
 DEPENDENCY_PARSERS = {
@@ -334,18 +343,25 @@ DEPENDENCY_PARSERS = {
 }
 
 
-def _manifest_terms(root: Path) -> tuple[set[str], set[str]]:
-    """Return ``(own project names, dependency names)`` from every manifest
+def _folder_terms(root: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(own project names, dependency names, path names)`` found
     under ``root``, as ``entity_detector.term_key`` keys.
 
-    A scoped npm package is known by its scope (``@angular/core`` is Angular),
-    except for a scope the user publishes under.
+    Own and dependency names come from every manifest. A name that any
+    manifest takes from a path, a workspace, a git repo or a URL is not a
+    dependency, whatever version another table or manifest gives it. A scoped
+    npm package is known by its scope (``@angular/core`` is Angular), except
+    for a scope the user publishes under. Path names are those of files,
+    without their suffixes, and directories.
     """
     from mempalace.entity_detector import term_key
 
     own: set[str] = set()
-    dependencies: set[str] = set()
-    for dirpath, _dirs, files in _walk(root):
+    registry: set[str] = set()
+    local: set[str] = set()
+    paths: set[str] = set()
+    for dirpath, dirs, files in _walk(root):
+        paths.update(term_key(entry.split(".")[0]) for entry in (*dirs, *files))
         for fname in files:
             path = dirpath / fname
             # ``isfile`` first: opening a FIFO would block (see
@@ -356,9 +372,11 @@ def _manifest_terms(root: Path) -> tuple[set[str], set[str]]:
             if name:
                 own.update(term_key(part) for part in (name, *name.split("/")))
             if fname in DEPENDENCY_PARSERS:
-                names = DEPENDENCY_PARSERS[fname](path)
-                dependencies.update(term_key(name.split("/")[0]) for name in names)
-    return own, dependencies - own
+                for name, from_registry in DEPENDENCY_PARSERS[fname](path):
+                    if from_registry is not None:
+                        names = registry if from_registry else local
+                        names.add(term_key(name.split("/")[0]))
+    return own, registry - local - own, paths
 
 
 # ==================== GIT HELPERS ====================
@@ -821,12 +839,16 @@ def _code_terms(root: Path, projects: list[ProjectInfo]) -> dict:
     from mempalace.entity_detector import term_key
     from mempalace.miner import _load_known_entities_raw
 
-    own, dependencies = _manifest_terms(root)
+    own, dependencies, paths = _folder_terms(root)
     names = [root.name, *(_load_known_entities_raw().get("projects") or [])]
     for project in projects:
         names += [project.name, project.repo_root.name]
     own.update(term_key(str(name)) for name in names)
-    return {"dependencies": frozenset(dependencies), "own_names": frozenset(own)}
+    return {
+        "dependencies": frozenset(dependencies),
+        "own_names": frozenset(own),
+        "paths": frozenset(paths),
+    }
 
 
 def discover_entities(

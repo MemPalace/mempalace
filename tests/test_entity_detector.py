@@ -1308,7 +1308,7 @@ def test_entity_metadata_english_filters_unchanged(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("filename", "content", "kept"),
     [
-        ("a.py", "from x import Widget\nWidget()\nWidget()\n", False),
+        ("a.py", "from x import Panel, Widget\nWidget()\nWidget()\n", False),
         ("a.py", "class Widget:\n    pass\nWidget()\nWidget()\n", True),
         ("a.py", "# Widget ships today. Widget is ours.\nNAME = 'Widget'\n", True),
         ("a.py", '"""Widget ships. Widget is ours. Widget wins."""\n', True),
@@ -1318,6 +1318,21 @@ def test_entity_metadata_english_filters_unchanged(tmp_path, monkeypatch):
         ("a.ts", "import type Widget from 'w';\nlet a: Widget, b: Widget;\n", False),
         ("a.js", "const Widget = require('w');\nWidget();\nWidget();\n", False),
         ("a.ts", "export const Widget = () => 1;\nWidget();\nWidget();\n", True),
+        ("a.py", "Widget = namedtuple('W', 'a')\nWidget(1)\nWidget(2)\n", True),
+        ("a.go", "type (\n\tWidget struct{}\n)\nvar a, b Widget\nvar c Widget\n", True),
+        ("a.go", "var a, b x.Widget\nvar c x.Widget\nvar d x.Widget\n", False),
+        # Imported from the folder, whose files are not all sampled.
+        ("a.py", "from .x import (\n    Panel,\n    Widget,\n)\nWidget()\nWidget()\n", True),
+        ("a.py", "from fleet.x import Panel, Widget\nWidget()\nWidget()\n", True),
+        ("a.rs", "use crate::x::{Panel, Widget};\nfn f(a: Widget, b: Widget) {}\n", True),
+        ("a.rs", "use other::x::{Panel, Widget};\nfn f(a: Widget, b: Widget) {}\n", False),
+        ("a.js", "import {\n  Widget,\n} from './x';\nWidget();\nWidget();\n", True),
+        ("a.ts", "import { Widget } from '@/x';\nWidget();\nWidget();\n", True),
+        ("a.ts", "import { Widget } from '@x/y'\nimport a from './a'\nWidget(Widget)\n", False),
+        ("a.js", "const { Widget } = require('./x');\nWidget();\nWidget();\n", True),
+        # JSX text is shown to people; tags and arrow functions are code.
+        ("a.jsx", "<p>Widget is fast</p>\n<p>Try Widget</p>\n<p>One Widget</p>\n", True),
+        ("a.jsx", "<b> <Widget /> </b>\n<i> <Widget /> </i>\n{() => <Widget /> }\n", False),
         ("a.md", "Widget one. Widget two. Widget three.\n", True),
         ("a.yaml", "- Widget\n- Widget\n- Widget\n", True),
     ],
@@ -1331,7 +1346,19 @@ def test_detect_entities_tells_types_from_names(tmp_path, filename, content, kep
         detected = detect_entities([path], **kwargs)
         return {e["name"] for entries in detected.values() for e in entries}
 
+    paths = frozenset({"fleet"})
     assert found() == {"Widget"}
-    assert found(dependencies=frozenset()) == ({"Widget"} if kept else set())
+    assert found(dependencies=frozenset(), paths=paths) == ({"Widget"} if kept else set())
+    assert found(dependencies=frozenset(), paths=paths | {"widget"}) == {"Widget"}
     assert found(dependencies=frozenset({"widget"})) == set()
     assert found(dependencies=frozenset({"widget"}), own_names=frozenset({"widget"})) == {"Widget"}
+
+
+def test_detect_entities_keeps_a_project_that_only_code_names(tmp_path):
+    """A definition outside the sample does not overrule the signals of a project."""
+    path = tmp_path / "a.py"
+    path.write_text("from x import Widget\nWidget()\nWidget()\n", encoding="utf-8")
+
+    detected = detect_entities([path], dependencies=frozenset())
+
+    assert [e["name"] for e in detected["projects"]] == ["Widget"]

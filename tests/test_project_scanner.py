@@ -14,11 +14,11 @@ from mempalace.project_scanner import (
     ProjectInfo,
     _collect_manifest_names,
     _dedupe_people,
+    _folder_terms,
     _git_user_identity,
     _global_git_identity,
     _is_bot,
     _looks_like_real_name,
-    _manifest_terms,
     _merge_detected,
     _parse_cargo,
     _parse_gomod,
@@ -867,6 +867,16 @@ DEPENDS_ON_TAURI = '[package]\nname = "app"\n[dependencies]\ntauri = "2"\n'
         {"Cargo.toml": DEPENDS_ON_TAURI.replace('"2"', '{ path = "../tauri" }')},
         {"package.json": json.dumps({"name": "app", "dependencies": {"tauri": "workspace:*"}})},
         {"pyproject.toml": '[project]\nname = "app"\ndependencies = ["tauri @ file:///t"]\n'},
+        # The same, with a plain version in another table or manifest.
+        {"Cargo.toml": DEPENDS_ON_TAURI + '[patch.crates-io]\ntauri = { path = "../tauri" }\n'},
+        {
+            "Cargo.toml": '[workspace.dependencies]\ntauri = { path = "t", version = "2" }\n',
+            "app/Cargo.toml": DEPENDS_ON_TAURI,
+        },
+        {
+            "pyproject.toml": '[project]\nname = "app"\ndependencies = ["Tau_ri"]\n'
+            "[tool.uv.sources]\ntau-ri = { workspace = true }\n"
+        },
     ],
 )
 def test_discover_entities_keeps_own_project_named_like_a_dependency(tmp_path, files):
@@ -942,29 +952,79 @@ def test_registry_dependencies_reads_every_supported_manifest(tmp_path):
                         "lib-a": "github:me/lib-a",
                         "socket.io": "npm:socket.io@4",
                     },
-                    "devDependencies": {"vite": "~5"},
+                    "devDependencies": {"vite": "~5", "lodash": "patch:lodash@npm%3A4#p"},
                 }
             ),
             "Cargo.toml": '[workspace.dependencies]\nserde = { version = "1" }\n'
             '[target."cfg(unix)".dependencies]\nnix = "0.29"\n'
             '[dev-dependencies]\nlocal = { git = "https://example.com/local" }\n',
-            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["Django>=5", "mine"]\n'
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["Django>=5", "mine", "torch"]\n'
             "[project.optional-dependencies]\nweb = [\"flask[async]>=3 ; python_version > '3'\"]\n"
             '[dependency-groups]\ndev = ["pytest", {include-group = "web"}]\n'
             '[tool.poetry.dependencies]\npython = "^3.12"\ncelery = "*"\n'
             '[tool.poetry.group.dev.dependencies]\nblack = "24"\n'
-            '[tool.uv.sources]\nmine = { path = "../mine" }\n',
+            '[tool.uv.sources]\nmine = { path = "../mine" }\ntorch = { index = "cpu" }\n',
             "broken/package.json": '{"dependencies": ["react"]}',
         },
     )
 
-    own, dependencies = _manifest_terms(tmp_path)
+    own, dependencies, paths = _folder_terms(tmp_path)
 
     assert {"acme", "shop", "x"} <= own
+    assert paths == {"package", "cargo", "pyproject", "broken"}
     assert dependencies == {
-        *("angular", "socketio", "vite", "serde", "nix"),
-        *("django", "flask", "pytest", "python", "celery", "black"),
+        *("angular", "socketio", "vite", "lodash", "serde", "nix"),
+        *("django", "flask", "pytest", "python", "celery", "black", "torch"),
     }
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {
+            "main.py": "from harbor.core import Harbor\nHarbor()\nHarbor()\n",
+            "harbor/core.py": "# padding\n" * 600 + "class Harbor:\n    pass\n",
+        },
+        {
+            "package.json": json.dumps({"name": "web"}),
+            "main.js": "import Harbor from './Harbor.js';\nnew Harbor();\nHarbor.start();\n",
+            "Harbor.js": "// padding\n" * 600 + "export default class Harbor {}\n",
+        },
+        {
+            "package.json": json.dumps({"name": "web"}),
+            "App.js": "<h1>Welcome to Harbor</h1><p>Deploy Harbor v2</p><p>Install Harbor-2.0</p>\n",
+        },
+    ],
+    ids=["local-package", "relative-import", "jsx-text"],
+)
+def test_discover_entities_keeps_a_project_found_only_in_code(tmp_path, files):
+    _write_tree(tmp_path, files)
+
+    assert "Harbor" in {e["name"] for e in discover_entities(str(tmp_path))["projects"]}
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("package.json", b"[]"),
+        ("package.json", b'{"version": ' + b"9" * 5000 + b"}"),
+        ("pyproject.toml", b'name = "\xff"\n'),
+        ("pyproject.toml", b"project = 1\ntool = 1\n"),
+        ("pyproject.toml", b"[tool]\npoetry = 1\n"),
+        ("Cargo.toml", b"package = 1\n"),
+        ("pom.xml", b'<?xml version="1.0" encoding="utf-99"?><project/>'),
+        ("pom.xml", b'<?xml version="1.0" encoding="shift_jis"?><project>\x83\x65</project>'),
+    ],
+)
+def test_discover_entities_survives_an_unreadable_manifest_outside_a_repo(
+    tmp_path, filename, content
+):
+    _write_tree(tmp_path, {"app/package.json": json.dumps({"name": "app"}), "README.md": "Hi.\n"})
+    _init_git_repo(tmp_path / "app")
+    (tmp_path / "loose").mkdir()
+    (tmp_path / "loose" / filename).write_bytes(content)
+
+    assert "app" in _found_names(tmp_path)
 
 
 # ── _UnionFind basics ──────────────────────────────────────────────────
