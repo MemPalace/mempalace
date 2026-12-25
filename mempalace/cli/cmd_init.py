@@ -10,6 +10,10 @@ def cmd_init(args):
     from ..project_scanner import discover_entities
     from ..room_detector_local import detect_rooms_local
 
+    cfg = MempalaceConfig()
+    # Read before --palace replaces the environment and is recorded below.
+    other_palaces = cfg.known_palace_paths()
+
     # --palace goes through the environment, like mcp_server.py, so every
     # downstream read of ``cfg.palace_path`` (Pass 0, cfg.init(), the
     # post-init mine) uses it.
@@ -18,7 +22,6 @@ def cmd_init(args):
         explicit_palace = os.path.abspath(os.path.expanduser(args.palace))
         os.environ["MEMPALACE_PALACE_PATH"] = explicit_palace
 
-    cfg = MempalaceConfig()
     # Before any setter below writes the file, so a new config.json records
     # --palace too. Only explicit choices are written: a MEMPALACE_PALACE_PATH
     # set in the shell keeps applying from the environment, not frozen here.
@@ -192,12 +195,38 @@ def cmd_init(args):
     # Pass 3: protect git repos from accidentally committing per-project files
     _ensure_mempalace_files_gitignored(args.dir)
 
+    # Right before the mine prompt: the first mine settles the model.
+    _print_language_notice(cfg, other_palaces, asks_to_mine=not getattr(args, "auto_mine", False))
+
     # Pass 4: offer to run mine immediately. The directory just had its
     # rooms + entities set up, so 99% of users will mine next anyway —
     # asking here removes the "remember to type the next command" friction.
     # `--auto-mine` skips the prompt and mines automatically; `--yes` is
     # SCOPED to entity auto-accept and does NOT imply mining.
     _maybe_run_mine_after_init(args, cfg)
+
+
+def _print_language_notice(cfg, other_palaces, asks_to_mine: bool) -> None:
+    """Say that the default embedding model is English-only, while it is free to change.
+
+    Silent once a model was chosen (``minilm`` included) and once this palace
+    or one of ``other_palaces`` has a store: config.json holds one model for
+    all of them, so a change would make that store unreadable until it is
+    re-embedded.
+    """
+    if cfg.embedding_model_chosen:
+        return
+    from ..backends.registry import detect_backends_for_path
+
+    if any(detect_backends_for_path(path) for path in [cfg.palace_path, *other_palaces]):
+        return
+    decline = "answer n below and " if asks_to_mine else ""
+    print(
+        "\n  The default embedding model is English-only. For notes in other languages,\n"
+        f"  {decline}run init again with `--embedding-model embeddinggemma`\n"
+        "  (local, ~300 MB download). Choose before the first mine: the model applies to\n"
+        "  every palace, and changing it later means re-embedding them.\n"
+    )
 
 
 def _record_env_backend(cfg) -> None:

@@ -56,6 +56,14 @@ This scans your project directory and:
 - Creates rooms from your folder structure
 - Ensures the `~/.mempalace/` config directory exists
 
+The default embedding model is English-only. If your notes are in other languages,
+choose the multilingual model before the first mine. The model applies to every palace,
+and changing it later means re-embedding the ones you already have:
+
+```bash
+mempalace init ~/projects/myapp --embedding-model embeddinggemma   # local, ~300 MB download
+```
+
 ### 2. Mine Your Data
 
 ```bash

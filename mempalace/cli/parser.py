@@ -105,7 +105,7 @@ def main():
         default=None,
         choices=["embeddinggemma", "embeddinggemma2", "minilm", "openai-compat"],
         help=(
-            "Embedding model to record in config.json for this palace. "
+            "Embedding model to record in config.json; it applies to every palace. "
             "embeddinggemma is multilingual (~300 MB download); minilm is "
             "English-only (~30 MB). Left unset, the configured or default model applies."
         ),
