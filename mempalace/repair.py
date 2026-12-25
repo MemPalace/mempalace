@@ -54,6 +54,7 @@ from .backends.chroma import (
     ChromaBackend,
     _clear_chroma_system_cache,
     hnsw_capacity_status,
+    hnsw_graph_findings,
     searchable_coverage,
 )
 
@@ -3389,6 +3390,23 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
             # for it when the coverage could not be measured at all.
             gutter = "                " if coverage["coverage"] is not None else "searchable:     "
             print(f"    {gutter}{coverage['message']}")
+        # Counts and file sizes can both look healthy while the graph itself is torn; this reads
+        # link_lists.bin directly (no chromadb client) and is skipped when the segment can't be judged.
+        seg_id = info.get("segment_id")
+        graph = hnsw_graph_findings(os.path.join(palace_path, seg_id)) if seg_id else None
+        info["graph"] = graph
+        if graph is not None:
+            if graph["dangling_links"]:
+                print(
+                    f"    graph:          DANGLING ({graph['dangling_links']:,} upper-level links "
+                    f"from {graph['dangling_nodes']:,} nodes point to nodes that lack that level)"
+                )
+                print(
+                    "    note:           a search or a WAL replay on this graph can crash chromadb "
+                    "with an access violation"
+                )
+            else:
+                print(f"    graph:          ok ({graph['upper_links']:,} upper-level links)")
 
     for label, info in (("drawers", drawers), ("closets", closets)):
         if info["searchable"]["degraded"]:
@@ -3400,6 +3418,13 @@ def status(palace_path=None, collection_name: Optional[str] = None) -> dict:
                 "  holds every drawer:\n"
                 "\n      mempalace repair --mode from-sqlite --archive-existing"
             )
+
+    if any((info.get("graph") or {}).get("dangling_links") for info in (drawers, closets)):
+        print(
+            "\n  The vector graph is internally inconsistent. This check reads only the index files;\n"
+            "  the drawer rows live in SQLite, so rebuild the index from them rather than re-mining:\n"
+            "\n      mempalace repair --mode from-sqlite --archive-existing"
+        )
 
     if drawers["diverged"] or closets["diverged"]:
         print(
