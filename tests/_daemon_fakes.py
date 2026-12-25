@@ -14,10 +14,23 @@ class DaemonListener:
     ``proof_key`` it answers the proof challenge with that key, under
     ``context``. ``post_status`` is the status every POST gets; with
     ``drop_post`` a POST is read and the connection closed without a reply.
+    ``get_payload`` is the JSON every GET answers with. ``posted`` holds the
+    JSON body of each POST.
     """
 
-    def __init__(self, *, proof_key=None, context=None, post_status=200, drop_post=False):
+    def __init__(
+        self,
+        *,
+        proof_key=None,
+        context=None,
+        post_status=200,
+        drop_post=False,
+        get_payload=None,
+    ):
         caught = self.caught = []
+        posted = self.posted = []
+        if get_payload is None:
+            get_payload = {"ok": True, "job": {"id": "x", "state": "succeeded"}}
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -45,15 +58,19 @@ class DaemonListener:
             def _record(self):
                 caught.append((self.client_address, self.headers.get("Authorization")))
                 length = int(self.headers.get("Content-Length") or 0)
-                if length:
-                    self.rfile.read(length)
+                return self.rfile.read(length) if length else b""
 
             def do_GET(self):
                 self._record()
-                self._reply(200, {"ok": True, "job": {"id": "x", "state": "succeeded"}})
+                # A proof reply must stay small: clients refuse a long one.
+                self._reply(200, {"ok": True} if "nonce=" in self.path else get_payload)
 
             def do_POST(self):
-                self._record()
+                raw = self._record()
+                try:
+                    posted.append(json.loads(raw) if raw else None)
+                except ValueError:
+                    posted.append(raw)
                 if drop_post:
                     self.close_connection = True
                     return
