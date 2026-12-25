@@ -122,6 +122,15 @@ index state between calls.
 - MCP stdio opens `sqlite_exact` read-only until it acquires the writer lease.
   It may therefore coexist for reads; mutating tools refuse while another
   process owns the lease and reopen writable storage after that owner exits.
+  When the owner is this palace's registered daemon (its PID is the one in
+  the lock file, it is alive, and it answers `/health` for the same palace),
+  write tools are queued there as `mcp_tool` jobs and the MCP server returns
+  the job's result instead of refusing. Maintenance tools (`mine`, `sync`)
+  still refuse. A forward the daemon did not accept falls back to the
+  refusal, never to a local write; one that was accepted but did not finish
+  within 60 seconds is reported as `forwarded_outcome_unknown` (JSON-RPC
+  `-32000`) with its job id, because it may still be applied. Setting
+  `MEMPALACE_HUB_FORWARD=0` turns this forwarding off.
 - Read-only MCP HTTP may coexist with the writer.
 - Read-only `sqlite_exact` clients use an immutable connection for a clean
   checkpointed database, or `mode=ro` when an active writer's complete WAL

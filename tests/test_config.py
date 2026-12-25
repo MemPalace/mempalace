@@ -4,13 +4,15 @@ import sqlite3
 import tempfile
 
 import pytest
+
 from mempalace.config import (
     MempalaceConfig,
     _default_config_dir,
+    canonical_wing,
     connect_sqlite_read,
     normalize_wing_name,
-    sanitize_iso_date,
     sanitize_iso_temporal,
+    sanitize_kg_lookup,
     sanitize_kg_value,
     sanitize_name,
     sqlite_read_uri,
@@ -573,6 +575,19 @@ def test_sanitize_name_rejects_empty():
         sanitize_name("")
 
 
+def test_canonical_wing_slugs_valid_inputs():
+    assert canonical_wing("MyProject") == "myproject"
+    assert canonical_wing("My-App") == "my_app"
+    assert canonical_wing("My App") == "my_app"
+    assert canonical_wing("Jānis Project") == "jānis_project"
+
+
+def test_canonical_wing_preserves_sanitize_name_rejections():
+    for bad in ("", "   ", "../etc/passwd", "foo/bar", "_foo", "foo\x00bar", "a" * 129):
+        with pytest.raises(ValueError):
+            canonical_wing(bad)
+
+
 # --- sanitize_kg_value ---
 
 
@@ -624,70 +639,105 @@ def test_kg_value_rejects_over_length():
         sanitize_kg_value("a" * 129)
 
 
-# --- sanitize_iso_date ---
+# --- sanitize_kg_lookup ---
+
+
+def test_kg_lookup_accepts_over_length():
+    assert sanitize_kg_lookup("a" * 200) == "a" * 200
+
+
+def test_kg_lookup_strips_whitespace():
+    assert sanitize_kg_lookup("  hello  ") == "hello"
+
+
+def test_kg_lookup_rejects_empty():
+    with pytest.raises(ValueError):
+        sanitize_kg_lookup("")
+
+
+def test_kg_lookup_rejects_whitespace_only():
+    with pytest.raises(ValueError):
+        sanitize_kg_lookup("   ")
+
+
+def test_kg_lookup_rejects_non_string():
+    with pytest.raises(ValueError):
+        sanitize_kg_lookup(None)
+
+
+def test_kg_lookup_rejects_null_bytes():
+    with pytest.raises(ValueError, match="field contains null bytes"):
+        sanitize_kg_lookup("hello\x00world", "field")
+
+
+def test_kg_lookup_strips_lone_surrogates():
+    assert sanitize_kg_lookup("Alice\udc95") == "Alice\ufffd"
+
+
+# --- sanitize_iso_temporal (date-only inputs) ---
 
 
 def test_iso_date_rejects_year_only():
     # Partial dates re-introduce silent empty result sets via lexicographic
     # TEXT comparison in KG queries (e.g. "2026-01-01" <= "2026" is False).
     with pytest.raises(ValueError):
-        sanitize_iso_date("2026")
+        sanitize_iso_temporal("2026")
 
 
 def test_iso_date_rejects_year_month():
     with pytest.raises(ValueError):
-        sanitize_iso_date("2026-03")
+        sanitize_iso_temporal("2026-03")
 
 
 def test_iso_date_accepts_full_date():
-    assert sanitize_iso_date("2026-03-15") == "2026-03-15"
+    assert sanitize_iso_temporal("2026-03-15") == "2026-03-15"
 
 
 def test_iso_date_passes_through_none():
-    assert sanitize_iso_date(None) is None
+    assert sanitize_iso_temporal(None) is None
 
 
 def test_iso_date_passes_through_empty_string():
-    assert sanitize_iso_date("") == ""
+    assert sanitize_iso_temporal("") == ""
 
 
 def test_iso_date_strips_whitespace():
-    assert sanitize_iso_date("  2026-03-15  ") == "2026-03-15"
+    assert sanitize_iso_temporal("  2026-03-15  ") == "2026-03-15"
 
 
 def test_iso_date_rejects_natural_language():
     with pytest.raises(ValueError):
-        sanitize_iso_date("March 2026")
+        sanitize_iso_temporal("March 2026")
 
 
 def test_iso_date_rejects_abbreviated_month():
     with pytest.raises(ValueError):
-        sanitize_iso_date("Jan 2025")
+        sanitize_iso_temporal("Jan 2025")
 
 
 def test_iso_date_rejects_us_format():
     with pytest.raises(ValueError):
-        sanitize_iso_date("03/15/2026")
+        sanitize_iso_temporal("03/15/2026")
 
 
 def test_iso_date_rejects_invalid_month():
     with pytest.raises(ValueError):
-        sanitize_iso_date("2026-13")
+        sanitize_iso_temporal("2026-13")
 
 
 def test_iso_date_rejects_invalid_day():
     with pytest.raises(ValueError):
-        sanitize_iso_date("2026-02-32")
+        sanitize_iso_temporal("2026-02-32")
 
 
 def test_iso_date_rejects_non_string():
     with pytest.raises(ValueError):
-        sanitize_iso_date(20260315)
+        sanitize_iso_temporal(20260315)
 
 
 def test_iso_date_error_names_field():
     with pytest.raises(ValueError, match="valid_from"):
-        sanitize_iso_date("yesterday", "valid_from")
+        sanitize_iso_temporal("yesterday", "valid_from")
 
 
 def test_iso_temporal_accepts_full_date():
@@ -703,7 +753,7 @@ def test_iso_temporal_strips_datetime_whitespace():
 
 
 def test_iso_date_backward_compatible_wrapper_accepts_datetime():
-    assert sanitize_iso_date("2026-05-06T14:23:00Z") == "2026-05-06T14:23:00Z"
+    assert sanitize_iso_temporal("2026-05-06T14:23:00Z") == "2026-05-06T14:23:00Z"
 
 
 def test_iso_temporal_rejects_datetime_without_seconds():
@@ -1014,12 +1064,12 @@ def test_miner_constants_alias_config_defaults():
     canonical ``DEFAULT_CHUNK_*`` constants in ``mempalace.config``.
     Pinned by this test so a future drift would surface as a unit failure.
     """
-    from mempalace.miner import CHUNK_SIZE, CHUNK_OVERLAP, MIN_CHUNK_SIZE
     from mempalace.config import (
-        DEFAULT_CHUNK_SIZE,
         DEFAULT_CHUNK_OVERLAP,
+        DEFAULT_CHUNK_SIZE,
         DEFAULT_MIN_CHUNK_SIZE,
     )
+    from mempalace.miner import CHUNK_OVERLAP, CHUNK_SIZE, MIN_CHUNK_SIZE
 
     assert CHUNK_SIZE == DEFAULT_CHUNK_SIZE == 800
     assert CHUNK_OVERLAP == DEFAULT_CHUNK_OVERLAP == 100
@@ -1278,11 +1328,13 @@ def test_lang_explicit_ignores_entity_languages_fallback():
 
 _HYBRID_VECTOR_ENV = "MEMPALACE_HYBRID_VECTOR_WEIGHT"
 _HYBRID_BM25_ENV = "MEMPALACE_HYBRID_BM25_WEIGHT"
+_HYBRID_FUSION_ENV = "MEMPALACE_HYBRID_FUSION"
 
 
 def _clear_hybrid_env(monkeypatch) -> None:
     monkeypatch.delenv(_HYBRID_VECTOR_ENV, raising=False)
     monkeypatch.delenv(_HYBRID_BM25_ENV, raising=False)
+    monkeypatch.delenv(_HYBRID_FUSION_ENV, raising=False)
 
 
 def test_hybrid_rank_weights_default_when_unset(tmp_path, monkeypatch):
@@ -1343,6 +1395,72 @@ def test_hybrid_rank_weights_malformed_config_falls_back_to_default(tmp_path, mo
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     assert cfg.hybrid_rank_vector_weight == 0.6
     assert cfg.hybrid_rank_bm25_weight == 0.4
+
+
+def test_hybrid_rank_fusion_default_when_unset(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
+
+
+def test_hybrid_rank_fusion_from_config_file(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_env_overrides_config_file(tmp_path, monkeypatch):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "weighted_linear"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "rrf")
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_blank_env_uses_config_file_without_warning(
+    tmp_path, monkeypatch, caplog
+):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "   ")
+
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value", ["RRF", "  rRf  ", " WEIGHTED_LINEAR "])
+def test_hybrid_rank_fusion_normalizes_case_and_whitespace(tmp_path, monkeypatch, value):
+    _clear_hybrid_env(monkeypatch)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, value)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == value.strip().lower()
+
+
+@pytest.mark.parametrize("bad", ["", "unknown", "rff", 7, None, ["rrf"]])
+def test_hybrid_rank_fusion_invalid_config_value_raises_a_clear_error(tmp_path, monkeypatch, bad):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": bad}, f)
+    with pytest.raises(InvalidHybridRankFusionError) as exc_info:
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
+    message = str(exc_info.value)
+    assert f"hybrid_rank_fusion={bad!r}" in message
+    assert "use one of: rrf, weighted_linear" in message
+    assert isinstance(exc_info.value, ValueError)
+
+
+def test_hybrid_rank_fusion_invalid_env_raises_naming_the_env_var(tmp_path, monkeypatch):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "borda")
+    with pytest.raises(
+        InvalidHybridRankFusionError,
+        match=r"MEMPALACE_HYBRID_FUSION='borda' is not a hybrid-rank fusion strategy",
+    ):
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
 
 
 # --- XDG Base Directory ---
@@ -1489,9 +1607,78 @@ def test_relative_xdg_config_home_is_ignored(monkeypatch, tmp_path):
     assert _default_config_dir() == fake_home / ".config" / "mempalace"
 
 
-def test_init_writes_xdg_aware_palace_path(tmp_path):
+def test_init_leaves_the_default_palace_path_implicit(tmp_path):
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     cfg.init()
     with open(tmp_path / "config.json") as f:
         written = json.load(f)
-    assert written["palace_path"] == str(tmp_path / "palace")
+    assert written == {}
+    assert MempalaceConfig(config_dir=str(tmp_path)).palace_path == str(tmp_path / "palace")
+
+
+def test_init_leaves_defaults_out_so_later_defaults_apply(tmp_path, monkeypatch):
+    MempalaceConfig(config_dir=str(tmp_path)).init()
+    import mempalace.config as config_module
+
+    monkeypatch.setattr(config_module, "DEFAULT_HALL_KEYWORDS", {"only_this_hall": ["x"]})
+    assert MempalaceConfig(config_dir=str(tmp_path)).hall_keywords == {"only_this_hall": ["x"]}
+
+
+def test_init_records_an_explicit_palace_path(tmp_path):
+    palace = tmp_path / "chosen-palace"
+    MempalaceConfig(config_dir=str(tmp_path)).init(palace_path=str(palace))
+    with open(tmp_path / "config.json") as f:
+        assert json.load(f) == {"palace_path": str(palace)}
+
+
+def test_init_never_rewrites_an_existing_config(tmp_path):
+    (tmp_path / "config.json").write_text('{"collection_name": "mine"}', encoding="utf-8")
+    MempalaceConfig(config_dir=str(tmp_path)).init(palace_path=str(tmp_path / "p"))
+    with open(tmp_path / "config.json") as f:
+        assert json.load(f) == {"collection_name": "mine"}
+
+
+def test_a_setter_after_init_keeps_what_init_recorded(tmp_path):
+    palace = tmp_path / "chosen-palace"
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+    cfg.init(palace_path=str(palace))
+    cfg.set_entity_languages(["en", "pt"])
+    with open(tmp_path / "config.json") as f:
+        assert json.load(f) == {"palace_path": str(palace), "entity_languages": ["en", "pt"]}
+
+
+def test_qdrant_api_key_from_file(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    assert cfg.qdrant_api_key == "file-key"
+
+
+def test_qdrant_api_key_and_key_file_together_are_refused(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY", "env-key")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    with pytest.raises(ValueError, match="MEMPALACE_QDRANT_API_KEY_FILE"):
+        cfg.qdrant_api_key
+
+
+def test_search_fingerprint_records_a_bad_qdrant_key_file(tmp_path, monkeypatch):
+    # The fingerprint must not crash the CLI before the direct-path fallback,
+    # and the bad setting must still change it (recorded as a config error).
+    monkeypatch.setenv("MEMPALACE_BACKEND", "qdrant")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY_FILE", raising=False)
+    clean = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(tmp_path / "missing"))
+    bad = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    assert bad and bad != clean
