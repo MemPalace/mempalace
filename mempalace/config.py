@@ -556,16 +556,30 @@ def _report_palace_in_current_folder(config_file: Path, configured: str, palace_
         return
     if not os.path.isdir(previous) or paths.same_path(previous, palace_path):
         return
-    from .backends.registry import detect_backends_for_path
+    from .backends.registry import detect_backends_for_path, get_backend_class
 
-    if detect_backends_for_path(palace_path) or not detect_backends_for_path(previous):
+    backends = detect_backends_for_path(previous)
+    if not backends or detect_backends_for_path(palace_path):
         return
+    command = f"mempalace --palace {json.dumps(configured, ensure_ascii=False)}"
+    if any("server_mode" in get_backend_class(name).capabilities for name in backends):
+        # Server backends hash the path as written into their table names, and
+        # refuse the same folder under its full path.
+        remedy = (
+            f"The old palace still opens with {command}, run from this folder. Its "
+            f"{'/'.join(backends)} data is stored under the relative path, so setting "
+            "palace_path to the full path does not open it."
+        )
+    else:
+        remedy = (
+            'To keep using the old palace, set "palace_path": '
+            f"{json.dumps(previous, ensure_ascii=False)}; from this folder it also still opens "
+            f"with {command}."
+        )
     print(
         f"  ! The palace at {previous} is not being used. palace_path in {config_file} is "
         f"relative, and it now means {palace_path} from every folder instead of depending on "
-        "the current one. To keep using the old palace, set "
-        f'"palace_path": {json.dumps(previous, ensure_ascii=False)}; from this folder it also '
-        f"still opens with --palace {json.dumps(configured, ensure_ascii=False)}.",
+        f"the current one. {remedy}",
         file=sys.stderr,
     )
 

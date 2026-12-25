@@ -4,6 +4,8 @@ import json
 import os
 import tempfile
 
+import pytest
+
 from mempalace.config import MempalaceConfig
 
 
@@ -160,6 +162,23 @@ def test_palace_left_in_the_current_folder_is_reported_once(tmp_path, monkeypatc
 
     MempalaceConfig(config_dir=str(config_dir)).palace_path
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("backend", ["milvus", "pgvector", "qdrant"])
+def test_report_for_a_remote_backend_does_not_advise_the_full_path(
+    tmp_path, monkeypatch, capsys, backend
+):
+    """These backends key their tables on the path as it was written, and refuse
+    the same folder under its full path."""
+    config_dir, here = _relative_config(tmp_path, monkeypatch)
+    (here / "mypalace").mkdir()
+    (here / "mypalace" / f"{backend}_backend.json").write_text("{}", encoding="utf-8")
+
+    MempalaceConfig(config_dir=str(config_dir)).palace_path
+    err = capsys.readouterr().err
+    assert str(here / "mypalace") in err
+    assert 'mempalace --palace "mypalace"' in err
+    assert json.dumps(str(here / "mypalace"), ensure_ascii=False) not in err
 
 
 def test_no_report_when_the_new_location_holds_a_palace(tmp_path, monkeypatch, capsys):
