@@ -212,12 +212,11 @@ def test_stall_watch_registers_the_write_and_clears_it():
     from mempalace import mcp_server
 
     with mcp_server._write_stall_watch("mempalace_add_drawer"):
-        inflight = mcp_server._write_stall_inflight
-        assert inflight is not None
+        (inflight,) = mcp_server._write_stall_inflight.values()
         assert inflight["tool"] == "mempalace_add_drawer"
         assert inflight["warned"] is False
 
-    assert mcp_server._write_stall_inflight is None
+    assert mcp_server._write_stall_inflight == {}
 
 
 def test_stall_watch_clears_on_failure():
@@ -229,14 +228,123 @@ def test_stall_watch_clears_on_failure():
         with mcp_server._write_stall_watch("mempalace_checkpoint"):
             raise RuntimeError("boom")
 
-    assert mcp_server._write_stall_inflight is None
+    assert mcp_server._write_stall_inflight == {}
 
 
 def test_stall_watch_ignores_tools_that_never_reach_chromadb():
     from mempalace import mcp_server
 
     with mcp_server._write_stall_watch("mempalace_search"):
-        assert mcp_server._write_stall_inflight is None
+        assert mcp_server._write_stall_inflight == {}
+
+
+class _WatchdogStopped(Exception):
+    """Ends the watchdog's endless loop inside a test."""
+
+
+@pytest.fixture
+def stall_clock(monkeypatch):
+    """The watchdog loop on a fake clock, with a 60 s warning and a 300 s exit.
+
+    Set ``now`` to move time; ``tick()`` runs the loop three times at that
+    moment and returns the exit codes it has asked for so far.
+    """
+    from types import SimpleNamespace
+
+    from mempalace import mcp_server
+
+    monkeypatch.setenv(mcp_server._WRITE_STALL_WARN_ENV, "60")
+    monkeypatch.setenv(mcp_server._WRITE_STALL_EXIT_ENV, "300")
+    clock = SimpleNamespace(now=0.0, ticks=0)
+    loops = []
+    exits = []
+
+    def _sleep(_seconds):
+        clock.ticks -= 1
+        if clock.ticks < 0:
+            raise _WatchdogStopped
+
+    def _exit(code):
+        exits.append(code)
+        raise _WatchdogStopped
+
+    monkeypatch.setattr(
+        mcp_server, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=_sleep)
+    )
+    monkeypatch.setattr(
+        mcp_server.threading,
+        "Thread",
+        lambda target, **_kw: SimpleNamespace(start=lambda: loops.append(target)),
+    )
+    monkeypatch.setattr(mcp_server.os, "_exit", _exit)
+    mcp_server._start_write_stall_watchdog()
+
+    def tick():
+        clock.ticks = 3
+        with pytest.raises(_WatchdogStopped):
+            loops[0]()
+        return exits
+
+    clock.tick = tick
+    return clock
+
+
+def _stall_log(caplog):
+    return [r.getMessage() for r in caplog.records if "palace write path" in r.getMessage()]
+
+
+def test_stalled_mine_is_still_timed_after_another_write_came_and_went(stall_clock, caplog):
+    """A hub mine lets other writes run between files; they must not end its clock."""
+    from mempalace import mcp_server
+
+    with mcp_server._write_stall_watch("mempalace_mine"):
+        stall_clock.now = 10.0
+        with mcp_server._write_stall_watch("mempalace_add_drawer"):
+            pass
+
+        stall_clock.now = 70.0
+        assert stall_clock.tick() == []
+        (warning,) = _stall_log(caplog)
+        assert warning.startswith("mempalace_mine has been inside the palace write path for 70s")
+
+        stall_clock.now = 300.0
+        assert stall_clock.tick() == [mcp_server._WRITE_STALL_EXIT_CODE]
+        assert _stall_log(caplog)[-1].startswith("mempalace_mine stalled")
+
+
+def test_each_overlapping_write_gets_its_own_warning(stall_clock, caplog):
+    """A mine that already warned must not hide a second write that hangs."""
+    from mempalace import mcp_server
+
+    with mcp_server._write_stall_watch("mempalace_mine"):
+        stall_clock.now = 60.0
+        stall_clock.tick()
+        with mcp_server._write_stall_watch("mempalace_add_drawer"):
+            stall_clock.now = 119.0
+            stall_clock.tick()
+            assert len(_stall_log(caplog)) == 1
+            stall_clock.now = 120.0
+            stall_clock.tick()
+
+    assert [line.split()[0] for line in _stall_log(caplog)] == [
+        "mempalace_mine",
+        "mempalace_add_drawer",
+    ]
+
+
+def test_returning_write_leaves_the_clock_of_a_newer_one(stall_clock):
+    """Two calls of the same tool are told apart: only the finished one is dropped."""
+    from mempalace import mcp_server
+
+    older = mcp_server._write_stall_watch("mempalace_add_drawer")
+    older.__enter__()
+    stall_clock.now = 100.0
+    with mcp_server._write_stall_watch("mempalace_add_drawer"):
+        older.__exit__(None, None, None)
+        stall_clock.now = 399.0
+        assert stall_clock.tick() == []
+        stall_clock.now = 400.0
+        assert stall_clock.tick() == [mcp_server._WRITE_STALL_EXIT_CODE]
 
 
 def test_watchdog_thread_not_started_when_both_thresholds_are_zero(monkeypatch):
