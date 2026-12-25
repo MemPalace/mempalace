@@ -1364,7 +1364,7 @@ def _start_write_stall_watchdog() -> None:
             time.sleep(interval)
             action = None
             with _write_stall_lock:
-                # Oldest first, so an exit names the write that waited longest.
+                # Oldest first, so an exit is decided by the longest-running write.
                 # One report per tick: a second overdue write gets the next tick.
                 for inflight in _write_stall_inflight.values():
                     elapsed = time.monotonic() - inflight["since"]
@@ -1373,6 +1373,12 @@ def _start_write_stall_watchdog() -> None:
                         tool = inflight["tool"]
                         inflight["warned"] = True
                         break
+                if action == "exit" and len(_write_stall_inflight) > 1:
+                    # The oldest may only be waiting for the one that hangs.
+                    others = [
+                        w["tool"] for w in _write_stall_inflight.values() if w is not inflight
+                    ]
+                    tool = f"{tool} (also in flight: {', '.join(others)})"
             if action == "warn":
                 logger.warning(
                     "%s has been inside the palace write path for %.0fs and has not "

@@ -332,6 +332,21 @@ def test_each_overlapping_write_gets_its_own_warning(stall_clock, caplog):
     ]
 
 
+def test_exit_names_every_write_in_flight(stall_clock, caplog):
+    """The oldest write may only be waiting for the lock of the one that hangs."""
+    from mempalace import mcp_server
+
+    with mcp_server._write_stall_watch("mempalace_mine"):
+        stall_clock.now = 50.0
+        with mcp_server._write_stall_watch("mempalace_add_drawer"):
+            stall_clock.now = 300.0
+            assert stall_clock.tick() == [mcp_server._WRITE_STALL_EXIT_CODE]
+
+    assert _stall_log(caplog)[-1].startswith(
+        "mempalace_mine (also in flight: mempalace_add_drawer) stalled"
+    )
+
+
 def test_returning_write_leaves_the_clock_of_a_newer_one(stall_clock):
     """Two calls of the same tool are told apart: only the finished one is dropped."""
     from mempalace import mcp_server
