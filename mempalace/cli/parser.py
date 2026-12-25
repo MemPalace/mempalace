@@ -327,6 +327,16 @@ def main():
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
     p_search.add_argument(
+        "--max-distance",
+        type=float,
+        default=None,
+        help=(
+            "Drop results further than this distance on the cosine scale "
+            "(0=identical, 2=opposite); lower = stricter, may return no results. "
+            "Default: no cutoff"
+        ),
+    )
+    p_search.add_argument(
         "--include-media",
         action="store_true",
         help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",
@@ -455,6 +465,16 @@ def main():
             "'light' (palace_query / palace_exec / palace_coordinate)"
         ),
     )
+    p_rules.add_argument(
+        "--coordination",
+        choices=["inline", "skill"],
+        default="inline",
+        help=(
+            "Where the logstream rules live: 'inline' (default, in the block) or "
+            "'skill' (the block keeps the memory rules and points at the "
+            "mempalace-logstream skill, loaded only when coordination starts)"
+        ),
+    )
 
     # repair
     p_repair = sub.add_parser(
@@ -487,8 +507,13 @@ def main():
         ),
     )
     p_repair.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        help="Palace path, or the required fresh destination for --mode salvage-sqlite",
+    )
+    p_repair.add_argument(
         "--mode",
-        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild"],
+        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild", "salvage-sqlite"],
         default="legacy",
         help=(
             "legacy: full-palace rebuild via the chromadb client (default). "
@@ -499,16 +524,25 @@ def main():
             "fts-rebuild: rebuild only the full-text (FTS5) index inside chroma.sqlite3 "
             "under the palace writer lease and verify it with FTS5's integrity-check; "
             "drawers, embeddings and HNSW files are not touched. Refuses when quick_check "
-            "reports damage outside the index."
+            "reports damage outside the index. "
+            "salvage-sqlite: recover unreadable SQLite pages into a fresh offline "
+            "directory using local sqlite3; requires explicit --source and --palace."
         ),
     )
     p_repair.add_argument(
         "--source",
         default=None,
         help=(
-            "Source palace path for --mode from-sqlite (defaults to --palace). "
+            "Source palace path for --mode from-sqlite (defaults to --palace), "
+            "or the required archived source for --mode salvage-sqlite. "
             "Use when extracting from an archived corrupt palace into a new location."
         ),
+    )
+    p_repair.add_argument(
+        "--salvage-timeout",
+        type=float,
+        default=300,
+        help="Combined sqlite3 subprocess timeout in seconds for --mode salvage-sqlite (300)",
     )
     p_repair.add_argument(
         "--archive-existing",
@@ -613,14 +647,15 @@ def main():
     p_serve.add_argument(
         "--token",
         default=None,
-        help="Bearer token clients must present. A loopback bind needs none unless this is "
-        "given; a network bind reuses/auto-generates one (stored 0600 under "
-        "~/.mempalace/server/; local clients read it from there).",
+        help="Bearer token clients must present. Without it every bind, loopback included, "
+        "reuses/auto-generates one (stored 0600 under ~/.mempalace/server/; local clients "
+        "read it from there).",
     )
     p_serve.add_argument(
         "--no-token",
         action="store_true",
-        help="Accepted for compatibility: a loopback bind already serves without a token",
+        help="Serve a loopback bind without a token. Any process or user on this machine "
+        "can then call every tool; refused on a network or proxied bind",
     )
     p_serve.add_argument("--tls-cert", default=None, help="PEM certificate to enable TLS")
     p_serve.add_argument("--tls-key", default=None, help="PEM private key matching --tls-cert")

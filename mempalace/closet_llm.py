@@ -62,6 +62,7 @@ from .palace import (
     upsert_closet_lines,
 )
 from .search_util import palace_wing_aliases
+from .secret_env import read_secret_env
 from .timeutil import utc_now_iso
 
 MAX_CONTENT_CHARS = 30000
@@ -113,7 +114,7 @@ class LLMConfig:
         accept_external: Optional[bool] = None,
     ):
         self.endpoint = (endpoint or os.environ.get("MEMPALACE_LLM_ENDPOINT", "")).rstrip("/")
-        self.key = key or os.environ.get("MEMPALACE_LLM_KEY", "")
+        self.key = key or read_secret_env("MEMPALACE_LLM_KEY") or ""
         self.model = model or os.environ.get("MEMPALACE_LLM_MODEL", "")
         self.token_limit = {"max_tokens": MAX_OUTPUT_TOKENS}
         if accept_external is None:
@@ -194,7 +195,10 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
                     if type(count) is int and count >= 0:
                         usage_totals[field] += count
 
-            parsed = parse_json_reply(payload["choices"][0]["message"]["content"], expect=dict)
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") == "length":
+                return None, usage_totals
+            parsed = parse_json_reply(choice["message"]["content"], expect=dict)
             if not isinstance(parsed.get("topics"), list):
                 # The wrong object would purge the regex closets for nothing.
                 raise ValueError("LLM reply is not a closet object")

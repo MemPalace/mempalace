@@ -214,12 +214,13 @@ def _legacy_repair_after_prompt(palace_path, collection_name, args):
     from ..backends.chroma import ChromaBackend
     from ..migrate import confirm_destructive_action
     from ..palace import MineAlreadyRunning, mine_palace_lock
-    from ..repair import index_read_recovery_guidance
+    from ..repair import index_read_recovery_guidance, preflight_legacy_index_open
 
     if not confirm_destructive_action("Repair", palace_path, assume_yes=False):
         return None
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
             backend = ChromaBackend()
             try:
                 try:
@@ -275,7 +276,34 @@ def _repair_fts_rebuild(palace_path, args) -> None:
         sys.exit(1)
 
 
+def _cmd_sqlite_salvage(args):
+    """Create an offline salvage artifact without entering normal repair paths."""
+    from ..sqlite_salvage import SQLiteSalvageError, salvage_sqlite
+
+    if getattr(args, "repair_action", None) or getattr(args, "archive_existing", False):
+        print("  Salvage cannot be combined with rebuild-index or --archive-existing.")
+        raise SystemExit(2)
+    try:
+        salvage_sqlite(
+            getattr(args, "source", None),
+            getattr(args, "palace", None),
+            dry_run=getattr(args, "dry_run", False),
+            timeout=getattr(args, "salvage_timeout", 300),
+        )
+    except SQLiteSalvageError as exc:
+        print(f"  SQLite salvage stopped: {exc}")
+        raise SystemExit(2) from exc
+
+
 def cmd_repair(args):
+    """Dispatch ordinary repair or explicitly requested offline SQLite salvage."""
+    if getattr(args, "mode", "legacy") == "salvage-sqlite":
+        _cmd_sqlite_salvage(args)
+    else:
+        _cmd_regular_repair(args)
+
+
+def _cmd_regular_repair(args):
     """Rebuild palace vector index from SQLite metadata.
 
     On success the palace SQLite file is VACUUMed and the FTS5 index is
@@ -297,6 +325,7 @@ def cmd_repair(args):
         _preview_legacy_repair,
         index_read_recovery_guidance,
         maybe_repair_poisoned_max_seq_id_before_rebuild,
+        preflight_legacy_index_open,
         print_sqlite_integrity_abort,
         resolve_repair_preflight_errors,
         sqlite_integrity_errors,
@@ -453,8 +482,6 @@ def cmd_repair(args):
             sys.exit(1)
         return
 
-    backend = ChromaBackend()
-
     # Hold this palace's mine lease across extraction, backup, and rebuild.
     # Those steps take minutes on a large palace and used to run unlocked, so
     # a hook miner starting in that window won the lock and the rebuild then
@@ -467,6 +494,8 @@ def cmd_repair(args):
     assume_yes = bool(getattr(args, "yes", False))
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
+            backend = ChromaBackend()
             # Try to read existing drawers
             try:
                 col = backend.get_collection(palace_path, collection_name)

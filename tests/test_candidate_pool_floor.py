@@ -16,11 +16,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from mempalace.searcher import (
-    _MIN_RERANK_POOL,
     _candidate_pool_limits,
     _candidate_pool_size,
     search_memories,
 )
+
+_MIN_RERANK_POOL = 50  # Public contract; permits baseline reproduction before the fix.
 
 
 def test_small_limits_keep_the_floored_pool():

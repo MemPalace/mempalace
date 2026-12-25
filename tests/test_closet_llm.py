@@ -160,6 +160,27 @@ class TestCallLLM:
         assert captured["body"]["model"] == "llama3:8b"
         assert captured["body"]["messages"][0]["role"] == "user"
 
+    @pytest.mark.parametrize(
+        "content",
+        ["", '{"topics": [', '{"topics":["partial"],"quotes":[],"summary":""}'],
+    )
+    def test_truncated_reply_is_not_retried_or_used(self, content):
+        cfg = self._make_cfg()
+        payload = {
+            "choices": [{"finish_reason": "length", "message": {"content": content}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 1500},
+        }
+        with (
+            patch("mempalace.closet_llm.post_json", return_value=payload) as send,
+            patch("mempalace.closet_llm.time.sleep") as sleep,
+        ):
+            assert _call_llm(cfg, "notes.md", "w", "r", "content") == (
+                None,
+                {"prompt_tokens": 20, "completion_tokens": 1500},
+            )
+        assert send.call_count == 1
+        sleep.assert_not_called()
+
     def test_omits_auth_header_when_no_key(self):
         cfg = LLMConfig(endpoint="http://localhost:11434/v1", model="llama3:8b")
         captured_headers = {}

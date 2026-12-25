@@ -9,8 +9,8 @@ if __name__ != "mempalace.searcher":
 # corpus with many near-duplicate machine-text chunks, those chunks fill a
 # 15-candidate pool (``n_results=5``) before a more distinctive drawer is
 # retrieved, so the re-ranker never sees the best match and the result set
-# becomes a function of the caller's limit. Every candidate source (vector,
-# date-window, filter fallback, union lexical) is held to this floor.
+# becomes a function of the caller's limit. Normal candidate sources (vector,
+# date-window, wide filter fallback, union lexical) use this floor.
 _MIN_RERANK_POOL = 50
 
 
@@ -79,30 +79,40 @@ def _source_chunk_index(metadata, fallback: int) -> int:
     return chunk_index if isinstance(chunk_index, int) else fallback
 
 
-def _ordered_source_chunks(source_drawers) -> list:
+def _ordered_source_chunks(source_drawers, *, wings=(), room=None) -> list:
     docs = list(getattr(source_drawers, "documents", None) or [])
     metadatas = list(getattr(source_drawers, "metadatas", None) or [])
     indexed = []
     for index, (document, metadata) in enumerate(zip(docs, metadatas)):
+        meta = metadata if isinstance(metadata, dict) else {}
+        if (wings and meta.get("wing") not in wings) or (room and meta.get("room") != room):
+            continue
         indexed.append((_source_chunk_index(metadata, index), document or ""))
     indexed.sort(key=lambda pair: pair[0])
     return indexed
 
 
-def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawer_id):
-    cache_key = (full_source, parent_drawer_id)
+def _load_source_chunks(
+    cache: dict, drawers_col, full_source: str, parent_drawer_id, *, wings=(), room=None
+):
+    cache_key = (full_source, parent_drawer_id, wings, room)
     if cache_key in cache:
         return cache[cache_key]
     try:
+        clauses = [_scoped_source_filter(full_source, parent_drawer_id)]
+        if wings:
+            clauses.append({"wing": {"$in": list(wings)}})
+        if room:
+            clauses.append({"room": room})
         source_drawers = drawers_col.get(
-            where=_scoped_source_filter(full_source, parent_drawer_id),
+            where=clauses[0] if len(clauses) == 1 else {"$and": clauses},
             include=["documents", "metadatas"],
         )
     except Exception:
         logger.debug("Neighbor fetch failed for %s", full_source, exc_info=True)
         cache[cache_key] = None
         return None
-    cache[cache_key] = _ordered_source_chunks(source_drawers)
+    cache[cache_key] = _ordered_source_chunks(source_drawers, wings=wings, room=room)
     return cache[cache_key]
 
 
@@ -137,7 +147,7 @@ def _neighbor_context(indexed: list, matched: int) -> str:
     return context
 
 
-def _enrich_closet_hits(hits: list, drawers_col) -> list:
+def _enrich_closet_hits(hits: list, drawers_col, *, wing=None, room=None) -> list:
     """Keep each closet hit's own drawer text and attach neighbor context.
 
     ``text`` is the matched drawer, verbatim. Chunks beside that drawer's
@@ -146,6 +156,7 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
     enriched; plain drawer hits and union-mode lexical hits are left alone.
     """
     source_cache: dict = {}
+    wings = tuple(palace_wing_aliases(wing, drawers_col)) if wing else ()
 
     for hit in hits:
         if hit.get("matched_via") != "drawer+closet":
@@ -158,6 +169,8 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
             drawers_col,
             full_source,
             hit.get("_parent_drawer_id") or None,
+            wings=wings,
+            room=room,
         )
         if not indexed or len(indexed) <= 1:
             continue
@@ -354,12 +367,16 @@ def _finalize_candidate_hits(
             ),
         )
 
-    vector_weight, bm25_weight = _resolve_hybrid_rank_weights()
+    try:
+        vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
+    except InvalidHybridRankFusionError as exc:
+        return [], _invalid_fusion_result(exc)
     ranked = _hybrid_rank(
         hits,
         query,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        fusion=fusion,
         metric=_metric_for_collection(drawers_col),
         stop_words=stop_words,
     )
@@ -369,7 +386,7 @@ def _finalize_candidate_hits(
 
     # Ranking, dedup and folding never read the neighbor context, so it is
     # fetched only for the hits that are returned, not for the whole pool.
-    hits = _enrich_closet_hits(hits, drawers_col)
+    hits = _enrich_closet_hits(hits, drawers_col, wing=wing, room=room)
 
     for hit in hits:
         hit.pop("_sort_key", None)
@@ -390,6 +407,16 @@ def _search_error_result(error: str, **extra) -> dict:
     out = {"error": error, "results": []}
     out.update(extra)
     return out
+
+
+def _invalid_fusion_result(error: InvalidHybridRankFusionError) -> dict:
+    return _search_error_result(
+        str(error),
+        hint=(
+            "Set MEMPALACE_HYBRID_FUSION or hybrid_rank_fusion in config.json "
+            "to weighted_linear (the default) or rrf, or remove it."
+        ),
+    )
 
 
 def _backend_mismatch_result(error: BackendMismatchError) -> dict:

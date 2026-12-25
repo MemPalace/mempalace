@@ -31,8 +31,9 @@
   not see changes to PATH made later, so reinstall if mempalace moves.
 
 .PARAMETER BindHost
-  Address to bind. Loopback (the default) needs no token. A non-loopback bind
-  makes `serve` require a bearer token; see website/guide/remote-server.md.
+  Address to bind. Every bind requires a bearer token: `serve` reuses or creates
+  the palace's stored one, which local clients read. A non-loopback bind also
+  mines only under allowed roots; see website/guide/remote-server.md.
 #>
 [CmdletBinding()]
 param(
@@ -115,7 +116,7 @@ $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\
 $user = "$env:USERDOMAIN\$env:USERNAME"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable -Priority 4
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `

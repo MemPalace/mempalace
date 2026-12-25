@@ -44,6 +44,7 @@ from typing import Optional
 
 from . import _net
 from ._env import env_float, env_str
+from .secret_env import read_secret_file
 
 PEERS_FILENAME = "peers.json"
 
@@ -85,7 +86,53 @@ def load_peers(palace_path: str) -> list[dict]:
     for peer in peers:
         if not isinstance(peer, dict) or not peer.get("url"):
             raise ValueError(f"{path}: every peer needs at least a 'url'")
+        if str(peer.get("token") or "").strip() and str(peer.get("token_file") or "").strip():
+            raise ValueError(f"{path}: peer {peer['url']!r} sets both 'token' and 'token_file'")
+        token_file = str(peer.get("token_file") or "").strip()
+        if token_file:
+            peer["token_file"] = _resolve_token_file(path, token_file)
     return peers
+
+
+def _resolve_token_file(peers_path: Path, token_file: str) -> str:
+    """A peer's ``token_file``, relative to peers.json, never to the process's cwd."""
+    return str(peers_path.parent / os.path.expanduser(token_file))
+
+
+def peer_token_files(palace_path: str) -> list[str]:
+    """Every ``token_file`` peers.json names, resolved as :func:`load_peers` does.
+
+    Lenient on purpose, unlike :func:`load_peers`: one malformed entry must
+    not hide the other peers' credential files from the code that keeps a
+    mine away from them or carries them through a rebuild.
+    """
+    path = Path(os.path.expanduser(palace_path)) / PEERS_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    peers = data.get("peers") if isinstance(data, dict) else None
+    if not isinstance(peers, list):
+        return []
+    found = []
+    for peer in peers:
+        token_file = str(peer.get("token_file") or "").strip() if isinstance(peer, dict) else ""
+        if token_file:
+            found.append(_resolve_token_file(path, token_file))
+    return found
+
+
+def peer_token(peer: dict) -> str:
+    """The bearer token for ``peer``: its ``token``, or the file ``token_file`` names.
+
+    ``token_file`` keeps the secret out of peers.json, the same way
+    ``<NAME>_FILE`` keeps one out of the environment; it is read on each
+    request, so a rotated file takes effect without a restart.
+    """
+    token_file = str(peer.get("token_file") or "")
+    if token_file.strip():
+        return read_secret_file(token_file, "token_file")
+    return peer.get("token", "")
 
 
 def http_request(base_url: str, token: str, path: str, params: dict = None) -> dict:
@@ -148,7 +195,7 @@ class HttpsBearerTransport(Transport):
         return load_peers(self._palace_path)
 
     def request(self, peer: dict, path: str, params: Optional[dict] = None) -> dict:
-        return http_request(peer["url"], peer.get("token", ""), path, params)
+        return http_request(peer["url"], peer_token(peer), path, params)
 
 
 def get_transport(palace_path: str) -> Transport:

@@ -1011,6 +1011,16 @@ def _is_a_named_pipe(sqlite_path: str) -> bool:
         return False
 
 
+def _is_readonly_refusal(error: BaseException) -> bool:
+    """True when SQLite refused a write with SQLITE_READONLY (result code 8)."""
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF == sqlite3.SQLITE_READONLY
+    return "readonly database" in str(error).lower()
+
+
 def _quick_check_errors(sqlite_path: str) -> list[str]:
     """Run ``PRAGMA quick_check`` against ``sqlite_path`` and report what it says.
 
@@ -1058,7 +1068,21 @@ def _quick_check_errors(sqlite_path: str) -> list[str]:
         ) as conn:
             rows = conn.execute("PRAGMA quick_check").fetchall()
     except (sqlite3.Error, ValueError) as e:
-        return [f"PRAGMA quick_check failed: {e}"]
+        if not _is_readonly_refusal(e):
+            return [f"PRAGMA quick_check failed: {e}"]
+        # SQLite refused a write the read-only probe cannot give (FTS5
+        # validation can need one). The file is not shown to be damaged, so
+        # ask again on a writable connection rather than call it corruption.
+        try:
+            with closing(
+                open_palace_writer(sqlite_path, timeout=_SQLITE_INTEGRITY_BUSY_TIMEOUT_SECONDS)
+            ) as conn:
+                rows = conn.execute("PRAGMA quick_check").fetchall()
+        except (sqlite3.Error, ValueError) as retry_error:
+            return [
+                f"quick_check could not run (mode=rw, SQLite {sqlite3.sqlite_version}): "
+                f"{retry_error}"
+            ]
 
     errors: list[str] = []
     for row in rows:
@@ -1136,6 +1160,21 @@ def print_sqlite_integrity_abort(palace_path: str, errors: list[str]) -> None:
     sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
     preview = errors[:5]
 
+    if errors and all(e.startswith("quick_check could not run") for e in errors):
+        print("\n  ABORT: the SQLite probe could not run, so repair cannot tell whether")
+        print("  the database is healthy.")
+        print("  `mempalace repair` will not call Chroma delete_collection() without a verdict.")
+        print()
+        print(f"  Database: {sqlite_path}")
+        print()
+        print("  Probe output:")
+        for message in preview:
+            print(f"    - {message}")
+        print()
+        print("  Check that the palace directory and chroma.sqlite3 are writable by this")
+        print("  user and that no other process holds the database, then re-run.")
+        return
+
     print("\n  ABORT: SQLite-layer corruption detected before repair rebuild.")
     print("  `mempalace repair` will not call Chroma delete_collection() because")
     print("  the SQLite database failed `PRAGMA quick_check`.")
@@ -1163,6 +1202,12 @@ def print_sqlite_integrity_abort(palace_path: str, errors: list[str]) -> None:
     print("    4. Recreate the FTS5 virtual table from intact embedding_metadata rows.")
     print("    5. Verify `PRAGMA integrity_check` returns `ok`.")
     print("    6. Re-run `mempalace repair --yes`.")
+    print()
+    print("  For an unreadable SQLite file, you can first create an offline salvage artifact:")
+    print("    mempalace repair --mode salvage-sqlite --source <archived-palace>")
+    print("      --palace <fresh-salvage-directory> --dry-run")
+    print("  Remove --dry-run to attempt salvage. Review its manifest and recovered text")
+    print("  before rebuilding into another fresh palace; salvage does not prove completeness.")
 
 
 # quick_check's wording for a corrupt FTS5 inverted index differs by SQLite
@@ -1763,6 +1808,31 @@ def _rebuild_fts5_index_under_lease(palace_path: str, *, progress) -> dict:
         f"(SQLite {sqlite3.sqlite_version})."
     )
     return {"status": "failed", **result}
+
+
+def preflight_legacy_index_open(
+    palace_path: str,
+    collection_name: str,
+    *,
+    progress: Callable[[str], None] = print,
+) -> None:
+    """CLI guard: exit 2 for a known-diverged index before a native open.
+
+    Call under the writer lease immediately before constructing the backend,
+    including after an interactive confirmation. This reuses the existing
+    capacity policy; an unknown verdict is not a health certification, but
+    does not introduce a new refusal policy for unflushed/legacy indexes.
+    """
+    info = hnsw_capacity_status(palace_path, collection_name)
+    if not info.get("diverged"):
+        return
+    progress(f"\n  HNSW index is diverged: {info.get('message', '')}")
+    progress(
+        "  Legacy repair stopped before opening the native index. "
+        "Divergence alone does not prove that the index is corrupt."
+    )
+    progress(index_read_recovery_guidance())
+    raise SystemExit(2)
 
 
 def index_read_recovery_guidance() -> str:
@@ -2620,6 +2690,25 @@ def _preserve_logstream_and_replica(source_palace: str, dest_palace: str) -> lis
             _copy_file_no_follow(src, os.path.join(dest_palace, filename), replace=True)
             copied.append(filename)
 
+    # A peer token file kept inside the palace (a relative token_file
+    # resolves there) goes with peers.json, or sync to that peer breaks.
+    from .transport import peer_token_files
+
+    source_root = os.path.abspath(source_palace)
+    for token_file in peer_token_files(source_palace):
+        src = os.path.abspath(token_file)
+        try:
+            inside = os.path.commonpath([source_root, src]) == source_root and src != source_root
+        except ValueError:  # another drive
+            inside = False
+        if not inside or os.path.islink(src) or not os.path.isfile(src):
+            continue
+        rel = os.path.relpath(src, source_root)
+        dst = os.path.join(dest_palace, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        _copy_file_no_follow(src, dst, replace=True)
+        copied.append(rel)
+
     if copied:
         print(" Preserved logstream, replica identity and peers: " + ", ".join(copied))
 
@@ -3432,7 +3521,7 @@ def _read_sidecar_seq_ids(sidecar_path: str) -> dict[str, int]:
     if not os.path.isfile(sidecar_path):
         raise FileNotFoundError(f"Sidecar database not found: {sidecar_path}")
     out: dict[str, int] = {}
-    with sqlite3.connect(sidecar_path) as conn:
+    with closing(connect_sqlite_read(sidecar_path)) as conn:
         rows = conn.execute("SELECT segment_id, seq_id, typeof(seq_id) FROM max_seq_id").fetchall()
     for segment_id, seq_id, kind in rows:
         if kind == "blob":

@@ -75,7 +75,7 @@ def _query_drawers_with_filter_fallback(
         )
         raw = drawers_col.query(
             query_texts=[query],
-            n_results=max(min(n_results * 15, 500), _MIN_RERANK_POOL),
+            n_results=max(dkwargs["n_results"], _candidate_pool_size(n_results, True)),
             include=["documents", "metadatas", "distances"],
         )
         raw_docs = _first_or_empty(raw, "documents")
@@ -340,8 +340,8 @@ def search_memories(
 
             * ``"vector"`` (default) — the top rows from the vector index
               are the rerank pool: ``n_results * 4`` of them, and never
-              fewer than ``_MIN_RERANK_POOL``, so the result set does not
-              change with a small ``n_results``. Cheap; works well when
+              fewer than ``_MIN_RERANK_POOL``, so small requests do not
+              starve the rerank pool. Works well when
               query and target docs agree in the embedding space.
             * ``"union"`` — also pull the top lexical candidates
               (``n_results * 3``, with the same floor) through the backend's
