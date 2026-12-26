@@ -1554,19 +1554,20 @@ def _save_diary_direct(
 
 
 def _transcript_skip_rule(path: Path, config) -> Optional[str]:
-    """The ``hooks.transcript_skip_*`` rule that excludes this transcript, else ``None``.
+    """The ``hooks.transcript_skip_cwd`` rule that excludes this transcript, else ``None``.
 
-    Only gates future ingests; drawers already filed are never touched. A bad regex
-    is ignored (fail open: the transcript is mined as before). A pattern matching
+    Only gates future ingests; drawers already filed are never touched. An entry
+    that is not a valid regex is logged and ignored (fail open: the transcript is mined as before). A pattern matching
     either the raw cwd (forward slashes) or its ``_cwd_from_jsonl`` folded form
     (linked worktree resolved to its main checkout) skips the transcript.
     """
-    if config.hook_transcript_skip_subagents and "/subagents/" in path.as_posix():
-        return "hooks.transcript_skip_subagents"
     patterns = config.hook_transcript_skip_cwd
     cwds = [_cwd_from_jsonl(str(path), raw=True), _cwd_from_jsonl(str(path))] if patterns else []
     cwds = [c for c in cwds if c]
     for pattern in patterns if cwds else ():
+        if not isinstance(pattern, str):
+            _log(f"WARNING: hooks.transcript_skip_cwd entry is not a string, ignored: {pattern!r}")
+            continue
         try:
             if any(re.search(pattern, c) for c in cwds):
                 return f"hooks.transcript_skip_cwd {pattern!r}"

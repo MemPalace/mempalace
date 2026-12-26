@@ -3698,7 +3698,7 @@ def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monk
     transcript = tmp_path / "sess-c.jsonl"
     transcript.write_text("x" * 200, encoding="utf-8")
     monkeypatch.setattr(hooks_cli_mod, "_validate_transcript_path", lambda p: Path(p))
-    config = MagicMock(hook_transcript_skip_subagents=False, hook_transcript_skip_cwd=[])
+    config = MagicMock(hook_transcript_skip_cwd=[])
     monkeypatch.setattr(hooks_cli_mod, "MempalaceConfig", lambda: config)
     monkeypatch.setattr(hooks_cli_mod, "_project_wing", lambda p: "w")
     monkeypatch.setattr(
@@ -3716,7 +3716,7 @@ def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monk
     assert "Transcript ingest started: sess-c.jsonl -> w" in _hook_log(tmp_path)
 
 
-def _ingest_with_hooks_config(tmp_path, monkeypatch, hooks, cwd, subdir=None):
+def _ingest_with_hooks_config(tmp_path, monkeypatch, hooks, cwd):
     """Run _ingest_transcript with ``hooks`` in config.json; return (spawned cmds, log lines)."""
     from mempalace import hooks_cli
     from mempalace.config import MempalaceConfig
@@ -3727,13 +3727,7 @@ def _ingest_with_hooks_config(tmp_path, monkeypatch, hooks, cwd, subdir=None):
         json.dumps({"hooks": hooks} if hooks is not None else {}), encoding="utf-8"
     )
     path = Path(_write_transcript_with_cwd(tmp_path, cwd))
-    if subdir:
-        moved = path.parent / subdir / "agent-1.jsonl"
-        moved.parent.mkdir(parents=True)
-        moved.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
-        path = moved
-    else:
-        path.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
     monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
     monkeypatch.setattr(
         hooks_cli, "MempalaceConfig", lambda: MempalaceConfig(config_dir=str(cfg_dir))
@@ -3775,33 +3769,28 @@ def test_transcript_skip_cwd_keeps_non_matching_cwd(tmp_path, monkeypatch, cwd):
 
 
 @pytest.mark.parametrize("hooks", [None, {}, {"auto_save": True}, {"transcript_skip_cwd": []}])
-def test_transcript_skip_keys_absent_mines_as_before(tmp_path, monkeypatch, hooks):
+def test_transcript_skip_cwd_absent_mines_as_before(tmp_path, monkeypatch, hooks):
     spawned, _ = _ingest_with_hooks_config(
         tmp_path, monkeypatch, hooks, "C:/Users/me/scratch-workspaces/app/one"
     )
     assert len(spawned) == 1
 
 
-def test_transcript_skip_subagents_and_bad_regex(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "entry, warning", [("(", "invalid hooks.transcript_skip_cwd regex"), (7, "is not a string")]
+)
+def test_transcript_skip_cwd_bad_entry_is_logged_and_the_rest_still_applies(
+    tmp_path, monkeypatch, entry, warning
+):
     spawned, logs = _ingest_with_hooks_config(
-        tmp_path, monkeypatch, {"transcript_skip_subagents": True}, "D:/app", subdir="subagents"
+        tmp_path, monkeypatch, {"transcript_skip_cwd": [entry]}, "D:/app"
     )
-    assert spawned == [] and any("(hooks.transcript_skip_subagents)" in ln for ln in logs)
-    # off by default / not literally true: still mined
-    spawned, _ = _ingest_with_hooks_config(
-        tmp_path / "b",
-        monkeypatch,
-        {"transcript_skip_subagents": "yes"},
-        "D:/app",
-        subdir="subagents",
-    )
-    assert len(spawned) == 1
-    # a malformed regex fails open (mined) and is logged
-    (tmp_path / "c").mkdir()
+    assert len(spawned) == 1 and any(warning in ln for ln in logs)
+    (tmp_path / "b").mkdir()
     spawned, logs = _ingest_with_hooks_config(
-        tmp_path / "c", monkeypatch, {"transcript_skip_cwd": ["("]}, "D:/app"
+        tmp_path / "b", monkeypatch, {"transcript_skip_cwd": [entry, "/app$"]}, "D:/app"
     )
-    assert len(spawned) == 1 and any("invalid hooks.transcript_skip_cwd regex" in ln for ln in logs)
+    assert spawned == [] and any(warning in ln for ln in logs)
     # a non-dict hooks value breaks rule evaluation: mined anyway, failure logged
     (tmp_path / "d").mkdir()
     spawned, logs = _ingest_with_hooks_config(tmp_path / "d", monkeypatch, "oops", "D:/app")

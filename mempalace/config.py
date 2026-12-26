@@ -1769,12 +1769,7 @@ class MempalaceConfig:
     def hook_transcript_skip_cwd(self) -> list:
         """Regexes (``re.search``) on the session cwd; a match skips transcript ingest."""
         value = self._file_config.get("hooks", {}).get("transcript_skip_cwd") or []
-        return [value] if isinstance(value, str) else [v for v in value if isinstance(v, str)]
-
-    @property
-    def hook_transcript_skip_subagents(self) -> bool:
-        """Whether transcripts under a ``/subagents/`` directory are not ingested."""
-        return self._file_config.get("hooks", {}).get("transcript_skip_subagents") is True
+        return [value] if isinstance(value, str) else list(value)
 
     @property
     def hook_desktop_toast(self):
