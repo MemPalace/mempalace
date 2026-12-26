@@ -236,6 +236,25 @@ def _detect_jsonl_line_parser(lines: Iterable[str]):
     return None
 
 
+_PROMPT_MARKER_THRESHOLD = 3
+
+
+class _AlreadyNormalized(Exception):
+    """The apparent JSONL records are examples in an existing transcript."""
+
+
+def _guard_jsonl_lines(lines: Iterable[str]):
+    """Check the whole parser pass, including markers after the detection window."""
+    prompts = 0
+    for line in lines:
+        if line.lstrip().startswith(">"):
+            prompts += 1
+            if prompts >= _PROMPT_MARKER_THRESHOLD:
+                # Abort before the parser publishes transforms or exchange times.
+                raise _AlreadyNormalized
+        yield line
+
+
 def _try_normalize_jsonl_file(
     filepath: str, *, source_metadata: Optional[dict] = None
 ) -> Optional[Tuple[str, float, str]]:
@@ -246,11 +265,11 @@ def _try_normalize_jsonl_file(
             if parser is None:
                 return None
             lines.seek(0)
-            normalized = _attempt(parser, lines)
+            normalized = _attempt(parser, _guard_jsonl_lines(lines))
             if not normalized and parser is _try_codex_jsonl_lines:
                 # A session_meta header alone can precede Claude messages.
                 lines.seek(0)
-                normalized = _attempt(_try_claude_code_jsonl_lines, lines)
+                normalized = _attempt(_try_claude_code_jsonl_lines, _guard_jsonl_lines(lines))
                 if not normalized:
                     raise UnparsedCodexTranscriptError(
                         "Codex rollout contains no complete supported conversation; "
@@ -258,7 +277,7 @@ def _try_normalize_jsonl_file(
                     )
             if not normalized:
                 return None
-        except UnicodeDecodeError:
+        except (_AlreadyNormalized, UnicodeDecodeError):
             return None
         except UnparsedCodexTranscriptError:
             raise
@@ -302,7 +321,7 @@ def normalize(filepath: str) -> str:
 
     # Already has > markers — pass through unchanged.
     lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+    if sum(1 for line in lines if line.lstrip().startswith(">")) >= _PROMPT_MARKER_THRESHOLD:
         return content
 
     # Try JSON normalization. strip_noise is applied inside the Claude Code
@@ -355,7 +374,7 @@ def _split_conversations(content: str, filepath: str) -> list:
             return [normalized]
 
     lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+    if sum(1 for line in lines if line.lstrip().startswith(">")) >= _PROMPT_MARKER_THRESHOLD:
         return [content]
 
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):

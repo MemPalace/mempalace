@@ -212,6 +212,28 @@ def test_normalize_whitespace_only(tmp_path):
     assert result.strip() == ""
 
 
+@pytest.mark.parametrize("entry", [normalize, normalize_conversations])
+def test_jsonl_examples_inside_normalized_transcript_pass_through(tmp_path, entry):
+    from mempalace.normalize import recording_transforms
+
+    source = tmp_path / "notes.jsonl"
+    example = (
+        '{"type":"user","timestamp":"2026-03-02T09:00:00Z","message":{"content":"Q"}}\n'
+        '{"type":"assistant","message":{"content":"A"}}\n'
+    )
+    # The deciding marker can come well after format detection.
+    text = "> First\nAnswer\n  > Second\n" + example + "{}\n" * 1100 + "\t> Third\nEnd  \n"
+    source.write_text(text, encoding="utf-8")
+    with recording_transforms() as run:
+        assert entry(str(source)) == (text if entry is normalize else [text])
+    assert run.exchange_times == []
+    assert not run.applied
+
+    # Two quoted lines alone do not trigger the existing pass-through rule.
+    source.write_text("> First\n  > Second\n" + example, encoding="utf-8")
+    assert entry(str(source)) == ("> Q\nA\n" if entry is normalize else ["> Q\nA\n"])
+
+
 def test_known_jsonl_streams_preserve_current_parsers_and_mtime(tmp_path):
     """Both public entry points stream known formats without full-file reads."""
     from mempalace.normalize import normalize_conversations_with_mtime
