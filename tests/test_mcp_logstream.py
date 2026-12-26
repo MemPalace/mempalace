@@ -214,6 +214,46 @@ class TestDispatch:
         assert prev["events"][0]["body"] == APPEND_ARGS["body"]
         assert "body_truncated" not in prev["events"][0]
 
+    def test_slim_leaves_out_metadata_bookkeeping_and_empty_fields(self, patched_server):
+        _result(
+            _call(
+                patched_server,
+                "mempalace_event_append",
+                {**APPEND_ARGS, "metadata": {"note": "x" * 500}},
+            )
+        )
+        full = _result(
+            _call(patched_server, "mempalace_event_list", {"correlation_id": "task_mcp"})
+        )["events"][0]
+        assert full["metadata"] == {"note": "x" * 500} and "hlc" in full
+        slim = _result(
+            _call(
+                patched_server,
+                "mempalace_event_list",
+                {"correlation_id": "task_mcp", "slim": True},
+            )
+        )["events"][0]
+        for key in ("metadata", "seq", "origin_replica", "origin_seq", "hlc"):
+            assert key not in slim
+        assert all(v not in (None, "", [], {}) for v in slim.values())
+        assert slim["id"] == full["id"] and slim["correlation_id"] == "task_mcp"
+        assert slim["body"] == APPEND_ARGS["body"]
+
+    def test_slim_with_preview_keeps_truncation_marks_in_an_unindented_reply(self, patched_server):
+        long_body = "first line\n  second line\n" * 100
+        _result(_call(patched_server, "mempalace_event_append", {**APPEND_ARGS, "body": long_body}))
+        reply = _call(
+            patched_server,
+            "mempalace_event_list",
+            {"correlation_id": "task_mcp", "preview": True, "slim": True},
+        )
+        event = _result(reply)["events"][0]
+        assert event["body"] == long_body[: mcp_server._PREVIEW_BODY_CHARS]
+        assert event["body_truncated"] is True and event["body_length"] == len(long_body)
+        assert "metadata" not in event and "hlc" not in event
+        # Newlines inside a body stay escaped; the reply itself is not pretty-printed.
+        assert "\n" not in reply["result"]["content"][0]["text"]
+
     def test_list_from_agent_is_the_callers_identity_not_a_filter(self, patched_server):
         # The recipient passes its own identity as from_agent (as agents are told to on every call) and must still
         # see the request written to it: from_agent used to filter by writer and returned nothing.
