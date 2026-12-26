@@ -285,6 +285,88 @@ class TestDrawerSalienceReadExposure:
 
 
 class TestDrawerSalienceTool:
+    def test_skips_bookkeeping_before_collapsing_chunks(self, monkeypatch, config, collection, kg):
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(mcp_server, "_now", lambda: T0)
+        _add_drawer(collection, "drawer_visible", "ordinary drawer", room="_registry")
+        _add_drawer(collection, "_reg_source", "registry bookkeeping", room="_registry")
+        _add_drawer(
+            collection,
+            "registry_chunk",
+            "registry bookkeeping",
+            ingest_mode="registry",
+            parent_drawer_id="drawer_visible",
+            strength=3.0,
+        )
+        _add_drawer(collection, "internal_sentinel", "sentinel bookkeeping", is_sentinel="true")
+        _add_drawer(collection, "sentinel_source", "sentinel bookkeeping")
+        _add_drawer(collection, "drawer_legacy_flag", "ordinary drawer", is_sentinel="false")
+
+        rows = mcp_server.tool_drawer_salience(wing="salience")["drawers"]
+
+        assert [(row["id"], row["room"], row["strength"]) for row in rows] == [
+            ("drawer_visible", "_registry", DEFAULT_STRENGTH),
+            ("drawer_legacy_flag", "lab", DEFAULT_STRENGTH),
+        ]
+
+    def test_fetches_only_metadata(self, monkeypatch, config, collection, kg):
+        from mempalace import mcp_server
+        from mempalace.backends.chroma import ChromaCollection
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _add_chunked_drawer(collection, "drawer_parent_salience")
+        get = ChromaCollection.get
+        requested_fields = []
+
+        def record_get(self, **kwargs):
+            requested_fields.append(kwargs.get("include"))
+            return get(self, **kwargs)
+
+        monkeypatch.setattr(ChromaCollection, "get", record_get)
+
+        rows = mcp_server.tool_drawer_salience()["drawers"]
+
+        assert [row["id"] for row in rows] == ["drawer_parent_salience"]
+        assert requested_fields and all(fields == ["metadatas"] for fields in requested_fields)
+
+    def test_filters_by_stored_wing_alias_and_exact_room(self, monkeypatch, config, collection, kg):
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _add_drawer(collection, "drawer_alias", "legacy spelling", wing="wing_C++Tool")
+        _add_drawer(collection, "drawer_canonical", "canonical spelling", wing="c_tool")
+        _add_drawer(
+            collection, "drawer_other_room", "different room", wing="wing_C++Tool", room="other"
+        )
+        _add_drawer(collection, "drawer_other_wing", "different wing")
+
+        rows = mcp_server.tool_drawer_salience(wing="c_tool", room="lab")["drawers"]
+
+        assert {row["id"] for row in rows} == {"drawer_alias", "drawer_canonical"}
+
+    def test_orders_local_activation_by_instant_and_preserves_invalid_fallback(
+        self, monkeypatch, config, collection, kg
+    ):
+        from mempalace import mcp_server, timeutil
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        monkeypatch.setattr(timeutil, "_LOCAL_TZ", timezone(timedelta(hours=-5)))
+        monkeypatch.setattr(mcp_server, "_now", lambda: T0 + timedelta(hours=6))
+        _add_drawer(
+            collection, "drawer_local", "local activation", last_activated="2026-01-01T10:00:00"
+        )
+        _add_drawer(
+            collection, "drawer_utc", "UTC activation", last_activated="2026-01-01T13:00:00Z"
+        )
+        _add_drawer(collection, "drawer_invalid", "invalid activation", last_activated="not-a-date")
+
+        rows = mcp_server.tool_drawer_salience(order_by="last_activated")["drawers"]
+
+        assert [row["id"] for row in rows] == ["drawer_local", "drawer_utc", "drawer_invalid"]
+        assert rows[-1]["last_activated"] == T0.isoformat()
+
     def test_orders_by_strength_access_count_and_last_activated(
         self, monkeypatch, config, collection, kg
     ):

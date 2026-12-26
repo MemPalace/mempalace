@@ -285,19 +285,6 @@ def _drawer_payload(record):
     return payload
 
 
-def _metadata_where_filter(wing: str = None, room: str = None):
-    conditions = []
-    if wing:
-        conditions.append({"wing": wing})
-    if room:
-        conditions.append({"room": room})
-    if len(conditions) == 1:
-        return conditions[0]
-    if len(conditions) > 1:
-        return {"$and": conditions}
-    return None
-
-
 def _fetch_drawer_rows(col, where=None, page_size: int = 1000, include=None):
     include = include or ["documents", "metadatas"]
     ids = []
@@ -1662,6 +1649,8 @@ def tool_drawer_salience(
     order_by: str = "strength",
 ):
     """List lazy-decayed drawer salience at logical drawer granularity."""
+    from ..timeutil import parse_timestamp
+
     limit = max(1, min(limit, _MAX_RESULTS))
     if order_by not in {"strength", "access_count", "last_activated"}:
         return {"error": "order_by must be one of: strength, access_count, last_activated"}
@@ -1677,10 +1666,11 @@ def tool_drawer_salience(
         return _collection_error_or_no_palace()
 
     try:
-        ids, documents, metadatas = _fetch_drawer_rows(
-            col, where=_metadata_where_filter(wing=wing, room=room)
-        )
-        drawers = _collapse_drawer_rows(ids, documents, metadatas)
+        known = _palace_known_wings() if wing else frozenset()
+        where = build_where_filter(wing, room, known=known) or None
+        ids, _, metadatas = _fetch_drawer_rows(col, where=where, include=["metadatas"])
+        kept = [(i, m) for i, m in zip(ids, metadatas) if not is_bookkeeping(m, i)]
+        drawers = _collapse_drawer_rows([i for i, _ in kept], [], [m for _, m in kept])
         rows = []
         now = _now()
         for drawer in drawers:
@@ -1696,14 +1686,7 @@ def tool_drawer_salience(
         def sort_key(item):
             value = item.get(order_by)
             if order_by == "last_activated":
-                parsed = datetime.min.replace(tzinfo=timezone.utc)
-                try:
-                    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                except (TypeError, ValueError):
-                    pass
-                return (parsed, item["id"])
+                value = parse_timestamp(value) or datetime.min.replace(tzinfo=timezone.utc)
             return (value, item["id"])
 
         rows.sort(key=sort_key, reverse=True)
