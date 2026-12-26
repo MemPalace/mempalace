@@ -1552,8 +1552,8 @@ def main():
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except (AttributeError, OSError):
+                stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+            except (AttributeError, OSError, TypeError):
                 pass
 
     hub = _hub_for_light_session(args)
