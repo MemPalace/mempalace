@@ -105,6 +105,48 @@ def test_codex_hook_reports_a_missing_mempalace(tmp_path):
     assert "could not find a runnable mempalace command or module" in result.stderr
 
 
+def _broken_store_aliases(bin_dir: Path) -> None:
+    for name in ("python3", "python"):
+        _write_executable(bin_dir / name, "#!/bin/sh\nexit 49\n")
+
+
+@needs_bash
+def test_resolver_uses_the_py_launcher_on_windows(tmp_path, monkeypatch):
+    """python3 and python can both be Microsoft Store stubs while py works."""
+    monkeypatch.setenv("OS", "Windows_NT")
+    args_file = tmp_path / "args.txt"
+    stdin_file = tmp_path / "stdin.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _broken_store_aliases(bin_dir)
+    _write_executable(bin_dir / "py", _recorder(args_file, stdin_file, python=True))
+
+    payload = '{"session_id":"py-1"}'
+    result = _run(RESOLVER, ["--hook", "stop", "--harness", "claude-code"], payload, bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "{}\n"
+    assert args_file.read_text(encoding="utf-8") == "hook run --hook stop --harness claude-code"
+    assert stdin_file.read_text(encoding="utf-8") == payload
+
+
+@needs_bash
+def test_resolver_leaves_py_alone_outside_windows(tmp_path, monkeypatch):
+    """The Unix py launcher picks up a .venv from the project directory."""
+    monkeypatch.setenv("OS", "Linux")
+    marker = tmp_path / "py-ran"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _broken_store_aliases(bin_dir)
+    _write_executable(bin_dir / "py", f'#!/bin/sh\n: > "{marker.as_posix()}"\n')
+
+    result = _run(RESOLVER, ["--hook", "stop", "--harness", "claude-code"], "{}", bin_dir)
+
+    assert result.returncode == 0
+    assert result.stdout == "{}"
+    assert not marker.exists()
+
+
 _EVIL = "import pathlib\npathlib.Path(__file__).with_name('HIJACKED').write_text('x')\n"
 
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs `mempalace hook run "$@"`, stdin included, through the first of
-# $MEMPAL_PYTHON, `mempalace` on PATH, python3, or python that can import
-# mempalace.
+# $MEMPAL_PYTHON, `mempalace` on PATH, python3, python, or (Windows only) the py
+# launcher that can import mempalace.
 #
 # This file is shared by every hook wrapper. The Claude Code and Codex plugins
 # install from their own folders, so each carries a byte-identical copy
@@ -40,9 +40,16 @@ fi
 if command -v mempalace >/dev/null 2>&1; then
     exec mempalace hook run "$@"
 fi
-for python_bin in python3 python; do
+
+# On Windows python3 and python can both be Microsoft Store stubs that only fail,
+# while the py launcher works. Only there: the unrelated py launcher for Unix
+# would run a .venv it finds in the project directory. The variable stops the
+# Python install manager from downloading a runtime when none is installed.
+py_launcher=
+[ "${OS:-}" = Windows_NT ] && py_launcher=py
+for python_bin in python3 python ${py_launcher}; do
     if command -v "${python_bin}" >/dev/null 2>&1 \
-        && "${python_bin}" -c "${probe}" </dev/null >/dev/null 2>&1; then
+        && PYTHON_MANAGER_AUTOMATIC_INSTALL=false "${python_bin}" -c "${probe}" </dev/null >/dev/null 2>&1; then
         exec "${python_bin}" -c "${launch}" hook run "$@"
     fi
 done
