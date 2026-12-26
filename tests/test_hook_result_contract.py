@@ -45,7 +45,9 @@ def test_transcript_wing_dedupe_preserves_both_real_queue_payloads(
     transcript = tmp_path / "quoted transcript.jsonl"
     transcript.write_text("x" * 200, encoding="utf-8")
     monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: transcript)
-    monkeypatch.setattr(hooks_cli, "MempalaceConfig", lambda: None)
+    monkeypatch.setattr(
+        hooks_cli, "MempalaceConfig", lambda: SimpleNamespace(hooks_mine_transcript=True)
+    )
     queue = daemon.QueueStore(tmp_path / "jobs.sqlite")
     submitted = []
 
