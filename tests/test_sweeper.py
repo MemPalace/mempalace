@@ -225,6 +225,48 @@ class TestSweeperTandem:
             "coordination is broken."
         )
 
+    @staticmethod
+    def _user_line(uuid, time, text):
+        return {
+            "type": "user",
+            "timestamp": f"2026-04-18T09:00:{time:02d}Z",
+            "sessionId": "s1",
+            "uuid": uuid,
+            "message": {"role": "user", "content": text},
+        }
+
+    def test_sweep_takes_a_message_older_than_the_ones_before_it(self, tmp_path):
+        """A record can be written later than others with a newer time. A sweep
+        that stopped between them has to take it all the same."""
+        from mempalace.sweeper import sweep
+
+        jsonl_path, palace_path = tmp_path / "session.jsonl", str(tmp_path / "palace")
+        lines = [self._user_line("u1", 1, "first"), self._user_line("u2", 5, "second")]
+        jsonl_path.write_text("\n".join(map(json.dumps, lines)) + "\n")
+        assert sweep(str(jsonl_path), palace_path)["drawers_added"] == 2
+
+        lines.append(self._user_line("u3", 3, "typed before the second"))
+        jsonl_path.write_text("\n".join(map(json.dumps, lines)) + "\n")
+        again = sweep(str(jsonl_path), palace_path)
+        assert (again["drawers_added"], again["drawers_skipped"]) == (1, 1)
+
+    def test_the_file_of_a_subagent_does_not_hide_its_session(self, tmp_path):
+        """It has the session id of the session that started it, is read before
+        it, and can end after it."""
+        from mempalace.sweeper import sweep_directory
+
+        folder, palace_path = tmp_path / "chats", str(tmp_path / "palace")
+        (folder / "s1" / "subagents").mkdir(parents=True)
+        lines = [self._user_line("u1", 1, "first"), self._user_line("u2", 5, "second")]
+        (folder / "s1.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
+        agent = json.dumps(self._user_line("b1", 9, "look at it"))
+        (folder / "s1" / "subagents" / "agent-b.jsonl").write_text(agent + "\n")
+
+        first = sweep_directory(str(folder), palace_path)
+        assert (first["drawers_added"], first["drawers_skipped"]) == (3, 0)
+        again = sweep_directory(str(folder), palace_path)
+        assert (again["drawers_added"], again["drawers_skipped"]) == (0, 1)
+
     def test_sweep_recovers_untaken_message_at_cursor_timestamp(self, tmp_path):
         """Regression for Copilot PR #998 review: with a `<= cursor` skip,
         any message sharing the max timestamp but not yet ingested (e.g.
