@@ -1099,8 +1099,10 @@ def _try_slack_json(data) -> Optional[str]:
 def _try_continue_json(data) -> Optional[str]:
     """Continue.dev session JSON (~/.continue/sessions/*.json).
 
-    Sessions contain a ``history`` array of ``{role, content}`` message objects,
-    plus optional metadata (``title``, ``sessionId``, ``dateCreated``).
+    Sessions contain a ``history`` array, plus optional metadata (``title``,
+    ``sessionId``, ``dateCreated``).  Continue saves each element with the
+    ``{role, content}`` chat message nested under ``message``; flat
+    ``{role, content}`` elements are read too.
     System messages are skipped.  Tool-call messages (role ``tool``) are
     formatted inline when they contain text content.
     """
@@ -1114,8 +1116,16 @@ def _try_continue_json(data) -> Optional[str]:
     for item in history:
         if not isinstance(item, dict):
             continue
-        role = item.get("role", "")
-        content = item.get("content", "")
+        # Continue saves ChatHistoryItem records, with the chat message nested
+        # under "message"; a flat {role, content} item is read as it is.
+        message = item
+        if "role" not in item and isinstance(item.get("message"), dict):
+            message = item["message"]
+            if item.get("contextItems") or item.get("toolCallStates") or message.get("toolCalls"):
+                # Attached context and tool call records are not filed.
+                _record("conversations.content_block_drop")
+        role = message.get("role", "")
+        content = message.get("content", "")
 
         # Extract text from string or list-of-blocks content
         if isinstance(content, list):
