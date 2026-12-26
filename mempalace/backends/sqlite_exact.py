@@ -62,9 +62,9 @@ _WRITE_GENERATION_SQL = "SELECT value FROM meta WHERE key = ?"
 
 # Rows per fetchmany() block when streaming a full vector load.
 _LOAD_CHUNK_ROWS = 4096
-# The vector cache holds unit-length rows as int8 with one scale per dimension,
-# a quarter of float32 (MEMPALACE_SQLITE_EXACT_CACHE=fp32 keeps the float32
-# matrix): every row the int8 error bound cannot rule out of the
+# The vector cache is a float32 matrix. MEMPALACE_SQLITE_EXACT_CACHE=int8 holds
+# unit-length rows as int8 with one scale per dimension instead, a quarter of the
+# size and slower to query: every row the int8 error bound cannot rule out of the
 # top k is read back from SQLite and ranked on its float32 vector.
 
 # A nonzero float32 norm below this is inaccurate: its squares are subnormal.
@@ -72,7 +72,7 @@ _MIN_ACCURATE_NORM = 1e-18
 
 
 def _int8_cache_enabled() -> bool:
-    return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
+    return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() == "int8"
 
 
 def _unit_rows(rows: np.ndarray, norms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1362,7 +1362,7 @@ class SQLiteExactCollection(BaseCollection):
         return rows, dist, vecs
 
     def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
-        """Full load for the vector cache: int8 unless fp32 is asked for."""
+        """Full load for the vector cache: float32 unless int8 is asked for."""
         ids, mat, norms, metas = self._load_all_vectors(cur, collection_id, expected)
         if not _int8_cache_enabled() or mat.size == 0:
             return ids, mat, norms, metas, None

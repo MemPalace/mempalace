@@ -1,4 +1,4 @@
-"""int8 vector cache of the sqlite_exact backend, compared with the float32 one."""
+"""Opt-in int8 vector cache of the sqlite_exact backend, compared with the float32 one."""
 
 import numpy as np
 import pytest
@@ -48,6 +48,19 @@ def _expected(X, q, k, mask=None):
     if mask is not None:
         s = np.where(mask, s, -np.inf)
     return [f"d{i}" for i in np.argsort(-s, kind="mergesort")[:k]]
+
+
+@pytest.mark.parametrize("value", [None, "fp32", "something-else"])
+def test_cache_is_float32_unless_int8_is_asked_for(tmp_path, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("MEMPALACE_SQLITE_EXACT_CACHE")
+    else:
+        monkeypatch.setenv("MEMPALACE_SQLITE_EXACT_CACHE", value)
+    backend, col = _open(tmp_path)
+    X = _fill(col, n=20)
+    assert col.query(query_embeddings=[X[5].tolist()], n_results=1).ids[0] == ["d5"]
+    assert _cached_matrix(col).dtype == np.float32
+    backend.close()
 
 
 @pytest.mark.parametrize("mode", ["int8", "fp32"])
