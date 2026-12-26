@@ -490,3 +490,80 @@ def test_source_count_is_verified_independently(tmp_path, monkeypatch, capsys):
     assert caught.value.code == 1
     assert "INCOMPLETE" in capsys.readouterr().out
     assert not (dst / "sqlite_vec.sqlite3").exists()
+
+
+def _build_source_with_zero(chroma_path: Path) -> None:
+    client = chromadb.PersistentClient(path=str(chroma_path))
+    col = client.get_or_create_collection("mempalace_drawers")
+    col.add(
+        ids=["a", "zrow", "b"],
+        documents=["drawer a", "drawer zero", "drawer b"],
+        metadatas=[{"n": 1}, {"n": 2}, {"n": 3}],
+        embeddings=[_vec(0.2), [0.0] * DIM, _vec(0.4)],
+    )
+
+
+def test_invalid_source_row_blocks_run_without_allow_invalid(tmp_path, capsys):
+    """Claude follow-up 1/2: one zero embedding leaves the run INCOMPLETE, the
+    destination untouched, and the refused row named in the report."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    dst.mkdir()
+    (dst / "sqlite_vec.sqlite3").write_bytes(b"KEEP-ME-INTACT")
+    _build_source_with_zero(src)
+    script = _load_script()
+    with pytest.raises(SystemExit) as excinfo:
+        script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "skipped_invalid=1" in out
+    assert "zrow" in out
+    assert (dst / "sqlite_vec.sqlite3").read_bytes() == b"KEEP-ME-INTACT"
+    assert not list(dst.glob("sqlite_vec.sqlite3.bak-*"))
+
+
+def test_allow_invalid_imports_the_rest_and_says_partial(tmp_path, capsys):
+    """Claude follow-up 1/2: --allow-invalid swaps the destination but the run
+    is PARTIAL and names the skipped row - never 'verified complete'."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_source_with_zero(src)
+    script = _load_script()
+    script.main(["--chroma-path", str(src), "--vec-path", str(dst), "--allow-invalid"])
+    out = capsys.readouterr().out
+    assert "PARTIAL" in out
+    assert "zrow" in out
+    assert "NOT fully migrated" in out
+    assert "Migration verified complete." not in out
+    backend, col = _open_vec_collection(dst, "mempalace_drawers")
+    try:
+        assert sorted(col.get()["ids"]) == ["a", "b"]
+    finally:
+        backend.close()
+
+
+def test_collection_subset_with_allow_invalid_still_says_partial(tmp_path, capsys):
+    """Claude nit r6: --collection + --allow-invalid must not print
+    'verified complete' when the copied collection skipped invalid rows."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_source_with_zero(src)
+    client = chromadb.PersistentClient(path=str(src))
+    other = client.get_or_create_collection("other")
+    other.add(ids=["o1"], documents=["doc o1"], metadatas=[{"n": 1}], embeddings=[_vec(0.5)])
+    script = _load_script()
+    script.main(
+        [
+            "--chroma-path",
+            str(src),
+            "--vec-path",
+            str(dst),
+            "--collection",
+            "mempalace_drawers",
+            "--allow-invalid",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "[PARTIAL] mempalace_drawers" in out
+    assert "Migration finished; palace NOT fully migrated." in out
+    assert "verified complete" not in out

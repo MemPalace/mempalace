@@ -150,12 +150,43 @@ def _decode_vector(blob: bytes | None) -> list[float]:
     return list(struct.unpack(f"{len(blob) // 4}f", blob))
 
 
-def _distance_or_inf(distance) -> float:
-    """Cosine distance can be NULL: vec_distance_cosine()/the SQL expression
-    return NULL for a zero vector (the cosine is undefined). float(None) raised
-    TypeError and took down the whole query (unfiltered, where and $or paths
-    alike). A vector with no direction is infinitely far, not an error."""
-    return math.inf if distance is None else float(distance)
+#: Distance reported for a zero-vector row (NULL cosine distance). The sibling
+#: sqlite_exact keeps such rows at 1.0 ("zero vectors retain distance one") and
+#: returns them last; +inf would split the backends on the value and is not
+#: strict JSON. Ordering is by NULL first, this value only renders the row.
+_ZERO_VECTOR_DISTANCE = 1.0
+
+
+def _has_valid_direction(arr: np.ndarray) -> bool:
+    """A stored embedding must be finite and keep a direction in float32: NaN
+    or inf have no cosine distance (NULL) and, in vec0 0.1.9, corrupt the KNN
+    for OTHER rows (nan at pos 1024 -> 3/10 true neighbours, Claude follow-up
+    F1); a vector whose float32 squared norm underflows to 0 is the same case
+    (vec_distance_cosine returned NULL / -inf for [1e-30]*8)."""
+    if not np.isfinite(arr).all():
+        return False
+    with np.errstate(over="ignore"):
+        sq = float(np.sum(arr.astype(np.float32) ** 2))
+    # finite: [1e19]*8 overflows the float32 square sum to inf (Claude nit 5)
+    return math.isfinite(sq) and sq > 0.0
+
+
+def _invalid_direction_error(doc_id) -> ValueError:
+    return ValueError(
+        f"embedding for id {doc_id!r} has no valid direction (NaN, inf or "
+        "zero-norm in float32): cosine distance is undefined and sqlite-vec "
+        "vec0 returns wrong neighbours for the whole collection when such a "
+        "vector is stored; it is rejected"
+    )
+
+
+def _distance_value(distance) -> float:
+    """Cosine distance can be NULL: vec_distance_cosine() returns NULL for a
+    zero vector (the cosine is undefined). float(None) raised TypeError and
+    took down the whole query. The row ranks last through the EXPLICIT
+    ``ORDER BY _dist IS NULL, _dist`` key (raw SQLite ASC puts NULL first -
+    measured) and is reported at the sibling's 1.0."""
+    return _ZERO_VECTOR_DISTANCE if distance is None else float(distance)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -405,6 +436,13 @@ class _SQLiteVecHandle:
         # it).
         self.db_path = db_path
         self.fts_probe_signature: Optional[tuple] = None
+        # Collection ids whose zero/invalid vec0 rows this handle already
+        # purged, plus the PRAGMA data_version they were purged at. data_version
+        # changes when ANOTHER connection commits (not on our own writes), so a
+        # foreign write from an older build empties the set and the next write
+        # scans again (Claude follow-up 2).
+        self.purged_collections: set[int] = set()
+        self.purged_data_version: Optional[int] = None
 
     def current_signature(self):
         return (_file_signature(self.db_path), _file_signature(self.db_path + "-wal"))
@@ -554,6 +592,9 @@ class SQLiteVecCollection(BaseCollection):
                 # next read's commit() in this same generator committed the
                 # half-finished write later.
                 self._handle.conn.rollback()
+                # The purge rides inside this transaction: if it rolled back,
+                # forget it so the next write scans again.
+                self._handle.purged_collections.clear()
                 raise
             else:
                 self._handle.conn.commit()
@@ -600,6 +641,37 @@ class SQLiteVecCollection(BaseCollection):
                     f"vec0 table with dimension {int(declared.group(1))}, got {int(dim)}"
                 )
         cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (meta_key,))
+
+    def _purge_zero_vectors(self, cur) -> None:
+        """Invalid-direction rows (zero, NaN/inf - written before they were
+        refused) can sit in the vec0 table of an older palace. One of them
+        corrupts the KNN result for OTHER rows (sqlite-vec 0.1.9: a zero/nan at
+        a chunk boundary returned only 2-3 of the 10 true neighbours, with no
+        NULL distance in the answer - Claude round-6 F1, follow-up F1), so
+        they are removed from the vec table and stay only in documents (SQL /
+        Python filter paths; reported LAST at distance 1.0). Runs on this
+        handle's FIRST write per collection and is remembered on the handle,
+        not in a persistent meta flag: a flag stopped cleaning forever as soon
+        as an older build wrote another invalid row (Claude follow-up F2)."""
+        version = cur.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._handle.purged_data_version:
+            self._handle.purged_collections.clear()
+            self._handle.purged_data_version = version
+        collection_id = self._collection_id(cur)
+        if collection_id in self._handle.purged_collections:
+            return
+        invalid_ids = [
+            r[0]
+            for r in cur.execute(
+                "SELECT id FROM documents WHERE collection_id = ? "
+                "AND vec_distance_cosine(embedding, embedding) IS NULL",
+                (collection_id,),
+            ).fetchall()
+        ]
+        vec_table = self._vec_table_sql()
+        for doc_id in invalid_ids:
+            cur.execute(f"DELETE FROM {vec_table} WHERE doc_id = ?", (doc_id,))
+        self._handle.purged_collections.add(collection_id)
 
     def _vec_table_sql(self) -> str:
         """Vec table name as a quoted SQL identifier.
@@ -753,10 +825,16 @@ class SQLiteVecCollection(BaseCollection):
             prepared = []
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
+                if not _has_valid_direction(arr):
+                    # A zero/NaN/inf vector has no direction: cosine distance
+                    # is NULL and it corrupts vec0's KNN for other rows
+                    # (Claude round-6 F1; EHO n4870 N1; Claude follow-up F1).
+                    raise _invalid_direction_error(doc_id)
                 blob = _encode_vector(emb)
                 prepared.append((doc_id, doc, meta, blob, int(arr.size)))
             self._ensure_collection_dimension(cur, collection_id, [item[4] for item in prepared])
             self._ensure_vec_table(cur, prepared[0][4])
+            self._purge_zero_vectors(cur)
             vec_table = self._vec_table_sql()
             for doc_id, doc, meta, emb_blob, dim in prepared:
                 cur.execute(
@@ -798,11 +876,26 @@ class SQLiteVecCollection(BaseCollection):
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
                 blob = _encode_vector(emb)
-                prepared.append((doc_id, doc, meta, blob, int(arr.size)))
+                skip_vec = False
+                if not _has_valid_direction(arr):
+                    # update() re-sends the stored embedding when only metadata
+                    # changes (mempalace 3.12.1): a legacy zero row
+                    # (documents-only after the purge) must stay updatable. An
+                    # UNCHANGED invalid blob is accepted and kept out of vec0;
+                    # any NEW invalid vector is refused (Claude follow-up F3).
+                    existing = cur.execute(
+                        "SELECT embedding FROM documents WHERE collection_id = ? AND id = ?",
+                        (collection_id, doc_id),
+                    ).fetchone()
+                    if existing is None or bytes(existing[0]) != blob:
+                        raise _invalid_direction_error(doc_id)
+                    skip_vec = True
+                prepared.append((doc_id, doc, meta, blob, int(arr.size), skip_vec))
             self._ensure_collection_dimension(cur, collection_id, [item[4] for item in prepared])
             self._ensure_vec_table(cur, prepared[0][4])
+            self._purge_zero_vectors(cur)
             vec_table = self._vec_table_sql()
-            for doc_id, doc, meta, emb_blob, dim in prepared:
+            for doc_id, doc, meta, emb_blob, dim, skip_vec in prepared:
                 cur.execute(
                     """
                     INSERT INTO documents
@@ -826,14 +919,18 @@ class SQLiteVecCollection(BaseCollection):
                         now,
                     ),
                 )
+                # DELETE unconditionally: a duplicate id earlier in the same
+                # batch may have (re)written the vec row, and skip_vec must
+                # still drop it (Claude nit 4).
                 cur.execute(
                     f"DELETE FROM {vec_table} WHERE doc_id = ?",
                     (doc_id,),
                 )
-                cur.execute(
-                    f"INSERT INTO {vec_table} (doc_id, embedding) VALUES (?, ?)",
-                    (doc_id, emb_blob),
-                )
+                if not skip_vec:
+                    cur.execute(
+                        f"INSERT INTO {vec_table} (doc_id, embedding) VALUES (?, ?)",
+                        (doc_id, emb_blob),
+                    )
                 self._replace_fts(cur, collection_id, doc_id, doc)
 
     def _lexical_search_fts(self, cur, *, query: str, n_results: int, where: Optional[dict]):
@@ -991,7 +1088,10 @@ class SQLiteVecCollection(BaseCollection):
                 f"SELECT v.doc_id, v.distance, d.document, d.metadata_json, d.embedding "
                 f"FROM {self._vec_table_sql()} v "
                 f"JOIN documents d ON d.collection_id = ? AND d.id = v.doc_id "
-                f"WHERE v.embedding MATCH ? AND k = ? ORDER BY v.distance",
+                f"WHERE v.embedding MATCH ? AND k = ? "
+                # NULL distance (zero vector) sorts FIRST in SQLite ASC; it is
+                # infinitely far, not the best match (EHO n4870 N1).
+                f"ORDER BY v.distance IS NULL, v.distance",
                 (collection_id, q_blob, int(k)),
             ).fetchall()
         except sqlite3.OperationalError as exc:
@@ -1038,7 +1138,12 @@ class SQLiteVecCollection(BaseCollection):
 
         sql = (
             "SELECT id, document, metadata_json, embedding, "
-            "vec_distance_cosine(embedding, ?) AS _dist "
+            # NULL when the stored vector itself has no direction (zero, NaN/
+            # inf, float32-underflow tiny): vec_distance_cosine against a query
+            # returned -inf for [1e-30]*8 and sorted it FIRST (Claude follow-up
+            # 3), so such rows are ranked via NULL (last) here.
+            "CASE WHEN vec_distance_cosine(embedding, embedding) IS NULL THEN NULL "
+            "ELSE vec_distance_cosine(embedding, ?) END AS _dist "
             "FROM documents WHERE collection_id = ?"
         )
         params: list[Any] = [q_blob, collection_id]
@@ -1047,8 +1152,8 @@ class SQLiteVecCollection(BaseCollection):
             params.extend(pushdown[1])
 
         if needs_python_filter or where_document:
-            out = [
-                (doc_id, _distance_or_inf(dist), doc, meta_json, emb_blob)
+            raw = [
+                (doc_id, dist, doc, meta_json, emb_blob)
                 for doc_id, doc, meta_json, emb_blob, dist in cur.execute(
                     sql + " ORDER BY rowid", params
                 )
@@ -1061,12 +1166,21 @@ class SQLiteVecCollection(BaseCollection):
             # miss this whole method replaced (maintainer blocker a). The
             # rowid scan above computes _dist for every row already; sorting
             # it here costs no extra reads and makes the ranking claim in the
-            # docstring true for the Python branch too.
-            out.sort(key=lambda row: row[1])
-            return out[: max(0, int(n_results))]
-        rows = cur.execute(sql + " ORDER BY _dist LIMIT ?", params + [int(n_results)]).fetchall()
+            # docstring true for the Python branch too. NULL (zero vector)
+            # ranks after every real distance; its reported value (1.0) must
+            # not decide the rank (EHO n4881).
+            raw.sort(key=lambda row: (row[1] is None, row[1] if row[1] is not None else 0.0))
+            return [
+                (doc_id, _distance_value(dist), doc, meta_json, emb_blob)
+                for doc_id, dist, doc, meta_json, emb_blob in raw[: max(0, int(n_results))]
+            ]
+        # NULL distance (zero vector) sorts FIRST in SQLite ASC (EHO n4870 N1);
+        # NULLs are ordered after real distances here and reported at 1.0.
+        rows = cur.execute(
+            sql + " ORDER BY _dist IS NULL, _dist LIMIT ?", params + [int(n_results)]
+        ).fetchall()
         return [
-            (doc_id, _distance_or_inf(dist), doc, meta_json, emb_blob)
+            (doc_id, _distance_value(dist), doc, meta_json, emb_blob)
             for doc_id, doc, meta_json, emb_blob, dist in rows
         ]
 
@@ -1081,7 +1195,22 @@ class SQLiteVecCollection(BaseCollection):
         include=None,
     ) -> QueryResult:
         """Nearest-neighbour search via the vec0 table (exact cosine scan,
-        C-speed) or the documents path when filtered."""
+        C-speed) or the documents path when filtered.
+
+        Contract for a legacy invalid-direction row (zero/NaN/inf; refused on
+        write and purged from the vec table on the first write of a handle):
+        on the SQL and Python filter paths (where or where_document given) it
+        is returned LAST, reporting distance 1.0 like sqlite_exact - a
+        consumer must NOT re-sort by distance (real cosine reaches 2.0, so
+        the 1.0 of the last row can be smaller than its predecessor). An
+        unfiltered KNN (where=None, where_document=None, n_results<=4096)
+        does not include it once purged (it is not in the vec table), and
+        until the first write it may affect KNN results of other rows (vec0
+        0.1.9).
+
+        A QUERY embedding must have a valid direction too: zero/NaN/inf/tiny
+        raises ValueError here, while sqlite_exact accepts such a query and
+        reports distance 1.0."""
         if query_texts is not None:
             raise ValueError(
                 "sqlite_vec requires query_embeddings; use palace.get_collection wrapper"
@@ -1119,7 +1248,17 @@ class SQLiteVecCollection(BaseCollection):
                     if spec.embeddings:
                         outer_embeds.append([])
                     continue
-                q_blob = _encode_vector(query_vector)
+                q_arr = _as_vector_array(query_vector)
+                if not _has_valid_direction(q_arr):
+                    # A query with no direction (zero, NaN/inf, float32
+                    # underflow) yields NULL for every row (all 1.0, no
+                    # ordering) or a -inf distance on the filter path (Claude
+                    # follow-up 3). Refuse it like a stored vector.
+                    raise ValueError(
+                        "query embedding has no valid direction (NaN, inf or "
+                        "zero-norm in float32): cosine distance is undefined"
+                    )
+                q_blob = _encode_vector(q_arr)
 
                 ids_out: list[str] = []
                 docs_out: list[str] = []
@@ -1136,6 +1275,12 @@ class SQLiteVecCollection(BaseCollection):
                     # nothing to discard afterwards, and the old
                     # max(n_results*3, 10) over-fetch both wasted work and
                     # pushed the exact-scan fallback down to k=1365.
+                    # Zero vectors are rejected on write and purged from the
+                    # vec table on first write (_purge_zero_vectors), so this
+                    # KNN holds only real directions. No k widening: it could
+                    # not see the corrupted-neighbour case (no NULL in the
+                    # answer) and walked k to 4096 when a NULL stayed in the
+                    # window (Claude round-6 F1/F2).
                     vec_rows = self._knn_candidates(cur, collection_id, q_blob, n_results)
                 else:
                     vec_rows = self._filtered_query_candidates(
@@ -1149,7 +1294,7 @@ class SQLiteVecCollection(BaseCollection):
                     if spec.metadatas:
                         metas_out.append(_json_loads(meta_json))
                     if spec.distances:
-                        dists_out.append(_distance_or_inf(distance))
+                        dists_out.append(_distance_value(distance))
                     if spec.embeddings:
                         embs_out.append(_decode_vector(emb_blob))
                     if len(ids_out) >= n_results:

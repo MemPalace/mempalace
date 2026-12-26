@@ -1326,25 +1326,301 @@ def test_range_filter_agrees_on_date_like_strings(tmp_path):
     assert q["ids"][0] == []
 
 
-def test_zero_vector_does_not_crash_queries(tmp_path):
-    """Cosine distance is NULL for a zero vector; float(None) raised TypeError
-    in every query path (unfiltered, where, $or). It is +inf distance now."""
+def _sql_insert_legacy_zero(tmp_path, collection_name="mempalace_drawers"):
+    """Write a zero-vector row the way an older build could: into documents AND
+    into the vec0 table, bypassing the write-time rejection."""
+    import sqlite_vec
+
+    db = os.path.join(str(tmp_path), "sqlite_vec.sqlite3")
+    blob = struct.pack(f"{DIM}f", *([0.0] * DIM))
+    conn = sqlite3.connect(db)
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        cid = conn.execute(
+            "SELECT id FROM collections WHERE name = ?", (collection_name,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO documents(collection_id, id, document, metadata_json, embedding, dim, "
+            "created_at, updated_at) VALUES (?, 'z', 'zero', '{\"w\": \"z\"}', ?, ?, 'x', 'x')",
+            (cid, blob, DIM),
+        )
+        conn.execute(
+            f'INSERT INTO "doc_vec_{collection_name}"(doc_id, embedding) VALUES (?, ?)',
+            ("z", blob),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_add_and_upsert_reject_zero_vector(tmp_path):
+    """Claude round-6 F1 + follow-up F1: one invalid-direction vector inside
+    vec0 corrupts the KNN result for OTHER rows; zero, NaN, inf and a vector
+    whose float32 squared norm underflows are all refused at write."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["ok"], ids=["ok"], embeddings=[_vec(0.1)])
+    nanv = list(_vec(0.3))
+    nanv[3] = float("nan")
+    infv = list(_vec(0.3))
+    infv[3] = float("inf")
+    bads = [[0.0] * DIM, nanv, infv, [1e-30] * DIM, [1e19] * DIM]
+    for i, bad in enumerate(bads):
+        with pytest.raises(ValueError):
+            col.add(documents=["bad"], ids=[f"bad{i}"], embeddings=[bad])
+        with pytest.raises(ValueError):
+            col.upsert(documents=["bad"], ids=[f"bad{i}"], embeddings=[bad])
+    with pytest.raises(ValueError):
+        col.add(
+            documents=["ok2", "z2"],
+            ids=["ok2", "z2"],
+            embeddings=[_vec(0.2), [0.0] * DIM],
+        )
+    assert col.count() == 1
+
+
+def test_query_with_invalid_direction_is_refused(tmp_path):
+    """Claude follow-up 3: a zero/NaN/inf query embedding would give NULL for
+    every row (no ordering) or a -inf distance; it is refused like a stored
+    vector, on the unfiltered and the filtered path."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["ok"], ids=["ok"], embeddings=[_vec(0.1)])
+    nanq = list(_vec(0.1))
+    nanq[0] = float("nan")
+    for q in ([0.0] * DIM, nanq, [1e-30] * DIM):
+        with pytest.raises(ValueError):
+            col.query(query_embeddings=[q], n_results=1)
+        with pytest.raises(ValueError):
+            col.query(query_embeddings=[q], n_results=1, where={"w": {"$ne": "x"}})
+
+
+def test_legacy_zero_row_stays_updatable(tmp_path):
+    """Claude follow-up F3: BaseCollection.update() re-sends the stored
+    embedding when only metadata changes; a legacy zero row (documents-only
+    after the purge) must accept that unchanged blob and stay out of vec0,
+    while a NEW invalid vector is still refused."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["ok"], ids=["ok"], embeddings=[_vec(0.1)])
+    _sql_insert_legacy_zero(tmp_path)
+    # A fresh handle = a new process opening a legacy palace: its first write
+    # purges the zero row from vec0, then update() re-sends the stored zero
+    # blob and it must be accepted and kept OUT of vec0.
+    b2 = SQLiteVecBackend()
+    col2 = b2.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+        create=True,
+    )
+    col2.update(ids=["z"], metadatas=[{"w": "new"}])
+    b2.close()
+    assert col.get(ids=["z"])["metadatas"][0]["w"] == "new"
+    import sqlite_vec
+
+    conn = sqlite3.connect(os.path.join(str(tmp_path), "sqlite_vec.sqlite3"))
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    try:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM doc_vec_mempalace_drawers WHERE doc_id = 'z'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()
+    r = col.query(query_embeddings=[_vec(0.1)], n_results=5)
+    assert r["ids"][0][0] == "ok"
+    # the SAME zero blob is accepted (idempotent update); a DIFFERENT invalid
+    # vector for the same id is refused
+    bad = list(_vec(0.4))
+    bad[0] = float("nan")
+    with pytest.raises(ValueError):
+        col.upsert(documents=["z"], ids=["z"], embeddings=[bad])
+
+
+def _sql_connect(tmp_path):
+    """A second, independent connection (extension loaded): simulates another
+    process/older build touching the same database."""
+    import sqlite_vec
+
+    conn = sqlite3.connect(os.path.join(str(tmp_path), "sqlite_vec.sqlite3"))
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    return conn
+
+
+def test_foreign_write_invalidates_purge_memory(tmp_path):
+    """Claude follow-up 2: an older build writing a zero row through ANOTHER
+    connection after our first write bumps PRAGMA data_version, which empties
+    the per-handle purge memory; the next write cleans again."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["ok"], ids=["ok"], embeddings=[_vec(0.1)])
+    _sql_insert_legacy_zero(tmp_path)  # a second connection commits
+    col.add(documents=["ok2"], ids=["ok2"], embeddings=[_vec(0.2)])
+    conn = _sql_connect(tmp_path)
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM doc_vec_mempalace_drawers WHERE doc_id = 'z'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 0
+
+
+def test_legacy_tiny_vector_ranks_last_not_first(tmp_path):
+    """Claude follow-up 3: vec_distance_cosine(tiny, query) is -inf, which
+    sorted the row FIRST; the SQL branch now ranks it via NULL (last) at 1.0."""
     backend, col = _collection(tmp_path)
     col.add(
-        documents=["alpha", "beta", "zero"],
-        ids=["a", "b", "z"],
-        metadatas=[{"w": "x"}, {"w": "y"}, {"w": "z"}],
-        embeddings=[_vec(0.1), _vec(0.2), [0.0] * DIM],
+        documents=["exact"],
+        ids=["exact"],
+        metadatas=[{"w": "e"}],
+        embeddings=[[1.0] + [0.0] * (DIM - 1)],
     )
-    r = col.query(query_embeddings=[_vec(0.1)], n_results=5)
-    assert set(r["ids"][0]) == {"a", "b", "z"}
-    assert r["distances"][0][r["ids"][0].index("z")] == float("inf")
-    r2 = col.query(query_embeddings=[_vec(0.1)], n_results=5, where={"w": {"$ne": "nope"}})
-    assert set(r2["ids"][0]) == {"a", "b", "z"}
-    r3 = col.query(
-        query_embeddings=[_vec(0.1)], n_results=5, where={"$or": [{"w": "x"}, {"w": "y"}]}
+    conn = _sql_connect(tmp_path)
+    try:
+        cid = conn.execute(
+            "SELECT id FROM collections WHERE name = 'mempalace_drawers'"
+        ).fetchone()[0]
+        tiny = struct.pack(f"{DIM}f", *([1e-30] * DIM))
+        conn.execute(
+            "INSERT INTO documents(collection_id, id, document, metadata_json, embedding, dim, "
+            "created_at, updated_at) VALUES (?, 'tiny', 'tiny', '{\"w\": \"t\"}', ?, ?, 'x', 'x')",
+            (cid, tiny, DIM),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    q = [1.0] + [0.0] * (DIM - 1)
+    r = col.query(query_embeddings=[q], n_results=2, where={"w": {"$ne": "nope"}})
+    assert r["ids"][0] == ["exact", "tiny"]
+    assert r["distances"][0][-1] == 1.0
+
+
+def test_duplicate_id_batch_does_not_leave_a_stale_vec_row(tmp_path):
+    """Claude follow-up nit 4: upsert(ids=['z','z'], [good, unchanged zero])
+    on a legacy zero row writes zero into documents; the vec row must be
+    DELETEd even for the skip_vec entry (no stale good vector left)."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["ok"], ids=["ok"], embeddings=[_vec(0.1)])
+    _sql_insert_legacy_zero(tmp_path)
+    b2 = SQLiteVecBackend()
+    col2 = b2.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+        create=True,
     )
-    assert set(r3["ids"][0]) == {"a", "b"}
+    col2.upsert(
+        documents=["a", "b"],
+        ids=["z", "z"],
+        embeddings=[_vec(0.3), [0.0] * DIM],
+    )
+    b2.close()
+    conn = _sql_connect(tmp_path)
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM doc_vec_mempalace_drawers WHERE doc_id = 'z'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 0
+
+
+def test_legacy_zero_row_ranks_last_on_sql_and_python_paths(tmp_path):
+    """A zero row from an older build never crashes a query: on the SQL and
+    Python filter paths its NULL distance renders 1.0 (sqlite_exact parity)
+    and sorts LAST (not first); the unfiltered KNN path survives its
+    presence."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["exact", "other"],
+        ids=["exact", "other"],
+        metadatas=[{"w": "e"}, {"w": "o"}],
+        embeddings=[[1.0] + [0.0] * (DIM - 1), [0.0, 1.0] + [0.0] * (DIM - 2)],
+    )
+    _sql_insert_legacy_zero(tmp_path)
+    q = [1.0] + [0.0] * (DIM - 1)
+    r = col.query(query_embeddings=[q], n_results=2, where={"$or": [{"w": "e"}, {"w": "z"}]})
+    assert r["ids"][0] == ["exact", "z"]
+    assert r["distances"][0][-1] == 1.0
+    r2 = col.query(query_embeddings=[q], n_results=1, where={"w": {"$ne": "nope"}})
+    assert r2["ids"][0] == ["exact"]
+    r3 = col.query(query_embeddings=[q], n_results=3, where={"w": {"$ne": "nope"}})
+    assert r3["ids"][0][-1] == "z"
+    assert r3["distances"][0][-1] == 1.0
+    r4 = col.query(query_embeddings=[q], n_results=5)
+    assert "exact" in r4["ids"][0]
+
+
+def test_purge_removes_legacy_zero_from_vec_table_and_restores_knn(tmp_path):
+    """Claude round-6 F1/F2: 1024 real rows, a zero row at the start of the
+    second vec0 chunk, then more real rows. vec0's KNN returns wrong
+    neighbours while no returned distance is NULL (the k-widening loop could
+    not see it). The first ordinary write purges the zero row from vec0 and
+    the KNN matches the exact top-10 again; the zero row stays in documents."""
+    import numpy as np
+    import sqlite_vec
+
+    rng = np.random.default_rng(11)
+    vecs = rng.normal(size=(1088, DIM)).astype(np.float32)
+    vecs = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=[f"d{i}" for i in range(1024)],
+        ids=[f"r{i}" for i in range(1024)],
+        embeddings=[v.tolist() for v in vecs[:1024]],
+    )
+    _sql_insert_legacy_zero(tmp_path)  # row 1024 = first slot of chunk 2
+    db = os.path.join(str(tmp_path), "sqlite_vec.sqlite3")
+    conn = sqlite3.connect(db)
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        cid = conn.execute(
+            "SELECT id FROM collections WHERE name = 'mempalace_drawers'"
+        ).fetchone()[0]
+        for i in range(1024, 1088):
+            blob = vecs[i].tobytes()
+            conn.execute(
+                "INSERT INTO documents(collection_id, id, document, metadata_json, embedding, "
+                "dim, created_at, updated_at) VALUES (?, ?, ?, '{}', ?, ?, 'x', 'x')",
+                (cid, f"r{i}", f"d{i}", blob, DIM),
+            )
+            conn.execute(
+                'INSERT INTO "doc_vec_mempalace_drawers"(doc_id, embedding) VALUES (?, ?)',
+                (f"r{i}", blob),
+            )
+        # No persistent meta flag any more (Claude follow-up F2): the purge is
+        # remembered per handle, so a fresh backend below simulates a new
+        # process opening an old palace.
+        conn.commit()
+    finally:
+        conn.close()
+
+    q = vecs[5].astype(np.float32)
+    sims = vecs @ q
+    true10 = {f"r{i}" for i in np.argsort(-sims)[:10]}
+    r = col.query(query_embeddings=[q.tolist()], n_results=10)
+    corrupted = len(set(r["ids"][0]) & true10)
+    assert corrupted < 10, f"premise broken: KNN healthy despite the zero row ({corrupted}/10)"
+    b2 = SQLiteVecBackend()
+    col2 = b2.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+        create=True,
+    )
+    col2.add(
+        documents=["extra"], ids=["extra"], embeddings=[_vec(0.3)]
+    )  # first write, fresh handle
+    b2.close()
+    r2 = col.query(query_embeddings=[q.tolist()], n_results=10)
+    assert len(set(r2["ids"][0]) & true10) == 10, f"KNN still corrupted: {r2['ids'][0]}"
+    assert col.get(ids=["z"])["ids"] == ["z"]
+    assert col.count() == 1024 + 1 + 64 + 1
 
 
 def test_unfiltered_query_asks_exactly_n_results(tmp_path, monkeypatch):

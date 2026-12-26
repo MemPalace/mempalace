@@ -99,7 +99,9 @@ def _source_identity(chroma_path: str, collection_name: str):
     )
 
 
-def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, col) -> dict:
+def _copy_collection(
+    backend, chroma_path: str, staging_path: str, name: str, col, *, allow_invalid: bool = False
+) -> dict:
     """Migrate one collection into the staging palace through the backend API."""
     from mempalace.backends.base import EmbedderIdentity
 
@@ -128,6 +130,7 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
 
     page_size = 500
     imported = skipped_empty = failed = 0
+    skipped_invalid: list[str] = []
     for start in range(0, source_total, page_size):
         batch_ids = [str(i) for i in all_ids[start : start + page_size]]
         batch_docs = [str(d or "") for d in all_docs[start : start + page_size]]
@@ -153,6 +156,27 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
                 metadatas=[k[2] for k in kept],
                 embeddings=[k[3] for k in kept],
             )
+        except ValueError:
+            # One invalid-direction embedding (zero/NaN/inf) must not sink the
+            # whole 500-row batch (Claude follow-up F4): retry row by row and
+            # NAME every row the backend refuses.
+            for k in kept:
+                try:
+                    dst.add(
+                        documents=[k[1]],
+                        ids=[k[0]],
+                        metadatas=[k[2]],
+                        embeddings=[k[3]],
+                    )
+                except ValueError as row_exc:
+                    skipped_invalid.append(k[0])
+                    print(f"   SKIP invalid embedding id={k[0]!r}: {row_exc}")
+                except Exception as row_exc:
+                    failed += 1
+                    print(f"   ERROR row id={k[0]!r}: {row_exc}")
+                else:
+                    imported += 1
+            continue
         except Exception as exc:
             failed += len(kept)
             print(f"   ERROR batch at offset {start}: {exc}")
@@ -161,21 +185,27 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
         print(f"   {name}: {imported}/{source_total}...")
 
     count = dst.count()
-    # Every source row must land in exactly one of the three counters and the
+    # Every source row must land in exactly one of the four counters and the
     # backend must agree: the old count!=imported check passed silently on
     # failed batches because BOTH sides excluded them.
-    verified = (
+    complete = (
         not failed
         and not skipped_empty
         and count == imported
         and len(all_ids) == source_total
-        and imported + failed + skipped_empty == source_total
+        and imported + failed + skipped_empty + len(skipped_invalid) == source_total
     )
+    # Invalid-direction source rows (zero/NaN/inf) are never copied: the
+    # backend refuses them. Without --allow-invalid the run stops as
+    # INCOMPLETE and the destination stays untouched; with it the skipped
+    # rows are named in the report and the swap proceeds (Claude follow-up 1).
+    verified = complete and (allow_invalid or not skipped_invalid)
     return {
         "name": name,
         "source": source_total,
         "imported": imported,
         "skipped_no_embedding": skipped_empty,
+        "skipped_invalid": skipped_invalid,
         "failed": failed,
         "backend_count": count,
         "verified": verified,
@@ -261,6 +291,14 @@ def main(argv=None) -> None:
         default=None,
         help="copy ONLY this collection (default: every collection in the source)",
     )
+    parser.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help=(
+            "proceed even when source rows carry an invalid embedding (zero/NaN/inf); "
+            "such rows are NOT copied and are named in the report"
+        ),
+    )
     args = parser.parse_args(argv)
 
     from mempalace.backends.sqlite_vec import SQLiteVecBackend
@@ -333,7 +371,16 @@ def main(argv=None) -> None:
         print(f"{i}. Migrating collection {name!r}...")
         try:
             col = client.get_collection(name)
-            rows.append(_copy_collection(backend, args.chroma_path, staging_path, name, col))
+            rows.append(
+                _copy_collection(
+                    backend,
+                    args.chroma_path,
+                    staging_path,
+                    name,
+                    col,
+                    allow_invalid=args.allow_invalid,
+                )
+            )
         except Exception as exc:
             # A per-collection failure (unreadable source, or a name outside
             # the vec charset that create_collection rejects) marks THIS row
@@ -346,6 +393,7 @@ def main(argv=None) -> None:
                     "source": -1,
                     "imported": 0,
                     "skipped_no_embedding": 0,
+                    "skipped_invalid": [],
                     "failed": 0,
                     "backend_count": 0,
                     "verified": False,
@@ -382,12 +430,16 @@ def main(argv=None) -> None:
 
     print("\nPer-collection report:")
     for row in rows:
-        status = "OK" if row["verified"] else "INCOMPLETE"
+        skipped_invalid = row.get("skipped_invalid", [])
+        status = "INCOMPLETE" if not row["verified"] else ("PARTIAL" if skipped_invalid else "OK")
         print(
             f"   [{status}] {row['name']}: source={row['source']} imported={row['imported']} "
-            f"skipped_no_embedding={row['skipped_no_embedding']} failed={row['failed']} "
+            f"skipped_no_embedding={row['skipped_no_embedding']} "
+            f"skipped_invalid={len(skipped_invalid)} failed={row['failed']} "
             f"backend_count={row['backend_count']}"
         )
+        if skipped_invalid:
+            print(f"      invalid embeddings NOT copied: {', '.join(skipped_invalid)}")
 
     bad = [row for row in rows if not row["verified"]]
     staging_db = os.path.join(staging_path, _DB_FILENAME)
@@ -435,6 +487,15 @@ def main(argv=None) -> None:
             f"   PARTIAL: collections NOT copied (still only in the source): "
             f"{', '.join(not_copied)}"
         )
+    skipped_names = [doc_id for row in rows for doc_id in row.get("skipped_invalid", [])]
+    if skipped_names:
+        print(
+            f"   PARTIAL: {len(skipped_names)} source drawer(s) NOT copied "
+            f"(invalid embedding): {', '.join(skipped_names)}"
+        )
+    if skipped_names:
+        print("Done! Migration finished; palace NOT fully migrated.")
+    elif not_copied:
         print("Done! Migrated collections verified complete; palace NOT fully migrated.")
     else:
         print("Done! Migration verified complete.")
