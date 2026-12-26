@@ -1139,14 +1139,14 @@ def main():
         "--codex-executable",
         dest="codex_path",
         default=None,
-        help="Codex executable path (default: resolve codex from PATH)",
+        help="Codex executable; not a .cmd or .bat wrapper (default: codex on PATH)",
     )
     p_task_launch.add_argument(
         "-m",
         "--model",
         dest="codex_model",
         default=None,
-        help="Model passed to codex exec",
+        help="Model passed to codex exec (--runner codex only)",
     )
     p_task_launch.add_argument(
         "-c",
@@ -1156,7 +1156,7 @@ def main():
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="Configuration override passed to codex exec; repeatable",
+        help="Configuration override passed to codex exec; repeatable (--runner codex only)",
     )
     p_task_launch.add_argument("--workspace", required=True, help="Trusted workspace directory")
     p_task_launch.add_argument(

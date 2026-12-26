@@ -505,10 +505,19 @@ def _resolve_codex_executable(path=None) -> str:
             executable = str(Path(candidate).resolve())
         if executable is None:
             raise ValueError(f"codex executable not found at {candidate!r}")
-        return executable
-    if shutil.which("codex") is None:
-        raise ValueError("codex executable not found on PATH; pass --codex-path")
-    return "codex"
+    else:
+        executable = shutil.which("codex")
+        if executable is None:
+            raise ValueError("codex executable not found on PATH; pass --codex-path")
+    # Windows runs a batch file through cmd.exe, which parses the arguments a
+    # second time. The prompt carries fields of a task that another machine may
+    # have written, so a quote and an "&" in one of them would start a command.
+    # Windows also ignores trailing dots and spaces in a file name.
+    if os.name == "nt" and executable.lower().rstrip(". ").endswith((".cmd", ".bat")):
+        raise ValueError(
+            f"{executable!r} is a batch wrapper; pass the real codex.exe with --codex-path"
+        )
+    return executable
 
 
 def _codex_task_runner(
@@ -667,14 +676,25 @@ def cmd_task(args):
                 _logstream_fail(str(exc), as_json)
 
             prompt = task_handoff(correlation_id, agent)
+            codex_options = {
+                "--codex-path": getattr(args, "codex_path", None),
+                "--model": getattr(args, "codex_model", None),
+                "--config": getattr(args, "codex_config", None),
+            }
+            given = [name for name, value in codex_options.items() if value]
+            if given and args.runner != "codex":
+                _logstream_fail(
+                    f"{', '.join(given)}: only for --runner codex, not --runner {args.runner}",
+                    as_json,
+                )
             try:
                 if args.runner == "codex":
                     command, runner_kwargs = runner_adapter(
                         workspace,
                         prompt,
-                        executable=getattr(args, "codex_path", None),
-                        model=getattr(args, "codex_model", None),
-                        config=getattr(args, "codex_config", None) or (),
+                        executable=codex_options["--codex-path"],
+                        model=codex_options["--model"],
+                        config=codex_options["--config"] or (),
                     )
                 else:
                     command, runner_kwargs = runner_adapter(workspace, prompt)
