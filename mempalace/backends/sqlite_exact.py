@@ -1454,6 +1454,11 @@ class SQLiteExactCollection(BaseCollection):
             if ids is None:
                 rows = self._rows(cur, where=where)
                 ids = [row["id"] for row in rows]
+            elif where is not None:
+                validate_where(where)
+                spec = _IncludeSpec.resolve(["metadatas"])
+                rows = self._rows_by_ids(cur, collection_id, ids, spec)
+                ids = [key for key, row in rows.items() if matches_where(row["metadata"], where)]
             target_ids = list(ids or [])
             if not target_ids:
                 return
