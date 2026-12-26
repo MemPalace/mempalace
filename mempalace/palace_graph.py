@@ -369,11 +369,12 @@ def traverse(start_room: str, col=None, config=None, max_hops: int = 2):
     ]
 
     # BFS traversal
+    limit = 50
     frontier = [(start_room, 0)]
     while frontier:
         current_room, depth = frontier.pop(0)
         if depth >= max_hops:
-            continue
+            break
 
         current = nodes.get(current_room, {})
         current_wings = set(current.get("wings", []))
@@ -395,12 +396,16 @@ def traverse(start_room: str, col=None, config=None, max_hops: int = 2):
                         "connected_via": sorted(shared_wings),
                     }
                 )
+                if len(results) == limit:
+                    # Finish this hop: a later room may have a higher count.
+                    # More distant rooms cannot rank in the returned results.
+                    max_hops = depth + 1
                 if depth + 1 < max_hops:
                     frontier.append((room, depth + 1))
 
     # Sort by relevance (hop distance, then count)
     results.sort(key=lambda x: (x["hop"], -x["count"]))
-    return results[:50]  # cap results
+    return results[:limit]
 
 
 def find_tunnels(wing_a: str = None, wing_b: str = None, col=None, config=None):
