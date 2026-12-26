@@ -23,6 +23,16 @@ def _env_backend_value() -> Optional[str]:
     return value.strip().lower() if value else None
 
 
+_BACKEND_FAMILIES = (
+    frozenset({"sqlite_exact", "rust_exact"}),
+    frozenset({"wormdb", "wormwire"}),
+)
+
+
+def _same_backend_family(a: str, b: str) -> bool:
+    return any(a in family and b in family for family in _BACKEND_FAMILIES)
+
+
 def resolve_backend_name(palace_path: str, explicit: Optional[str] = None) -> str:
     """Resolve and validate the selected backend for ``palace_path``.
 
@@ -55,8 +65,7 @@ def resolve_backend_name(palace_path: str, explicit: Optional[str] = None) -> st
         )
     detected = detected_backends[0] if detected_backends else None
     if detected and detected != selected:
-        exact_family = {"sqlite_exact", "rust_exact"}
-        if not (detected in exact_family and selected in exact_family):
+        if not _same_backend_family(detected, selected):
             raise BackendMismatchError(
                 f"palace at {palace_path!r} contains {detected!r} backend artifacts, "
                 f"but {selected!r} was selected"
@@ -64,7 +73,7 @@ def resolve_backend_name(palace_path: str, explicit: Optional[str] = None) -> st
     return selected
 
 
-_MULTI_PROCESS_WRITER_BACKENDS = frozenset({"pgvector", "qdrant"})
+_MULTI_PROCESS_WRITER_BACKENDS = frozenset({"pgvector", "qdrant", "wormdb", "wormwire"})
 
 
 def backend_requires_single_writer(backend_name: str) -> bool:
