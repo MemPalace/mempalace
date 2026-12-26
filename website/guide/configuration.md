@@ -122,6 +122,7 @@ non-default backend is opt-in.
 | ------- | ---- | ------- | :--------: | :-----: | -------------- |
 | `chroma` _(default)_ | Local (embedded) | bundled | – | ✓ | – |
 | `sqlite_exact` | Local (exact) | bundled | – | ✓ | – |
+| `sqlite_vec` | Local (sqlite-vec cosine scan) | `mempalace[sqlite_vec]` | – | ✓ | – |
 | `milvus` | Local (Lite) · Server opt-in | `mempalace[milvus]` | ✓ | ✓ | `MEMPALACE_MILVUS_URI` |
 | `qdrant` | Server (REST) | bundled | ✓ | ✓ | `MEMPALACE_QDRANT_URL` |
 | `pgvector` | Server (Postgres) | `mempalace[pgvector]` | ✓ | ✓ | `MEMPALACE_PGVECTOR_DSN` |
@@ -181,6 +182,20 @@ recipe. Keep the original palace and reproducible inputs until a destination
 has been independently checked for IDs, verbatim text, metadata, embedding
 model identity, counts and representative scoped queries. Do not discard the
 source merely because the destination opens successfully.
+
+### SQLite vec
+
+Opt-in local ANN backend (`pip install mempalace[sqlite_vec]`, then
+`--backend sqlite_vec` or `MEMPALACE_BACKEND=sqlite_vec`). Vectors live in a
+`vec0` virtual table beside the same single-file SQLite layout as
+`sqlite_exact`; FTS5 backs lexical search and metadata filters are pushed into
+SQL when possible. The vec0 table holds a plain float column with no ANN
+index, so KNN queries are an exact cosine top-k scan in C: much cheaper per
+row than the Python scan of `sqlite_exact`, still O(n) in collection size.
+Embeddings must be supplied by the caller (the palace wrapper embeds for you;
+the bare backend requires explicit vectors). Selecting the backend per palace
+is a one-time choice — `scripts/migrate-chroma-to-sqlite-vec.py` converts an
+existing ChromaDB palace.
 
 ### Milvus
 
