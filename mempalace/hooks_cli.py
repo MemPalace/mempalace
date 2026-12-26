@@ -1553,6 +1553,29 @@ def _save_diary_direct(
     return {"drawers_filed": 0, "messages_folded": 0}
 
 
+def _transcript_skip_rule(path: Path, config) -> Optional[str]:
+    """The ``hooks.transcript_skip_cwd`` rule that excludes this transcript, else ``None``.
+
+    Only gates future ingests; drawers already filed are never touched. An entry
+    that is not a valid regex is logged and ignored (fail open: the transcript is mined as before). A pattern matching
+    either the raw cwd (forward slashes) or its ``_cwd_from_jsonl`` folded form
+    (linked worktree resolved to its main checkout) skips the transcript.
+    """
+    patterns = config.hook_transcript_skip_cwd
+    cwds = [_cwd_from_jsonl(str(path), raw=True), _cwd_from_jsonl(str(path))] if patterns else []
+    cwds = [c for c in cwds if c]
+    for pattern in patterns if cwds else ():
+        if not isinstance(pattern, str):
+            _log(f"WARNING: hooks.transcript_skip_cwd entry is not a string, ignored: {pattern!r}")
+            continue
+        try:
+            if any(re.search(pattern, c) for c in cwds):
+                return f"hooks.transcript_skip_cwd {pattern!r}"
+        except re.error:
+            _log(f"WARNING: invalid hooks.transcript_skip_cwd regex ignored: {pattern!r}")
+    return None
+
+
 def _ingest_transcript(transcript_path: str):
     """Mine a Claude Code session transcript into the palace as a conversation."""
     path = _validate_transcript_path(transcript_path)
@@ -1565,8 +1588,16 @@ def _ingest_transcript(transcript_path: str):
         return
 
     try:
-        MempalaceConfig()  # validate config loads
+        config = MempalaceConfig()  # validate config loads
     except Exception:
+        return
+    try:
+        skip_rule = _transcript_skip_rule(path, config)
+    except Exception as exc:  # fail open: a broken skip rule must not stop mining
+        _log(f"WARNING: transcript skip rule evaluation failed, mining anyway: {exc!r}")
+        skip_rule = None
+    if skip_rule:
+        _log(f"Transcript ingest skipped by config: {path.name} ({skip_rule})")
         return
 
     routing = _current_hook_write_routing()
@@ -1748,7 +1779,7 @@ def _linked_worktree_project(cwd_norm: str) -> Optional[str]:
     return None
 
 
-def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
+def _cwd_from_jsonl(transcript_path: str, raw: bool = False) -> Optional[str]:
     """The session's working directory, from the first JSONL line that has one.
 
     Claude Code stores the absolute working directory on most message
@@ -1759,7 +1790,8 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
     worktree resolved to its main checkout (or, when the worktree folder is
     gone, one under ``<project>/.claude/worktrees/`` or
     ``<project>/.worktrees/`` collapsed to ``<project>``), or ``None`` if
-    the file is unreadable, empty, or records no cwd.
+    the file is unreadable, empty, or records no cwd. ``raw=True`` returns the
+    slash-normalized cwd without any of that folding.
     """
     try:
         path = Path(transcript_path).expanduser()
@@ -1786,6 +1818,8 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
                 cwd_norm = cwd.replace("\\", "/").rstrip("/")
                 if not cwd_norm:
                     continue
+                if raw:
+                    return cwd_norm
                 # A cwd inside a linked git worktree belongs to the main
                 # checkout's project, wherever the worktree lives (T3 Code,
                 # Herdr, Conductor, `git worktree add ../repo-branch`), not

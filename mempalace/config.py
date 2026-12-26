@@ -1766,6 +1766,12 @@ class MempalaceConfig:
         return self._file_config.get("hooks", {}).get("silent_save", True)
 
     @property
+    def hook_transcript_skip_cwd(self) -> list:
+        """Regexes (``re.search``) on the session cwd; a match skips transcript ingest."""
+        value = self._file_config.get("hooks", {}).get("transcript_skip_cwd") or []
+        return [value] if isinstance(value, str) else list(value)
+
+    @property
     def hook_desktop_toast(self):
         """Whether the stop hook shows a desktop notification via notify-send."""
         return self._file_config.get("hooks", {}).get("desktop_toast", False)

@@ -3698,7 +3698,8 @@ def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monk
     transcript = tmp_path / "sess-c.jsonl"
     transcript.write_text("x" * 200, encoding="utf-8")
     monkeypatch.setattr(hooks_cli_mod, "_validate_transcript_path", lambda p: Path(p))
-    monkeypatch.setattr(hooks_cli_mod, "MempalaceConfig", lambda: None)
+    config = MagicMock(hook_transcript_skip_cwd=[])
+    monkeypatch.setattr(hooks_cli_mod, "MempalaceConfig", lambda: config)
     monkeypatch.setattr(hooks_cli_mod, "_project_wing", lambda p: "w")
     monkeypatch.setattr(
         hooks_cli_mod,
@@ -3713,3 +3714,94 @@ def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monk
     monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: True)
     hooks_cli_mod._ingest_transcript(str(transcript))
     assert "Transcript ingest started: sess-c.jsonl -> w" in _hook_log(tmp_path)
+
+
+def _ingest_with_hooks_config(tmp_path, monkeypatch, hooks, cwd):
+    """Run _ingest_transcript with ``hooks`` in config.json; return (spawned cmds, log lines)."""
+    from mempalace import hooks_cli
+    from mempalace.config import MempalaceConfig
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"hooks": hooks} if hooks is not None else {}), encoding="utf-8"
+    )
+    path = Path(_write_transcript_with_cwd(tmp_path, cwd))
+    path.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(
+        hooks_cli, "MempalaceConfig", lambda: MempalaceConfig(config_dir=str(cfg_dir))
+    )
+
+    class Routing:
+        blocked = False
+        use_daemon = False
+
+    monkeypatch.setattr(hooks_cli, "_current_hook_write_routing", lambda: Routing())
+    spawned, logs = [], []
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", lambda cmd: spawned.append(cmd))
+    monkeypatch.setattr(hooks_cli, "_log", logs.append)
+    hooks_cli._ingest_transcript(str(path))
+    return spawned, logs
+
+
+_SKIP_SCRATCH = {"transcript_skip_cwd": ["(?i)/scratch-workspaces/"]}
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    ["C:/Users/me/scratch-workspaces/app/one", "D:/scratch-workspaces/app/two"],
+)
+def test_transcript_skip_cwd_skips_matching_cwd(tmp_path, monkeypatch, cwd):
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_SCRATCH, cwd)
+    assert spawned == []
+    assert any(
+        ln.startswith("Transcript ingest skipped by config: s.jsonl (hooks.transcript_skip_cwd")
+        for ln in logs
+    )
+
+
+@pytest.mark.parametrize("cwd", ["C:/Users/me/bots/shift", "D:/app"])
+def test_transcript_skip_cwd_keeps_non_matching_cwd(tmp_path, monkeypatch, cwd):
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_SCRATCH, cwd)
+    assert len(spawned) == 1
+    assert not any("skipped by config" in ln for ln in logs)
+
+
+@pytest.mark.parametrize("hooks", [None, {}, {"auto_save": True}, {"transcript_skip_cwd": []}])
+def test_transcript_skip_cwd_absent_mines_as_before(tmp_path, monkeypatch, hooks):
+    spawned, _ = _ingest_with_hooks_config(
+        tmp_path, monkeypatch, hooks, "C:/Users/me/scratch-workspaces/app/one"
+    )
+    assert len(spawned) == 1
+
+
+@pytest.mark.parametrize(
+    "entry, warning", [("(", "invalid hooks.transcript_skip_cwd regex"), (7, "is not a string")]
+)
+def test_transcript_skip_cwd_bad_entry_is_logged_and_the_rest_still_applies(
+    tmp_path, monkeypatch, entry, warning
+):
+    spawned, logs = _ingest_with_hooks_config(
+        tmp_path, monkeypatch, {"transcript_skip_cwd": [entry]}, "D:/app"
+    )
+    assert len(spawned) == 1 and any(warning in ln for ln in logs)
+    (tmp_path / "b").mkdir()
+    spawned, logs = _ingest_with_hooks_config(
+        tmp_path / "b", monkeypatch, {"transcript_skip_cwd": [entry, "/app$"]}, "D:/app"
+    )
+    assert spawned == [] and any(warning in ln for ln in logs)
+    # a non-dict hooks value breaks rule evaluation: mined anyway, failure logged
+    (tmp_path / "d").mkdir()
+    spawned, logs = _ingest_with_hooks_config(tmp_path / "d", monkeypatch, "oops", "D:/app")
+    assert len(spawned) == 1 and any("skip rule evaluation failed" in ln for ln in logs)
+
+
+def test_transcript_skip_cwd_matches_raw_cwd_of_a_linked_worktree(tmp_path, monkeypatch):
+    # The folded cwd of a linked worktree is its main checkout, which the
+    # pattern does not name; the raw cwd still does, so the transcript is skipped.
+    common = _make_main_repo(tmp_path / "src" / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "scratch-workspaces" / "repo" / "one", "one")
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_SCRATCH, str(wt))
+    assert spawned == []
+    assert any("hooks.transcript_skip_cwd" in ln for ln in logs)
