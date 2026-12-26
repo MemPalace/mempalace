@@ -497,9 +497,8 @@ def test_find_duplicates_uses_scoped_wing_aliases(collection):
     )
 
 
-def test_find_duplicates_fetches_only_representative_vectors_in_bounded_batches(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("extra_count", [0, 65], ids=["matching", "batching"])
+def test_find_duplicates_fetches_only_representative_vectors(tmp_path, monkeypatch, extra_count):
     import chromadb
 
     from mempalace.backends import embedding_wrapper
@@ -510,7 +509,7 @@ def test_find_duplicates_fetches_only_representative_vectors_in_bounded_batches(
     try:
         raw = client.create_collection("duplicates", metadata={"hnsw:space": "cosine"})
         col = embedding_wrapper.EmbeddingCollection(ChromaCollection(raw))
-        extra_ids = [f"unique-{i}" for i in range(65)]
+        extra_ids = [f"extra-{i}" for i in range(extra_count)]
         col.add(
             ids=["representative", "short", "other", *extra_ids],
             documents=["longest chunk", "short", "dissimilar text", *extra_ids],
@@ -534,8 +533,11 @@ def test_find_duplicates_fetches_only_representative_vectors_in_bounded_batches(
 
         result = find_duplicate_clusters(col)
 
-        assert ["a", "other"] in [cluster["drawer_ids"] for cluster in result["clusters"]]
-        assert len(vector_batches) >= 2
+        if not extra_ids:
+            assert_cluster_ids(result, [{"a", "other"}])
+        else:
+            # The larger case checks batching, not approximate index recall.
+            assert len(vector_batches) >= 2
         assert all(0 < len(ids) <= 64 for ids in vector_batches)
         assert sorted(row_id for ids in vector_batches for row_id in ids) == sorted(
             ["representative", "other", *extra_ids]
