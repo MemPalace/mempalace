@@ -66,8 +66,9 @@ metadata:
    before recording continuity; use light `FILED` or full
    `mempalace_memories_filed_away` when needed.
    If not already saved, use a diary entry or a checkpoint combining verbatim
-   items with agent continuity. Consult light `AAAK SPEC` or full
-   `mempalace_get_aaak_spec` for diary notation; compressed observations never
+   items with agent continuity. Write diary entries in plain text by default. Use
+   AAAK only when explicitly requested, or to read existing entries (light
+   `AAAK SPEC` or full `mempalace_get_aaak_spec`); compressed observations never
    replace verbatim source drawers. Confirm the save or report failure.
 
 The references directory must travel with this skill; do not install only
