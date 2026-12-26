@@ -186,10 +186,13 @@ distances differ only by float32 rounding can change places.
 In one test with 384-dimension vectors, `int8` cut the vector cache from 88 MiB
 to 22 MiB at 60,000 rows and raised the median query from 3 ms to 13 ms. When
 1,000 rows were near-copies of each other, the median was 45 ms, because all of
-them had to be read back. Timings depend on the machine.
+them had to be read back. The more results a search asks for, the more rows it
+reads back: in a second test `int8` took 8 times as long as the default for 10
+results, 24 times for 50 and 73 times for 500. Timings depend on the machine.
 
 Set the variable before the process starts. It reduces the memory held between
-searches, not the peak while the cache is first built. The `rust_exact` native
+searches, not the peak while the cache is first built, which is higher than with
+the default (170 MiB against 123 MiB in one test). The `rust_exact` native
 index ignores it; `rust_exact` searches that fall back to Python use it.
 
 For larger collections, evaluate the default local ChromaDB backend or another

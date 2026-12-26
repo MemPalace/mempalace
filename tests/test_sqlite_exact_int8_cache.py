@@ -296,3 +296,22 @@ def test_int8_ranks_non_finite_vectors_like_fp32(tmp_path, monkeypatch):
         want = _answers(tmp_path, monkeypatch, queries, k, "fp32")
         assert got[0] == want[0]
         np.testing.assert_allclose(got[1], want[1], rtol=0, atol=_ROUNDING, equal_nan=True)
+
+
+@pytest.mark.parametrize("zero_rows", [0, 3])
+@pytest.mark.parametrize("bad", [np.inf, np.nan])
+@pytest.mark.parametrize("k", [3, 5, 50])
+def test_int8_answers_a_non_finite_query_like_fp32(tmp_path, monkeypatch, k, bad, zero_rows):
+    X = _random(50)
+    X[10 : 10 + zero_rows] = 0
+    _store(tmp_path, X)
+    query = X[3].copy()
+    query[0] = bad
+    answers = {}
+    for mode in ("fp32", "int8"):
+        monkeypatch.setenv("MEMPALACE_SQLITE_EXACT_CACHE", mode)
+        backend, col = _open(tmp_path)
+        res = col.query(query_embeddings=[query.tolist()], n_results=k, include=["distances"])
+        answers[mode] = (res.ids[0], [str(d) for d in res.distances[0]])
+        backend.close()
+    assert answers["int8"] == answers["fp32"]

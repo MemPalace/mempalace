@@ -1333,10 +1333,10 @@ class SQLiteExactCollection(BaseCollection):
         only the best ``k`` seen so far are held between blocks. Rows gone from
         the database since the cache was built are dropped.
         """
-        candidates = _int8_candidates(mat, scale, loose, q, k)
         rows = np.empty(0, dtype=np.intp)
         dist = np.empty(0, dtype=np.float32)
         vecs = np.empty((0, mat.shape[1]), dtype=np.float32)
+        candidates = _int8_candidates(mat, scale, loose, q, k)
         for start in range(0, len(candidates), 900):
             block = candidates[start : start + 900].tolist()
             marks = ",".join("?" for _ in block)
@@ -1359,6 +1359,10 @@ class SQLiteExactCollection(BaseCollection):
                 # Stable sort, so ties keep the earliest rows.
                 keep = np.sort(np.argsort(dist, kind="mergesort")[:k])
                 rows, dist, vecs = rows[keep], dist[keep], vecs[keep]
+        if k < len(ids) and np.isnan(dist).any():
+            # Fewer than k rows have a distance. The float32 path finds no row
+            # nearer than a NaN cutoff and returns nothing, so do the same.
+            return rows[:0], dist[:0], vecs[:0]
         return rows, dist, vecs
 
     def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
