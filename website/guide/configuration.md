@@ -16,6 +16,7 @@ Located at `~/.mempalace/config.json`:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `palace_path` | `~/.mempalace/palace` | Where the default local palace stores your drawers |
+| `project_wings` | `{}` | Folder → wing name, e.g. `{"~/dev/console": "nodeum-console"}`. The save hooks file sessions started in that folder or below it into the named wing instead of one named after the folder; the longest matching folder wins. A session in a linked git worktree is matched by its main checkout. Applies to new saves by the hooks only: existing drawers do not move, and `mempalace mine` does not read it. |
 | `collection_name` | `mempalace_drawers` | Default backend collection name |
 | `people_map` | `{}` | Entity name → AAAK code mappings |
 | `hybrid_rank_fusion` | `weighted_linear` | Hybrid re-rank fusion: `weighted_linear` (the ranking search has always used) or reciprocal-rank fusion (`rrf`, k=60). Any other value makes search fail with an error naming the setting and the accepted values |
