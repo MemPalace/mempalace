@@ -62,53 +62,86 @@ _WRITE_GENERATION_SQL = "SELECT value FROM meta WHERE key = ?"
 
 # Rows per fetchmany() block when streaming a full vector load.
 _LOAD_CHUNK_ROWS = 4096
-# The cached matrix is int8 with one scale per dimension (a quarter of float32);
-# a query ranks it approximately, then reranks the best rows on their float32
-# vectors read back from SQLite. MEMPALACE_SQLITE_EXACT_CACHE=fp32 keeps the
-# float32 matrix and ranks it directly.
-_RERANK_MIN = 50
+# The vector cache holds unit-length rows as int8 with one scale per dimension,
+# a quarter of float32 (MEMPALACE_SQLITE_EXACT_CACHE=fp32 keeps the float32
+# matrix): every row the int8 error bound cannot rule out of the
+# top k is read back from SQLite and ranked on its float32 vector.
+
+# A nonzero float32 norm below this is inaccurate: its squares are subnormal.
+_MIN_ACCURATE_NORM = 1e-18
 
 
 def _int8_cache_enabled() -> bool:
     return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
 
 
-def _int8_scale(mat: np.ndarray) -> np.ndarray:
-    """Per-dimension scale mapping the largest |value| of each dimension to 127."""
-    peak = np.zeros(mat.shape[1], dtype=np.float32)
-    for start in range(0, mat.shape[0], _LOAD_CHUNK_ROWS):
-        chunk = np.abs(mat[start : start + _LOAD_CHUNK_ROWS])
-        np.maximum(peak, np.nan_to_num(chunk.max(axis=0), posinf=0.0), out=peak)
-    scale = peak / np.float32(127)
-    scale[~(scale > 0) | ~np.isfinite(scale)] = 1.0
-    return scale
+def _unit_rows(rows: np.ndarray, norms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rows scaled to unit length in float64, plus a mask of rows the bound cannot cover.
 
-
-def _quantize(rows: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    Those are non-finite rows and rows whose float32 norm is inaccurate. They are
+    scored exactly on every query. ``norms`` are the float32 norms of ``rows``.
+    """
+    wide = rows.astype(np.float64)
     with np.errstate(over="ignore", invalid="ignore"):
-        q = np.nan_to_num(np.rint(rows / scale), nan=0.0)
-    return np.clip(q, -127, 127).astype(np.int8)
+        length = np.linalg.norm(wide, axis=1)
+    loose = ~np.isfinite(length) | ((norms > 0) & (norms < _MIN_ACCURATE_NORM))
+    unit = np.zeros_like(wide)
+    np.divide(wide, length[:, None], out=unit, where=(~loose & (length > 0))[:, None])
+    return unit, loose
 
 
-def _approx_cosine_distances(
-    mat: np.ndarray, query: np.ndarray, norms: np.ndarray, scale: np.ndarray
+def _pack_int8(mat: np.ndarray, norms: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (int8 unit rows, per-dimension scale, mask of rows to always score)."""
+    peak = np.zeros(mat.shape[1])
+    loose = np.zeros(len(mat), dtype=bool)
+    for start in range(0, len(mat), _LOAD_CHUNK_ROWS):
+        stop = start + _LOAD_CHUNK_ROWS
+        unit, loose[start:stop] = _unit_rows(mat[start:stop], norms[start:stop])
+        np.maximum(peak, np.abs(unit).max(axis=0), out=peak)
+    scale = np.where(peak > 0, peak / 127, 1.0)
+    packed = np.empty(mat.shape, dtype=np.int8)
+    for start in range(0, len(mat), _LOAD_CHUNK_ROWS):
+        stop = start + _LOAD_CHUNK_ROWS
+        unit, _ = _unit_rows(mat[start:stop], norms[start:stop])
+        # |unit / scale| <= 127 by construction, so nothing clips.
+        packed[start:stop] = np.rint(unit / scale)
+    return packed, scale, loose
+
+
+def _int8_candidates(
+    packed: np.ndarray, scale: np.ndarray, loose: np.ndarray, query: np.ndarray, k: int
 ) -> np.ndarray:
-    """1 - cos against the int8 matrix, dequantized one block at a time."""
-    q = np.asarray(query, dtype=np.float32)
-    qs = q * scale
-    dots = np.empty(mat.shape[0], dtype=np.float32)
+    """Row indices, ascending, that can be among the ``k`` nearest in the exact ranking.
+
+    For a unit row u, its dequantized form v and the unit query p,
+    |u.p - v.p| <= err = sum(|p_i| * scale_i) / 2. The margin covers float32
+    rounding, both here and in the exact ranking. A row whose int8 similarity is
+    more than 2 * (err + margin) below the k-th best has k rows nearer than it.
+    """
+    every = np.arange(len(packed))
+    wide = query.astype(np.float64)
+    length = np.linalg.norm(wide)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        narrow_length = np.linalg.norm(query)
+    if not np.isfinite(length) or 0 < narrow_length < _MIN_ACCURATE_NORM:
+        return every
+    unit = wide / length if length > 0 else wide
+    weights = (unit * scale).astype(np.float32)
+    sims = np.empty(len(packed), dtype=np.float32)
     # Casting into one reused buffer is ~2.5x faster than a fresh astype() per block.
-    buffer = np.empty((min(1024, mat.shape[0]), mat.shape[1]), dtype=np.float32)
-    for start in range(0, mat.shape[0], len(buffer)):
-        block = mat[start : start + len(buffer)]
+    buffer = np.empty((min(1024, len(packed)), packed.shape[1]), dtype=np.float32)
+    for start in range(0, len(packed), len(buffer)):
+        block = packed[start : start + len(buffer)]
         view = buffer[: len(block)]
         np.copyto(view, block, casting="unsafe")
-        np.dot(view, qs, out=dots[start : start + len(block)])
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        denom = norms * np.float32(np.linalg.norm(q))
-        cos = np.zeros(dots.shape, dtype=np.float32)
-        np.divide(dots, denom, out=cos, where=denom > 0)
-    return np.nan_to_num(1.0 - cos, nan=1.0)
+        np.dot(view, weights, out=sims[start : start + len(block)])
+    bounded = sims[~loose]
+    if k >= bounded.size:
+        return every
+    error = np.abs(unit) @ scale / 2
+    margin = 2 * (packed.shape[1] + 16) * np.finfo(np.float32).eps
+    floor = np.partition(bounded, bounded.size - k)[bounded.size - k] - 2 * (error + margin)
+    return np.flatnonzero(loose | (sims >= floor))
 
 
 def _bump_write_generation(executor) -> None:
@@ -330,8 +363,18 @@ def _get_where_sql(where, *, collection_id, locus_columns):
     return "rowid IN (" + " UNION ALL ".join(arms) + ")", params
 
 
+def _row_dots(mat: np.ndarray, q: np.ndarray, per_row: bool) -> np.ndarray:
+    # BLAS rounds a row differently depending on where it sits in the matrix.
+    # ``per_row`` gives equal rows equal results in any subset, keeping ties tied.
+    return np.einsum("ij,j->i", mat, q) if per_row else mat @ q
+
+
 def _cosine_distances(
-    mat: np.ndarray, query: np.ndarray, norms: Optional[np.ndarray] = None
+    mat: np.ndarray,
+    query: np.ndarray,
+    norms: Optional[np.ndarray] = None,
+    *,
+    per_row: bool = False,
 ) -> np.ndarray:
     """Exact cosine distance (1 - cos) for every row of ``mat`` vs ``query``."""
     q = np.asarray(query, dtype=np.float32)
@@ -342,7 +385,7 @@ def _cosine_distances(
         if norms is None:
             norms = np.linalg.norm(mat, axis=1)
         denom = norms * q_norm
-        dots = mat @ q
+        dots = _row_dots(mat, q, per_row)
         cos = np.zeros(dots.shape, dtype=np.float32)
         np.divide(dots, denom, out=cos, where=denom > 0)
     # Finite float32 inputs can still overflow or underflow intermediate
@@ -354,7 +397,7 @@ def _cosine_distances(
         wide_q = q.astype(np.float64)
         wide_denom = np.linalg.norm(wide, axis=1) * np.linalg.norm(wide_q)
         wide_cos = np.zeros(len(wide), dtype=np.float64)
-        np.divide(wide @ wide_q, wide_denom, out=wide_cos, where=wide_denom > 0)
+        np.divide(_row_dots(wide, wide_q, per_row), wide_denom, out=wide_cos, where=wide_denom > 0)
         cos[unsafe] = wide_cos
     np.clip(cos, -1.0, 1.0, out=cos)
     return 1.0 - cos
@@ -542,8 +585,9 @@ class _SQLiteExactHandle:
         self.closed = False
         self.retired = False
         self.lifetime = None
-        # collection_id -> (ids, matrix, norms, mini-metadata, int8 scale or None
-        # for a float32 matrix). Filled lazily
+        # collection_id -> (ids, matrix, row data, mini-metadata, int8 scale).
+        # A float32 matrix has its norms as row data and no scale; an int8
+        # matrix has the mask of rows to always score. Filled lazily
         # by query() so a long-lived hub does not re-read every embedding blob
         # on the next search. Mini-metadata is wing/room/source_file for
         # ``_vector_cache_data_version`` detects commits from other handles.
@@ -1158,7 +1202,7 @@ class SQLiteExactCollection(BaseCollection):
             collection_id = self._collection_id(cur)
             expected_dim = self._collection_dimension(cur, collection_id)
 
-            ids, mat, norms, scale = self._rank_vectors(
+            ids, mat, row_data, scale = self._rank_vectors(
                 cur, collection_id, where=where, where_document=where_document
             )
 
@@ -1184,12 +1228,11 @@ class SQLiteExactCollection(BaseCollection):
                     )
                 if scale is None:
                     rows, vecs = None, mat
-                    dist = _cosine_distances(mat, q, norms)
+                    dist = _cosine_distances(mat, q, row_data)
                 else:
-                    rows, vecs = self._rerank_candidates(
-                        cur, collection_id, ids, mat, norms, scale, q, n_results
+                    rows, dist, vecs = self._rerank_int8(
+                        cur, collection_id, ids, mat, row_data, scale, q, n_results
                     )
-                    dist = _cosine_distances(vecs, q)
                 k = min(n_results, int(dist.size))
                 if k < int(dist.size):
                     # Preserve the old stable row-order tie break, including
@@ -1237,9 +1280,11 @@ class SQLiteExactCollection(BaseCollection):
         where,
         where_document,
     ) -> tuple[list[str], np.ndarray, np.ndarray, Optional[np.ndarray]]:
-        """Load (ids, embedding matrix, norms, int8 scale or None) for cosine ranking.
+        """Load (ids, embedding matrix, row data, int8 scale) for cosine ranking.
 
-        The full embedding matrix and precomputed norms are cached on the
+        Row data is the float32 norms, or for an int8 matrix the mask of rows
+        to always score; the scale is None for float32.
+        The full embedding matrix and its row data are cached on the
         handle after the first scan so later searches — filtered or not —
         do not re-read blobs or recompute vector norms.
         Equality filters then restrict by id; other filters fall back to
@@ -1258,11 +1303,11 @@ class SQLiteExactCollection(BaseCollection):
         if cached is None:
             cached = self._load_cache_entry(cur, collection_id, expected)
             self._handle._vector_cache[collection_id] = cached
-        ids, mat, norms, metas, scale = cached
+        ids, mat, row_data, metas, scale = cached
         if not where and not where_document:
-            return ids, mat, norms, scale
+            return ids, mat, row_data, scale
         if mat.size == 0:
-            return ids, mat, norms, scale
+            return ids, mat, row_data, scale
         if where_document or not _where_uses_only_cached_keys(where):
             wanted = {
                 row["id"] for row in self._rows(cur, where=where, where_document=where_document)
@@ -1278,49 +1323,51 @@ class SQLiteExactCollection(BaseCollection):
                 scale,
             )
         idx = np.array(keep, dtype=np.intp)
-        return [ids[i] for i in keep], mat[idx], norms[idx], scale
+        return [ids[i] for i in keep], mat[idx], row_data[idx], scale
 
-    def _rerank_candidates(self, cur, collection_id, ids, mat, norms, scale, q, n_results):
-        """Best rows by the int8 matrix, with their float32 vectors read from SQLite.
+    def _rerank_int8(self, cur, collection_id, ids, mat, loose, scale, q, k):
+        """Rank the int8 candidates on their float32 vectors, read from SQLite in blocks.
 
-        Returns (cache row indices in row order, float32 matrix of those rows);
-        rows gone from the database since the cache was built are dropped.
+        Returns (cache row indices, exact distances, float32 vectors) of the ``k``
+        nearest, in row order. Many near-copies can make most rows candidates, so
+        only the best ``k`` seen so far are held between blocks. Rows gone from
+        the database since the cache was built are dropped.
         """
-        approx = _approx_cosine_distances(mat, q, norms, scale)
-        take = min(int(approx.size), max(_RERANK_MIN, 2 * n_results))
-        if take < approx.size:
-            rows = np.sort(np.argpartition(approx, take - 1)[:take])
-        else:
-            rows = np.arange(approx.size)
-        wanted = [ids[int(i)] for i in rows]
-        exact: dict[str, np.ndarray] = {}
-        for start in range(0, len(wanted), 900):
-            chunk = wanted[start : start + 900]
-            marks = ",".join("?" for _ in chunk)
+        candidates = _int8_candidates(mat, scale, loose, q, k)
+        rows = np.empty(0, dtype=np.intp)
+        dist = np.empty(0, dtype=np.float32)
+        vecs = np.empty((0, mat.shape[1]), dtype=np.float32)
+        for start in range(0, len(candidates), 900):
+            block = candidates[start : start + 900].tolist()
+            marks = ",".join("?" for _ in block)
+            found: dict[str, np.ndarray] = {}
             for doc_id, blob in cur.execute(
                 f"SELECT id, embedding FROM documents WHERE collection_id = ? AND id IN ({marks})",
-                (collection_id, *chunk),
+                (collection_id, *(ids[i] for i in block)),
             ):
                 vec = _decode_array(blob)
                 if vec is not None and vec.size == mat.shape[1]:
-                    exact[doc_id] = vec
-        rows = np.array([i for i in rows.tolist() if ids[i] in exact], dtype=np.intp)
-        vecs = np.empty((len(rows), mat.shape[1]), dtype=np.float32)
-        for j, i in enumerate(rows.tolist()):
-            vecs[j] = exact[ids[i]]
-        return rows, vecs
+                    found[doc_id] = vec
+            block = [i for i in block if ids[i] in found]
+            if not block:
+                continue
+            block_vecs = np.stack([found[ids[i]] for i in block])
+            rows = np.concatenate((rows, np.array(block, dtype=np.intp)))
+            dist = np.concatenate((dist, _cosine_distances(block_vecs, q, per_row=True)))
+            vecs = np.concatenate((vecs, block_vecs))
+            if len(rows) > k:
+                # Stable sort, so ties keep the earliest rows.
+                keep = np.sort(np.argsort(dist, kind="mergesort")[:k])
+                rows, dist, vecs = rows[keep], dist[keep], vecs[keep]
+        return rows, dist, vecs
 
     def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
-        """Full load for the vector cache: int8 + per-dimension scale unless fp32 is asked for."""
+        """Full load for the vector cache: int8 unless fp32 is asked for."""
         ids, mat, norms, metas = self._load_all_vectors(cur, collection_id, expected)
         if not _int8_cache_enabled() or mat.size == 0:
             return ids, mat, norms, metas, None
-        scale = _int8_scale(mat)
-        packed = np.empty(mat.shape, dtype=np.int8)
-        for start in range(0, len(ids), _LOAD_CHUNK_ROWS):
-            stop = min(len(ids), start + _LOAD_CHUNK_ROWS)
-            packed[start:stop] = _quantize(mat[start:stop], scale)
-        return ids, packed, norms, metas, scale
+        packed, scale, loose = _pack_int8(mat, norms)
+        return ids, packed, loose, metas, scale
 
     def _load_all_vectors(
         self, cur, collection_id: int, expected: Optional[int]
