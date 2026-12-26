@@ -139,7 +139,9 @@ def test_server_entry_points_cap_blas_threads_before_numpy(tmp_path, name) -> No
         # The light server stays light: numpy never loads for --help.
         assert data["at_numpy"] is None
     else:
-        assert data["at_numpy"] == _CAPPED
+        # Either numpy is not loaded at all (the server no longer imports chromadb, which used to pull it in
+        # at startup) or it was loaded after the cap was set.
+        assert data["at_numpy"] in (None, _CAPPED)
 
 
 def test_hub_launcher_caps_blas_threads_before_numpy(tmp_path) -> None:
@@ -148,7 +150,8 @@ def test_hub_launcher_caps_blas_threads_before_numpy(tmp_path) -> None:
 
     data, proc = _probe_thread_env(tmp_path, safe_module_argv("mempalace.mcp_server", "--help"))
     assert proc.returncode == 0, proc.stderr
-    assert data == {"at_numpy": _CAPPED, "at_exit": _CAPPED}
+    assert data["at_exit"] == _CAPPED
+    assert data["at_numpy"] in (None, _CAPPED)
 
 
 def test_sidecar_bridge_caps_blas_threads(tmp_path) -> None:

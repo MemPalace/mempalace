@@ -131,6 +131,7 @@ def _stdio_reply(line: str, dispatch) -> Optional[str]:
 
 
 def _run_stdio_loop() -> None:
+    _preload_backend_client()
     _restore_stdout()
 
     # Force UTF-8 on stdio. MCP JSON-RPC is UTF-8, but Python on Windows
