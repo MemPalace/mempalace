@@ -417,22 +417,23 @@ class TestTaskCli:
         assert "batch wrapper" in capsys.readouterr().err
 
     @pytest.mark.skipif(os.name != "nt", reason="PATHEXT lookup exists only on Windows")
+    @pytest.mark.parametrize("option", [[], ["--codex-path", "codex"]])
     def test_launch_prefers_codex_exe_over_an_earlier_batch_wrapper(
-        self, palace_path, tmp_path, capsys, monkeypatch
+        self, palace_path, tmp_path, tmp_path_factory, capsys, monkeypatch, option
     ):
-        npm, native = tmp_path.parent / "npm", tmp_path.parent / "native"
-        npm.mkdir()
-        native.mkdir()
+        npm, native = tmp_path_factory.mktemp("npm"), tmp_path_factory.mktemp("native")
         (npm / "codex.cmd").write_text("@echo off\n", encoding="utf-8")
         (native / "codex.exe").write_bytes(b"")
         monkeypatch.setenv("PATH", os.pathsep.join([str(npm), str(native), os.environ["PATH"]]))
-        command, _ = self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex")
+        command, _ = self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex", *option)
         assert os.path.normcase(command[0]) == os.path.normcase(str(native / "codex.exe"))
 
     @pytest.mark.parametrize(
         "runner, option, message",
         [
             ("codex", ["--codex-path", ""], "codex executable not found at ''"),
+            ("codex", ["--model", ""], "--model and --config must not be empty"),
+            ("codex", ["--config", ""], "--model and --config must not be empty"),
             ("claude", ["--model", ""], "only for --runner codex"),
         ],
     )
@@ -440,7 +441,7 @@ class TestTaskCli:
         self, palace_path, tmp_path, capsys, monkeypatch, runner, option, message
     ):
         monkeypatch.setattr(
-            "shutil.which", lambda name, *a, **k: "/opt/bin/codex" if name else None
+            "shutil.which", lambda name, *a, **k: None if name in ("", ".exe") else "/opt/bin/codex"
         )
         with pytest.raises(SystemExit) as exc:
             self._launch(palace_path, tmp_path, capsys, monkeypatch, runner, *option)

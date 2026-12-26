@@ -498,20 +498,17 @@ def cmd_logstream(args):
 def _resolve_codex_executable(path=None) -> str:
     import shutil
 
-    if path is not None:
-        candidate = os.path.expanduser(path)
-        executable = shutil.which(candidate)
-        if executable is None and Path(candidate).is_file():
-            executable = str(Path(candidate).resolve())
-        if executable is None:
-            raise ValueError(f"codex executable not found at {candidate!r}")
-    else:
-        # A process start on Windows only finds codex.exe, so a codex.cmd from npm
-        # that comes earlier on PATH must not hide it.
-        executable = shutil.which("codex.exe") if os.name == "nt" else None
-        executable = executable or shutil.which("codex")
-        if executable is None:
+    candidate = "codex" if path is None else os.path.expanduser(path)
+    # A process start on Windows completes a bare name with .exe only, so a
+    # codex.cmd from npm that comes earlier on PATH must not hide a codex.exe.
+    bare = os.name == "nt" and not Path(candidate).suffix
+    executable = (shutil.which(f"{candidate}.exe") if bare else None) or shutil.which(candidate)
+    if executable is None and path is not None and Path(candidate).is_file():
+        executable = str(Path(candidate).resolve())
+    if executable is None:
+        if path is None:
             raise ValueError("codex executable not found on PATH; pass --codex-path")
+        raise ValueError(f"codex executable not found at {candidate!r}")
     # Windows runs a batch file through cmd.exe, which parses the arguments a
     # second time. The prompt carries fields of a task that another machine may
     # have written, so a quote and an "&" in one of them would start a command.
@@ -531,6 +528,8 @@ def _codex_task_runner(
     model=None,
     config=(),
 ) -> tuple[list[str], dict]:
+    if model == "" or "" in config:
+        raise ValueError("--model and --config must not be empty")
     command = [_resolve_codex_executable(executable), "exec", "--cd", str(workspace)]
     if model is not None:
         command.extend(["-m", model])
