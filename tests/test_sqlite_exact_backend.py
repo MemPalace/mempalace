@@ -332,6 +332,18 @@ def test_sqlite_exact_get_ids_looks_up_by_primary_key(tmp_path):
     assert all("ORDER BY rowid" not in s for s in in_selects)
 
 
+@pytest.mark.parametrize("ids", [[], ["d0"], ["d0", "d1"]])
+def test_sqlite_exact_delete_intersects_ids_and_where(tmp_path, ids):
+    _backend, col = _collection(tmp_path)
+    _seed(col, 3)
+    where = {"n": {"$gte": 1}}
+    matches = col.get(ids=ids, where=where).ids
+
+    col.delete(ids=ids, where=where)
+
+    assert col.get().ids == [doc_id for doc_id in ["d0", "d1", "d2"] if doc_id not in matches]
+
+
 def test_sqlite_exact_upsert_delete_and_multi_collection_isolation(tmp_path):
     backend, drawers = _collection(tmp_path, "drawers")
     palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
