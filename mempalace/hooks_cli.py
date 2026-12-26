@@ -29,7 +29,7 @@ from typing import Optional
 from mempalace import paths, transcript_cursor
 from mempalace._env import env_float, env_str, parse_bool
 from mempalace._proc import pid_alive as _pid_alive
-from mempalace.config import MempalaceConfig, normalize_wing_name
+from mempalace.config import MempalaceConfig, normalize_wing_name, strip_lone_surrogates
 from mempalace.fsio import decode_source
 from mempalace.normalize import codex_response_message
 from mempalace.timeutil import utc_now_iso
@@ -42,6 +42,17 @@ from mempalace.write_routing import (
 )
 
 SAVE_INTERVAL = 15
+# Stop waits only this long for the daemon to file its checkpoint, so a busy
+# daemon does not hold up the conversation. SessionEnd keeps the full wait.
+_DIARY_WAIT_SECS = 30
+_STOP_DIARY_WAIT_DEFAULT_SECS = 2.0
+_STOP_DIARY_WAIT_ENV = "MEMPALACE_HOOK_DIARY_WAIT_SECS"
+# Diary writes the daemon did not take, one file per entry so hooks running at
+# the same time cannot overwrite each other. The number before ".json" counts
+# the replays tried.
+_PENDING_DIARY_DIR = "pending_diary"
+_PENDING_DIARY_MAX_ENTRIES = 50
+_PENDING_DIARY_MAX_ATTEMPTS = 5
 STATE_DIR = paths.state_path("hook_state")
 PALACE_ROOT = paths.state_home()
 
@@ -1405,6 +1416,140 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
     return True
 
 
+def _stop_diary_wait_secs() -> float:
+    """Short Stop budget. Unset, blank, or non-positive values stay at 2s."""
+    value = env_float(_STOP_DIARY_WAIT_ENV, _STOP_DIARY_WAIT_DEFAULT_SECS)
+    return value if value > 0 else _STOP_DIARY_WAIT_DEFAULT_SECS
+
+
+def _submit_diary(payload: dict, timeout: float) -> tuple[str, str]:
+    """Submit one diary write and say what became of it.
+
+    Returns ``(outcome, detail)``. ``saved``: written, and ``detail`` is the
+    entry id. ``held``: the daemon has the job and runs it later, so submitting
+    it again could file a second copy. ``failed``: anything else.
+    """
+    from .daemon import DaemonWaitTimeout
+
+    try:
+        # The key is in the payload too: dedupe_key only matches a job that has
+        # not finished, idempotency_key also finds an entry already filed.
+        job = _submit_daemon_job(
+            "diary_write",
+            payload,
+            dedupe_key=payload["idempotency_key"],
+            priority=10,
+            wait=True,
+            timeout=timeout,
+        )
+    except DaemonWaitTimeout as exc:
+        # The daemon runs one job at a time, so a checkpoint submitted while a
+        # mine from an earlier Stop hook still runs waits behind it. It is filed
+        # once that mine ends.
+        return "held", f"still {exc.state}: job {exc.job_id}"
+    except Exception as exc:
+        # The daemon may have the job anyway, so never write it here as well.
+        return "failed", f"failed: {exc}"
+    result = job.get("result")
+    if (
+        job.get("state") == "succeeded"
+        and isinstance(result, dict)
+        and result.get("success") is True
+    ):
+        return "saved", str(result.get("entry_id", "?"))
+    if _job_deferred_by_lock(job):
+        return "held", f"deferred: {_lock_deferral_reason(job)}"
+    error = result.get("error") if isinstance(result, dict) else None
+    return "failed", f"failed: {error or job.get('error') or 'invalid result'}"
+
+
+def _pending_diary_files() -> list[Path]:
+    """Queued entries, oldest first."""
+
+    def age(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    return sorted((STATE_DIR / _PENDING_DIARY_DIR).glob("*.json"), key=age)
+
+
+def _queue_pending_diary(payload: dict) -> None:
+    """Keep a diary write the daemon did not take, for a later save to submit."""
+    from .fsio import atomic_write_json
+
+    folder = STATE_DIR / _PENDING_DIARY_DIR
+    name = hashlib.sha256(payload["idempotency_key"].encode("utf-8")).hexdigest()
+    if any(folder.glob(f"{name}.*.json")):
+        return
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_json(folder / f"{name}.0.json", payload)
+    for path in _pending_diary_files()[:-_PENDING_DIARY_MAX_ENTRIES]:
+        path.unlink(missing_ok=True)
+        _log(
+            f"Pending diary entry dropped, more than {_PENDING_DIARY_MAX_ENTRIES} queued: "
+            f"{path.name}"
+        )
+
+
+def _replay_pending_diary(budget_secs: float) -> None:
+    """Submit queued entries again, oldest first, within ``budget_secs``.
+
+    An entry leaves the folder once the daemon has it, or when its last attempt
+    fails.
+    """
+    deadline = time.monotonic() + budget_secs
+    for path in _pending_diary_files():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            name, count, _ = path.name.split(".")
+            attempt = int(count) + 1
+            # One rename both claims the entry and counts the attempt, so it
+            # counts even if the harness kills this hook while it waits.
+            claimed = path.replace(path.with_name(f"{name}.{attempt}.json"))
+        except (OSError, ValueError):
+            continue  # another hook has it, or the name is not one of ours
+        try:
+            payload = json.loads(claimed.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            outcome, detail = "failed", f"unreadable: {exc}"
+        else:
+            outcome, detail = _submit_diary(payload, remaining)
+        if outcome == "failed":
+            if attempt < _PENDING_DIARY_MAX_ATTEMPTS:
+                _log(f"Pending diary flush {detail}")
+                continue
+            _log(f"Pending diary entry dropped after {attempt} attempts, {detail}")
+        claimed.unlink(missing_ok=True)
+
+
+def _file_diary_via_daemon(payload: dict, hook_event: str) -> tuple[str, str]:
+    """Submit this checkpoint first, then queued ones in the time that is left.
+
+    Only Stop uses the short wait for its own entry. SessionEnd keeps the full
+    one, and its replay still gets only the short budget.
+    """
+    budget = _stop_diary_wait_secs()
+    started = time.monotonic()
+    wait = budget if hook_event == "stop" else _DIARY_WAIT_SECS
+    outcome, detail = _submit_diary(payload, wait)
+    try:
+        if outcome == "failed":
+            # No replay now: it would only use up the attempts of older entries.
+            _queue_pending_diary(payload)
+        else:
+            if hook_event == "stop":
+                budget -= time.monotonic() - started
+            _replay_pending_diary(budget)
+    except Exception as exc:
+        # Upkeep of the queue must not hide what happened to this entry.
+        _log(f"Pending diary upkeep failed: {exc}")
+    return outcome, detail
+
+
 def _save_diary_direct(
     transcript_path: str,
     session_id: str,
@@ -1413,6 +1558,7 @@ def _save_diary_direct(
     *,
     agent_name: str,
     exchange_count: Optional[int] = None,
+    hook_event: str = "",
 ) -> dict:
     """Queue a diary checkpoint without importing ``mempalace.mcp_server``.
 
@@ -1464,42 +1610,20 @@ def _save_diary_direct(
         f"CHECKPOINT:{now.strftime('%Y-%m-%d')}|session:{session_id}"
         f"|msgs:{len(messages)}|recent:{topics}"
     )
-
     try:
         if routing.use_daemon:
-            from .daemon import DaemonWaitTimeout
-
-            try:
-                job = _submit_daemon_job(
-                    "diary_write",
-                    {
-                        "agent_name": agent_name,
-                        "entry": entry,
-                        "topic": "checkpoint",
-                        "wing": wing,
-                    },
-                    priority=10,
-                    wait=True,
-                    timeout=30,
-                )
-            except DaemonWaitTimeout as exc:
-                # The daemon runs one job at a time, so a checkpoint submitted
-                # while a mine from an earlier Stop hook still runs waits behind
-                # it. It is filed once that mine ends: not a failure, and not a
-                # reason to write it here as well.
-                _log(f"Daemon diary checkpoint still {exc.state}: job {exc.job_id}")
-                return {"drawers_filed": 0, "messages_folded": 0}
-            except Exception as exc:
-                # Daemon accepted context — don't fall back (would double-write).
-                _log(f"Daemon diary checkpoint failed: {exc}")
-                return {"drawers_filed": 0, "messages_folded": 0}
-            result = job.get("result")
-            if (
-                job.get("state") == "succeeded"
-                and isinstance(result, dict)
-                and result.get("success") is True
-            ):
-                _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
+            # Half an emoji in a transcript cannot be hashed or sent as UTF-8.
+            entry = strip_lone_surrogates(entry)
+            payload = {
+                "agent_name": agent_name,
+                "entry": entry,
+                "topic": "checkpoint",
+                "wing": wing,
+                "idempotency_key": f"{session_id}:{hashlib.sha256(entry.encode()).hexdigest()}",
+            }
+            outcome, detail = _file_diary_via_daemon(payload, hook_event)
+            if outcome == "saved":
+                _log(f"Diary checkpoint saved: {detail}")
                 try:
                     ack_file = STATE_DIR / "last_checkpoint"
                     ack_file.write_text(
@@ -1511,14 +1635,7 @@ def _save_diary_direct(
                 if toast:
                     _desktop_toast(f"Checkpoint saved - {len(messages)} messages archived")
                 return {"drawers_filed": 1, "messages_folded": len(messages), "themes": themes}
-            if _job_deferred_by_lock(job):
-                # Queued behind the palace lock: the entry is held and the daemon
-                # files it once the holder exits. Not a failure, and not a reason
-                # to re-file it here -- that would duplicate verbatim content.
-                _log(f"Daemon diary checkpoint deferred: {_lock_deferral_reason(job)}")
-                return {"drawers_filed": 0, "messages_folded": 0}
-            error = result.get("error") if isinstance(result, dict) else None
-            _log(f"Daemon diary checkpoint failed: {error or job.get('error') or 'invalid result'}")
+            _log(f"Daemon diary checkpoint {detail}")
             return {"drawers_filed": 0, "messages_folded": 0}
 
         queued = _queue_diary_checkpoint(
@@ -1993,6 +2110,7 @@ def hook_stop(data: dict, harness: str):
                         toast=toast,
                         agent_name=_diary_agent_for_harness(harness),
                         exchange_count=exchange_count,
+                        hook_event="stop",
                     )
                 queued = result.get("checkpoint_queued", False)
                 if result.get("checkpoint_in_flight"):
@@ -2180,6 +2298,7 @@ def hook_session_end(data: dict, harness: str):
                     wing=_project_wing(valid_transcript),
                     toast=toast,
                     agent_name=_diary_agent_for_harness(harness),
+                    hook_event="session-end",
                 )
             if not result.get("checkpoint_queued"):
                 if valid_transcript:
