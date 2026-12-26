@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- Hybrid search now ranks results before rounding vector distances. A newer
+  result could previously outrank a closer match when both distances rounded
+  to the same four decimal places. Returned distances still use four decimals.
+  ([#3234](https://github.com/MemPalace/mempalace/pull/3234))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
