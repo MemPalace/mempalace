@@ -50,6 +50,7 @@ from ..config import (
     wing_aliases,
 )
 from ..date_window import filed_at_in_window, parse_window
+from ..dynamics import drawer_salience
 from ..embedding import UnknownEmbeddingModelError, _model_error_class, model_error_result
 from ..i18n import _canonical_lang, get_stopwords
 from ..lexical import bm25_scores, tokenize

@@ -272,6 +272,7 @@ def _drawer_payload(record):
         "content": record["content"],
         "wing": safe_meta.get("wing", ""),
         "room": safe_meta.get("room", ""),
+        "salience": drawer_salience(record["metadata"], now=_now()),
         "metadata": safe_meta,
     }
 
@@ -1644,6 +1645,60 @@ def _drop_source_read_stamps(col, meta: dict) -> None:
             meta[key] = None
         else:
             del meta[key]
+
+
+def tool_drawer_salience(
+    wing: str = None,
+    room: str = None,
+    limit: int = 100,
+    order_by: str = "strength",
+):
+    """List lazy-decayed drawer salience at logical drawer granularity."""
+    from ..timeutil import parse_timestamp
+
+    limit = max(1, min(limit, _MAX_RESULTS))
+    if order_by not in {"strength", "access_count", "last_activated"}:
+        return {"error": "order_by must be one of: strength, access_count, last_activated"}
+
+    try:
+        wing = _sanitize_optional_name(wing, "wing")
+        room = _sanitize_optional_name(room, "room")
+    except ValueError as e:
+        return {"error": str(e)}
+
+    col = _get_collection()
+    if not col:
+        return _collection_error_or_no_palace()
+
+    try:
+        known = _palace_known_wings() if wing else frozenset()
+        where = build_where_filter(wing, room, known=known) or None
+        ids, _, metadatas = _fetch_drawer_rows(col, where=where, include=["metadatas"])
+        kept = [(i, m) for i, m in zip(ids, metadatas) if not is_bookkeeping(m, i)]
+        drawers = _collapse_drawer_rows([i for i, _ in kept], [], [m for _, m in kept])
+        rows = []
+        now = _now()
+        for drawer in drawers:
+            rows.append(
+                {
+                    "id": drawer["drawer_id"],
+                    "wing": drawer.get("wing", ""),
+                    "room": drawer.get("room", ""),
+                    **drawer_salience(drawer.get("metadata", {}), now=now),
+                }
+            )
+
+        def sort_key(item):
+            value = item.get(order_by)
+            if order_by == "last_activated":
+                value = parse_timestamp(value) or datetime.min.replace(tzinfo=timezone.utc)
+            return (value, item["id"])
+
+        rows.sort(key=sort_key, reverse=True)
+        return {"drawers": rows[:limit]}
+    except Exception as e:
+        logger.exception("tool_drawer_salience failed")
+        return {"error": str(e)}
 
 
 def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, room: str = None):
