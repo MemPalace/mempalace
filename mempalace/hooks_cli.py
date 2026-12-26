@@ -1237,6 +1237,10 @@ def _queue_diary_checkpoint(payload: dict) -> bool:
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     payload_path = _diary_checkpoint_path(str(payload.get("session_id") or "unknown"))
+    if payload.get("exchange_count") is None:
+        # A PreCompact or SessionEnd flush has no later Stop to retry it, so it
+        # must not be skipped because an earlier checkpoint is still running.
+        payload_path = payload_path.with_name(f"{payload_path.stem}_flush_{os.getpid()}.json")
     cmd = _diary_checkpoint_argv(payload_path)
     # Checked before the write so a running child's payload is not replaced.
     if _mine_already_running(cmd):
@@ -2351,13 +2355,14 @@ def hook_precompact(data: dict, harness: str):
             transcript_path = ""
 
         # Capture tool output via our normalize path before compaction loses it
+        checkpoint = {}
         if transcript_path:
             if mine_transcript:
                 _ingest_transcript(transcript_path)
             else:
                 # With the transcript mine off this hook would capture nothing
                 # before context is dropped, so file a diary checkpoint instead.
-                _save_diary_direct(
+                checkpoint = _save_diary_direct(
                     transcript_path,
                     session_id,
                     wing=_project_wing(transcript_path),
@@ -2368,8 +2373,11 @@ def hook_precompact(data: dict, harness: str):
 
         # Mine MEMPAL_DIR synchronously so project data lands before
         # compaction proceeds. Transcript convos were already kicked off
-        # above via _ingest_transcript.
-        _mine_sync()
+        # above via _ingest_transcript. A queued checkpoint's child mines the
+        # project after its diary write; mining here too would hold the palace
+        # lock that write needs.
+        if not checkpoint.get("checkpoint_queued"):
+            _mine_sync()
 
     _output({})
 

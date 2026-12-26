@@ -3880,6 +3880,43 @@ def test_precompact_checkpoints_when_mining_disabled(tmp_path):
     assert mock_save.call_args.kwargs["wait"] is False
 
 
+@pytest.mark.parametrize("queued", [True, False])
+def test_precompact_leaves_the_project_mine_to_a_queued_checkpoint(tmp_path, queued):
+    """A mine started beside the queued child would hold the lock its diary needs."""
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(transcript, [{"message": {"role": "user", "content": "hi"}}])
+    with (
+        patch("mempalace.hooks_cli.MempalaceConfig") as mock_cfg_cls,
+        patch("mempalace.hooks_cli._save_diary_direct", return_value={"checkpoint_queued": queued}),
+        patch("mempalace.hooks_cli._mine_sync") as mock_mine,
+    ):
+        mock_cfg_cls.return_value.hooks_auto_save = True
+        mock_cfg_cls.return_value.hooks_mine_transcript = False
+        mock_cfg_cls.return_value.hook_desktop_toast = False
+        _capture_hook_output(
+            hook_precompact,
+            {"session_id": "test", "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    assert mock_mine.called is not queued
+
+
+def test_flush_checkpoint_is_queued_beside_a_running_stop_checkpoint(tmp_path):
+    """No later Stop retries a PreCompact or SessionEnd flush, so it is not skipped."""
+    with (
+        patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
+        patch("mempalace.hooks_cli._MINE_PID_DIR", tmp_path / "mine_pids"),
+        patch("mempalace.hooks_cli.subprocess.Popen") as popen,
+    ):
+        popen.return_value.pid = os.getpid()  # a live child holds each slot
+        queue = hooks_cli_mod._queue_diary_checkpoint
+        assert queue({"session_id": "s", "entry": "stop", "exchange_count": 15}) is True
+        assert queue({"session_id": "s", "entry": "stop", "exchange_count": 16}) is False
+        assert queue({"session_id": "s", "entry": "flush", "exchange_count": None}) is True
+    entries = {json.loads(p.read_text())["entry"] for p in tmp_path.glob("diary_checkpoint_*")}
+    assert entries == {"stop", "flush"}
+
+
 def test_precompact_checkpoint_rejects_unvalidated_transcript_path(tmp_path):
     """The checkpoint branch must apply the same path validation as the mine."""
     notes = tmp_path / "notes.txt"
