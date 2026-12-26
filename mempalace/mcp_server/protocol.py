@@ -436,11 +436,12 @@ def _installed_dist_state() -> tuple[dict[str, str], dict[str, str]]:
 
 # Baseline: what was installed at the moment this module was imported, which is
 # the moment the code being served was loaded. (_apply_server_flags() reads it
-# again, before the first request, if --backend changes what is watched.) Every
-# watched distribution is already in sys.modules by now — mempalace by
-# definition, chromadb through the unconditional
-# `from chromadb.errors import NotFoundError as _ChromaNotFoundError` above — so
-# this snapshot describes the code actually running.
+# again, before the first request, if --backend changes what is watched.)
+# mempalace is in sys.modules by definition. chromadb is not: a palace that uses
+# it loads it right after this, before the first request
+# (_preload_backend_client), and any other palace never does. An upgrade that
+# lands between this snapshot and that import is served as the new version but
+# still reads as drift, so writes are refused until a restart: the safe side.
 #
 # Both sides of the comparison are therefore read the same way, from the same
 # metadata, and that is what keeps the gate honest. Comparing a live

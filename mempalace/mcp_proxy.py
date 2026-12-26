@@ -247,6 +247,9 @@ class _LocalServer:
                 mcp_server._apply_server_flags(
                     palace=args.palace, backend=args.backend, read_only=args.read_only
                 )
+                # After the flags, which can change the backend. It guards stdout
+                # itself, so it may run after the restore above.
+                mcp_server._preload_backend_client()
 
                 for start in (
                     mcp_server._start_idle_exit_watchdog,
