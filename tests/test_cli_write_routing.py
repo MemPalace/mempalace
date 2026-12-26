@@ -863,8 +863,9 @@ def test_service_run_mine_forwards_valid_prescanned_files(
     "payload_value,expected",
     [(True, True), (False, False), (None, False)],
 )
-def test_service_run_mine_passes_include_subagents_to_convo_miner(
-    tmp_path, payload_value, expected
+@pytest.mark.parametrize("flag", ["include_subagents", "keep_wing"])
+def test_service_run_mine_passes_convo_flags_to_convo_miner(
+    tmp_path, payload_value, expected, flag
 ):
     convos = tmp_path / "convos"
     convos.mkdir()
@@ -875,13 +876,13 @@ def test_service_run_mine_passes_include_subagents_to_convo_miner(
         "dry_run": True,
     }
     if payload_value is not None:
-        payload["include_subagents"] = payload_value
+        payload[flag] = payload_value
 
     with patch("mempalace.convo_miner.mine_convos") as mine_convos:
         result = service.run_mine(payload)
 
     assert result["success"] is True
-    assert mine_convos.call_args.kwargs["include_subagents"] is expected
+    assert mine_convos.call_args.kwargs[flag] is expected
 
 
 def test_service_run_mine_rejects_prescanned_path_outside_project(

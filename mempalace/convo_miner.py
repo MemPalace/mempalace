@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import sys
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
@@ -30,6 +31,7 @@ from .ids import (
 )
 from .normalize import (
     UnparsedCodexTranscriptError,
+    ink_length,
     normalize_conversations_with_mtime,
     recording_transforms,
 )
@@ -322,8 +324,15 @@ def chunk_exchanges(
     quote_lines = sum(1 for line in lines if line.strip().startswith(">"))
 
     if quote_lines >= 3:
-        return _chunk_by_exchange(lines, chunk_size, min_chunk_size)
-    return _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+        chunks = _chunk_by_exchange(lines, chunk_size, min_chunk_size)
+    else:
+        chunks = _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+
+    # Splitting a long run of whitespace can leave a slice with no text in it.
+    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
+    for index, chunk in enumerate(chunks):
+        chunk["chunk_index"] = index
+    return chunks
 
 
 def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> list:
@@ -350,25 +359,20 @@ def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> lis
     gap = "\n" * (len(raw_preamble) - len(raw_preamble.rstrip("\n")) + 1)
 
     while i < len(lines):
-        user_turn = lines[i].strip()
+        # Lines are kept as-is: blank lines and indentation carry meaning
+        # (paragraph breaks, list/code structure) and must survive verbatim.
+        unit = [lines[i]]
         i += 1
-
-        ai_lines = []
         while i < len(lines) and not lines[i].strip().startswith(">"):
-            # Preserve the line as-is — blank lines and indentation carry meaning
-            # (paragraph breaks, list/code structure) and must survive verbatim.
-            ai_lines.append(lines[i])
+            unit.append(lines[i])
             i += 1
 
-        # Join on newline (not space) so line structure, blank lines, and
-        # indentation reach the drawer unchanged. Trim only trailing blank
-        # lines produced by the loop stopping at the next `>` turn.
-        raw_response = "\n".join(ai_lines)
-        ai_response = raw_response.rstrip("\n")
-        content = f"{user_turn}\n{ai_response}" if ai_response else user_turn
-
+        # Trim only the blank lines produced by the loop stopping at the next
+        # `>` turn; they become the separator to the next unit.
+        raw_unit = "\n".join(unit)
+        content = raw_unit.rstrip("\n")
         _emit_bounded(chunks, content, chunk_size, min_chunk_size, joiner=gap)
-        gap = "\n" * (len(raw_response) - len(ai_response) + 1)
+        gap = "\n" * (len(raw_unit) - len(content) + 1)
 
     return chunks
 
@@ -422,20 +426,35 @@ def _split_bounded(content: str, chunk_size: int) -> list:
 
 
 def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> list:
-    """Fallback: chunk by paragraph breaks."""
+    """Fallback: chunk by paragraph breaks.
+
+    Drawers are slices of ``content``: indentation and blank lines inside one
+    stay as written, and only blank lines between two drawers are left out.
+    """
     chunks = []
-    paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
+    body = content.strip("\n")
+    # Units at even positions, the newlines that separate them at odd ones.
+    parts = re.split(r"(\n{2,})", body)
 
     # If no paragraph breaks and long content, chunk by line groups
-    if len(paragraphs) <= 1 and content.count("\n") > _LINE_FALLBACK_MIN_NEWLINES:
-        lines = content.split("\n")
+    if (
+        sum(1 for part in parts if part.strip()) <= 1
+        and body.count("\n") > _LINE_FALLBACK_MIN_NEWLINES
+    ):
+        lines = body.split("\n")
+        parts = []
         for i in range(0, len(lines), _LINE_GROUP_SIZE):
-            group = "\n".join(lines[i : i + _LINE_GROUP_SIZE]).strip()
-            _emit_bounded(chunks, group, chunk_size, min_chunk_size)
-        return chunks
+            parts += ["\n".join(lines[i : i + _LINE_GROUP_SIZE]), "\n"]
 
-    for para in paragraphs:
-        _emit_bounded(chunks, para, chunk_size, min_chunk_size, joiner="\n\n")
+    # What stood between the last drawer and the next unit, so that a unit
+    # small enough to join that drawer is joined as it was written.
+    gap = ""
+    for part in parts:
+        if part.strip():
+            _emit_bounded(chunks, part, chunk_size, min_chunk_size, joiner=gap)
+            gap = ""
+        else:
+            gap += part
 
     return chunks
 
@@ -743,8 +762,43 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
 # =============================================================================
 
 
+def _date_chunks(chunks: list, exchange_times: list) -> None:
+    """Give each chunk of a transcript the time of the exchange it begins in.
+
+    ``exchange_times`` is :attr:`NormalizeRun.exchange_times`. Every chunk of
+    an exchange gets that exchange's time, and a chunk that also holds a short
+    next exchange keeps the time of the first. None means the exchange has no
+    valid timestamp. Chunks are left as they are when the list is empty.
+    """
+    if not exchange_times:
+        return
+    starts = [start for start, _ in exchange_times]
+    position = 0
+    for chunk in chunks:
+        chunk["authored_at"] = exchange_times[bisect_right(starts, position) - 1][1]
+        position += ink_length(chunk["content"])
+
+
+def _source_timestamps(path: Path):
+    """The valid line timestamps of a JSONL transcript, as written, in file order."""
+    with path.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ts = json.loads(line).get("timestamp")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if parse_timestamp(ts) is not None:
+                yield ts
+
+
 def _extract_authored_at(filepath):
-    """Most-recent message timestamp in a transcript, used as the drawer's authored date.
+    """Most-recent message timestamp in a transcript: the date of the whole file.
+
+    It dates the file's registry row, and the drawers :func:`_date_chunks`
+    could not date by exchange.
 
     Both Claude Code and Codex JSONL transcripts carry a top-level ISO-8601
     ``timestamp`` on each line. We take the max so ``authored_at`` reflects when the
@@ -756,25 +810,62 @@ def _extract_authored_at(filepath):
     path = Path(filepath)
     if path.suffix != ".jsonl":
         return None
-    latest = None
-    latest_instant = None
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ts = json.loads(line).get("timestamp")
-                except (ValueError, TypeError, AttributeError):
-                    continue
-                instant = parse_timestamp(ts)
-                if instant is not None and (latest_instant is None or instant > latest_instant):
-                    latest = ts
-                    latest_instant = instant
+        return max(_source_timestamps(path), key=parse_timestamp, default=None)
     except OSError:
         return None
-    return latest
+
+
+def _drawer_ids(collection, source_file: str, wing: str, extract_mode: str, chunks: list) -> list:
+    """The drawer id for each ``(room, chunk_index)`` of a file filed in ``wing``.
+
+    An id spells the wing the drawer was first filed in, and ``wings split``
+    moves a drawer by changing its metadata alone. A drawer ``wing`` already
+    holds for the same room and position therefore keeps its stored id:
+    recomputing it would embed and file every moved drawer again.
+    """
+    kept: dict = {}
+    offset = 0
+    try:
+        while True:
+            batch = collection.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["metadatas"],
+            )
+            ids = batch.get("ids") or []
+            for drawer_id, meta in zip(ids, batch.get("metadatas") or []):
+                meta = meta or {}
+                if (
+                    meta.get("wing") == wing
+                    and meta.get("ingest_mode") == "convos"
+                    and meta.get("extract_mode") == extract_mode
+                    and meta.get("id_recipe") == ID_RECIPE
+                ):
+                    key = (meta.get("room"), meta.get("chunk_index"))
+                    kept.setdefault(key, set()).add(drawer_id)
+            if not ids:
+                break
+            offset += len(ids)
+    except MINE_ABORTS:
+        raise
+    except Exception:
+        # Keeping ids is only a saving; the re-file prunes what it replaces.
+        logger.warning(
+            "could not read the drawer ids of %r; filing it under new ones",
+            source_file,
+            exc_info=True,
+        )
+        kept.clear()
+    result = []
+    for room, chunk_index in chunks:
+        drawer_id = make_convo_drawer_id(wing, room, source_file, extract_mode, chunk_index)
+        stored = kept.get((room, chunk_index))
+        if stored and drawer_id not in stored:
+            drawer_id = min(stored)
+        result.append(drawer_id)
+    return result
 
 
 def _file_chunks_locked(
@@ -874,10 +965,17 @@ def _file_chunks_locked(
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
             meta.update(file_stamps)
-            drawer_id = make_convo_drawer_id(
-                wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
-            )
-            drawers.append((drawer_id, chunk["content"], meta))
+            if "authored_at" in chunk:
+                meta["authored_at"] = chunk["authored_at"] or filed_at
+            drawers.append((chunk["content"], meta))
+        drawer_ids = _drawer_ids(
+            collection,
+            source_file,
+            wing,
+            extract_mode,
+            [(meta["room"], meta["chunk_index"]) for _, meta in drawers],
+        )
+        drawers = [(drawer_id, *drawer) for drawer_id, drawer in zip(drawer_ids, drawers)]
         drawers_added = write_file_drawers(
             collection,
             source_file,
@@ -938,8 +1036,39 @@ def _is_unchanged_since_last_mine(source_file: str, mined_fingerprints: dict) ->
         return False
 
 
+def _target_wing(
+    collection,
+    source_file: str,
+    wing: str,
+    extract_mode: str,
+    filed_wings: Optional[dict],
+    reread: bool,
+) -> str:
+    """The wing to file one transcript into: the one it is already filed in, else ``wing``.
+
+    ``filed_wings`` is what :func:`prefetch_mined_set` found before the first
+    file, or None when the caller asked for ``wing`` itself. ``reread`` says
+    other requests ran since then, and one of them may have filed this file.
+    """
+    if filed_wings is None:
+        return wing
+    if reread:
+        filed_wings.pop(source_file, None)
+        prefetch_mined_set(
+            collection,
+            extract_mode=extract_mode,
+            source_files=[source_file],
+            source_fingerprints=True,
+            filed_wings=filed_wings,
+        )
+    return filed_wings.get(source_file, wing)
+
+
 def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
-    """Determine the destination wing for ``mine_convos``.
+    """Determine the default destination wing for ``mine_convos``.
+
+    Without an explicit ``wing`` (or with ``keep_wing``) a transcript already
+    filed in another wing stays there; see :func:`_target_wing`.
 
     Precedence (first match wins):
 
@@ -972,9 +1101,19 @@ def mine_convos(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     """Mine a directory of conversation files into the palace.
 
+    wing:
+        None — a transcript already filed in some wing (by a save hook, an
+               earlier mine or ``wings split``) is skipped or updated there;
+               only new ones go to the default wing (see :func:`_resolve_wing`).
+        name — file every transcript into that wing, as a second copy when
+               another wing already holds it. That wing's copy is not touched.
+    keep_wing:
+        True — ``wing`` only places transcripts not filed yet, like the default
+               wing. For callers that derive a wing instead of being given one.
     extract_mode:
         "exchange" — default exchange-pair chunking (Q+A = one unit)
         "general"  — general extractor: decisions, preferences, milestones, problems, emotions
@@ -1011,6 +1150,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
 
         with mine_palace_lock(palace_path):
@@ -1023,6 +1163,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
     finally:
         _cleanup_mine_pid_file()
@@ -1036,10 +1177,19 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     """
     if drawers_filed <= 0:
         return
-    try:
-        from .hallways import compute_hallways_for_wing
+    from .config import MempalaceConfig
+    from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+    try:
+        compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=config,
+            max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+        )
+    except WingTooLargeForHallways as exc:
+        # One line per mine: the wing, the cap setting and the rebuild command.
+        print(f"  {exc}")
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
@@ -1106,16 +1256,18 @@ def _print_room_counts(room_counts) -> None:
             print(f"    {room:20} {count} drawers")
 
 
-def _yield_and_reopen(palace_path: str, collection, dry_run: bool):
+def _yield_and_reopen(palace_path: str, collection, dry_run: bool) -> tuple:
     """Pass a file boundary, reopening the collection if requests ran in it.
+
+    Returns ``(collection, reopened)``.
 
     A request in the hub's handoff may close the backend under this handle (a
     search resets the Chroma caches after a transient index error). Reopening
     returns the cached collection when nothing closed it.
     """
     if not mine_yield_point() or dry_run:
-        return collection
-    return _open_convo_collection(palace_path, dry_run=False)
+        return collection, False
+    return _open_convo_collection(palace_path, dry_run=False), True
 
 
 def _open_convo_collection(
@@ -1148,6 +1300,7 @@ def _mine_convos_impl(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     from .config import MempalaceConfig
 
@@ -1167,6 +1320,8 @@ def _mine_convos_impl(
     cfg_min_chunk_size = explicit_min if explicit_min is not None else MIN_CHUNK_SIZE
 
     convo_path = Path(convo_dir).expanduser().resolve()
+    # Filled by the prefetch below with the wing each transcript is filed in.
+    filed_wings: Optional[dict] = {} if keep_wing or not wing else None
     wing = _resolve_wing(convo_path, wing)
 
     files = scan_convos(convo_dir, include_subagents=include_subagents)
@@ -1174,7 +1329,8 @@ def _mine_convos_impl(
     print(f"\n{'=' * 55}")
     print("  MemPalace Mine -- Conversations")
     print(f"{'=' * 55}")
-    print(f"  Wing:    {wing}")
+    kept_note = "" if filed_wings is None else " (transcripts already filed keep their wing)"
+    print(f"  Wing:    {wing}{kept_note}")
     print(f"  Source:  {convo_path}")
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
@@ -1202,7 +1358,7 @@ def _mine_convos_impl(
             extract_mode=extract_mode,
             source_files=candidate_source_files,
             source_fingerprints=True,
-            wing=wing,
+            **({"wing": wing} if filed_wings is None else {"filed_wings": filed_wings}),
         )
         if collection is not None
         else {}
@@ -1214,9 +1370,12 @@ def _mine_convos_impl(
     files_failed: list = []
     files_processed = 0
     room_counts = defaultdict(int)
+    wing_drawers: Counter = Counter()
+    requests_ran = False
 
     for i, filepath in enumerate(files, 1):
-        collection = _yield_and_reopen(palace_path, collection, dry_run)
+        collection, reopened = _yield_and_reopen(palace_path, collection, dry_run)
+        requests_ran = requests_ran or reopened
         files_processed = i
         source_file = str(filepath)
 
@@ -1243,13 +1402,17 @@ def _mine_convos_impl(
                 logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
+            file_wing = _target_wing(
+                collection, source_file, wing, extract_mode, filed_wings, requests_ran
+            )
+            wing_note = f" -> {file_wing}" if file_wing != wing else ""
             source_metadata: dict = {}
             with recording_transforms(spellcheck=spellcheck) as normalize_run:
                 normalized = _normalize_convo_conversations(
                     filepath,
                     source_file,
                     collection,
-                    wing,
+                    file_wing,
                     agent,
                     extract_mode,
                     dry_run,
@@ -1276,13 +1439,14 @@ def _mine_convos_impl(
                     chunk_size=cfg_chunk_size,
                     min_chunk_size=cfg_min_chunk_size,
                 )
+                _date_chunks(chunks, normalize_run.exchange_times)
 
             if not chunks:
                 if not dry_run:
                     _register_file(
                         collection,
                         source_file,
-                        wing,
+                        file_wing,
                         agent,
                         extract_mode,
                         source_mtime=source_mtime,
@@ -1302,7 +1466,9 @@ def _mine_convos_impl(
                 label = "memories" if extract_mode == "general" else "drawers"
                 type_counts = Counter(c.get(room_key, "general") for c in chunks)
                 types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
-                print(f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str})")
+                print(
+                    f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str}){wing_note}"
+                )
                 for t, n in type_counts.items():
                     room_counts[t] += n
                 total_drawers += len(chunks)
@@ -1318,7 +1484,7 @@ def _mine_convos_impl(
                 collection,
                 source_file,
                 chunks,
-                wing,
+                file_wing,
                 room,
                 agent,
                 extract_mode,
@@ -1338,8 +1504,9 @@ def _mine_convos_impl(
                 room_counts[r] += n
 
             total_drawers += drawers_added
+            wing_drawers[file_wing] += drawers_added
             files_mined += 1
-            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}")
+            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}{wing_note}")
             if limit > 0 and files_mined >= limit:
                 break
         except MINE_ABORTS:
@@ -1353,7 +1520,8 @@ def _mine_convos_impl(
         # Compute hallways before the FTS5 validation: the latter opens a direct sqlite
         # connection to the Chroma DB, which can invalidate the live collection handle on
         # some Chroma builds and make the hallway fetch fail.
-        _compute_hallways_for_wing_safe(wing, collection, total_drawers, config=palace_config)
+        for filed_wing, filed in wing_drawers.items():
+            _compute_hallways_for_wing_safe(filed_wing, collection, filed, config=palace_config)
         _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
     print(f"\n{'=' * 55}")

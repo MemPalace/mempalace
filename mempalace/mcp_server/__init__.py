@@ -144,6 +144,7 @@ from ..hallways import (  # noqa: E402
 from ..ids import ID_RECIPE, make_drawer_id_from_content  # noqa: E402
 from ..knowledge_graph import KnowledgeGraph, knowledge_graph_notice  # noqa: E402
 from ..logstream import LOGSTREAM_DB_FILENAME, Logstream  # noqa: E402
+from ..mcp_instructions import MCP_SERVER_INSTRUCTIONS, STORED_TEXT_RULE  # noqa: E402
 from ..metadata_types import BOOKKEEPING_WHERE, is_bookkeeping  # noqa: E402
 from ..mine_scope import network_request as _mine_network_request  # noqa: E402
 from ..palace_graph import (  # noqa: E402
@@ -158,6 +159,7 @@ from ..palace_graph import (  # noqa: E402
     traverse,
 )
 from ..query_sanitizer import sanitize_query, sanitizer_report  # noqa: E402
+from ..retention import REWRITTEN_KEY, is_mined  # noqa: E402
 from ..search_util import chroma_known_wings, known_wings  # noqa: E402
 from ..searcher import (  # noqa: E402
     SearchError,

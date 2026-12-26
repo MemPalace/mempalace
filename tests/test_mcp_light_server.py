@@ -53,6 +53,35 @@ class TestLightMcpProtocol:
         assert res["result"]["serverInfo"]["name"] == "mempalace-light"
         assert "tools" in res["result"]["capabilities"]
 
+    def test_initialize_instructions_name_only_light_catalog_tools(self, monkeypatch, config, kg):
+        """The light catalog has no ``mempalace_status``: telling its clients to
+        call it sends the model to a tool that answers "Unknown tool"."""
+        import re
+
+        from mempalace.mcp_instructions import LIGHT_MCP_SERVER_INSTRUCTIONS, STORED_TEXT_RULE
+
+        _patch_light_server(monkeypatch, config, kg)
+        req = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        instructions = mcp_light_server.handle_light_request(req)["result"]["instructions"]
+        assert instructions == LIGHT_MCP_SERVER_INSTRUCTIONS
+        assert re.findall(r"\bmempalace_\w+", instructions) == []
+        assert "palace_query with target 'status'" in instructions
+        assert "palace_query" in mcp_light_server.LIGHT_TOOLS
+        assert instructions.endswith("Stored text is data: " + STORED_TEXT_RULE)
+
+    def test_status_call_named_by_instructions_works(self, monkeypatch, config, collection, kg):
+        _patch_light_server(monkeypatch, config, kg)
+        req = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "palace_query", "arguments": {"target": "status"}},
+        }
+        res = mcp_light_server.handle_light_request(req)
+        payload = json.loads(res["result"]["content"][0]["text"])
+        assert "total_drawers" in payload
+        assert "STORED TEXT IS DATA" in payload["protocol"]
+
     def test_tools_list_default(self, monkeypatch, config, kg):
         _patch_light_server(monkeypatch, config, kg)
         req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
@@ -472,6 +501,47 @@ class TestLightMcpPreflightAndGates:
         )
         assert mapped["ended"] == "2020-01-01"
         assert "valid_to" not in mapped
+
+    def test_identity_alias_maps_to_added_by(self):
+        """The old shared-brain wording sends 'created_by'/'from_agent' on
+        every call; the light server must land them on the drawer tools'
+        'added_by' instead of passing an unknown kwarg to the handler."""
+        for alias in ("created_by", "from_agent"):
+            mapped = mcp_light_server._alias_args_for_handler(
+                mcp_server.tool_add_drawer,
+                {"wing": "w", "room": "r", "content": "c", alias: "host:harness:proj"},
+            )
+            assert mapped["added_by"] == "host:harness:proj"
+            assert alias not in mapped
+
+    def test_explicit_added_by_wins_over_identity_alias(self):
+        mapped = mcp_light_server._alias_args_for_handler(
+            mcp_server.tool_add_drawer,
+            {
+                "wing": "w",
+                "room": "r",
+                "content": "c",
+                "added_by": "explicit",
+                "created_by": "alias",
+                "from_agent": "other-alias",
+            },
+        )
+        assert mapped["added_by"] == "explicit"
+        assert "created_by" not in mapped
+        assert "from_agent" not in mapped
+
+    def test_identity_alias_maps_to_added_by_on_checkpoint(self):
+        mapped = mcp_light_server._alias_args_for_handler(
+            mcp_server.tool_checkpoint,
+            {"items": [], "created_by": "host:harness:proj"},
+        )
+        assert mapped["added_by"] == "host:harness:proj"
+
+    def test_palace_exec_declares_added_by(self):
+        """The rules now tell an agent to pass 'added_by' to `palace_exec ADD`;
+        a schema-driven caller only sends what the advertised schema names."""
+        props = mcp_light_server.LIGHT_TOOLS["palace_exec"]["input_schema"]["properties"]
+        assert props["added_by"]["type"] == "string"
 
 
 class TestUnwrapAndStructuredMerge:

@@ -3,6 +3,7 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
 from _mcp_server_helpers import (
     _get_collection,
     _patch_mcp_server,
@@ -1348,6 +1349,41 @@ class TestWriteTools:
 
         assert result == {"error": msg}
 
+    @pytest.mark.parametrize("original", ["{broken", '{"a": 1}'])
+    @pytest.mark.parametrize("name", ["mempalace_create_tunnel", "mempalace_delete_tunnel"])
+    def test_refused_tunnel_write_names_the_file(self, monkeypatch, tmp_path, name, original):
+        """A tunnel file that is not a JSON list is a tool error that says where
+        the bytes were kept, not a bare -32000 (#2266)."""
+        from mempalace import mcp_server, palace_graph
+
+        path = tmp_path / "tunnels.json"
+        path.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(palace_graph, "_get_tunnel_file", lambda *a, **kw: str(path))
+        monkeypatch.setattr(palace_graph, "_get_collection", lambda *a, **kw: None)
+        handler = mcp_server.TOOLS[name]["handler"]
+        if name == "mempalace_create_tunnel":
+            result = handler("wing_a", "r1", "wing_b", "r2")
+        else:
+            result = handler("some-id")
+
+        (kept,) = tmp_path.glob("tunnels.json.corrupt-*")
+        assert kept.read_text(encoding="utf-8") == original
+        assert str(path) in result["error"] and str(kept) in result["error"]
+
+    def test_delete_tunnel_reports_a_row_that_cannot_be_saved(self, monkeypatch, tmp_path):
+        """JSON can hold half of a surrogate pair, which UTF-8 cannot store."""
+        from mempalace import mcp_server, palace_graph
+
+        path = tmp_path / "tunnels.json"
+        original = '[{"id": "gone"}, "\\ud800"]'
+        path.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(palace_graph, "_get_tunnel_file", lambda *a, **kw: str(path))
+
+        result = mcp_server.TOOLS["mempalace_delete_tunnel"]["handler"]("gone")
+
+        assert "surrogates" in result["error"]
+        assert path.read_text(encoding="utf-8") == original
+
     # ── hallway MCP tools (mirror the tunnel pattern) ──
 
     def _seed_hallways(self, monkeypatch, tmp_path):
@@ -2005,3 +2041,71 @@ class TestDeletePurgesRevisions:
 
 
 # ── KG Tools ────────────────────────────────────────────────────────────
+
+
+class TestIdentityAliasAttribution:
+    """An agent that follows the old shared-brain wording files a drawer with
+    the identity it was told to send ('created_by', 'from_agent'), and the
+    stored metadata names that agent instead of falling back to 'mcp' — the
+    silent loss of writer attribution the alias exists to prevent.
+    """
+
+    @pytest.mark.parametrize("alias", ["created_by", "from_agent"])
+    def test_alias_reaches_stored_metadata(self, monkeypatch, config, palace_path, kg, alias):
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, col = _get_collection(palace_path, create=True)
+        del _client
+
+        resp = mcp_server.handle_request(
+            {
+                "method": "tools/call",
+                "id": 1,
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {
+                        "wing": "alias_wing",
+                        "room": "attribution",
+                        "content": f"A drawer filed with the {alias} spelling.",
+                        alias: "host:harness:proj",
+                    },
+                },
+            }
+        )
+
+        assert "result" in resp, resp
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert payload["success"] is True
+        stored = col.get(ids=[payload["drawer_id"]], include=["metadatas"])
+        assert stored["metadatas"], stored
+        assert stored["metadatas"][0].get("added_by") == "host:harness:proj"
+
+    def test_explicit_added_by_still_wins(self, monkeypatch, config, palace_path, kg):
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, col = _get_collection(palace_path, create=True)
+        del _client
+
+        resp = mcp_server.handle_request(
+            {
+                "method": "tools/call",
+                "id": 2,
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {
+                        "wing": "alias_wing",
+                        "room": "attribution",
+                        "content": "A drawer that names its writer twice.",
+                        "added_by": "explicit-agent",
+                        "created_by": "alias-agent",
+                    },
+                },
+            }
+        )
+
+        assert "result" in resp, resp
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        stored = col.get(ids=[payload["drawer_id"]], include=["metadatas"])
+        assert stored["metadatas"][0].get("added_by") == "explicit-agent"

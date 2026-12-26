@@ -1890,7 +1890,9 @@ def _serve_http(host: str, port: int) -> None:
                 capabilities=[
                     "mine_include_ignored",
                     "mine_include_subagents",
+                    "mine_keep_wing",
                     "search_cli_compatible",
+                    "search_cli_max_distance",
                     "search_lexical",
                     "list_drawers_recent",
                 ],
