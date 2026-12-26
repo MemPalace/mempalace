@@ -31,6 +31,8 @@ from .ids import (
 )
 from .normalize import (
     UnparsedCodexTranscriptError,
+    UnparsedKimiTranscriptError,
+    _kimi_time_iso,
     ink_length,
     normalize_conversations_with_mtime,
     recording_transforms,
@@ -179,6 +181,15 @@ CONVO_EXTENSIONS = {
 # produced 3.6k). Extends the generic SKIP_DIRS set for the convo scanner
 # only — project mining semantics are unchanged.
 CONVO_SKIP_DIRS = SKIP_DIRS | {"tool-results"}
+
+# Sidecar metadata that lives next to Kimi Code transcripts but is not itself
+# a conversation. Matched only under a ``.kimi-code`` path so a file with the
+# same name in another export is still mined:
+#   - ``state.json`` — per-session metadata (title, workDir, agents)
+#   - ``session_index.jsonl`` — top-level session index
+#   - ``media-originals/`` — pasted/attached images, never conversation text
+_KIMI_SKIP_FILES = {"state.json", "session_index.jsonl"}
+_KIMI_SKIP_DIRS = {"media-originals"}
 
 MIN_CHUNK_SIZE = 30
 CHUNK_SIZE = 800  # chars per drawer — align with miner.py
@@ -686,10 +697,13 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
     )
     files = []
     for root, dirs, filenames in scan_entries:
+        kimi_root = _is_kimi_code_path(Path(root))
         dirs[:] = [
             d
             for d in dirs
-            if d not in CONVO_SKIP_DIRS and (include_subagents or d.lower() != "subagents")
+            if d not in CONVO_SKIP_DIRS
+            and (include_subagents or d.lower() != "subagents")
+            and not (kimi_root and d in _KIMI_SKIP_DIRS)
         ]
         for filename in filenames:
             if filename.endswith(".meta.json"):
@@ -700,6 +714,8 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
                 and filename.endswith(".json")
                 and os.path.basename(root) == "workflows"
             ):
+                continue
+            if kimi_root and filename in _KIMI_SKIP_FILES:
                 continue
             filepath = Path(root) / filename
             if filepath.suffix.lower() in CONVO_EXTENSIONS:
@@ -781,17 +797,34 @@ def _date_chunks(chunks: list, exchange_times: list) -> None:
 
 def _source_timestamps(path: Path):
     """The valid line timestamps of a JSONL transcript, as written, in file order."""
+    saw_first = False
+    kimi = False
     with path.open(encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
+            is_first = not saw_first
+            saw_first = True
             try:
-                ts = json.loads(line).get("timestamp")
-            except (ValueError, TypeError, AttributeError):
+                entry = json.loads(line)
+            except (ValueError, TypeError):
                 continue
+            if is_first:
+                kimi = (
+                    isinstance(entry, dict)
+                    and entry.get("type") == "metadata"
+                    and "protocol_version" in entry
+                )
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("timestamp")
             if parse_timestamp(ts) is not None:
                 yield ts
+            elif kimi:
+                kimi_ts = _kimi_time_iso(entry.get("time"))
+                if kimi_ts is not None:
+                    yield kimi_ts
 
 
 def _extract_authored_at(filepath):
@@ -801,7 +834,9 @@ def _extract_authored_at(filepath):
     could not date by exchange.
 
     Both Claude Code and Codex JSONL transcripts carry a top-level ISO-8601
-    ``timestamp`` on each line. We take the max so ``authored_at`` reflects when the
+    ``timestamp`` on each line. Kimi Code ``wire.jsonl`` carries epoch-millis
+    ``time`` instead, but only after a ``metadata`` header with
+    ``protocol_version``. We take the max so ``authored_at`` reflects when the
     content was actually written, independent of when it was mined (``filed_at``).
     This restores chronology: a session from days ago keeps its real date even when
     re-mined today, instead of every drawer collapsing to ingest time. Returns None
@@ -999,6 +1034,8 @@ def _is_ai_tool_path(path: Path) -> bool:
     or `.codex-archive` do NOT match):
       - any segment ``.codex`` (Codex CLI sessions / archives)
       - any segment ``.gemini`` (Gemini CLI sessions under ~/.gemini/tmp/...)
+      - any segment ``.kimi-code`` (Kimi Code CLI sessions under
+        ~/.kimi-code/sessions/...)
       - the consecutive segment pair ``.claude/projects`` (Claude Code).
         ``.claude`` alone is NOT matched — that is the settings/config dir,
         not a conversation source.
@@ -1015,10 +1052,20 @@ def _is_ai_tool_path(path: Path) -> bool:
         return True
     if ".gemini" in parts:
         return True
+    if ".kimi-code" in parts:
+        return True
     for i in range(len(parts) - 1):
         if parts[i] == ".claude" and parts[i + 1] == "projects":
             return True
     return False
+
+
+def _is_kimi_code_path(path: Path) -> bool:
+    """True when ``path`` lives under a ``.kimi-code`` directory."""
+    try:
+        return ".kimi-code" in path.resolve().parts
+    except (OSError, RuntimeError):
+        return ".kimi-code" in path.parts
 
 
 def _is_unchanged_since_last_mine(source_file: str, mined_fingerprints: dict) -> bool:
@@ -1220,7 +1267,7 @@ def _normalize_convo_conversations(
             str(filepath), source_metadata=source_metadata
         )
         conversations = [c for c in conversations if c]
-    except (OSError, UnparsedCodexTranscriptError) as exc:
+    except (OSError, UnparsedCodexTranscriptError, UnparsedKimiTranscriptError) as exc:
         # No verified snapshot was read. Keep retrying, including size-limit
         # failures: a later pass can succeed after permissions or limits change
         # even when the source metadata has not changed. Never mark it as filed.

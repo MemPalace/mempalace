@@ -1,7 +1,8 @@
 # Authored dates and search-result provenance
 
-Conversation transcripts carry a per-line ISO-8601 `timestamp` (both Claude Code and
-Codex JSONL). The miner records the most recent one of each exchange (a user message and
+Conversation transcripts carry a per-line timestamp: ISO-8601 `timestamp` on Claude Code,
+Codex, Gemini CLI, and Pi JSONL, and epoch-millis `time` on Kimi Code `wire.jsonl` after a
+`metadata` header with `protocol_version`. The miner records the most recent one of each exchange (a user message and
 everything up to the next one) as the **`authored_at`** of that exchange's drawers, so a
 session that spans several days keeps the date of each part. Where transcript timestamps
 are available, this records a source timestamp rather than the time the transcript was

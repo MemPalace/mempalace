@@ -1295,6 +1295,83 @@ class TestExtractAuthoredAt:
         f.write_text('{"timestamp": 1}\n{"timestamp": false}\n')
         assert _extract_authored_at(f) is None
 
+    def test_kimi_epoch_millis_time(self, tmp_path):
+        """Kimi Code wire.jsonl uses epoch-millis ``time`` after a metadata header."""
+        f = tmp_path / "wire.jsonl"
+        f.write_text(
+            '{"type": "metadata", "protocol_version": "1.4", "created_at": 1786085292006}\n'
+            '{"type": "turn.prompt", "time": 1786085292006}\n'
+            '{"type": "context.append_loop_event", "time": 1786085400000}\n'
+        )
+        result = _extract_authored_at(f)
+        assert result is not None
+        assert result.startswith("2026-")
+        assert result.endswith("+00:00")
+
+    def test_kimi_seconds_time_without_header_is_ignored(self, tmp_path):
+        """A non-Kimi JSONL ``time`` in seconds must not become a 1970 date."""
+        f = tmp_path / "session.jsonl"
+        f.write_text('{"type": "user", "time": 1786085292}\n')
+        assert _extract_authored_at(f) is None
+
+    def test_kimi_nanosecond_time_does_not_raise(self, tmp_path):
+        f = tmp_path / "wire.jsonl"
+        f.write_text(
+            '{"type": "metadata", "protocol_version": "1.4"}\n'
+            '{"type": "turn.prompt", "time": 1786085292006000000}\n'
+        )
+        assert _extract_authored_at(f) is None
+
+    def test_kimi_bool_time_is_ignored(self, tmp_path):
+        """A boolean ``time`` value must not be treated as epoch millis."""
+        f = tmp_path / "wire.jsonl"
+        f.write_text(
+            '{"type": "metadata", "protocol_version": "1.4"}\n'
+            '{"type": "turn.prompt", "time": true}\n'
+        )
+        assert _extract_authored_at(f) is None
+
+    def test_kimi_unconvertible_time_does_not_drop_valid_millis(self, tmp_path):
+        f = tmp_path / "wire.jsonl"
+        f.write_text(
+            '{"type": "metadata", "protocol_version": "1.4"}\n'
+            '{"type": "turn.prompt", "time": 1786085292006}\n'
+            '{"type": "context.append_loop_event", "time": 1786085292006000000}\n'
+        )
+        result = _extract_authored_at(f)
+        assert result is not None
+        assert result.startswith("2026-")
+        assert result.endswith("+00:00")
+
+
+def test_scan_convos_skips_kimi_sidecars_only_under_kimi_code(tmp_path):
+    kimi_root = tmp_path / ".kimi-code" / "sessions" / "wd_demo"
+    kimi_root.mkdir(parents=True)
+    (kimi_root / "state.json").write_text("{}", encoding="utf-8")
+    (kimi_root / "session_index.jsonl").write_text("{}\n", encoding="utf-8")
+    media = kimi_root / "media-originals"
+    media.mkdir()
+    (media / "paste.jsonl").write_text("{}\n", encoding="utf-8")
+    wire = kimi_root / "wire.jsonl"
+    wire.write_text("{}\n", encoding="utf-8")
+
+    other = tmp_path / "export"
+    other.mkdir()
+    (other / "state.json").write_text("{}", encoding="utf-8")
+    (other / "session_index.jsonl").write_text("{}\n", encoding="utf-8")
+    other_media = other / "media-originals"
+    other_media.mkdir()
+    (other_media / "paste.jsonl").write_text("{}\n", encoding="utf-8")
+
+    found = {path.resolve() for path in scan_convos(str(tmp_path))}
+    assert wire.resolve() in found
+    assert (kimi_root / "state.json").resolve() not in found
+    assert (kimi_root / "session_index.jsonl").resolve() not in found
+    assert (media / "paste.jsonl").resolve() not in found
+    assert (other / "state.json").resolve() in found
+    assert (other / "session_index.jsonl").resolve() in found
+    assert (other_media / "paste.jsonl").resolve() in found
+
 
 def test_scan_convos_accepts_one_file_without_scanning_siblings(
     tmp_path,

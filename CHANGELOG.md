@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Features
+
+- **Kimi Code CLI session import.** `mempalace mine ~/.kimi-code/sessions --mode convos` now parses Kimi Code `wire.jsonl` transcripts. The parser reads the event stream (user turns from `turn.prompt` / `context.append_message` filtered to `origin.kind == "user"`, assistant replies from `content.part` text parts or protocol 1.0 assistant `append_message` rows), filters out injection / system-trigger chrome, and dedupes the prompt-vs-message double record. A recognized wire that is still incomplete is left for a later pass instead of being stored as raw JSON. (#2180)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
