@@ -638,10 +638,10 @@ def test_save_hook_returns_before_slow_version_probe(tmp_path: Path) -> None:
     """The hook must return immediately even if `--version` is slow.
 
     Proves the probe was moved off the foreground. We point
-    MEMPAL_PYTHON at a stub that sleeps for 3s on any `-m mempalace`
-    invocation. If the probe still ran in the foreground the hook
-    would block ~3s; with the probe backgrounded it returns in well
-    under a second.
+    MEMPAL_PYTHON at a stub that stalls up to 3s on any `-m mempalace`
+    invocation, waiting for the test to release it. If the probe still
+    ran in the foreground the hook would block ~3s; with the probe
+    backgrounded it returns in well under a second.
     """
     import time
 
@@ -651,12 +651,19 @@ def test_save_hook_returns_before_slow_version_probe(tmp_path: Path) -> None:
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     stub = tmp_path / "slow_python"
+    release = tmp_path / "release"
     stub.write_text(
         "#!/bin/sh\n"
-        "# Stub python: any mempalace launch sleeps 3s, simulating a\n"
-        "# heavy cold-start import. Everything else proxies to python3.\n"
+        "# Stub python: any mempalace launch simulates a heavy cold-start\n"
+        "# import by waiting for the test to touch `release` (or up to 3s),\n"
+        "# then exits non-zero so `mine` is skipped. Everything else proxies\n"
+        "# to python3. File-based signalling avoids pids, signals and /proc,\n"
+        "# so cleanup works on any POSIX platform including macOS.\n"
         'case "$*" in\n'
-        '    *"run_module(\\"mempalace\\""*) sleep 3; exit 0 ;;\n'
+        f'    *"run_module(\\"mempalace\\""*)\n'
+        "        n=0\n"
+        f'        while [ ! -e "{release}" ] && [ "$n" -lt 30 ]; do sleep 0.1; n=$((n + 1)); done\n'
+        "        exit 1 ;;\n"
         '    *) exec /usr/bin/env python3 "$@" ;;\n'
         "esac\n",
         encoding="utf-8",
@@ -672,12 +679,22 @@ def test_save_hook_returns_before_slow_version_probe(tmp_path: Path) -> None:
         timeout=10.0,
     )
     elapsed = time.monotonic() - start
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "{}"
-    assert elapsed < 2.0, (
-        f"save hook took {elapsed:.2f}s with a 3s --version probe; the probe "
-        f"is still running in the foreground instead of the background subshell."
-    )
+    try:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "{}"
+        assert elapsed < 2.0, (
+            f"save hook took {elapsed:.2f}s with a 3s --version probe; the probe "
+            f"is still running in the foreground instead of the background subshell."
+        )
+    finally:
+        # Release the slow stand-in this test planted (issue #2921): touching
+        # the release file ends its wait loop, it exits non-zero so `mine` is
+        # skipped and the pending marker is removed. No signals, pids or /proc
+        # are involved, so nothing is left running on any POSIX platform.
+        release.touch()
+        deadline = time.monotonic() + 5.0
+        while list(state.glob("antigravity_pending_*")) and time.monotonic() < deadline:
+            time.sleep(0.05)
 
 
 def test_save_hook_counter_write_is_atomic(tmp_path: Path) -> None:
