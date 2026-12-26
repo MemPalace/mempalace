@@ -19,16 +19,17 @@ Supported:
 No API key. No internet. Everything local.
 """
 
+import io
 import json
 import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterable, Optional, Tuple
 
-from ._source_state import SourceChangedDuringReadError
-from .fsio import read_source_text
+from ._source_state import SourceChangedDuringReadError, source_fingerprint
+from .fsio import open_source_file, read_source_text
 from .timeutil import later_timestamp
 
 
@@ -183,11 +184,127 @@ def _read_transcript_file_with_mtime(
     return text, mtime
 
 
+class _LimitedTranscript(io.FileIO):
+    """Cap bytes before decoding, even when a growing line has no newline."""
+
+    def readinto(self, buffer):
+        remaining = _MAX_TRANSCRIPT_BYTES - self.tell()
+        count = super().readinto(memoryview(buffer)[: remaining + 1])
+        if count > remaining:
+            raise OSError(f"file too large (exceeds {_MAX_TRANSCRIPT_BYTES} bytes)")
+        return count
+
+
+@contextmanager
+def _open_jsonl_lines(filepath: str):
+    """Open validated UTF-8 JSONL with the mtime from the initial fstat."""
+    try:
+        fd, st = open_source_file(filepath)
+    except OSError as exc:
+        raise IOError(f"Could not read {filepath}: {exc}") from exc
+    with io.BufferedReader(_LimitedTranscript(fd, "rb")) as raw:
+        if st.st_size > _MAX_TRANSCRIPT_BYTES:
+            raise IOError(
+                f"Could not read {filepath}: file too large ({st.st_size // (1024 * 1024)} MB)"
+            )
+        bom = raw.read(3) == b"\xef\xbb\xbf"
+        raw.seek(0)
+        with io.TextIOWrapper(raw, encoding="utf-8-sig", errors="strict", newline=None) as lines:
+            yield lines, st, ("utf-8-sig" if bom else "utf-8")
+
+
+def _detect_jsonl_line_parser(lines: Iterable[str]):
+    """Select an existing parser from at most the first 1,000 records."""
+    for index, raw_line in enumerate(lines):
+        if index >= 1000:
+            break
+        try:
+            entry = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind == "session_meta":
+            return _try_codex_jsonl_lines
+        if kind == "session_metadata":
+            return _try_gemini_jsonl_lines
+        if kind == "session" and "version" in entry:
+            return _try_pi_jsonl_lines
+        if kind in ("human", "user", "assistant") and isinstance(entry.get("message"), dict):
+            return _try_claude_code_jsonl_lines
+    return None
+
+
+_PROMPT_MARKER_THRESHOLD = 3
+
+
+class _AlreadyNormalized(Exception):
+    """The apparent JSONL records are examples in an existing transcript."""
+
+
+def _guard_jsonl_lines(lines: Iterable[str]):
+    """Check the whole parser pass, including markers after the detection window."""
+    prompts = 0
+    for line in lines:
+        if line.lstrip().startswith(">"):
+            prompts += 1
+            if prompts >= _PROMPT_MARKER_THRESHOLD:
+                # Abort before the parser publishes transforms or exchange times.
+                raise _AlreadyNormalized
+        yield line
+
+
+def _try_normalize_jsonl_file(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Optional[Tuple[str, float, str]]:
+    """Stream known UTF-8 JSONL; use the original lossless reader otherwise."""
+    with _open_jsonl_lines(filepath) as (lines, st, encoding):
+        try:
+            parser = _detect_jsonl_line_parser(lines)
+            if parser is None:
+                return None
+            lines.seek(0)
+            normalized = _attempt(parser, _guard_jsonl_lines(lines))
+            if not normalized and parser is _try_codex_jsonl_lines:
+                # A session_meta header alone can precede Claude messages.
+                lines.seek(0)
+                normalized = _attempt(_try_claude_code_jsonl_lines, _guard_jsonl_lines(lines))
+                if not normalized:
+                    raise UnparsedCodexTranscriptError(
+                        "Codex rollout contains no complete supported conversation; "
+                        "refusing raw JSON fallback"
+                    )
+            if not normalized:
+                return None
+        except (_AlreadyNormalized, UnicodeDecodeError):
+            return None
+        except UnparsedCodexTranscriptError:
+            raise
+        except ValueError:
+            # Let the normal reader verify and stamp permanent parse failures.
+            return None
+        fingerprint = source_fingerprint(st)
+        if source_fingerprint(os.fstat(lines.fileno())) != fingerprint:
+            raise SourceChangedDuringReadError(f"Source changed while reading {filepath}")
+        if source_metadata is not None:
+            source_metadata.update(source_mtime=st.st_mtime, source_fingerprint=fingerprint)
+    run = _NORMALIZE_RUN.get()
+    if run is not None:
+        run.encoding = encoding
+    return normalized, st.st_mtime, encoding
+
+
 def normalize(filepath: str) -> str:
     """
     Load a file and normalize to transcript format if it's a chat export.
     Plain text files pass through unchanged.
     """
+    if Path(filepath).suffix.lower() == ".jsonl":
+        streamed = _try_normalize_jsonl_file(filepath)
+        if streamed is not None:
+            return streamed[0]
+
     content = _read_transcript_file(filepath)
 
     if not content.strip():
@@ -204,7 +321,7 @@ def normalize(filepath: str) -> str:
 
     # Already has > markers — pass through unchanged.
     lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+    if sum(1 for line in lines if line.lstrip().startswith(">")) >= _PROMPT_MARKER_THRESHOLD:
         return content
 
     # Try JSON normalization. strip_noise is applied inside the Claude Code
@@ -234,6 +351,10 @@ def normalize_conversations_with_mtime(
     filepath: str, *, source_metadata: Optional[dict] = None
 ) -> Tuple[list, float]:
     """``normalize_conversations`` plus the mtime of the bytes it read."""
+    if Path(filepath).suffix.lower() == ".jsonl":
+        streamed = _try_normalize_jsonl_file(filepath, source_metadata=source_metadata)
+        if streamed is not None:
+            return [streamed[0]], streamed[1]
     content, mtime = _read_transcript_file_with_mtime(filepath, source_metadata=source_metadata)
     return _split_conversations(content, filepath), mtime
 
@@ -253,7 +374,7 @@ def _split_conversations(content: str, filepath: str) -> list:
             return [normalized]
 
     lines = content.split("\n")
-    if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
+    if sum(1 for line in lines if line.lstrip().startswith(">")) >= _PROMPT_MARKER_THRESHOLD:
         return [content]
 
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
@@ -413,11 +534,18 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
 
 def _try_claude_code_jsonl(content: str) -> Optional[str]:
     """Claude Code JSONL sessions."""
-    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    return _try_claude_code_jsonl_lines(content.split("\n"))
+
+
+def _try_claude_code_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
+    """Consume recognized JSONL incrementally."""
     messages = []
     tool_use_map = {}  # tool_use_id → tool_name
 
-    for line in lines:
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -499,12 +627,19 @@ def _try_codex_jsonl(content: str) -> Optional[str]:
     Codex's reviewer, which is handed whole transcripts of other sessions,
     so none of them are the user's words.
     """
-    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    return _try_codex_jsonl_lines(content.split("\n"))
+
+
+def _try_codex_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
+    """Consume recognized JSONL incrementally."""
     messages = []
     response_messages = []
     has_session_meta = False
     is_subagent = False
-    for line in lines:
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -649,10 +784,17 @@ def _try_gemini_jsonl(content: str) -> Optional[str]:
     single message's content array are concatenated in order with nothing
     between them, as Gemini's own clients read a message.
     """
-    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    return _try_gemini_jsonl_lines(content.split("\n"))
+
+
+def _try_gemini_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
+    """Consume recognized JSONL incrementally."""
     messages = []
     has_session_metadata = False
-    for line in lines:
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -711,10 +853,17 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
 
     Format documented at github.com/badlogic/pi-mono session.md.
     """
-    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    return _try_pi_jsonl_lines(content.split("\n"))
+
+
+def _try_pi_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
+    """Consume recognized JSONL incrementally."""
     messages = []
     has_session_header = False
-    for line in lines:
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
