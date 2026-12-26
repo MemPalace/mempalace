@@ -1420,11 +1420,25 @@ def _held_checkpoint_path(session_id: str) -> Path:
     return STATE_DIR / f"{session_id}_held_checkpoint"
 
 
-def _remember_held_checkpoint(session_id: str, job_id: str, exchange_count: int) -> None:
+def _acknowledge_checkpoint(messages_folded: int) -> None:
+    """Write the ack that ``mempalace_memories_filed_away`` reads."""
+    try:
+        (STATE_DIR / "last_checkpoint").write_text(
+            json.dumps({"msgs": messages_folded, "ts": utc_now_iso()}), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _remember_held_checkpoint(
+    session_id: str, job_id: str, exchange_count: int, messages_folded: int, toast: bool
+) -> None:
     """Note the diary job a Stop stopped waiting for, so the next Stop can look it up."""
     record = {
         "job_id": job_id,
         "exchange_count": exchange_count,
+        "messages_folded": messages_folded,
+        "toast": bool(toast),
         "palace_path": MempalaceConfig().palace_path,
     }
     try:
@@ -1445,6 +1459,7 @@ def _held_checkpoint_exchange(session_id: str) -> int:
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         job_id, exchange_count = str(record["job_id"]), int(record["exchange_count"])
+        messages_folded, toast = int(record["messages_folded"]), record["toast"]
         palace_path = record["palace_path"]
     except (OSError, ValueError, KeyError, TypeError):
         return 0
@@ -1476,6 +1491,9 @@ def _held_checkpoint_exchange(session_id: str) -> int:
             )
         except OSError:
             pass
+        _acknowledge_checkpoint(messages_folded)
+        if toast:
+            _desktop_toast(f"Checkpoint saved - {messages_folded} messages archived")
         return exchange_count
     error = result.get("error") if isinstance(result, dict) else None
     _log(f"Daemon diary checkpoint failed: {error or job.get('error') or 'invalid result'}")
@@ -1583,14 +1601,7 @@ def _save_diary_direct(
                 and result.get("success") is True
             ):
                 _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
-                try:
-                    ack_file = STATE_DIR / "last_checkpoint"
-                    ack_file.write_text(
-                        json.dumps({"msgs": len(messages), "ts": utc_now_iso()}),
-                        encoding="utf-8",
-                    )
-                except OSError:
-                    pass
+                _acknowledge_checkpoint(len(messages))
                 if toast:
                     _desktop_toast(f"Checkpoint saved - {len(messages)} messages archived")
                 return {"drawers_filed": 1, "messages_folded": len(messages), "themes": themes}
@@ -2084,7 +2095,9 @@ def hook_stop(data: dict, harness: str):
                     )
                 held_job = result.get("held_job")
                 if held_job:
-                    _remember_held_checkpoint(session_id, held_job, exchange_count)
+                    _remember_held_checkpoint(
+                        session_id, held_job, exchange_count, result["messages_folded"], toast
+                    )
                 queued = result.get("checkpoint_queued", False)
                 if result.get("checkpoint_in_flight"):
                     # That child runs the transcript and project mines itself

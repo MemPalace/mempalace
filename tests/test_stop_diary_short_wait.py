@@ -68,6 +68,7 @@ class _Session:
         self.tmp_path, self.state, self.monkeypatch = tmp_path, state, monkeypatch
         self.transcript = tmp_path / "session.jsonl"
         self.daemons: dict[str, _LocalDaemon] = {}
+        self.toasts: list[str] = []
         self.use("palace")
 
     def use(self, name):
@@ -82,7 +83,7 @@ class _Session:
         class Config:
             hooks_auto_save = True
             hook_silent_save = True
-            hook_desktop_toast = False
+            hook_desktop_toast = True
             hook_use_daemon = True
             palace_path = self.palace
 
@@ -93,6 +94,7 @@ class _Session:
             patch("mempalace.daemon.get_client_if_running", return_value=self.daemon),
             patch("mempalace.hooks_cli._ingest_transcript"),
             patch("mempalace.hooks_cli._maybe_auto_ingest"),
+            patch("mempalace.hooks_cli._desktop_toast", self.toasts.append),
             patch("mempalace.hooks_cli._output") as output,
         ):
             yield output
@@ -157,11 +159,16 @@ def test_one_checkpoint_per_interval_while_the_daemon_is_busy(session):
     assert session.filed() == [SAVE_INTERVAL, 2 * SAVE_INTERVAL]
 
 
-def test_job_filed_after_the_wait_moves_the_save_marker(session):
+def test_job_filed_after_the_wait_is_acknowledged_and_moves_the_save_marker(session):
     session.stop(SAVE_INTERVAL)
+    assert not (session.state / "last_checkpoint").exists() and session.toasts == []
     session.daemon.run_queued()
     session.daemon.slow = False
-    for messages in range(SAVE_INTERVAL + 1, 2 * SAVE_INTERVAL + 1):
+    session.stop(SAVE_INTERVAL + 1)
+    ack = json.loads((session.state / "last_checkpoint").read_text(encoding="utf-8"))
+    assert ack["msgs"] == SAVE_INTERVAL
+    assert session.toasts == [f"Checkpoint saved - {SAVE_INTERVAL} messages archived"]
+    for messages in range(SAVE_INTERVAL + 2, 2 * SAVE_INTERVAL + 1):
         session.stop(messages)
 
     assert session.filed() == [SAVE_INTERVAL, 2 * SAVE_INTERVAL]
