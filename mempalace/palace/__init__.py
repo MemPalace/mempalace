@@ -77,6 +77,7 @@ SKIP_DIRS = {
     "htmlcov",
     "target",
     ".worktrees",
+    ".pnpm-store",
 }
 
 _DEFAULT_BACKEND = get_backend("chroma")
