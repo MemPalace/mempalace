@@ -2630,6 +2630,7 @@ def test_ingest_transcript_daemon_opt_in_submits_job(tmp_path):
     assert payload["source"] == str(transcript.resolve())
     assert payload["mode"] == "convos"
     assert payload["wing"] == "sessions"
+    assert payload["keep_wing"] is True
 
 
 def test_ingest_transcript_skips_when_target_running(tmp_path):
@@ -2650,6 +2651,7 @@ def test_ingest_transcript_skips_when_target_running(tmp_path):
                     str(transcript.resolve()),
                     "--mode",
                     "convos",
+                    "--keep-wing",
                     "--wing",
                     "sessions",
                 ]
@@ -3052,6 +3054,8 @@ def test_precompact_mines_only_active_transcript(tmp_path, monkeypatch):
     assert str(transcript.resolve()) in cmd
     assert cmd[cmd.index("--mode") + 1] == "convos"
     assert cmd[cmd.index("--wing") + 1] == "sessions"
+    # A derived wing: a session filed elsewhere stays there.
+    assert "--keep-wing" in cmd
 
 
 # --- run_hook ---

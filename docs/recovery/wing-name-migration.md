@@ -44,16 +44,26 @@ mempalace migrate-wings --yes     # no prompt
 - Re-keys the `wing` **metadata field** on drawers and closets to the normalized
   form, merging collisions into the existing wing.
 - Re-keys the `topics_by_wing` registry (merging topic lists on collision).
+- Moves hallways and tunnel endpoints to the new names. If that step fails, the
+  rename map stays in `wing-name-migration.pending.json` in the palace and the
+  next run finishes it.
 
 ## What it leaves alone
 
-- **Drawer/closet IDs** are untouched. The wing in an ID (`drawer_<wing>_…`) is
-  an opaque prefix that is never decoded back into a wing, so leaving it keeps
-  closet `→drawer_id` pointers valid and lets future mining still skip
-  already-mined files (no duplicates). The verbatim drawer content is never
-  read or rewritten.
-- **Tunnels** already normalize wing names at read time, so they resolve under
-  the new name without a rewrite.
+- **Drawer/closet IDs** are untouched, so closet `→drawer_id` pointers stay
+  valid. The verbatim drawer content is never read or rewritten.
+
+## Mining afterwards
+
+A source that did not change is skipped, whichever wing its drawers are in now.
+When it did change, what happens depends on the wing the mine files to:
+
+- **The new name** (the usual case): the source is filed again under it and its
+  migrated drawers are replaced, so nothing is stored twice.
+- **The old name**, for example a `wing: acme-app` still in `mempalace.yaml`:
+  the migrated drawers stay in the new wing with their text kept up to date, and
+  only text that is new in the source is filed under the old name. Correct the
+  name in `mempalace.yaml` to have everything in one wing again.
 
 ## Notes
 

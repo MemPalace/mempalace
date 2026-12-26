@@ -85,6 +85,12 @@ def parse_timestamp(value) -> Optional[datetime]:
         return None
 
 
+def later_timestamp(first, second) -> Optional[str]:
+    """The later of two source timestamps, as written; None when neither is valid."""
+    valid = [value for value in (first, second) if parse_timestamp(value) is not None]
+    return max(valid, key=parse_timestamp, default=None)
+
+
 def recency_key(value) -> tuple:
     """Sort key for newest-first order (``reverse=True``) on a stored timestamp.
 

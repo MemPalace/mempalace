@@ -3,7 +3,8 @@
 The write-ahead log redacts content. This log lives in the palace directory,
 the same privacy domain as the drawers, and keeps the verbatim document
 ``update_drawer`` is about to replace, and the conversation and diary text a
-re-mine is about to replace or remove (``write_file_drawers``). Nothing caps
+re-mine is about to replace or remove, as well as that of a drawer someone
+moved to another wing or room (``write_file_drawers``). Nothing caps
 the file. Deleting a drawer removes its revisions too, except the re-mine
 history of its position, which goes when its source is deleted
 (``purge_drawer_revisions``).
