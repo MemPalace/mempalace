@@ -300,6 +300,21 @@ Wings are auto-detected during `mempalace init` from:
 - Detected people in file content → person wings
 - Explicit `--wing` flag on mine commands
 
+### `clone_aliases.json`
+
+Hooks file a linked git worktree's session under its main checkout's wing on their own. Separate clones of one repo (`joy-web`, `joy-web-3`) share no git history on disk, so each gets its own wing unless you pool them in `~/.mempalace/clone_aliases.json`:
+
+```json
+{
+  "aliases": {
+    "joy-web*": "joy_web",
+    "legacy-api": "api"
+  }
+}
+```
+
+A key ending in `*` matches the stem itself or the stem followed by `-` or `_` (`joy-web*` matches `joy-web-3` but not `joy-website`). An exact key beats a prefix, and the longest prefix wins. The map applies to the hooks' session wing after worktree resolution, so a worktree of `joy-web-3` lands in `joy_web` too.
+
 ## Identity
 
 Located at `~/.mempalace/identity.txt`. Plain text. Becomes Layer 0 — loaded every session.
