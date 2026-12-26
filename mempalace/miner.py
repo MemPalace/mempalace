@@ -161,6 +161,7 @@ READABLE_EXTENSIONS = {
     ".hpp",
     ".cc",
     ".cxx",
+    ".hh",
     ".inl",
     # C# / .NET
     ".cs",
