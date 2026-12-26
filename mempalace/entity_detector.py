@@ -312,6 +312,9 @@ SKIP_DIRS = {
     ".terraform",
     "vendor",
     "target",
+    "Pods",
+    ".build",
+    "DerivedData",
 }
 
 # Files whose content is boilerplate prose — poisons entity detection.

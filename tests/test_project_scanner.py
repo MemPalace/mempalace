@@ -293,6 +293,13 @@ def test_find_git_repos_detects_git_file_markers(tmp_path):
     assert sub in repos
 
 
+def test_find_git_repos_skips_dependency_checkouts(tmp_path):
+    """Swift packages and pods are cloned with their own .git."""
+    for parent in ("DerivedData/App/SourcePackages/checkouts", ".build/checkouts", "Pods"):
+        (tmp_path / parent / "Dep" / ".git").mkdir(parents=True)
+    assert find_git_repos(tmp_path) == []
+
+
 def test_find_git_repos_empty_dir(tmp_path):
     assert find_git_repos(tmp_path) == []
 

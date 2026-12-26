@@ -146,6 +146,23 @@ def test_detect_rooms_from_folders_skips_git(tmp_path):
     assert "node_modules" not in room_names
 
 
+BUILD_DIRS = ["target", "Pods", ".build", "DerivedData"]
+
+
+def test_detect_rooms_from_folders_skips_build_dirs(tmp_path):
+    for name in BUILD_DIRS:
+        (tmp_path / name / "docs").mkdir(parents=True)
+    assert [r["name"] for r in detect_rooms_from_folders(str(tmp_path))] == ["general"]
+
+
+def test_detect_rooms_from_files_skips_build_dirs(tmp_path):
+    for name in BUILD_DIRS:
+        (tmp_path / name).mkdir()
+        for i in range(3):
+            (tmp_path / name / f"test_{i}.py").write_text("x")
+    assert [r["name"] for r in detect_rooms_from_files(str(tmp_path))] == ["general"]
+
+
 def test_detect_rooms_from_folders_nested_dirs(tmp_path):
     src = tmp_path / "src"
     src.mkdir()

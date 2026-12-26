@@ -852,6 +852,20 @@ def test_scan_project_skips_dot_worktrees_without_gitignore():
         shutil.rmtree(tmpdir)
 
 
+@pytest.mark.parametrize("dirname", ["target", "Pods", ".build", "DerivedData"])
+def test_scan_project_skips_rust_swift_and_xcode_build_dirs(tmp_path, dirname):
+    # Pruned without any .gitignore; naming the directory still includes it.
+    project = tmp_path.resolve()
+    write_file(project / "main.swift", "print(1)\n" * 20)
+    write_file(project / "ios" / dirname / "Dep" / "README.md", "dependency docs\n" * 20)
+
+    assert scanned_files(project, respect_gitignore=False) == ["main.swift"]
+    assert scanned_files(project, include_ignored=[f"ios/{dirname}"]) == [
+        f"ios/{dirname}/Dep/README.md",
+        "main.swift",
+    ]
+
+
 def test_scan_project_skips_claude_worktrees_layout():
     # #2599: the Claude Code worktree layout <project>/.claude/worktrees/<wt>
     # must not be mined. A bare name-based skip (e.g. "skip any dir named
