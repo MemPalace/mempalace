@@ -3777,7 +3777,13 @@ def test_transcript_skip_cwd_absent_mines_as_before(tmp_path, monkeypatch, hooks
 
 
 @pytest.mark.parametrize(
-    "entry, warning", [("(", "invalid hooks.transcript_skip_cwd regex"), (7, "is not a string")]
+    "entry, warning",
+    [
+        ("(", "invalid hooks.transcript_skip_cwd regex"),
+        ("a{4294967295}", "invalid hooks.transcript_skip_cwd regex"),
+        ("(?a)(?u)x", "invalid hooks.transcript_skip_cwd regex"),
+        (7, "is not a string"),
+    ],
 )
 def test_transcript_skip_cwd_bad_entry_is_logged_and_the_rest_still_applies(
     tmp_path, monkeypatch, entry, warning
@@ -3805,3 +3811,28 @@ def test_transcript_skip_cwd_matches_raw_cwd_of_a_linked_worktree(tmp_path, monk
     spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_SCRATCH, str(wt))
     assert spawned == []
     assert any("hooks.transcript_skip_cwd" in ln for ln in logs)
+
+
+def test_transcript_skip_cwd_rule_the_locale_cannot_encode_is_logged(tmp_path, monkeypatch):
+    # A legacy Windows code page has no "\u0142"; the log must not take the hook down.
+    from mempalace import hooks_cli
+
+    real_open = open
+
+    def open_as_ascii_locale(file, mode="r", *args, **kwargs):
+        if "b" not in mode:
+            kwargs.setdefault("encoding", "ascii")
+        return real_open(file, mode, *args, **kwargs)
+
+    write_log = hooks_cli._log
+    with (
+        patch.object(hooks_cli, "STATE_DIR", tmp_path),
+        patch.object(hooks_cli, "_palace_root_exists", return_value=True),
+        patch.object(hooks_cli, "open", open_as_ascii_locale, create=True),
+    ):
+        _, logs = _ingest_with_hooks_config(
+            tmp_path, monkeypatch, {"transcript_skip_cwd": ["/ma\u0142y$"]}, "D:/ma\u0142y"
+        )
+        for line in logs:
+            write_log(line)
+    assert "/ma\u0142y$" in (tmp_path / "hook.log").read_text(encoding="utf-8")

@@ -369,7 +369,7 @@ def _log(message: str):
         log_path = STATE_DIR / "hook.log"
         is_new = not log_path.exists()
         timestamp = datetime.now().strftime("%H:%M:%S")
-        with open(log_path, "a") as f:
+        with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(f"[{timestamp}] {message}\n")
         if is_new:
             try:
@@ -1571,8 +1571,10 @@ def _transcript_skip_rule(path: Path, config) -> Optional[str]:
         try:
             if any(re.search(pattern, c) for c in cwds):
                 return f"hooks.transcript_skip_cwd {pattern!r}"
-        except re.error:
-            _log(f"WARNING: invalid hooks.transcript_skip_cwd regex ignored: {pattern!r}")
+        except Exception as exc:
+            # re.error is not the only one: an oversized repeat, conflicting flags
+            # and deep nesting raise others. The patterns after it must still apply.
+            _log(f"WARNING: invalid hooks.transcript_skip_cwd regex ignored: {pattern!r}: {exc}")
     return None
 
 
