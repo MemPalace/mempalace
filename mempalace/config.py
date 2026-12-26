@@ -1000,7 +1000,8 @@ class MempalaceConfig:
         hooks = self._file_config.get("hooks", {})
         if not isinstance(hooks, dict):
             return True
-        return hooks.get("mine_transcript", True)
+        # A quoted "false" must still keep transcripts out of the palace.
+        return parse_bool(hooks.get("mine_transcript")) is not False
 
     @property
     def convo_spellcheck(self):

@@ -1663,6 +1663,17 @@ def test_hooks_mine_transcript_from_config():
     assert cfg.hooks_mine_transcript is False
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [("false", False), ("Off", False), (0, False), ("true", True), (None, True), ("maybe", True)],
+)
+def test_hooks_mine_transcript_parses_config_value(tmp_path, value, expected):
+    """A quoted "false" turns the mine off; an unrecognised value keeps the default."""
+    config = {"hooks": {"mine_transcript": value}}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert MempalaceConfig(config_dir=str(tmp_path)).hooks_mine_transcript is expected
+
+
 def test_hooks_mine_transcript_independent_of_auto_save():
     """The checkpoint and the raw transcript mine are separate switches."""
     tmpdir = tempfile.mkdtemp()
