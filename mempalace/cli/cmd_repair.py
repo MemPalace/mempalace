@@ -214,12 +214,13 @@ def _legacy_repair_after_prompt(palace_path, collection_name, args):
     from ..backends.chroma import ChromaBackend
     from ..migrate import confirm_destructive_action
     from ..palace import MineAlreadyRunning, mine_palace_lock
-    from ..repair import index_read_recovery_guidance
+    from ..repair import index_read_recovery_guidance, preflight_legacy_index_open
 
     if not confirm_destructive_action("Repair", palace_path, assume_yes=False):
         return None
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
             backend = ChromaBackend()
             try:
                 try:
@@ -250,7 +251,59 @@ def _exit_if_writer_active(result) -> None:
         raise SystemExit(2)
 
 
+def _repair_max_seq_id(palace_path, args) -> None:
+    """``repair --mode max-seq-id``."""
+    from ..repair import repair_max_seq_id
+
+    result = repair_max_seq_id(
+        palace_path,
+        segment=getattr(args, "segment", None),
+        from_sidecar=getattr(args, "from_sidecar", None),
+        backup=getattr(args, "backup", True),
+        dry_run=getattr(args, "dry_run", False),
+        assume_yes=getattr(args, "yes", False),
+    )
+    _exit_if_writer_active(result)
+
+
+def _repair_fts_rebuild(palace_path, args) -> None:
+    """``repair --mode fts-rebuild``: exit 2 on a held lease, 1 on any non-success."""
+    from ..repair import rebuild_fts5_index
+
+    result = rebuild_fts5_index(palace_path, dry_run=getattr(args, "dry_run", False))
+    _exit_if_writer_active(result)
+    if result["status"] not in ("rebuilt", "dry-run", "no-fts5"):
+        sys.exit(1)
+
+
+def _cmd_sqlite_salvage(args):
+    """Create an offline salvage artifact without entering normal repair paths."""
+    from ..sqlite_salvage import SQLiteSalvageError, salvage_sqlite
+
+    if getattr(args, "repair_action", None) or getattr(args, "archive_existing", False):
+        print("  Salvage cannot be combined with rebuild-index or --archive-existing.")
+        raise SystemExit(2)
+    try:
+        salvage_sqlite(
+            getattr(args, "source", None),
+            getattr(args, "palace", None),
+            dry_run=getattr(args, "dry_run", False),
+            timeout=getattr(args, "salvage_timeout", 300),
+        )
+    except SQLiteSalvageError as exc:
+        print(f"  SQLite salvage stopped: {exc}")
+        raise SystemExit(2) from exc
+
+
 def cmd_repair(args):
+    """Dispatch ordinary repair or explicitly requested offline SQLite salvage."""
+    if getattr(args, "mode", "legacy") == "salvage-sqlite":
+        _cmd_sqlite_salvage(args)
+    else:
+        _cmd_regular_repair(args)
+
+
+def _cmd_regular_repair(args):
     """Rebuild palace vector index from SQLite metadata.
 
     On success the palace SQLite file is VACUUMed and the FTS5 index is
@@ -272,6 +325,7 @@ def cmd_repair(args):
         _preview_legacy_repair,
         index_read_recovery_guidance,
         maybe_repair_poisoned_max_seq_id_before_rebuild,
+        preflight_legacy_index_open,
         print_sqlite_integrity_abort,
         resolve_repair_preflight_errors,
         sqlite_integrity_errors,
@@ -281,18 +335,15 @@ def cmd_repair(args):
         args.mode = "from-sqlite"
         args.archive_existing = True
 
-    if getattr(args, "mode", "legacy") == "max-seq-id":
-        from ..repair import repair_max_seq_id
-
-        result = repair_max_seq_id(
-            palace_path,
-            segment=getattr(args, "segment", None),
-            from_sidecar=getattr(args, "from_sidecar", None),
-            backup=getattr(args, "backup", True),
-            dry_run=getattr(args, "dry_run", False),
-            assume_yes=getattr(args, "yes", False),
-        )
-        _exit_if_writer_active(result)
+    # Modes that never embed run before the embedding-model gate: a
+    # misconfigured model must not stand between an operator and a repair
+    # that does not use it.
+    sqlite_only_mode = {
+        "max-seq-id": _repair_max_seq_id,
+        "fts-rebuild": _repair_fts_rebuild,
+    }.get(getattr(args, "mode", "legacy"))
+    if sqlite_only_mode is not None:
+        sqlite_only_mode(palace_path, args)
         return
 
     if not getattr(args, "dry_run", False):
@@ -431,8 +482,6 @@ def cmd_repair(args):
             sys.exit(1)
         return
 
-    backend = ChromaBackend()
-
     # Hold this palace's mine lease across extraction, backup, and rebuild.
     # Those steps take minutes on a large palace and used to run unlocked, so
     # a hook miner starting in that window won the lock and the rebuild then
@@ -445,6 +494,8 @@ def cmd_repair(args):
     assume_yes = bool(getattr(args, "yes", False))
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
+            backend = ChromaBackend()
             # Try to read existing drawers
             try:
                 col = backend.get_collection(palace_path, collection_name)

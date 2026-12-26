@@ -93,24 +93,24 @@ def test_mine_does_not_count_a_file_unreadable_since_the_scan_as_filed(
     locked = _write_transcript(convos, "locked.jsonl", "the deploy")
     palace_path = str(tmp_path / "palace")
     # The scan opens it fine; the mine loop's open is refused.
-    _deny_open(monkeypatch, "locked.jsonl", after=1)
+    with monkeypatch.context() as failure_patch:
+        _deny_open(failure_patch, "locked.jsonl", after=1)
 
-    with caplog.at_level(logging.WARNING, logger=convo_miner.logger.name):
-        mine_convos(str(convos), palace_path, wing="test")
+        with caplog.at_level(logging.WARNING, logger=convo_miner.logger.name):
+            mine_convos(str(convos), palace_path, wing="test")
 
-    out = capsys.readouterr().out
-    assert "Files skipped (already filed): 0" in out
-    assert any(
-        "locked.jsonl" in r.getMessage() and "eligible for retry" in r.getMessage()
-        for r in caplog.records
-    )
-    collection = get_collection(palace_path)
-    locked_source = str(locked.resolve())
-    assert not file_already_mined(collection, locked_source)
-    assert not collection.get(where={"source_file": locked_source})["ids"]
+        out = capsys.readouterr().out
+        assert "Files skipped (already filed): 0" in out
+        assert any(
+            "locked.jsonl" in r.getMessage() and "eligible for retry" in r.getMessage()
+            for r in caplog.records
+        )
+        collection = get_collection(palace_path)
+        locked_source = str(locked.resolve())
+        assert not file_already_mined(collection, locked_source)
+        assert not collection.get(where={"source_file": locked_source})["ids"]
 
     # Once it can be read again, the next mine files it.
-    monkeypatch.undo()
     mine_convos(str(convos), palace_path, wing="test")
     collection = get_collection(palace_path)
     assert collection.get(where={"source_file": locked_source})["ids"]

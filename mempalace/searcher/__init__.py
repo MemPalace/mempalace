@@ -32,6 +32,7 @@ from ..backends import (
     UnsupportedCapabilityError,
 )
 from ..backends._inproc_sqlite import open_reader as open_palace_reader
+from ..backends.chroma import REBUILD_FROM_SQLITE_COMMAND, HNSWReplayIncompleteError
 from ..backends.chroma_sqlite import (
     _decoded_rows,
     _filtered_candidate_rows,
@@ -39,7 +40,15 @@ from ..backends.chroma_sqlite import (
     _match_sql,
     _newest_row_ids,
 )
-from ..config import MempalaceConfig, wing_aliases
+from ..config import (
+    _HYBRID_RANK_FUSIONS,
+    DEFAULT_HYBRID_BM25_WEIGHT,
+    DEFAULT_HYBRID_RANK_FUSION,
+    DEFAULT_HYBRID_VECTOR_WEIGHT,
+    InvalidHybridRankFusionError,
+    MempalaceConfig,
+    wing_aliases,
+)
 from ..date_window import filed_at_in_window, parse_window
 from ..embedding import UnknownEmbeddingModelError, _model_error_class, model_error_result
 from ..i18n import _canonical_lang, get_stopwords

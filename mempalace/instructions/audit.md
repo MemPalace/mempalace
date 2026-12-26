@@ -69,10 +69,14 @@ to the survivor and leaving content untouched. Also ask whether any explicit
 tunnels reference the losing wing (`mempalace_list_tunnels` with that wing)
 and recreate them on the survivor before deleting the old ones. State the
 count before you start; for more than a few hundred drawers, say so and
-confirm again, because moves are one call per drawer.
+confirm again, because moves are one call per drawer. Moved drawers stay in
+the survivor when their source is mined again. If the losing spelling is the
+`wing:` in a project's `mempalace.yaml`, change it there too, or new text keeps
+landing in the losing wing.
 
-Do not use `mempalace migrate-wings` for this: it only strips leading and
-trailing separators and does not merge two distinct spellings.
+Do not use `mempalace migrate-wings` for this: it renames every wing in the
+palace whose name is not in normalized form, not just this pair, and it always
+picks the normalized spelling.
 
 ### 3b. Naming: rooms spelled two ways (`naming.room_drift`)
 

@@ -201,7 +201,24 @@ def main():
             "no --source preserves legacy projects-mode mining."
         ),
     )
-    p_mine.add_argument("--wing", default=None, help="Wing name (default: directory name)")
+    p_mine.add_argument(
+        "--wing",
+        default=None,
+        help=(
+            "Wing name (default: directory name; a conversation file already "
+            "filed in another wing stays there)"
+        ),
+    )
+    p_mine.add_argument(
+        "--keep-wing",
+        action="store_true",
+        default=False,
+        help=(
+            "With --mode convos --wing: file only new conversation files into that "
+            "wing, and update those already filed elsewhere where they are, instead "
+            "of filing a second copy. The save hooks pass it."
+        ),
+    )
     p_mine.add_argument(
         "--related-drawer-id",
         default=None,
@@ -239,6 +256,7 @@ def main():
         "--dry-run", action="store_true", help="Show what would be filed without filing"
     )
     add_cli_write_routing_flags(p_mine)
+    p_mine.add_argument("--hook-routing", action="store_true", help=argparse.SUPPRESS)
     p_mine.add_argument(
         "--extract",
         choices=["exchange", "general"],
@@ -326,6 +344,16 @@ def main():
     p_search.add_argument("--wing", default=None, help="Limit to one project")
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
+    p_search.add_argument(
+        "--max-distance",
+        type=float,
+        default=None,
+        help=(
+            "Drop results further than this distance on the cosine scale "
+            "(0=identical, 2=opposite); lower = stricter, may return no results. "
+            "Default: no cutoff"
+        ),
+    )
     p_search.add_argument(
         "--include-media",
         action="store_true",
@@ -455,13 +483,23 @@ def main():
             "'light' (palace_query / palace_exec / palace_coordinate)"
         ),
     )
+    p_rules.add_argument(
+        "--coordination",
+        choices=["inline", "skill"],
+        default="inline",
+        help=(
+            "Where the logstream rules live: 'inline' (default, in the block) or "
+            "'skill' (the block keeps the memory rules and points at the "
+            "mempalace-logstream skill, loaded only when coordination starts)"
+        ),
+    )
 
     # repair
     p_repair = sub.add_parser(
         "repair",
         help=(
-            "Rebuild palace vector index (legacy mode) or un-poison max_seq_id rows "
-            "(--mode max-seq-id)"
+            "Rebuild palace vector index (legacy mode), un-poison max_seq_id rows "
+            "(--mode max-seq-id), or rebuild only the full-text index (--mode fts-rebuild)"
         ),
     )
     p_repair.add_argument(
@@ -487,24 +525,42 @@ def main():
         ),
     )
     p_repair.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        help="Palace path, or the required fresh destination for --mode salvage-sqlite",
+    )
+    p_repair.add_argument(
         "--mode",
-        choices=["legacy", "max-seq-id", "from-sqlite"],
+        choices=["legacy", "max-seq-id", "from-sqlite", "fts-rebuild", "salvage-sqlite"],
         default="legacy",
         help=(
             "legacy: full-palace rebuild via the chromadb client (default). "
             "max-seq-id: un-poison max_seq_id rows corrupted by the legacy 0.6.x shim. "
             "from-sqlite: rebuild by reading rows directly from chroma.sqlite3, "
             "bypassing the chromadb client. Use when legacy mode bails because the "
-            "chromadb client cannot open the collection."
+            "chromadb client cannot open the collection. "
+            "fts-rebuild: rebuild only the full-text (FTS5) index inside chroma.sqlite3 "
+            "under the palace writer lease and verify it with FTS5's integrity-check; "
+            "drawers, embeddings and HNSW files are not touched. Refuses when quick_check "
+            "reports damage outside the index. "
+            "salvage-sqlite: recover unreadable SQLite pages into a fresh offline "
+            "directory using local sqlite3; requires explicit --source and --palace."
         ),
     )
     p_repair.add_argument(
         "--source",
         default=None,
         help=(
-            "Source palace path for --mode from-sqlite (defaults to --palace). "
+            "Source palace path for --mode from-sqlite (defaults to --palace), "
+            "or the required archived source for --mode salvage-sqlite. "
             "Use when extracting from an archived corrupt palace into a new location."
         ),
+    )
+    p_repair.add_argument(
+        "--salvage-timeout",
+        type=float,
+        default=300,
+        help="Combined sqlite3 subprocess timeout in seconds for --mode salvage-sqlite (300)",
     )
     p_repair.add_argument(
         "--archive-existing",
@@ -609,14 +665,15 @@ def main():
     p_serve.add_argument(
         "--token",
         default=None,
-        help="Bearer token clients must present. A loopback bind needs none unless this is "
-        "given; a network bind reuses/auto-generates one (stored 0600 under "
-        "~/.mempalace/server/; local clients read it from there).",
+        help="Bearer token clients must present. Without it every bind, loopback included, "
+        "reuses/auto-generates one (stored 0600 under ~/.mempalace/server/; local clients "
+        "read it from there).",
     )
     p_serve.add_argument(
         "--no-token",
         action="store_true",
-        help="Accepted for compatibility: a loopback bind already serves without a token",
+        help="Serve a loopback bind without a token. Any process or user on this machine "
+        "can then call every tool; refused on a network or proxied bind",
     )
     p_serve.add_argument("--tls-cert", default=None, help="PEM certificate to enable TLS")
     p_serve.add_argument("--tls-key", default=None, help="PEM private key matching --tls-cert")
@@ -1234,6 +1291,10 @@ def main():
         raise
     except KeyboardInterrupt:
         exit_code = 130
+        raise
+    except RuntimeError as exc:
+        exit_code = 1
+        _exit_on_refused_index(exc)
         raise
     except BaseException:
         exit_code = 1

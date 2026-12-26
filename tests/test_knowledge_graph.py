@@ -130,6 +130,24 @@ class TestTripleOperations:
         rows = kg.query_entity("Pilot History", as_of="2025-01-15T00:00:00Z")
         assert len(rows) == 1
 
+    def test_import_closed_interval_after_current_fact(self, kg):
+        fact = ("MemPalace", "uses", "SQLite")
+        current = kg.add_triple(*fact, valid_from="2026-12-19", confidence=0.5)
+        history = dict(valid_from="2026-10-12", valid_to="2026-11-12", source_file=__file__)
+
+        past = kg.add_triple(*fact, **history)
+        assert past != current
+        assert kg.add_triple(*fact, **history) == past
+
+        (earlier,) = kg.query_entity("MemPalace", as_of="2026-10-12")
+        assert earlier["source_file"] == __file__
+        assert not earlier["current"]
+        assert kg.query_entity("MemPalace", as_of="2026-12-01") == []
+        (latest,) = kg.query_entity("MemPalace", as_of="2026-12-19")
+        assert latest["current"]
+        assert latest["source_file"] is None
+        assert latest["confidence"] == 0.5
+
     def test_distinct_closed_intervals_stay_separate(self, kg):
         # Recurring historical facts are genuinely different assertions.
         tid1 = kg.add_triple(
@@ -312,6 +330,52 @@ class TestInvalidation:
         assert len(chess) == 1
         assert chess[0]["valid_to"] == "2026-01-01"
         assert chess[0]["current"] is False
+
+    def test_invalidate_rejects_ended_before_valid_from(self, kg):
+        kg.add_triple(
+            "Alice",
+            "works_at",
+            "Acme",
+            valid_from="2026-01-01",
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"valid_to='2020-01-01'.*valid_from='2026-01-01'",
+        ):
+            kg.invalidate("Alice", "works_at", "Acme", ended="2020-01-01")
+
+        results = kg.query_entity("Alice", direction="outgoing")
+        assert len(results) == 1
+        assert results[0]["valid_from"] == "2026-01-01"
+        assert results[0]["valid_to"] is None
+        assert results[0]["current"] is True
+
+    def test_invalidate_accepts_ended_equal_to_valid_from(self, kg):
+        kg.add_triple(
+            "Alice",
+            "works_at",
+            "Acme",
+            valid_from="2026-01-01",
+        )
+
+        kg.invalidate("Alice", "works_at", "Acme", ended="2026-01-01")
+
+        results = kg.query_entity("Alice", direction="outgoing")
+        assert len(results) == 1
+        assert results[0]["valid_to"] == "2026-01-01"
+        assert results[0]["current"] is False
+
+    def test_invalidate_allows_open_start_interval(self, kg):
+        kg.add_triple("Alice", "works_at", "Acme")
+
+        kg.invalidate("Alice", "works_at", "Acme", ended="2020-01-01")
+
+        results = kg.query_entity("Alice", direction="outgoing")
+        assert len(results) == 1
+        assert results[0]["valid_from"] is None
+        assert results[0]["valid_to"] == "2020-01-01"
+        assert results[0]["current"] is False
 
 
 class TestInvalidateMatchCount:

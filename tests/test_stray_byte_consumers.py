@@ -18,6 +18,7 @@ import threading
 import pytest
 
 from mempalace.stored_text import EXACT_WIRE_HEADER, dumps_client, dumps_internal
+from tests._hub_fakes import LISTENER_KEY
 
 # These drive a loopback hub with raw HTTP requests, so they serve it tokenless.
 pytestmark = pytest.mark.usefixtures("tokenless_http_hub")
@@ -99,6 +100,7 @@ def stray_server(monkeypatch, config, kg, stray_palace):
     monkeypatch.setattr(mcp_server, "_get_kg", lambda: kg)
     drawer_id = get_collection(stray_palace).get()["ids"][0]
     httpd = mcp_server._build_http_server("127.0.0.1", 0)
+    httpd.listener_key = LISTENER_KEY
     thread = threading.Thread(
         target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
@@ -176,7 +178,7 @@ def test_hub_client_round_trips_a_stray_byte_exactly(stray_server):
     from mempalace.hub_client import HubClient
 
     port, drawer_id = stray_server
-    hub = HubClient("/p", {"host": "127.0.0.1", "port": port})
+    hub = HubClient("/p", {"host": "127.0.0.1", "port": port, "listener_key": LISTENER_KEY})
     response = hub.call_tool("mempalace_get_drawer", {"drawer_id": drawer_id})
     assert json.loads(response["result"]["content"][0]["text"])["content"] == STRAY_TEXT
 

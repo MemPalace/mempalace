@@ -4,7 +4,16 @@ if __name__ != "mempalace.palace":
 
 
 class MineAlreadyRunning(RuntimeError):
-    """Raised when another `mempalace mine` already holds the per-palace lock."""
+    """Raised when another `mempalace mine` already holds the per-palace lock.
+
+    ``holder_pid`` is the PID the holder recorded in the lock file, or None
+    when it recorded none. It is a diagnostic read at refusal time, not proof
+    the process is still alive or still holds the lock.
+    """
+
+    def __init__(self, *args, holder_pid: Optional[int] = None) -> None:
+        super().__init__(*args)
+        self.holder_pid = holder_pid
 
 
 class MineFileErrors(RuntimeError):
@@ -256,6 +265,13 @@ _LOCK_SENTINEL_BYTES = 1
 # A holder record is a PID and a short command line. The read is capped
 # because the lock beside the palace can be any file someone left there.
 _LOCK_HOLDER_MAX_BYTES = 4096
+_LOCK_HOLDER_PID_RE = re.compile(r"\APID (\d+)\b")
+
+
+def _lock_holder_pid(holder: str) -> Optional[int]:
+    """The PID inside a ``_format_lock_holder`` rendering, or None."""
+    match = _LOCK_HOLDER_PID_RE.match(holder)
+    return int(match.group(1)) if match else None
 
 
 def _read_lock_holder(lock_file) -> str:
@@ -382,7 +398,8 @@ def _lock_or_raise(lock_file, resolved: str) -> None:
             holder = _read_lock_holder(lock_file)
             raise MineAlreadyRunning(
                 f"palace {resolved} is held by {holder}; "
-                "wait for it to finish or stop the holder before retrying"
+                "wait for it to finish or stop the holder before retrying",
+                holder_pid=_lock_holder_pid(holder),
             ) from exc
     import fcntl
 
@@ -392,7 +409,8 @@ def _lock_or_raise(lock_file, resolved: str) -> None:
         holder = _read_lock_holder(lock_file)
         raise MineAlreadyRunning(
             f"palace {resolved} is held by {holder}; "
-            "wait for it to finish or stop the holder before retrying"
+            "wait for it to finish or stop the holder before retrying",
+            holder_pid=_lock_holder_pid(holder),
         ) from exc
 
 
