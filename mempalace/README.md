@@ -8,7 +8,7 @@ The Python package that powers MemPalace. All modules, all logic.
 |--------|-------------|
 | `cli/` | CLI package — commands, parser; public import is still `mempalace.cli` |
 | `config.py` | Configuration loading — `~/.mempalace/config.json`, env vars, defaults |
-| `normalize.py` | Converts 5 chat formats (Claude Code JSONL, Claude.ai JSON, ChatGPT JSON, Slack JSON, plain text) to standard transcript format |
+| `normalize.py` | Converts chat exports (Claude Code JSONL, Codex CLI JSONL, Gemini CLI JSONL, Pi JSONL, Kimi Code JSONL, Claude.ai JSON, ChatGPT JSON, Slack JSON, plain text) to standard transcript format |
 | `miner.py` | Project file ingest — scans directories, chunks by paragraph, stores to ChromaDB |
 | `convo_miner.py` | Conversation ingest — chunks by exchange pair (Q+A), detects rooms from content |
 | `searcher/` | Hybrid BM25 + vector search; public import is still `mempalace.searcher` |

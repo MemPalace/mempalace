@@ -11,6 +11,7 @@ Supported:
     - OpenAI Codex CLI JSONL
     - Gemini CLI JSONL (~/.gemini/tmp/<project_hash>/chats/session-*.jsonl)
     - Pi agent JSONL
+    - Kimi Code CLI JSONL (~/.kimi-code/sessions/*/agents/*/wire.jsonl)
     - Gemini CLI / Google AI Studio JSON sessions (contents / messages / flat list)
     - Continue.dev session JSON (~/.continue/sessions/*.json)
     - Slack JSON export
@@ -24,16 +25,21 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Tuple
 
 from ._source_state import SourceChangedDuringReadError
 from .fsio import read_source_text
-from .timeutil import later_timestamp
+from .timeutil import later_timestamp, parse_timestamp
 
 
 class UnparsedCodexTranscriptError(ValueError):
     """A recognized Codex rollout did not yield a supported conversation."""
+
+
+class UnparsedKimiTranscriptError(ValueError):
+    """A recognized Kimi Code wire log did not yield a supported conversation."""
 
 
 # Provenance footer appended to Slack transcript output so downstream consumers
@@ -385,6 +391,19 @@ def _try_normalize_json_split(content: str) -> Optional[list]:
     normalized = _attempt(_try_pi_jsonl, content)
     if normalized:
         return [normalized]
+
+    normalized = _attempt(_try_kimi_jsonl, content)
+    if normalized:
+        return [normalized]
+
+    # A recognized Kimi wire log must never become raw JSON text just because
+    # the session is still incomplete. Keep this outside the parser so a
+    # successful parse can return normally without changing the fallback.
+    if _kimi_recognized(content):
+        raise UnparsedKimiTranscriptError(
+            "Kimi Code wire log contains no complete supported conversation; "
+            "refusing raw JSON fallback"
+        )
 
     try:
         data = json.loads(content)
@@ -747,6 +766,229 @@ def _try_pi_jsonl(content: str) -> Optional[str]:
     if len(messages) >= 2 and has_session_header:
         return _messages_to_transcript(messages)
     return None
+
+
+def _try_kimi_jsonl(content: str) -> Optional[str]:
+    """Kimi Code CLI sessions (~/.kimi-code/sessions/<workspace>/session-*/agents/*/wire.jsonl).
+
+    Kimi Code records each agent session as a JSONL *event stream*, not a
+    message log. The relevant event types:
+
+      - ``metadata``                header; carries ``protocol_version`` (detection gate)
+      - ``turn.prompt``             user turn input: ``{input:[{type,text}], origin:{kind}}``
+      - ``context.append_message``  user message: ``{message:{role,content:[blocks],origin}}``
+      - ``context.append_loop_event`` loop events; the assistant's output lives here as
+                                    ``event.type == "content.part"`` with ``part.type``
+                                    of ``think`` (reasoning) or ``text`` (visible reply)
+
+    Two traps a naive parse must avoid (verified against real session captures):
+
+      - Assistant text is NOT in ``context.append_message`` — every one of those
+        rows is ``role == "user"``. The assistant half only exists nested inside
+        ``context.append_loop_event`` content parts.
+      - Most ``context.append_message`` rows are not the user's words at all:
+        ``origin.kind`` is ``injection`` / ``system_trigger`` / ``background_task`` /
+        ``skill_activation`` for machine-generated chrome (permission reminders,
+        system prompts). Only ``origin.kind`` of ``"user"`` (or absent) is the human.
+
+    Detection requires the ``metadata.protocol_version`` header, so this never
+    misfires on Claude Code, Codex, or Pi JSONL flowing through the same
+    dispatch chain. A recognized header with no complete conversation returns
+    None here; ``normalize`` then raises ``UnparsedKimiTranscriptError``.
+    """
+    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    if not lines or not _kimi_has_header(lines[0]):
+        return None
+
+    messages = []
+    pending_user_kind = None
+    pending_user_text = None
+    tool_between_text = False
+
+    def emit_user(text: str, sent: Optional[str]) -> None:
+        if messages and messages[-1][0] == "user":
+            prev_role, prev_text, prev_sent = messages[-1]
+            messages[-1] = (prev_role, prev_text + "\n" + text, later_timestamp(prev_sent, sent))
+        else:
+            messages.append(("user", text, sent))
+
+    def take_user(kind: str, text: str, sent: Optional[str]) -> None:
+        nonlocal pending_user_kind, pending_user_text, tool_between_text
+        if not text:
+            return
+        # Pair each turn.prompt with at most one nearby append_message of the
+        # same text, in either order. A later identical prompt is a new turn.
+        if (
+            pending_user_text is not None
+            and pending_user_kind != kind
+            and pending_user_text.strip() == text.strip()
+        ):
+            pending_user_kind = None
+            pending_user_text = None
+            if messages and messages[-1][0] == "user":
+                prev_role, prev_text, prev_sent = messages[-1]
+                messages[-1] = (prev_role, prev_text, later_timestamp(prev_sent, sent))
+            return
+        emit_user(text, sent)
+        pending_user_kind = kind
+        pending_user_text = text
+        tool_between_text = False
+
+    def emit_assistant(text: str, sent: Optional[str]) -> None:
+        nonlocal pending_user_kind, pending_user_text, tool_between_text
+        if text == "":
+            return
+        pending_user_kind = None
+        pending_user_text = None
+        if messages and messages[-1][0] == "assistant":
+            prev_role, prev_text, prev_sent = messages[-1]
+            joiner = ""
+            if (
+                tool_between_text
+                and prev_text
+                and not prev_text.endswith("\n")
+                and not text.startswith("\n")
+            ):
+                joiner = "\n"
+            messages[-1] = (prev_role, prev_text + joiner + text, later_timestamp(prev_sent, sent))
+        else:
+            messages.append(("assistant", text, sent))
+        tool_between_text = False
+
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        sent = _kimi_entry_timestamp(entry)
+        entry_type = entry.get("type")
+        if entry_type == "turn.prompt":
+            take_user("prompt", _kimi_user_prompt_text(entry), sent)
+        elif entry_type == "context.append_message":
+            take_user("message", _kimi_user_message_text(entry), sent)
+            # Protocol 1.0 stored the assistant reply on append_message.
+            # Later wires keep assistant text only in content.part events.
+            message = entry.get("message", {})
+            if isinstance(message, dict) and message.get("role") == "tool":
+                if messages and messages[-1][0] == "assistant":
+                    tool_between_text = True
+                continue
+            emit_assistant(_kimi_assistant_message_text(entry), sent)
+        elif entry_type == "context.append_loop_event":
+            event = entry.get("event", {})
+            event_type = event.get("type") if isinstance(event, dict) else None
+            if event_type in ("tool.call", "tool.result"):
+                if messages and messages[-1][0] == "assistant":
+                    tool_between_text = True
+                continue
+            emit_assistant(_kimi_assistant_part_text(entry), sent)
+
+    messages = [(role, text, sent) for role, text, sent in messages if text.strip()]
+    if len(messages) >= 2:
+        return _messages_to_transcript(messages)
+    return None
+
+
+def _kimi_time_iso(value) -> Optional[str]:
+    """Convert Kimi epoch-millis ``time`` to UTC ISO-8601, or None if invalid."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _kimi_entry_timestamp(entry: dict) -> Optional[str]:
+    """Return an ISO ``timestamp`` if valid, else Kimi epoch-millis ``time``."""
+    ts = entry.get("timestamp")
+    if parse_timestamp(ts) is not None:
+        return ts
+    return _kimi_time_iso(entry.get("time"))
+
+
+def _kimi_recognized(content: str) -> bool:
+    """True when ``content`` is a Kimi Code wire log, complete or not.
+
+    Recognition follows the Codex ``session_meta`` rule: the header alone is
+    enough. A header-only or setup-only wire must not fall through to raw JSON
+    just because the first conversation event has not landed yet.
+    """
+    lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
+    return bool(lines) and _kimi_has_header(lines[0])
+
+
+def _kimi_has_header(first_line: str) -> bool:
+    """Detection gate: first line must be a Kimi ``metadata`` record."""
+    try:
+        header = json.loads(first_line)
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(header, dict)
+        and header.get("type") == "metadata"
+        and "protocol_version" in header
+    )
+
+
+def _kimi_user_prompt_text(entry: dict) -> str:
+    """User turn text from a ``turn.prompt`` event (origin must be the human)."""
+    origin = entry.get("origin", {})
+    if not isinstance(origin, dict) or origin.get("kind") != "user":
+        return ""
+    return _extract_content(entry.get("input", ""))
+
+
+def _kimi_user_message_text(entry: dict) -> str:
+    """User text from ``context.append_message``, filtering machine chrome."""
+    message = entry.get("message", {})
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return ""
+    origin = message.get("origin", {})
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "user"):
+        return ""
+    return _extract_content(message.get("content", ""))
+
+
+def _kimi_assistant_part_text(entry: dict) -> str:
+    """Visible assistant reply text from a ``content.part`` loop event.
+
+    Only ``part.type == "text"`` is the reply; ``think`` (reasoning) and
+    tool.call / tool.result events return "". Whitespace-only pieces are
+    kept so streamed fragments still join into the original wording.
+    """
+    event = entry.get("event", {})
+    if not isinstance(event, dict) or event.get("type") != "content.part":
+        return ""
+    part = event.get("part", {})
+    if not isinstance(part, dict) or part.get("type") != "text":
+        return ""
+    text = part.get("text", "")
+    return text if isinstance(text, str) and text != "" else ""
+
+
+def _kimi_assistant_message_text(entry: dict) -> str:
+    """Visible assistant reply from a protocol 1.0 ``append_message`` row."""
+    message = entry.get("message", {})
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return ""
+    content = message.get("content", "")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text", "")
+            if isinstance(text, str) and text != "":
+                parts.append(text)
+        elif isinstance(block, str) and block != "":
+            parts.append(block)
+    return "".join(parts)
 
 
 def _try_gemini_json(data) -> Optional[str]:
