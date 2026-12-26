@@ -1,5 +1,6 @@
 import logging
 import re
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -475,6 +476,83 @@ def test_dml_missing_warns_with_dml_extra(monkeypatch, caplog):
 
     assert embedding._resolve_providers("dml") == (["CPUExecutionProvider"], "cpu")
     assert "mempalace[dml]" in caplog.text
+
+
+def test_dml_missing_with_wheel_installed_explains_the_overlap(monkeypatch, caplog):
+    """#2981: 'Install mempalace[dml]' cannot help when the DirectML wheel is
+    already installed -- chromadb's CPU onnxruntime overwrites it."""
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: ["CPUExecutionProvider"])
+    monkeypatch.setattr(
+        embedding,
+        "_distribution_installed",
+        lambda name: name == "onnxruntime-directml",
+    )
+
+    assert embedding._resolve_providers("dml") == (["CPUExecutionProvider"], "cpu")
+    assert (
+        "onnxruntime-directml is installed but its execution provider is not active" in caplog.text
+    )
+    assert "same onnxruntime/ package directory" in caplog.text
+    assert (
+        "uv pip install --reinstall-package onnxruntime-directml onnxruntime-directml"
+        in caplog.text
+    )
+    assert "pip install --force-reinstall --no-deps onnxruntime-directml" in caplog.text
+    # A uv tool environment is not the active one, so the command names it.
+    assert f'--python "{sys.executable}"' in caplog.text
+    # The extra is installed: advising it again would contradict the hint.
+    assert "Install mempalace[dml]" not in caplog.text
+
+
+def test_cuda_missing_without_gpu_wheel_keeps_the_extra_hint_only(monkeypatch, caplog):
+    """No extra guidance when the accelerator wheel is simply not installed."""
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: ["CPUExecutionProvider"])
+    monkeypatch.setattr(embedding, "_distribution_installed", lambda name: False)
+
+    assert embedding._resolve_providers("cuda") == (["CPUExecutionProvider"], "cpu")
+    assert "mempalace[gpu]" in caplog.text
+    assert "overwrite" not in caplog.text
+
+
+def test_auto_with_an_overwritten_wheel_explains_the_overlap_once(monkeypatch, caplog):
+    """``auto`` is the default device, so most affected installs only reach it."""
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: ["CPUExecutionProvider"])
+    monkeypatch.setattr(
+        embedding, "_distribution_installed", lambda name: name == "onnxruntime-directml"
+    )
+
+    for _ in range(2):
+        assert embedding._resolve_providers("auto") == (["CPUExecutionProvider"], "cpu")
+    assert caplog.text.count("onnxruntime-directml is installed but") == 1
+    assert "onnxruntime-gpu" not in caplog.text
+
+
+def test_auto_on_a_plain_cpu_install_stays_quiet_and_looks_once(monkeypatch, caplog):
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: ["CPUExecutionProvider"])
+    looked_up = []
+    monkeypatch.setattr(
+        embedding, "_distribution_installed", lambda name: looked_up.append(name) or False
+    )
+
+    for _ in range(3):
+        assert embedding._resolve_providers("auto") == (["CPUExecutionProvider"], "cpu")
+    assert sorted(looked_up) == ["onnxruntime-directml", "onnxruntime-gpu"]
+    assert caplog.text == ""
+
+
+def test_auto_does_not_blame_the_wheel_when_the_model_skips_its_provider(monkeypatch, caplog):
+    """The provider is active; ``auto`` avoids it for this model only."""
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers",
+        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+    )
+    monkeypatch.setitem(embedding._AUTO_PROVIDER_DENYLIST, "minilm", {"DmlExecutionProvider"})
+    monkeypatch.setattr(
+        embedding, "_distribution_installed", lambda name: name == "onnxruntime-directml"
+    )
+
+    assert embedding._resolve_providers("auto", "minilm") == (["CPUExecutionProvider"], "cpu")
+    assert caplog.text == ""
 
 
 def test_unknown_device_warns_once(monkeypatch, caplog):
