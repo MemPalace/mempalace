@@ -54,6 +54,19 @@ def test_a_distant_hit_is_returned_by_default():
     assert "filtered_by_max_distance" not in result
 
 
+@pytest.mark.parametrize("second, winner", [(0.20004, "d0"), (0.20001, "d1")])
+def test_only_true_distance_ties_prefer_the_newer_drawer(second, winner):
+    col = _vector_col("cosine", [0.20001, second])
+    older, newer = col.query.return_value["metadatas"][0]
+    older["authored_at"] = "2025-01-01T00:00:00Z"
+    newer["authored_at"] = "2026-01-01T00:00:00Z"
+
+    hits = _search(col)["results"]
+
+    assert hits[0]["drawer_id"] == winner
+    assert [hit["distance"] for hit in hits] == [0.2, 0.2]
+
+
 def test_a_cutoff_drops_and_counts_what_it_dropped():
     result = _search(_vector_col("cosine", [0.2, 1.7]), max_distance=1.0)
 
@@ -127,6 +140,19 @@ def _union(col, *, max_distance, stats, known_distances=None):
         stats=stats,
         known_distances=known_distances,
     )
+
+
+@pytest.mark.parametrize("fusion", ["weighted_linear", "rrf"])
+def test_union_ranks_lexical_hits_before_rounding_distances(fusion):
+    col = _lexical_col([_lexical_hit("far", "/p/far.md"), _lexical_hit("near", "/p/near.md")])
+    with patch("mempalace.searcher._resolve_hybrid_rank_settings", return_value=(0.6, 0.4, fusion)):
+        hits, error = _union(
+            col, max_distance=None, stats={}, known_distances={"far": 0.20004, "near": 0.20001}
+        )
+
+    assert error is None
+    assert [hit["drawer_id"] for hit in hits] == ["near", "far"]
+    assert [hit["distance"] for hit in hits] == [0.2, 0.2]
 
 
 def test_union_does_not_readmit_what_the_vector_path_dropped():

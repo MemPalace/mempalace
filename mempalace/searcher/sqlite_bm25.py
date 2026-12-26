@@ -402,8 +402,6 @@ def _merge_bm25_union_candidates(
             if distance is not None and _beyond_max_distance(distance, max_distance, metric):
                 stats["filtered_by_max_distance"] = stats.get("filtered_by_max_distance", 0) + 1
                 continue
-        if distance is not None:
-            distance = round(distance, 4)
         entry = {
             "drawer_id": _result_drawer_id(meta, hit.id),
             "text": hit.document or "",
