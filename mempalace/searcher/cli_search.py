@@ -72,6 +72,7 @@ def _print_search_results_bm25_only(
         source = Path(hit.get("source_file", "?")).name
 
         print(f"  [{i}] {wing_name} / {room_name}")
+        print(f"      Drawer: {hit.get('drawer_id') or '?'}")
         print(f"      Source: {source}")
         _print_also_in(hit)
         print(f"      Match:  bm25={bm25}  (vector disabled)")
@@ -145,27 +146,39 @@ def _cli_ranked_hits(
     docs = _first_or_empty(results, "documents")
     metas = _first_or_empty(results, "metadatas")
     dists = _first_or_empty(results, "distances")
+    # The stored IDs travel alongside the documents so each printed hit can
+    # name the drawer it came from — that id is what ``mempalace_get_drawer``
+    # takes to re-open the verbatim content.
+    stored_ids = _aligned_query_ids(results, len(docs))
     fetched = len(docs)
     if window is not None:
         # Keep the whole in-window pool: the hybrid re-rank must see every
         # survivor before the display cut, or a BM25-strong drawer deep in the
         # pool could never surface.
         kept = [
-            (doc, meta, dist)
-            for doc, meta, dist in zip(docs, metas, dists)
+            (doc, meta, dist, stored_id)
+            for doc, meta, dist, stored_id in zip(docs, metas, dists, stored_ids)
             if filed_at_in_window((meta or {}).get("filed_at"), *window)
         ]
         docs = [k[0] for k in kept]
         metas = [k[1] for k in kept]
         dists = [k[2] for k in kept]
+        stored_ids = [k[3] for k in kept]
 
     # Pure-cosine retrieval on the CLI path was missing lexical matches: a
     # drawer whose text contains every query term can still score distance
     # >= 1.0 when it is a mechanical artifact (directory listing, diff, log
     # fragment). Hybridize with BM25 as `mempalace_search` does.
     hits = [
-        {"text": doc or "", "distance": float(dist), "metadata": meta or {}}
-        for doc, meta, dist in zip(docs, metas, dists)
+        {
+            "text": doc or "",
+            "distance": float(dist),
+            "metadata": meta or {},
+            # Resolve chunk hits to their parent id, same as the MCP path, so
+            # the printed id fetches the WHOLE entry rather than one chunk.
+            "drawer_id": _result_drawer_id(meta, stored_id),
+        }
+        for doc, meta, dist, stored_id in zip(docs, metas, dists, stored_ids)
         if not is_bookkeeping(meta)
     ]
     # Bookkeeping rows held slots in the fetch, so the caller widens for them too.
@@ -379,6 +392,7 @@ def search(
         room_name = meta.get("room", "?")
 
         print(f"  [{i}] {wing_name} / {room_name}")
+        print(f"      Drawer: {hit.get('drawer_id') or '?'}")
         print(f"      Source: {source}")
         _print_also_in(hit)
         print(f"      Match:  {metric}_sim={vec_sim}  bm25={bm25}")
