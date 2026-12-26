@@ -1071,8 +1071,10 @@ def _try_slack_json(data) -> Optional[str]:
 def _try_continue_json(data) -> Optional[str]:
     """Continue.dev session JSON (~/.continue/sessions/*.json).
 
-    Sessions contain a ``history`` array of ``{role, content}`` message objects,
-    plus optional metadata (``title``, ``sessionId``, ``dateCreated``).
+    Sessions contain a ``history`` array, plus optional metadata (``title``,
+    ``sessionId``, ``dateCreated``).  Continue saves each element with the
+    ``{role, content}`` chat message nested under ``message``; flat
+    ``{role, content}`` elements are read too.
     System messages are skipped.  Tool-call messages (role ``tool``) are
     formatted inline when they contain text content.
     """
