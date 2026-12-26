@@ -1766,6 +1766,21 @@ class MempalaceConfig:
         return self._file_config.get("hooks", {}).get("silent_save", True)
 
     @property
+    def hooks_save_interval(self) -> int:
+        """Number of human messages between Stop-hook saves. 0 = Stop hook off.
+
+        Config: {"hooks": {"save_interval": 30}}
+        Env var (takes precedence): MEMPALACE_HOOKS_SAVE_INTERVAL=30
+
+        A value that is not a number (including ``true``/``false``) is ignored.
+        """
+        value = self._try_coerce_int(os.environ.get("MEMPALACE_HOOKS_SAVE_INTERVAL"))
+        if value is None:
+            hooks = self._file_config.get("hooks", {})
+            value = self._try_coerce_int(hooks.get("save_interval"))
+        return 15 if value is None else max(0, value)
+
+    @property
     def hook_desktop_toast(self):
         """Whether the stop hook shows a desktop notification via notify-send."""
         return self._file_config.get("hooks", {}).get("desktop_toast", False)

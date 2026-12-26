@@ -1682,3 +1682,31 @@ def test_search_fingerprint_records_a_bad_qdrant_key_file(tmp_path, monkeypatch)
     bad = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
 
     assert bad and bad != clean
+
+
+@pytest.mark.parametrize(
+    ("env", "hooks", "expected"),
+    [
+        (None, {}, 15),
+        (None, {"save_interval": 30}, 30),
+        (None, {"save_interval": "30"}, 30),
+        (None, {"save_interval": 0}, 0),
+        (None, {"save_interval": -5}, 0),
+        (None, {"save_interval": "often"}, 15),
+        (None, {"save_interval": None}, 15),
+        (None, {"save_interval": True}, 15),
+        (None, {"save_interval": float("inf")}, 15),
+        ("50", {"save_interval": 30}, 50),
+        ("0", {"save_interval": 30}, 0),
+        ("-5", {}, 0),
+        ("", {"save_interval": 30}, 30),
+        ("often", {"save_interval": 30}, 30),
+    ],
+)
+def test_hooks_save_interval(tmp_path, monkeypatch, env, hooks, expected):
+    if env is None:
+        monkeypatch.delenv("MEMPALACE_HOOKS_SAVE_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("MEMPALACE_HOOKS_SAVE_INTERVAL", env)
+    (tmp_path / "config.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    assert MempalaceConfig(config_dir=str(tmp_path)).hooks_save_interval == expected

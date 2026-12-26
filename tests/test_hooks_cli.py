@@ -3713,3 +3713,49 @@ def test_ingest_transcript_does_not_claim_a_start_it_did_not_make(tmp_path, monk
     monkeypatch.setattr(hooks_cli_mod, "_spawn_mine", lambda cmd: True)
     hooks_cli_mod._ingest_transcript(str(transcript))
     assert "Transcript ingest started: sess-c.jsonl -> w" in _hook_log(tmp_path)
+
+
+# --- hooks.save_interval ---
+
+
+@pytest.mark.parametrize(
+    ("interval", "messages", "saves"),
+    [
+        ("3", 2, False),
+        ("3", 3, True),
+        ("30", SAVE_INTERVAL, False),
+        ("0", 100, False),
+    ],
+)
+def test_stop_hook_uses_configured_save_interval(tmp_path, monkeypatch, interval, messages, saves):
+    monkeypatch.setenv("MEMPALACE_HOOKS_SAVE_INTERVAL", interval)
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(messages)],
+    )
+    save_result = {"drawers_filed": 1, "messages_folded": messages, "themes": []}
+    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
+        result = _capture_hook_output(
+            hook_stop,
+            {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    assert mock_save.called is saves
+    assert ("systemMessage" in result) is saves
+
+
+def test_save_interval_zero_keeps_precompact(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMPALACE_HOOKS_SAVE_INTERVAL", "0")
+    transcript = tmp_path / "t.jsonl"
+    with (
+        patch("mempalace.hooks_cli._ingest_transcript") as mock_ingest,
+        patch("mempalace.hooks_cli._mine_sync") as mock_mine,
+    ):
+        _capture_hook_output(
+            hook_precompact,
+            {"session_id": "test", "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    mock_ingest.assert_called_once_with(str(transcript))
+    mock_mine.assert_called_once_with()
