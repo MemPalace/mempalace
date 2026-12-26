@@ -168,6 +168,30 @@ disk growth and scoped search behavior before choosing the full run's limits.
 There is no automatic bulk-import runtime estimate or scale gate implied by
 this guidance. A faster exact backend still performs exact scans.
 
+#### Vector cache format
+
+A long-running process keeps the collection's vectors in memory between searches.
+`MEMPALACE_SQLITE_EXACT_CACHE` chooses how:
+
+| Value | Cache | Trade-off |
+|-------|-------|-----------|
+| unset or `fp32` (default) | float32 | Fastest queries |
+| `int8` | 8-bit, about a quarter of the size | Slower queries |
+
+With `int8`, a query uses the small cache to find every row that could be among
+the results, reads those rows back from the database and ranks them on their
+stored float32 vectors. Results match the default, except that rows whose
+distances differ only by float32 rounding can change places.
+
+In one test with 384-dimension vectors, `int8` cut the vector cache from 88 MiB
+to 22 MiB at 60,000 rows and raised the median query from 3 ms to 13 ms. When
+1,000 rows were near-copies of each other, the median was 45 ms, because all of
+them had to be read back. Timings depend on the machine.
+
+Set the variable before the process starts. It reduces the memory held between
+searches, not the peak while the cache is first built. The `rust_exact` native
+index ignores it; `rust_exact` searches that fall back to Python use it.
+
 For larger collections, evaluate the default local ChromaDB backend or another
 supported backend against your retrieval and deployment requirements. Server
 backends remain opt-in; the verbatim-data warning above still applies.
