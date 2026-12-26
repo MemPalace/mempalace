@@ -127,6 +127,7 @@ behavior. `mempalace hook run` owns that:
 - **Save interval** — `SAVE_INTERVAL` in `mempalace/hooks_cli.py` (15 human messages).
 - **`MEMPAL_DIR`** — Optional project directory. When set in the environment, the Python hook mines it with `--mode projects` in addition to the transcript. The wrappers do not set this variable.
 - **`MEMPAL_PYTHON`** — Interpreter used by every hook wrapper, legacy and plugin. Resolution (`mempal_hook_run.sh`): `$MEMPAL_PYTHON`, then `mempalace` on `PATH`, then `python3`, then `python`, taking the first that can import mempalace. When none can, the legacy hooks print `{}` and exit 0; the Claude Code and Codex plugin hooks exit 1 so the harness reports the failure.
+- **`MEMPALACE_HOOK_DIARY_WAIT_SECS`** — Seconds the Stop hook waits for the daemon to file its diary checkpoint (default 2; a blank, non-numeric or non-positive value means the default). It applies only when hooks write through the daemon; SessionEnd waits 30 seconds. A job the daemon accepted is still filed after the hook stops waiting. A write the daemon did not take is kept in `hook_state/pending_diary/` and submitted again by a later save, at most 5 times and with at most 50 entries kept; a dropped entry is logged.
 - **`MEMPAL_VERBOSE`** — No longer read by the legacy Stop wrapper. To have the Stop hook block and ask the AI to save instead of saving silently, set `hooks.silent_save` to `false` in `~/.mempalace/config.json`.
 
 ### Disabling Auto-Save (Silent Mode)
