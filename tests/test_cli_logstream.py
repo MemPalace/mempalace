@@ -266,7 +266,7 @@ class TestTaskCli:
             calls.append((command, kwargs))
             return subprocess.CompletedProcess(command, 0)
 
-        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
+        monkeypatch.setattr("shutil.which", lambda *a, **k: "/opt/bin/codex")
         monkeypatch.setattr(subprocess, "run", fake_run)
         cmd_task(
             SimpleNamespace(
@@ -373,7 +373,7 @@ class TestTaskCli:
     def test_launch_parses_model_and_repeated_config(
         self, palace_path, tmp_path, capsys, monkeypatch
     ):
-        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
+        monkeypatch.setattr("shutil.which", lambda *a, **k: "/opt/bin/codex")
         options = ["-m", "some-model", "-c", "a=1", "-c", "b=2"]
         command, prompt = self._launch(
             palace_path, tmp_path, capsys, monkeypatch, "codex", *options
@@ -415,6 +415,37 @@ class TestTaskCli:
             self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex", *options)
         assert exc.value.code == 1
         assert "batch wrapper" in capsys.readouterr().err
+
+    @pytest.mark.skipif(os.name != "nt", reason="PATHEXT lookup exists only on Windows")
+    def test_launch_prefers_codex_exe_over_an_earlier_batch_wrapper(
+        self, palace_path, tmp_path, capsys, monkeypatch
+    ):
+        npm, native = tmp_path.parent / "npm", tmp_path.parent / "native"
+        npm.mkdir()
+        native.mkdir()
+        (npm / "codex.cmd").write_text("@echo off\n", encoding="utf-8")
+        (native / "codex.exe").write_bytes(b"")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(npm), str(native), os.environ["PATH"]]))
+        command, _ = self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex")
+        assert os.path.normcase(command[0]) == os.path.normcase(str(native / "codex.exe"))
+
+    @pytest.mark.parametrize(
+        "runner, option, message",
+        [
+            ("codex", ["--codex-path", ""], "codex executable not found at ''"),
+            ("claude", ["--model", ""], "only for --runner codex"),
+        ],
+    )
+    def test_launch_does_not_ignore_an_empty_option(
+        self, palace_path, tmp_path, capsys, monkeypatch, runner, option, message
+    ):
+        monkeypatch.setattr(
+            "shutil.which", lambda name, *a, **k: "/opt/bin/codex" if name else None
+        )
+        with pytest.raises(SystemExit) as exc:
+            self._launch(palace_path, tmp_path, capsys, monkeypatch, runner, *option)
+        assert exc.value.code == 1
+        assert message in capsys.readouterr().err
 
     def test_launch_rejects_missing_codex_executable(self, palace_path, tmp_path, capsys):
         base_commit = _task_workspace(tmp_path)
@@ -552,7 +583,7 @@ class TestTaskCli:
             calls.append((command, kwargs))
             return subprocess.CompletedProcess(command, 0)
 
-        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
+        monkeypatch.setattr("shutil.which", lambda *a, **k: "/opt/bin/codex")
         monkeypatch.setattr(subprocess, "run", fake_run)
         cmd_task(
             SimpleNamespace(

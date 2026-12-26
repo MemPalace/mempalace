@@ -498,7 +498,7 @@ def cmd_logstream(args):
 def _resolve_codex_executable(path=None) -> str:
     import shutil
 
-    if path:
+    if path is not None:
         candidate = os.path.expanduser(path)
         executable = shutil.which(candidate)
         if executable is None and Path(candidate).is_file():
@@ -506,7 +506,10 @@ def _resolve_codex_executable(path=None) -> str:
         if executable is None:
             raise ValueError(f"codex executable not found at {candidate!r}")
     else:
-        executable = shutil.which("codex")
+        # A process start on Windows only finds codex.exe, so a codex.cmd from npm
+        # that comes earlier on PATH must not hide it.
+        executable = shutil.which("codex.exe") if os.name == "nt" else None
+        executable = executable or shutil.which("codex")
         if executable is None:
             raise ValueError("codex executable not found on PATH; pass --codex-path")
     # Windows runs a batch file through cmd.exe, which parses the arguments a
@@ -681,7 +684,7 @@ def cmd_task(args):
                 "--model": getattr(args, "codex_model", None),
                 "--config": getattr(args, "codex_config", None),
             }
-            given = [name for name, value in codex_options.items() if value]
+            given = [name for name, value in codex_options.items() if value not in (None, [])]
             if given and args.runner != "codex":
                 _logstream_fail(
                     f"{', '.join(given)}: only for --runner codex, not --runner {args.runner}",
