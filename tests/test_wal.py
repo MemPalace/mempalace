@@ -1,5 +1,9 @@
+import os
+import stat
 import subprocess
 import sys
+
+import pytest
 
 
 def test_wal_import_has_no_mcp_server_side_effect():
@@ -40,6 +44,58 @@ def test_wal_log_redacts_and_writes(tmp_path, monkeypatch):
     assert entry["operation"] == "op"
     assert entry["params"]["entry"].startswith("[REDACTED")
     assert entry["params"]["safe"] == "ok"
+
+
+@pytest.mark.parametrize("writer", ["_wal_log", "_wal_result"])
+def test_wal_writers_harden_existing_file_before_append(tmp_path, monkeypatch, writer):
+    """A mode-drifted WAL is re-hardened before it is opened for append."""
+    from pathlib import Path
+
+    from mempalace import wal
+
+    wal_dir = tmp_path / "wal"
+    wal_dir.mkdir()
+    wal_file = wal_dir / "write_log.jsonl"
+    wal_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(wal, "_WAL_FILE", wal_file)
+    monkeypatch.setattr(wal, "_WAL_INITIALIZED_DIR", wal_dir)
+
+    events = []
+    real_chmod = Path.chmod
+    real_open = wal.os.open
+
+    def record_chmod(self, mode):
+        events.append(("chmod", self, mode))
+        return real_chmod(self, mode)
+
+    def record_open(path, flags, mode=0o777, *args, **kwargs):
+        events.append(("open", Path(path), mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", record_chmod)
+    monkeypatch.setattr(wal.os, "open", record_open)
+
+    getattr(wal, writer)("op", {"safe": "ok"})
+
+    assert events[0] == ("chmod", wal_file, 0o600)
+    assert events[1][0] == "open"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file-permission bits")
+@pytest.mark.parametrize("writer", ["_wal_log", "_wal_result"])
+def test_wal_writers_restrict_a_file_with_a_wider_mode(tmp_path, monkeypatch, writer):
+    from mempalace import wal
+
+    wal_file = tmp_path / "wal" / "write_log.jsonl"
+    wal_file.parent.mkdir()
+    wal_file.write_text("", encoding="utf-8")
+    wal_file.chmod(0o644)
+    monkeypatch.setattr(wal, "_WAL_FILE", wal_file)
+    monkeypatch.setattr(wal, "_WAL_INITIALIZED_DIR", None)
+
+    getattr(wal, writer)("op", {"safe": "ok"})
+
+    assert stat.S_IMODE(wal_file.stat().st_mode) == 0o600
 
 
 def test_wal_ensure_is_idempotent_and_cached(tmp_path, monkeypatch):

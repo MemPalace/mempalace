@@ -515,6 +515,19 @@ def _get_tunnel_file(config=None) -> str:
     return config.tunnel_file
 
 
+def _ensure_secure_tunnel_permissions(tunnel_file: str) -> None:
+    """Best-effort permission hardening for explicit tunnel storage."""
+    try:
+        os.chmod(os.path.dirname(tunnel_file), 0o700)
+    except (OSError, NotImplementedError):
+        pass
+    try:
+        if os.path.exists(tunnel_file):
+            os.chmod(tunnel_file, 0o600)
+    except (OSError, NotImplementedError):
+        pass
+
+
 def _legacy_tunnel_file() -> str:
     """The pre-3.3.6 hardcoded path. Kept only for one-time orphan detection."""
     return str(paths.state_path("tunnels.json"))
@@ -582,6 +595,7 @@ def _load_tunnels(config=None, *, for_write=False):
         _validated_tunnel_records(data, current_tunnel_file)  # for its warning
         return data
     if os.path.exists(current_tunnel_file):
+        _ensure_secure_tunnel_permissions(current_tunnel_file)
         try:
             with open(current_tunnel_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
@@ -618,11 +632,7 @@ def _save_tunnels(tunnels, config=None):
     tunnel_file = _get_tunnel_file(config)
     parent = os.path.dirname(tunnel_file)
     os.makedirs(parent, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except (OSError, NotImplementedError):
-        # Windows / unsupported filesystems — tolerate.
-        pass
+    _ensure_secure_tunnel_permissions(tunnel_file)
     _atomic_write_json(tunnel_file, tunnels)
 
 
