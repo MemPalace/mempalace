@@ -325,7 +325,7 @@ _MINE_YIELD = threading.local()
 
 @contextlib.contextmanager
 def mine_yield_hook(fn, *, readers_fn=None):
-    """Install file-boundary and optional CPU-only reader handoff hooks."""
+    """Install file-boundary and optional reader-only handoff hooks."""
     previous = getattr(_MINE_YIELD, "fn", None)
     previous_readers = getattr(_MINE_YIELD, "readers_fn", None)
     _MINE_YIELD.fn = fn
@@ -355,8 +355,13 @@ def mine_yield_point() -> bool:
     return bool(fn())
 
 
+def mine_serves_readers() -> bool:
+    """Only a Hub mine with a reader handoff benefits from smaller writes."""
+    return getattr(_MINE_YIELD, "readers_fn", None) is not None
+
+
 def mine_yield_readers_point() -> bool:
-    """Let queued Hub readers run during CPU work after a backend snapshot.
+    """Let queued Hub readers run between writes or during hallway CPU work.
 
     Unlike a file-boundary handoff, no other mutation may enter. This is a
     no-op for CLI mines and outside an HTTP mine_yield_hook context.
