@@ -2392,3 +2392,18 @@ def test_load_all_vectors_streaming_skips_odd_dims_and_rows_added_after_count(
 
         new = col._load_all_vectors(UndercountingCursor(), cid, 4)
     assert new[0] == old[0] and np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
+
+
+def test_sqlite_exact_cache_shares_meta_dicts_between_rows_of_one_locus(tmp_path):
+    backend, col = _collection(tmp_path)
+    col.add(
+        ids=[f"d{i}" for i in range(6)],
+        documents=[f"doc {i}" for i in range(6)],
+        metadatas=[{"wing": f"w{i % 2}", "room": "r", "source_file": "f.txt"} for i in range(6)],
+        embeddings=[[1.0, float(i)] for i in range(6)],
+    )
+    res = col.query(query_embeddings=[[1.0, 0.0]], n_results=6, where={"wing": "w1"})
+    assert sorted(res.ids[0]) == ["d1", "d3", "d5"]
+    metas = next(iter(col._handle._vector_cache.values()))[3]
+    assert len(metas) == 6 and len({id(m) for m in metas}) == 2  # w0 and w1
+    assert metas[1] == {"wing": "w1", "room": "r", "source_file": "f.txt"}
