@@ -105,3 +105,92 @@ def test_int8_cache_skips_rows_deleted_by_another_handle(tmp_path):
     assert "d9" not in reader.query(query_embeddings=[q.tolist()], n_results=10).ids[0]
     reader_backend.close()
     backend.close()
+
+
+def _answers(path, monkeypatch, queries, k, mode, **kwargs):
+    """Query a fresh handle with the given cache mode."""
+    monkeypatch.setenv("MEMPALACE_SQLITE_EXACT_CACHE", mode)
+    backend, col = _open(path)
+    try:
+        results = [
+            col.query(query_embeddings=[q.tolist()], n_results=k, include=["distances"], **kwargs)
+            for q in queries
+        ]
+        dtype = _cached_matrix(col).dtype
+    finally:
+        backend.close()
+    assert dtype == (np.int8 if mode == "int8" else np.float32)
+    return [r.ids[0] for r in results], [r.distances[0] for r in results]
+
+
+def _assert_same_as_fp32(path, monkeypatch, queries, k, **kwargs):
+    ids, distances = _answers(path, monkeypatch, queries, k, "int8", **kwargs)
+    want_ids, want_distances = _answers(path, monkeypatch, queries, k, "fp32", **kwargs)
+    assert ids == want_ids
+    for got, want in zip(distances, want_distances):
+        np.testing.assert_allclose(got, want, rtol=0, atol=2e-6)
+
+
+def _store(path, X):
+    backend, col = _open(path)
+    names = [f"d{i}" for i in range(len(X))]
+    col.add(ids=names, documents=names, embeddings=np.asarray(X, dtype=np.float32).tolist())
+    backend.close()
+
+
+def _random(n, seed=5, dim=DIM):
+    return np.random.default_rng(seed).normal(size=(n, dim)).astype(np.float32)
+
+
+@pytest.mark.parametrize("tied", [300, 303])
+def test_more_tied_rows_than_any_fixed_rerank_count(tmp_path, monkeypatch, tied):
+    X = _random(10000, dim=384)
+    X[1000 : 1000 + tied] = X[1000]
+    _store(tmp_path, X)
+    _assert_same_as_fp32(tmp_path, monkeypatch, [X[1000], X[3]], 4)
+    assert _answers(tmp_path, monkeypatch, [X[1000]], 4, "int8")[0] == [
+        ["d1000", "d1001", "d1002", "d1003"]
+    ]
+
+
+@pytest.mark.parametrize("noise", [0.1, 0.01])
+def test_near_copies_closer_than_the_int8_rounding_error(tmp_path, monkeypatch, noise):
+    rng = np.random.default_rng(7)
+    base = rng.normal(size=DIM)
+    base /= np.linalg.norm(base)
+    copies = base + rng.normal(size=(1000, DIM)) * noise / np.sqrt(DIM)
+    X = np.concatenate([_random(500), copies]).astype(np.float32)
+    _store(tmp_path, X)
+    queries = [base.astype(np.float32), X[700], _random(1, seed=8)[0]]
+    _assert_same_as_fp32(tmp_path, monkeypatch, queries, 10)
+
+
+def test_one_much_longer_row_does_not_change_the_others(tmp_path, monkeypatch):
+    X = _random(2000)
+    X[17] *= 1000
+    _store(tmp_path, X)
+    _assert_same_as_fp32(tmp_path, monkeypatch, _random(10, seed=9), 10)
+
+
+@pytest.mark.parametrize("magnitude", [1e20, 1e-30])
+def test_very_large_and_very_small_vectors(tmp_path, monkeypatch, magnitude):
+    X = _random(2000) * np.float32(magnitude)
+    _store(tmp_path, X)
+    queries = _random(10, seed=9)
+    _assert_same_as_fp32(tmp_path, monkeypatch, queries, 10)
+    _assert_same_as_fp32(tmp_path, monkeypatch, queries * np.float32(magnitude), 10)
+
+
+@pytest.mark.parametrize("magnitude", [1e20, 1e-30, 2**-149])
+@pytest.mark.parametrize("count", [4, 10004])
+def test_int8_finite_extremes_with_ties(tmp_path, monkeypatch, magnitude, count):
+    X = np.zeros((count, 2), dtype=np.float32)
+    X[0, 0] = X[1, 1] = magnitude
+    X[3:, 0] = -magnitude
+    _store(tmp_path, X)
+    for query, want in [([magnitude, 0], [0, 1, 1, 2]), ([0, 0], [1, 1, 1, 1])]:
+        ids, distances = _answers(
+            tmp_path, monkeypatch, [np.array(query, dtype=np.float32)], 4, "int8"
+        )
+        assert ids == [["d0", "d1", "d2", "d3"]]
+        assert distances[0] == pytest.approx(want, abs=1e-6)
