@@ -847,7 +847,7 @@ def tool_find_duplicates(
         wing = _sanitize_optional_name(wing, "wing")
         room = _sanitize_optional_name(room, "room")
         threshold = float(threshold)
-        if threshold < 0 or threshold > 2:
+        if not 0 <= threshold <= 2:
             return {"error": "threshold must be between 0 and 2"}
         if max_clusters is not None:
             max_clusters = int(max_clusters)
@@ -886,6 +886,8 @@ def tool_find_duplicates(
             threshold=threshold,
             max_clusters=max_clusters,
         )
+    except DuplicateVectorsUnavailableError as exc:
+        return {"error": str(exc)}
     except Exception:
         logger.exception("find_duplicates failed")
         return {"error": "Duplicate cluster detection failed"}

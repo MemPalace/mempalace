@@ -395,7 +395,12 @@ TOOLS = {
         "handler": tool_check_duplicate,
     },
     "mempalace_find_duplicates": {
-        "description": "Read-only duplicate audit. Returns connected clusters of near-duplicate logical drawers with pairwise cosine distances; never returns raw vectors or content.",
+        "description": (
+            "Read-only duplicate audit using stored vectors. Returns connected clusters of "
+            "near-duplicate logical drawers with pairwise cosine distances, never vectors or content. "
+            "A drawer's longest chunk can match any chunk of another drawer; read both before "
+            "merging. Scopes over 500 stored rows return a scan_limit diagnostic; narrow by wing or room."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {

@@ -133,6 +133,7 @@ from ..config import (  # noqa: E402
 from ..date_window import filed_at_in_window, parse_date_bound  # noqa: E402
 from ..duplicate_clusters import (  # noqa: E402
     DEFAULT_THRESHOLD as DEDUP_DEFAULT_THRESHOLD,
+    DuplicateVectorsUnavailableError,
     find_duplicate_clusters,
 )
 from ..embedding import (  # noqa: E402

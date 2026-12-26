@@ -1,12 +1,28 @@
 """Read-only discovery of near-duplicate logical drawers."""
 
-from collections import defaultdict
-
-from .search_util import _cosine_scale_distance, _metric_for_collection
+from .metadata_types import is_bookkeeping
+from .search_util import (
+    _cosine_scale_distance,
+    _first_or_empty,
+    _metric_for_collection,
+    build_where_filter,
+)
 
 DEFAULT_THRESHOLD = 0.15
 FIND_DUPLICATES_INITIAL_K = 32
 FIND_DUPLICATES_MAX_NEIGHBORS = 512
+FIND_DUPLICATES_SCAN_LIMIT = 500
+_SCAN_BATCH_SIZE = 128
+_VECTOR_BATCH_SIZE = 64
+_VECTOR_CAPABILITIES = {"supports_embeddings_out", "supports_embeddings_passthrough"}
+
+
+class DuplicateVectorsUnavailableError(RuntimeError):
+    """Stored vectors cannot be read or queried by this duplicate audit."""
+
+
+def _field(result, name):
+    return result.get(name) if isinstance(result, dict) else getattr(result, name, None)
 
 
 def _logical_drawer_id(row_id, metadata):
@@ -18,45 +34,38 @@ def _logical_drawer_id(row_id, metadata):
     return row_id
 
 
-def _scope_where(wing=None, room=None):
-    where = {}
-    if wing:
-        where["wing"] = wing
-    if room:
-        where["room"] = room
-    if len(where) > 1:
-        return {"$and": [{key: value} for key, value in where.items()]}
-    return where or None
-
-
-def _fetch_duplicate_rows(col, where=None, batch_size=1000):
+def _fetch_duplicate_rows(col, where):
     rows = []
     offset = 0
-    while True:
+    while offset < FIND_DUPLICATES_SCAN_LIMIT:
+        limit = min(_SCAN_BATCH_SIZE, FIND_DUPLICATES_SCAN_LIMIT - offset)
         batch = col.get(
             where=where,
             include=["documents", "metadatas"],
-            limit=batch_size,
+            limit=limit,
             offset=offset,
         )
-        ids = batch.get("ids") or []
-        if not ids:
-            break
-        documents = batch.get("documents") or [None] * len(ids)
-        metadatas = batch.get("metadatas") or [{}] * len(ids)
+        ids = _field(batch, "ids") or []
+        documents = _field(batch, "documents") or [None] * len(ids)
+        metadatas = _field(batch, "metadatas") or [{}] * len(ids)
         for row_id, document, metadata in zip(ids, documents, metadatas):
+            metadata = metadata if isinstance(metadata, dict) else {}
+            if is_bookkeeping(metadata, row_id):
+                continue
             rows.append(
                 {
                     "row_id": row_id,
                     "document": document,
-                    "metadata": metadata if isinstance(metadata, dict) else {},
                     "logical_id": _logical_drawer_id(row_id, metadata),
                 }
             )
-        if len(ids) < batch_size:
-            break
         offset += len(ids)
-    return rows
+        if len(ids) < limit:
+            return rows, offset, False
+
+    # One IDs-only lookahead distinguishes an exact fit from an oversized scope.
+    extra = col.get(where=where, include=[], limit=1, offset=offset)
+    return rows, offset, bool(_field(extra, "ids"))
 
 
 def _represent_logical_drawers(rows):
@@ -71,6 +80,24 @@ def _represent_logical_drawers(rows):
         if current is None or len(document) > len(current.get("document") or ""):
             by_logical[item["logical_id"]] = item
     return list(by_logical.values()), row_to_logical
+
+
+def _stored_vectors(col, row_ids):
+    try:
+        batch = col.get(ids=row_ids, include=["embeddings"])
+    except (NotImplementedError, TypeError) as exc:
+        raise DuplicateVectorsUnavailableError("Backend cannot fetch stored vectors") from exc
+    embeddings = _field(batch, "embeddings")
+    if embeddings is None:
+        raise DuplicateVectorsUnavailableError("Missing stored vectors for duplicate audit")
+    by_id = {
+        row_id: list(vector)
+        for row_id, vector in zip(_field(batch, "ids") or [], embeddings)
+        if vector is not None and len(vector)
+    }
+    if any(row_id not in by_id for row_id in row_ids):
+        raise DuplicateVectorsUnavailableError("Missing stored vectors for duplicate audit")
+    return by_id
 
 
 def _component_root(parent, node):
@@ -101,20 +128,23 @@ def find_duplicate_clusters(
 
     Candidate rows are fetched through the backend interface and collapsed by
     ``parent_drawer_id`` (or legacy ``parent_entry_id``) before clustering, so
-    chunks from the same logical drawer never duplicate each other.
+    chunks from the same logical drawer never duplicate each other. The longest
+    chunk's stored vector is queried against any chunk in scope.
     Neighbor search grows K while the boundary result is still under
-    ``threshold`` and stops at
-    ``min(physical_rows, max_neighbors)``; dense duplicate regions beyond that
-    bound are intentionally capped to keep the read-only tool predictable.
+    ``threshold`` and stops at ``min(physical_rows, max_neighbors)``.
     """
     threshold = float(threshold)
+    if not 0 <= threshold <= 2:
+        raise ValueError("threshold must be between 0 and 2")
+    capabilities = getattr(getattr(col, "_backend", None), "capabilities", None)
+    if isinstance(capabilities, (set, frozenset)) and not _VECTOR_CAPABILITIES <= capabilities:
+        raise DuplicateVectorsUnavailableError("Backend cannot fetch and query stored vectors")
     metric = _metric_for_collection(col)
     if max_clusters is not None:
         max_clusters = int(max_clusters)
-    where = _scope_where(wing=wing, room=room)
-    rows = _fetch_duplicate_rows(col, where=where)
-    candidates, row_to_logical = _represent_logical_drawers(rows)
-    neighbor_bound = min(len(rows), int(max_neighbors)) if rows else 0
+    where = build_where_filter(wing, room, col=col) or None
+    rows, physical_rows, scan_truncated = _fetch_duplicate_rows(col, where=where)
+    neighbor_bound = min(physical_rows, int(max_neighbors), FIND_DUPLICATES_MAX_NEIGHBORS)
     params = {
         "wing": wing,
         "room": room,
@@ -122,42 +152,55 @@ def find_duplicate_clusters(
         "max_clusters": max_clusters,
         "initial_k": int(initial_k),
         "neighbor_bound": neighbor_bound,
+        "physical_rows_scanned": physical_rows,
+        "scan_limit": FIND_DUPLICATES_SCAN_LIMIT,
     }
+    if scan_truncated:
+        # The backend query API cannot restrict the index to the scanned IDs.
+        return {
+            "clusters": [],
+            "params": params,
+            "truncated": True,
+            "truncation_reasons": ["scan_limit"],
+            "hint": "Narrow the audit with a wing or room filter.",
+        }
+
+    candidates, row_to_logical = _represent_logical_drawers(rows)
     if len(candidates) < 2 or neighbor_bound < 2:
         return {"clusters": [], "params": params}
 
     parent = {item["logical_id"]: item["logical_id"] for item in candidates}
     edges = {}
     initial_k = max(2, int(initial_k))
+    neighbor_truncated = False
+    vectors = {}
 
-    for item in candidates:
+    for index, item in enumerate(candidates):
+        if index % _VECTOR_BATCH_SIZE == 0:
+            batch = candidates[index : index + _VECTOR_BATCH_SIZE]
+            vectors = _stored_vectors(col, [candidate["row_id"] for candidate in batch])
         query_id = item["logical_id"]
-        document = item.get("document")
-        if not document:
-            continue
         k = min(initial_k, neighbor_bound)
-        seen_query_size = None
-        while k and k != seen_query_size:
-            seen_query_size = k
-            results = col.query(
-                query_texts=[document],
-                n_results=k,
-                include=["distances"],
-                where=where,
-            )
-            result_ids = (results.get("ids") or [[]])[0] or []
+        while True:
+            try:
+                results = col.query(
+                    query_embeddings=[vectors[item["row_id"]]],
+                    n_results=k,
+                    include=["distances"],
+                    where=where,
+                )
+            except (NotImplementedError, TypeError) as exc:
+                raise DuplicateVectorsUnavailableError(
+                    "Backend cannot query stored vectors"
+                ) from exc
+            result_ids = _first_or_empty(results, "ids")
             distances = [
                 _cosine_scale_distance(float(distance), metric)
-                for distance in ((results.get("distances") or [[]])[0] or [])
+                for distance in _first_or_empty(results, "distances")
             ]
             for neighbor_row_id, distance in zip(result_ids, distances):
-                if neighbor_row_id not in row_to_logical:
-                    continue
-                neighbor_id = row_to_logical.get(neighbor_row_id, neighbor_row_id)
-                if neighbor_row_id == item["row_id"] or neighbor_id == query_id:
-                    continue
-                distance = float(distance)
-                if distance >= threshold:
+                neighbor_id = row_to_logical.get(neighbor_row_id)
+                if neighbor_id is None or neighbor_id == query_id or not distance < threshold:
                     continue
                 a, b = sorted((query_id, neighbor_id))
                 previous = edges.get((a, b))
@@ -167,42 +210,35 @@ def find_duplicate_clusters(
                     parent[neighbor_id] = neighbor_id
                 _component_union(parent, query_id, neighbor_id)
 
-            kth_distance = float(distances[-1]) if len(distances) >= k else None
-            if kth_distance is not None and kth_distance < threshold and k < neighbor_bound:
+            if len(distances) < k or not distances[-1] < threshold:
+                break
+            if k < neighbor_bound:
                 k = min(neighbor_bound, k * 2)
                 continue
+            neighbor_truncated |= neighbor_bound < physical_rows
             break
 
-    components = defaultdict(set)
-    for a, b in edges:
+    components = {}
+    for (a, b), distance in sorted(edges.items()):
         root = _component_root(parent, a)
-        components[root].update((a, b))
+        drawer_ids, pairs = components.setdefault(root, (set(), []))
+        drawer_ids.update((a, b))
+        pairs.append({"a": a, "b": b, "distance": distance})
 
-    clusters = []
-    for drawer_ids in components.values():
-        if len(drawer_ids) < 2:
-            continue
-        cluster_pairs = [
-            {"a": a, "b": b, "distance": distance}
-            for (a, b), distance in sorted(edges.items())
-            if a in drawer_ids and b in drawer_ids
-        ]
-        clusters.append(
-            {
-                "drawer_ids": sorted(drawer_ids),
-                "pairs": cluster_pairs,
-                "size": len(drawer_ids),
-            }
-        )
-
+    clusters = [
+        {"drawer_ids": sorted(drawer_ids), "pairs": pairs, "size": len(drawer_ids)}
+        for drawer_ids, pairs in components.values()
+    ]
     clusters.sort(key=lambda cluster: (-cluster["size"], cluster["drawer_ids"]))
-    truncated = False
+    reasons = ["neighbor_limit"] if neighbor_truncated else []
     if max_clusters is not None:
-        max_clusters = max(0, int(max_clusters))
-        truncated = len(clusters) > max_clusters
+        max_clusters = max(0, max_clusters)
+        if len(clusters) > max_clusters:
+            reasons.append("max_clusters")
         clusters = clusters[:max_clusters]
 
     result = {"clusters": clusters, "params": params}
-    if truncated:
+    if reasons:
         result["truncated"] = True
+        result["truncation_reasons"] = reasons
     return result

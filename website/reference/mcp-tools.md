@@ -109,15 +109,27 @@ Check if content already exists in the palace before filing.
 
 ### `mempalace_find_duplicates`
 
-Read-only duplicate audit. Returns connected clusters of near-duplicate logical drawers with pairwise cosine distances — never raw vectors or content. Clusters are the connected components of the "distance < threshold" graph (similarity is symmetric but not transitive). Chunked drawers are deduped by `parent_drawer_id`, falling back to legacy diary `parent_entry_id`, and each drawer's own chunks are never reported as duplicates of one another. When both `wing` and `room` are supplied, both filters apply.
+Read-only duplicate audit. Returns connected clusters of near-duplicate logical drawers with pairwise cosine distances — never raw vectors or content. Clusters are the connected components of the "distance < threshold" graph (similarity is symmetric but not transitive). Chunked drawers are grouped by `parent_drawer_id`, falling back to legacy diary `parent_entry_id`, and each drawer's own chunks are never reported as duplicates of one another. Registry and sentinel rows never appear in clusters. When both `wing` and `room` are supplied, both filters apply, including the same wing aliases as `mempalace_list_drawers`.
 
 Thresholds and returned distances use the cosine scale, including for legacy
-squared-L2 Chroma collections with unit-length embeddings. Each logical drawer's
-longest stored chunk supplies its query text. Neighbor searches start at 32 rows
-and expand while the boundary remains below the threshold, up to 512 physical
-rows per query. Clusters therefore reflect discovered edges, not an exhaustive
-all-pairs comparison. If vector search is disabled, the tool returns empty
-clusters with `vector_disabled: true` and a repair hint.
+squared-L2 Chroma collections with unit-length embeddings. The stored vector
+of each logical drawer's longest chunk can match **any** chunk of another
+drawer. Shared content in a single chunk can therefore connect drawers whose
+full text differs; read both before merging. Neighbor searches start at up to
+32 rows and expand while the boundary remains below the threshold. Clusters
+reflect discovered edges, not an exhaustive all-pairs comparison.
+
+The scope can include up to 500 physical rows, counting all chunks, registry
+rows, and sentinels. Larger scopes return no clusters and make no vector
+queries; narrow by `wing` or `room`. `params.physical_rows_scanned` reports
+how many rows were examined, up to `params.scan_limit`. When `truncated` is
+true, `truncation_reasons` identifies the limit: `scan_limit` (scope too big
+to audit), `max_clusters` (more clusters were found than returned), or
+`neighbor_limit` (a capped neighbor search may have missed edges).
+
+If vector search is disabled, the tool returns empty clusters with
+`vector_disabled: true` and a repair hint. Unsupported vector access or
+missing representative vectors produce an error rather than re-embedding text.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +15,7 @@ class FakeDuplicateCollection:
 
     def __init__(self, rows, neighbors=None):
         self.rows = {row["id"]: row for row in rows}
+        self.vectors = {row_id: [float(i)] for i, row_id in enumerate(self.rows)}
         self.neighbors = neighbors or {}
         self.query_calls = []
         self.get_calls = []
@@ -47,13 +49,19 @@ class FakeDuplicateCollection:
             "ids": [row["id"] for row in rows],
             "documents": [row.get("document") for row in rows],
             "metadatas": [row.get("metadata", {}) for row in rows],
+            "embeddings": (
+                [self.vectors.get(row["id"]) for row in rows]
+                if "embeddings" in (include or [])
+                else None
+            ),
         }
 
-    def query(self, *, query_texts=None, n_results=10, where=None, include=None, **_kwargs):
+    def query(self, *, query_embeddings, n_results=10, where=None, include=None):
         if where is not None:
             validate_where(where)
-        query_doc = query_texts[0]
-        query_id = next(row["id"] for row in self.rows.values() if row.get("document") == query_doc)
+        query_id = next(
+            row_id for row_id, vector in self.vectors.items() if vector == query_embeddings[0]
+        )
         self.query_calls.append(
             {"query_id": query_id, "n_results": n_results, "where": where, "include": include}
         )
@@ -80,7 +88,12 @@ class FakeDuplicateCollection:
         if "$and" in where:
             return all(FakeDuplicateCollection._matches(row, clause) for clause in where["$and"])
         metadata = row.get("metadata", {}) or {}
-        return all(metadata.get(key) == value for key, value in where.items())
+        return all(
+            metadata.get(key) in value["$in"]
+            if isinstance(value, dict)
+            else metadata.get(key) == value
+            for key, value in where.items()
+        )
 
 
 def row(row_id, document=None, wing="w", room="r", parent=None, chunk_index=0):
@@ -156,7 +169,7 @@ def test_find_duplicate_clusters_applies_wing_and_room_scope_to_get_and_query():
     result = find_duplicate_clusters(col, wing="w", room="r", threshold=0.15)
 
     assert_cluster_ids(result, [{"a", "b"}])
-    expected_where = {"$and": [{"wing": "w"}, {"room": "r"}]}
+    expected_where = {"$and": [{"wing": {"$in": ["w", "wing_w"]}}, {"room": "r"}]}
     assert col.get_calls[0]["where"] == expected_where
     assert all(call["where"] == expected_where for call in col.query_calls)
 
@@ -408,6 +421,160 @@ def test_find_duplicate_clusters_respects_max_clusters():
 
     assert len(result["clusters"]) == 1
     assert result["truncated"] is True
+    assert result["truncation_reasons"] == ["max_clusters"]
+
+
+def test_find_duplicates_excludes_bookkeeping_without_shrinking_physical_k():
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    registry = row("_reg_conversation")
+    sentinel = row("miner-tracker")
+    sentinel["metadata"]["is_sentinel"] = True
+    neighbors = [("a", 0.0), ("_reg_conversation", 0.0), ("miner-tracker", 0.0), ("b", 0.01)]
+    col = FakeDuplicateCollection([row("a"), registry, sentinel, row("b")], {"a": neighbors})
+
+    result = find_duplicate_clusters(col, initial_k=2)
+
+    assert_cluster_ids(result, [{"a", "b"}])
+    assert result["params"]["neighbor_bound"] == 4
+    assert {call["query_id"] for call in col.query_calls} == {"a", "b"}
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_find_duplicates_bounds_scan_by_physical_rows_even_without_many_drawers(overflow):
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    rows = [row("a", "the longest chunk of this example drawer"), row("b")]
+    rows += [row(f"chunk-{i}", parent="a") for i in range(263)]
+    rows += [row(f"_reg_{i}") for i in range(235)]
+    if overflow:
+        rows.append(row("outside-budget"))
+    col = FakeDuplicateCollection(rows, {"a": [("a", 0.0), ("b", 0.01)]})
+
+    result = find_duplicate_clusters(col)
+
+    assert result["params"]["physical_rows_scanned"] == 500
+    assert result.get("truncation_reasons", []) == (["scan_limit"] if overflow else [])
+    assert result["params"]["neighbor_bound"] == 500
+    if overflow:
+        assert result["clusters"] == []
+        assert not col.query_calls
+    else:
+        assert_cluster_ids(result, [{"a", "b"}])
+        assert {call["query_id"] for call in col.query_calls} == {"a", "b"}
+
+
+def test_find_duplicates_reports_neighbor_limit_separately():
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    col = FakeDuplicateCollection(
+        [row("a"), row("b"), row("c")], {"a": [("a", 0.0), ("b", 0.01), ("c", 0.02)]}
+    )
+
+    result = find_duplicate_clusters(col, max_neighbors=2)
+
+    assert_cluster_ids(result, [{"a", "b"}])
+    assert result["truncation_reasons"] == ["neighbor_limit"]
+
+
+def test_find_duplicates_uses_scoped_wing_aliases(collection):
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    collection.add(
+        ids=["a", "b", "c", "wrong-room", "wrong-wing"],
+        documents=["alpha"] * 5,
+        metadatas=[
+            {"wing": "my-proj", "room": "r"},
+            {"wing": "my_proj", "room": "r"},
+            {"wing": "wing_my_proj", "room": "r"},
+            {"wing": "my-proj", "room": "other"},
+            {"wing": "other", "room": "r"},
+        ],
+    )
+
+    assert_cluster_ids(
+        find_duplicate_clusters(collection, wing="my_proj", room="r"), [{"a", "b", "c"}]
+    )
+
+
+def test_find_duplicates_fetches_only_representative_vectors_in_bounded_batches(
+    tmp_path, monkeypatch
+):
+    import chromadb
+
+    from mempalace.backends import embedding_wrapper
+    from mempalace.backends.chroma import ChromaCollection
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    client = chromadb.PersistentClient(path=str(tmp_path / "palace"))
+    try:
+        raw = client.create_collection("duplicates", metadata={"hnsw:space": "cosine"})
+        col = embedding_wrapper.EmbeddingCollection(ChromaCollection(raw))
+        extra_ids = [f"unique-{i}" for i in range(65)]
+        col.add(
+            ids=["representative", "short", "other", *extra_ids],
+            documents=["longest chunk", "short", "dissimilar text", *extra_ids],
+            metadatas=[{"parent_drawer_id": "a"}, {"parent_drawer_id": "a"}, None]
+            + [None] * len(extra_ids),
+            embeddings=[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]] + [[-1.0, 0.0]] * len(extra_ids),
+        )
+        get = col.get
+        vector_batches = []
+
+        def record_get(**kwargs):
+            if "embeddings" in kwargs["include"]:
+                vector_batches.append(kwargs["ids"])
+            return get(**kwargs)
+
+        def forbid_text_embedding(*_args, **_kwargs):
+            pytest.fail("duplicate discovery re-embedded text instead of using stored vectors")
+
+        monkeypatch.setattr(col, "get", record_get)
+        monkeypatch.setattr(embedding_wrapper, "_embed_texts", forbid_text_embedding)
+
+        result = find_duplicate_clusters(col)
+
+        assert ["a", "other"] in [cluster["drawer_ids"] for cluster in result["clusters"]]
+        assert len(vector_batches) >= 2
+        assert all(0 < len(ids) <= 64 for ids in vector_batches)
+        assert sorted(row_id for ids in vector_batches for row_id in ids) == sorted(
+            ["representative", "other", *extra_ids]
+        )
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("problem", ["capabilities", "missing-vector"])
+def test_tool_find_duplicates_reports_unavailable_stored_vectors(monkeypatch, problem):
+    from mempalace import mcp_server
+
+    col = FakeDuplicateCollection([row("a"), row("b")])
+    if problem == "capabilities":
+        col._backend = SimpleNamespace(capabilities=frozenset())
+    else:
+        del col.vectors["b"]
+
+    monkeypatch.setattr(mcp_server, "_refresh_vector_disabled_flag", lambda: None)
+    monkeypatch.setattr(mcp_server, "_vector_disabled", False)
+    monkeypatch.setattr(mcp_server, "_get_collection", lambda: col)
+
+    result = mcp_server.tool_find_duplicates()
+
+    assert "stored vectors" in result["error"]
+    assert not col.query_calls
+    if problem == "capabilities":
+        assert not col.get_calls
+
+
+def test_find_duplicates_rejects_nan_at_tool_and_helper():
+    from mempalace import mcp_server
+    from mempalace.duplicate_clusters import find_duplicate_clusters
+
+    assert mcp_server.tool_find_duplicates(threshold=float("nan")) == {
+        "error": "threshold must be between 0 and 2"
+    }
+    with pytest.raises(ValueError, match="threshold"):
+        find_duplicate_clusters(FakeDuplicateCollection([]), threshold=float("nan"))
 
 
 def test_find_duplicate_clusters_handles_empty_and_single_drawer():
