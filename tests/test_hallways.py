@@ -623,6 +623,75 @@ class TestHallwayDynamicsIntegration:
             "existing pair's accumulated strength must still be preserved"
         )
 
+    def test_supplied_id_cannot_transfer_unrelated_dynamics(self, tmp_path, monkeypatch):
+        from mempalace.dynamics import DEFAULT_STABILITY, DEFAULT_STRENGTH
+
+        path = _use_tmp_hallway_file(monkeypatch, tmp_path)
+        legacy = {
+            "id": hallways_mod._hallway_id("w", "Alice", "Basil"),
+            "wing": "w",
+            "entity_a": "Cora",
+            "entity_b": "David",
+            "strength": 4.2,
+            "stability": 1.9,
+            "access_count": 33,
+            "last_activated": "2026-05-01T00:00:00+00:00",
+        }
+        path.write_text(json.dumps([legacy]), encoding="utf-8")
+        col = _fake_collection([{"wing": "w", "entities": "Alice;Basil"}])
+        created = hallways_mod.compute_hallways_for_wing("w", col=col, min_count=1)
+
+        assert created == hallways_mod.list_hallways("w")
+        (new,) = created
+        assert (new["entity_a"], new["entity_b"]) == ("Alice", "Basil")
+        assert new["strength"] == DEFAULT_STRENGTH
+        assert new["stability"] == DEFAULT_STABILITY
+        assert new["access_count"] == 0
+        assert new["last_activated"] == new["created_at"]
+
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_id_reuse_preserves_dynamics_across_batches(self, tmp_path, monkeypatch, batch_size):
+        """Alice/Basil takes row 1 before Cora/David reads it when batching one at a time."""
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        monkeypatch.setattr(hallways_mod, "_MATERIALIZE_BATCH", batch_size)
+        old = {
+            "strength": 4.2,
+            "stability": 1.9,
+            "access_count": 33,
+            "last_activated": "2026-05-01T00:00:00+00:00",
+        }
+        hallways_mod._save_hallways(
+            [
+                {
+                    "id": hallways_mod._hallway_id("w", "Alice", "Basil"),
+                    "wing": "w",
+                    "entity_a": "David",
+                    "entity_b": "Cora",
+                    **old,
+                },
+                {
+                    "id": "legacy-alice-basil",
+                    "wing": "w",
+                    "entity_a": "Alice",
+                    "entity_b": "Basil",
+                    "access_count": 7,
+                },
+            ]
+        )
+        col = _fake_collection(
+            [{"wing": "w", "entities": pair} for pair in ("Alice;Basil", "Cora;David")]
+        )
+        result = hallways_mod.compute_hallways_for_wing(
+            "w", col=col, min_count=1, return_records=False
+        )
+
+        assert result == []
+        alice, cora = hallways_mod.list_hallways("w")
+        assert (alice["entity_a"], alice["entity_b"]) == ("Alice", "Basil")
+        assert alice["access_count"] == 7
+        assert (cora["entity_a"], cora["entity_b"]) == ("Cora", "David")
+        assert {field: cora[field] for field in old} == old
+
     def test_recompute_preserves_dynamics_when_existing_record_has_reversed_entity_order(
         self, tmp_path, monkeypatch
     ):

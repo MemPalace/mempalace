@@ -527,34 +527,27 @@ def _valid_tunnel_endpoint(endpoint) -> bool:
     )
 
 
+def _is_tunnel_record(record) -> bool:
+    """Whether ``record`` has the minimum shape every tunnel reader relies on."""
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("id"), str)
+        and bool(record["id"].strip())
+        and _valid_tunnel_endpoint(record.get("source"))
+        and _valid_tunnel_endpoint(record.get("target"))
+    )
+
+
 def _validated_tunnel_records(data, path) -> list[dict]:
     """Keep the minimum traversable legacy shape without logging contents."""
     if not isinstance(data, list):
         logger.warning("Mempalace tunnels file '%s': expected a JSON list.", path)
         return []
-    kept = [
-        record
-        for record in data
-        if isinstance(record, dict)
-        and isinstance(record.get("id"), str)
-        and bool(record["id"].strip())
-        and _valid_tunnel_endpoint(record.get("source"))
-        and _valid_tunnel_endpoint(record.get("target"))
-    ]
+    kept = [record for record in data if _is_tunnel_record(record)]
     skipped = len(data) - len(kept)
     if skipped:
         logger.warning("Mempalace tunnels file '%s': ignored %d invalid record(s).", path, skipped)
     return kept
-
-
-def _validated_tunnel_write_records(data, path):
-    """Refuse partial writes while keeping legacy/unknown records intact."""
-    if not isinstance(data, list):
-        raise OSError("Invalid tunnel list; refusing to overwrite the original file")
-    valid = _validated_tunnel_records(data, path)
-    if len(valid) != len(data):
-        raise OSError("Invalid tunnel records; refusing to overwrite the original file")
-    return valid
 
 
 def _load_tunnels(config=None, *, for_write=False):
@@ -566,6 +559,10 @@ def _load_tunnels(config=None, *, for_write=False):
     missing. A file that does not parse is moved aside and
     :class:`CorruptStateError` is raised, so the following save cannot
     publish a one-entry document over it.
+
+    A read leaves out rows without a usable id and endpoints. A write gets
+    every row, those included, so that saving the list puts them back
+    unchanged; test a row with :func:`_is_tunnel_record` before using it.
 
     Backwards-compatibility: prior to 3.3.6 the tunnel file was hardcoded at
     ``~/.mempalace/tunnels.json`` regardless of the configured palace_path.
@@ -582,7 +579,8 @@ def _load_tunnels(config=None, *, for_write=False):
     current_tunnel_file = _get_tunnel_file(config)
     if for_write:
         data = _read_json_for_update(current_tunnel_file, expect=list) or []
-        return _validated_tunnel_write_records(data, current_tunnel_file)
+        _validated_tunnel_records(data, current_tunnel_file)  # for its warning
+        return data
     if os.path.exists(current_tunnel_file):
         try:
             with open(current_tunnel_file, "r", encoding="utf-8-sig") as f:
@@ -704,8 +702,8 @@ class _TunnelBatchState:
             # the per-call path's linear scan.
             self.index = {}
             for t in self.tunnels:
-                if isinstance(t, dict):
-                    self.index.setdefault(t.get("id"), t)
+                if _is_tunnel_record(t):
+                    self.index.setdefault(t["id"], t)
         return self.tunnels
 
 
@@ -892,7 +890,7 @@ def create_tunnel(
     # writer silently drops the earlier writer's tunnel.
     with mine_lock(tunnel_file):
         tunnels = _load_tunnels(config, for_write=True)
-        existing = next((t for t in tunnels if t.get("id") == tunnel_id), None)
+        existing = next((t for t in tunnels if _is_tunnel_record(t) and t["id"] == tunnel_id), None)
         stored = _upsert_tunnel(tunnels, existing, tunnel)
         _save_tunnels(tunnels, config)
     return stored
@@ -923,16 +921,15 @@ def list_tunnels(wing: str = None, config=None):
 
 
 def delete_tunnel(tunnel_id: str, config=None):
-    """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``."""
+    """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``.
+
+    A row with this id goes even if its endpoints are unusable. Every other
+    row stays, including rows the readers ignore.
+    """
     config = config or MempalaceConfig()
     with mine_lock(_get_tunnel_file(config)):
-        # Inspect the original list before write validation. An absent id is
-        # a no-op even when unrelated records are malformed; never purge them.
-        original = _read_json_for_update(_get_tunnel_file(config), expect=list) or []
-        if not any(isinstance(t, dict) and t.get("id") == tunnel_id for t in original):
-            return {"deleted": tunnel_id}
-        tunnels = _validated_tunnel_write_records(original, _get_tunnel_file(config))
-        remaining = [t for t in tunnels if t.get("id") != tunnel_id]
+        tunnels = _load_tunnels(config, for_write=True)
+        remaining = [t for t in tunnels if not (isinstance(t, dict) and t.get("id") == tunnel_id)]
         if len(remaining) != len(tunnels):
             _save_tunnels(remaining, config)
     return {"deleted": tunnel_id}
@@ -966,16 +963,12 @@ def rekey_tunnel_wings(rename_map: dict, config=None) -> int:
         # Reject ambiguous dictionaries before changing any record, rather
         # than silently dropping them or guessing their endpoint identity.
         tunnels = list(_read_json_for_update(_get_tunnel_file(config), expect=list) or [])
-        for tunnel in tunnels:
-            if not isinstance(tunnel, dict):
-                continue
-            if not (
-                isinstance(tunnel.get("id"), str)
-                and tunnel["id"].strip()
-                and _valid_tunnel_endpoint(tunnel.get("source"))
-                and _valid_tunnel_endpoint(tunnel.get("target"))
-            ):
-                raise OSError("Ambiguous tunnel record; refusing wing migration without changes")
+        for index, tunnel in enumerate(tunnels):
+            if isinstance(tunnel, dict) and not _is_tunnel_record(tunnel):
+                raise OSError(
+                    f"Ambiguous tunnel record at index {index} of {_get_tunnel_file(config)}; "
+                    "refusing wing migration without changes"
+                )
         groups = defaultdict(list)
         changed = 0
         removed = set()
@@ -1031,18 +1024,15 @@ def record_tunnel_traversal(tunnel_ids, config=None) -> int:
     try:
         with mine_lock(_get_tunnel_file(config)):
             # Traversal is best-effort and must never quarantine or rewrite
-            # unreadable state. Parse once, then validate the entire original
-            # list before modifying any record. A missing requested ID is a no-op.
+            # unreadable state. A missing requested ID is a no-op, and rows the
+            # readers ignore are written back unchanged.
             tunnel_file = _get_tunnel_file(config)
             with open(tunnel_file, "r", encoding="utf-8-sig") as source:
-                original = json.load(source)
-            if not isinstance(original, list):
+                tunnels = json.load(source)
+            if not isinstance(tunnels, list):
                 return 0
-            if not any(isinstance(t, dict) and t.get("id") in wanted for t in original):
-                return 0
-            tunnels = _validated_tunnel_write_records(original, tunnel_file)
             for t in tunnels:
-                if isinstance(t, dict) and t.get("id") in wanted:
+                if _is_tunnel_record(t) and t["id"] in wanted:
                     initialize_dynamics_fields(t)
                     potentiate(t)
                     touched += 1

@@ -139,6 +139,26 @@ def cmd_sync(args):
     print(f"\n{'=' * 55}\n")
 
 
+def _daemon_job_exit_code(job: dict) -> int:
+    """Replay a result without losing a separate terminal-job failure."""
+    from ..service import print_job_result
+
+    result = job.get("result")
+    exit_code = print_job_result(result)
+    if job.get("state") != "succeeded":
+        reported = isinstance(result, dict) and (
+            result.get("stderr") or (result.get("success") is not True and result.get("error"))
+        )
+        if not reported:
+            error = job.get("error") or {}
+            message = (
+                error.get("message", "unknown error") if isinstance(error, dict) else str(error)
+            )
+            print(f"mempalace: daemon job failed: {message}", file=sys.stderr)
+        return exit_code or 1
+    return exit_code
+
+
 def _submit_daemon_cli_job(
     kind: str,
     payload: dict,
@@ -146,10 +166,12 @@ def _submit_daemon_cli_job(
     *,
     background: bool,
     auto_start: bool = True,
+    timeout: float | None = None,
+    dedupe_key: str | None = None,
 ) -> None:
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     backend = _backend_arg(args)
-    from ..daemon import DaemonError, submit_job
+    from ..daemon import DaemonError, DaemonWaitTimeout, submit_job
 
     try:
         job = submit_job(
@@ -159,6 +181,8 @@ def _submit_daemon_cli_job(
             backend=backend,
             wait=not background,
             auto_start=auto_start,
+            **({"timeout": timeout} if timeout is not None else {}),
+            **({"dedupe_key": dedupe_key} if dedupe_key is not None else {}),
             # A job refused the palace lock is deferred, not failed, so
             # it never becomes terminal while the holder lives. Waiting it out
             # would strand this terminal behind a peer that can outlive the
@@ -166,6 +190,15 @@ def _submit_daemon_cli_job(
             # running (a long mine) is still waited out.
             stop_on_lock_deferral=not background,
         )
+    except DaemonWaitTimeout as exc:
+        # Accepted, and the daemon still runs it: not a failed submission.
+        palace_flag = f"--palace {shlex.quote(args.palace)} " if args.palace else ""
+        print(
+            f"mempalace: stopped waiting; daemon job {exc.job_id} is still {exc.state} "
+            f"(check it with: mempalace {palace_flag}daemon jobs)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except DaemonError as exc:
         print(f"mempalace: daemon submission failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -194,17 +227,7 @@ def _submit_daemon_cli_job(
         )
         sys.exit(1)
 
-    result = job.get("result") or {}
-    from ..service import print_job_result
-
-    exit_code = print_job_result(result)
-    if job.get("state") != "succeeded" and exit_code == 0:
-        error = job.get("error") or {}
-        print(
-            f"mempalace: daemon job failed: {error.get('message', 'unknown error')}",
-            file=sys.stderr,
-        )
-        exit_code = 1
+    exit_code = _daemon_job_exit_code(job)
     if exit_code:
         sys.exit(exit_code)
 
@@ -289,13 +312,7 @@ def cmd_daemon(args):
                 if job.get("state") not in TERMINAL_STATES:
                     reason = unreachable_daemon_message(palace_path) or "daemon is not running"
                     raise DaemonError(f"{reason}; job {args.job_id} is {job['state']}")
-            result = job.get("result") or {}
-            from ..service import print_job_result
-
-            exit_code = print_job_result(result)
-            if job.get("state") != "succeeded" and exit_code == 0:
-                print(f"mempalace: daemon job failed: {job.get('error')}", file=sys.stderr)
-                exit_code = 1
+            exit_code = _daemon_job_exit_code(job)
             if exit_code:
                 sys.exit(exit_code)
             return

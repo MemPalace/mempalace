@@ -153,6 +153,35 @@ Local and built-in (no extra to install). Runs exact cosine over every row — n
 ANN index — so it is the reference for exact-vector correctness checks and small
 palaces. Select with `--backend sqlite_exact`; it has no connection settings.
 
+::: warning Plan large backfills before starting
+Vector search scans the collection, and its cached vector matrix grows with
+the number of embedded drawers and the embedding dimension. Metadata and text
+add memory and disk costs. Streaming reads and warm caches reduce repeated
+loading; they do not provide an approximate nearest-neighbor (ANN) index.
+:::
+
+Input size alone does not predict the number of drawers, mining time or peak
+memory: chunking, embedding model, hardware and source format all matter. Before
+a large import, use a small representative sample in a separate palace with a
+fixed input and output budget. Measure drawer count, elapsed time, peak memory,
+disk growth and scoped search behavior before choosing the full run's limits.
+There is no automatic bulk-import runtime estimate or scale gate implied by
+this guidance. A faster exact backend still performs exact scans.
+
+For larger collections, evaluate the default local ChromaDB backend or another
+supported backend against your retrieval and deployment requirements. Server
+backends remain opt-in; the verbatim-data warning above still applies.
+
+**Changing backends is not a migration.** Changing `--backend`, the environment
+variable or `config.json` does not transfer stored drawers or embeddings. The
+current `mempalace migrate` command handles ChromaDB version recovery; it is not
+a general `sqlite_exact`-to-ANN conversion command. Sharing the SQLite file with
+`rust_exact` is a separate, explicitly supported case, not a general conversion
+recipe. Keep the original palace and reproducible inputs until a destination
+has been independently checked for IDs, verbatim text, metadata, embedding
+model identity, counts and representative scoped queries. Do not discard the
+source merely because the destination opens successfully.
+
 ### Milvus
 
 A Milvus backend using `pymilvus`. Install the optional driver with

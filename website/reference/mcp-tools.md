@@ -188,13 +188,14 @@ Mine a directory into the palace — the MCP equivalent of `mempalace mine`. `mo
 |-----------|------|----------|-------------|
 | `source` | string | **Yes** | Directory to mine, or one conversation file with `mode='convos'` |
 | `mode` | string | No | `projects` (code/docs, default), `convos` (chat transcripts), or `extract` (office docs; needs the `mempalace[extract]` extra) |
-| `wing` | string | No | Target wing (default: source directory name) |
+| `wing` | string | No | Target wing (default: source directory name; a conversation file already filed in another wing stays there) |
 | `agent` | string | No | Recorded on every drawer (default: `mempalace`) |
 | `limit` | integer | No | Max files to process (0 = all; default 0) |
 | `dry_run` | boolean | No | Report what would be filed without writing (default false) |
 | `extract` | string | No | Convos extraction strategy: `exchange` (default) or `general`; ignored by other modes |
 | `include_ignored` | array of strings | No | Project-relative paths to scan even if ignored, like CLI `--include-ignored`; `projects` mode only (default `[]`) |
 | `include_subagents` | boolean | No | Also mine Claude Code subagent transcripts (`subagents/` dirs), like CLI `--include-subagents`; `convos` mode only, ignored by other modes (default false) |
+| `keep_wing` | boolean | No | Use `wing` only for conversation files not filed yet, like CLI `--keep-wing`: files already in another wing are updated there; `convos` mode only (default false) |
 
 **Returns:** `{ success, mode, dry_run, output }` on success (`output` is the miner's human-readable summary; `output_truncated: true` is added when a very large summary is tail-trimmed), or `{ success: false, error, error_class? }` on failure.
 
@@ -290,6 +291,8 @@ List drawers with pagination. Optional wing/room filter. Returns IDs, wings, roo
 Update an existing drawer's content and/or metadata (wing, room). Fetches the existing drawer first; returns an error if not found.
 
 Before the overwrite, the replaced text and metadata are appended verbatim to `drawer_revisions.jsonl` in the palace directory. If that append fails, the update is refused. Revisions are kept across updates and are not capped. Deleting the drawer (`mempalace_delete_drawer`, `mempalace_delete_drawers` or `mempalace_delete_by_source`) removes them.
+
+A mined drawer you move stays where you put it when its source is mined again, and follows edits of its text in the source. If you also replace its `content`, later mines leave it alone and file the source's text beside it. A mined drawer you rewrite without moving gets the source's text back when the source changes.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

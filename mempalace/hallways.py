@@ -1280,7 +1280,7 @@ def compute_hallways_for_wing(
     # Read → materialize → write in one transaction under the hallway lock,
     # so a concurrent writer cannot replace the wing from the same snapshot.
     with _hallway_file_lock(config), _writing(config) as conn:
-        moved = _moved_rows(conn, wing, file_keys)
+        moved, displaced = _moved_rows(conn, wing, file_keys)
         conn.execute("CREATE TEMP TABLE kept (id TEXT PRIMARY KEY)")
 
         created: list[dict] = []
@@ -1321,6 +1321,11 @@ def compute_hallways_for_wing(
             changed: list[dict] = []
             for key, record in batch:
                 same = stored.get(record["id"])
+                if same is not None and same[2] in displaced:
+                    # An imported id can name another pair. The upsert keeps
+                    # its rowid, so save the owner's dynamics before reuse.
+                    displaced[same[2]] = _read_dynamics(conn, same[2])
+                    same = None
                 # A stored record this recompute would derive unchanged stays
                 # as it is, created_at and dynamics included, and is not
                 # rewritten.
@@ -1332,12 +1337,8 @@ def compute_hallways_for_wing(
                 # prior wing snapshot. Then initialize any still-missing
                 # fields (the new-pair case + the legacy-record case both
                 # land cleanly).
-                prior = max((r for r in (same and same[2], moved.get(key)) if r), default=None)
-                if prior is not None:
-                    (raw,) = conn.execute(
-                        "SELECT record FROM hallways WHERE rowid = ?", (prior,)
-                    ).fetchone()
-                    record.update(_preserved_dynamics(raw))
+                same_rowid = same[2] if same is not None else None
+                record.update(_prior_dynamics(conn, same_rowid, moved.get(key), displaced))
                 initialize_dynamics_fields(record)
                 if return_records:
                     created.append(record)
@@ -1354,15 +1355,17 @@ def compute_hallways_for_wing(
     return created
 
 
-def _moved_rows(conn: sqlite3.Connection, wing: str, file_keys: dict[str, str]) -> dict:
-    """``{pair: rowid}`` of the wing's records stored under another id than the pair's.
+def _moved_rows(
+    conn: sqlite3.Connection, wing: str, file_keys: dict[str, str]
+) -> tuple[dict, dict[int, dict | None]]:
+    """Index rows whose stored id differs from their canonical pair's id.
 
-    A pair's stored record is the row with the id the pair gets now, or one
-    stored under another id: reversed entity order or a spelling since merged
-    into a file. Only the latter are returned; the last row of a pair, by
-    rowid, wins.
+    Keep the last rowid per moved pair, but exclude *every* displaced row
+    from same-id matches. Snapshot only the dynamics of rows whose ids a
+    batch actually reuses; the rest can still be read by rowid.
     """
     moved: dict = {}
+    displaced: dict[int, dict | None] = {}
     for rowid, hallway_id, entity_a, entity_b in conn.execute(
         "SELECT rowid, id, entity_a, entity_b FROM hallways WHERE wing = ? ORDER BY rowid",
         (wing,),
@@ -1377,7 +1380,26 @@ def _moved_rows(conn: sqlite3.Connection, wing: str, file_keys: dict[str, str]) 
         )
         if hallway_id != _hallway_id(wing, *key):
             moved[key] = rowid
-    return moved
+            displaced[rowid] = None
+    return moved, displaced
+
+
+def _prior_dynamics(
+    conn: sqlite3.Connection,
+    same_rowid: int | None,
+    moved_rowid: int | None,
+    displaced: dict[int, dict | None],
+) -> dict:
+    """The last row of the pair in the pre-recompute snapshot wins."""
+    if moved_rowid is not None and (same_rowid is None or moved_rowid > same_rowid):
+        saved = displaced[moved_rowid]
+        return saved if saved is not None else _read_dynamics(conn, moved_rowid)
+    return _read_dynamics(conn, same_rowid) if same_rowid is not None else {}
+
+
+def _read_dynamics(conn: sqlite3.Connection, rowid: int) -> dict:
+    (raw,) = conn.execute("SELECT record FROM hallways WHERE rowid = ?", (rowid,)).fetchone()
+    return _preserved_dynamics(raw)
 
 
 def _preserved_dynamics(raw: str) -> dict:
