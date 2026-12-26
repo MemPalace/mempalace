@@ -34,7 +34,7 @@ def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
 
     seen = []
 
-    def fake_forward(self, documents, batch_size=32):
+    def fake_forward(ef, documents, batch_size=32):
         import numpy as np
 
         seen.append(list(documents))
@@ -42,7 +42,7 @@ def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
 
     # This batch-shape unit test replaces inference, so no model files are needed.
     monkeypatch.setattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists", lambda self: None)
-    monkeypatch.setattr(ONNXMiniLM_L6_V2, "_forward", fake_forward)
+    monkeypatch.setattr(embedding, "_minilm_forward", fake_forward)
     ef = embedding._build_ef_class()()
 
     assert len(ef("hello")) == 1
