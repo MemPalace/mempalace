@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **LLM-generated closets now keep separate entries for files with the same
+  name.** In the same wing and room, files such as `api/README.md` and
+  `cli/README.md` could overwrite each other's index entries. This also
+  affected filenames that shared their first 30 characters. Upgrading alone
+  won't restore missing entries. Rerun `python -m mempalace.closet_llm` with
+  your usual palace and model settings to rebuild them from the original
+  drawers. A normal `mempalace mine` skips unchanged files.
+  ([#3214](https://github.com/MemPalace/mempalace/pull/3214))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
