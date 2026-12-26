@@ -22,7 +22,9 @@ from pathlib import Path
 
 import pytest
 
+from mempalace import paths
 from mempalace.config import normalize_wing_name
+from tests.test_paths import config_layouts
 from tests.test_wing_slug import SHELL_CORPUS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -85,6 +87,12 @@ class _NodeProbe:
             text=True,
             encoding="utf-8",
             cwd=str(PLUGIN_DIR),
+            # `resolveConfigDir` takes the home as an argument and the rest from here.
+            env={
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("MEMPALACE_CONFIG_DIR", "XDG_CONFIG_HOME")
+            },
         )
         # Pipes cannot be polled with a timeout on Windows; a reader thread can.
         self._reader = threading.Thread(target=self._pump, daemon=True)
@@ -289,6 +297,53 @@ def test_kill_switches_short_circuit_both_hooks(
     assert res.returncode == 0
     assert res.stdout.strip() == "{}"
     assert not (state_dir / "antigravity_save_count_conv-ks").exists()
+
+
+@pytest.mark.parametrize("xdg", [None, "xdg"])
+def test_kill_switch_reads_xdg_config_beside_a_legacy_palace(
+    tmp_path: Path, xdg: str | None
+) -> None:
+    """`hooks.auto_save: false` still counts once `~/.mempalace/palace` holds a store."""
+    home = tmp_path / "home"
+    config_dir = home / (xdg or ".config") / "mempalace"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.json").write_text(
+        json.dumps({"hooks": {"auto_save": False}}), encoding="utf-8"
+    )
+    (home / ".mempalace" / "palace").mkdir(parents=True)
+    (home / ".mempalace" / "palace" / "chroma.sqlite3").write_bytes(b"")
+    state_dir = tmp_path / "state"
+    res = _run_node_hook(
+        SAVE_HOOK,
+        {
+            "conversationId": "conv-xdg",
+            "fullyIdle": True,
+            "terminationReason": "model_stop",
+            "transcriptPath": str(tmp_path / "t.jsonl"),
+        },
+        home=home,
+        state_dir=state_dir,
+        extra_env={
+            "MEMPAL_SAVE_INTERVAL": "1",
+            **({"XDG_CONFIG_HOME": str(home / xdg)} if xdg else {}),
+        },
+    )
+    assert res.returncode == 0
+    assert res.stdout.strip() == "{}"
+    assert not (state_dir / "antigravity_save_count_conv-xdg").exists()
+
+
+def test_node_config_dir_matches_python_in_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, node_probe: _NodeProbe
+) -> None:
+    """`resolveConfigDir` picks the directory `mempalace.paths.config_dir` picks."""
+    monkeypatch.delenv("MEMPALACE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    for home, in_legacy, in_xdg in config_layouts(tmp_path / "homes"):
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        actual = node_probe.call("resolveConfigDir", str(home))
+        assert actual == str(paths.config_dir()), (in_legacy, in_xdg)
 
 
 # ── Save hook (Stop event) ────────────────────────────────────────────
