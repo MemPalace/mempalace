@@ -143,8 +143,9 @@ def extract_people(lines):
     text = "".join(lines[:100])
 
     # Speaker tags: "Alice:", "Ben:", etc.
+    # Lookarounds, not \b: \b never matches next to the punctuation in "C++".
     for person in KNOWN_PEOPLE:
-        if re.search(rf"\b{person}\b", text, re.IGNORECASE):
+        if re.search(rf"(?<!\w){re.escape(person)}(?!\w)", text, re.IGNORECASE):
             found.add(person)
 
     # Working directory username hint — map to known people if configured

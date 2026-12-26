@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from mempalace import split_mega_files as smf
 
 # ── Config loading ─────────────────────────────────────────────────────
@@ -48,6 +50,39 @@ def test_extract_people_detects_names_from_content(monkeypatch):
     monkeypatch.setattr(smf, "KNOWN_PEOPLE", ["Alice", "Ben"])
     people = smf.extract_people(["> Alice reviewed the change with Ben\n"])
     assert people == ["Alice", "Ben"]
+
+
+def test_extract_people_escapes_regex_metacharacters(monkeypatch):
+    """Names with regex metacharacters must not crash or false-match."""
+    # Dr. Smith: dot must match literal dot, not any character
+    monkeypatch.setattr(smf, "KNOWN_PEOPLE", ["Dr. Smith"])
+    smf._KNOWN_NAMES_CACHE = None
+
+    lines_exact = ["Talked with Dr. Smith about plans\n"]
+    assert "Dr. Smith" in smf.extract_people(lines_exact)
+
+    lines_false = ["Talked with Dr_ Smith about plans\n"]
+    assert "Dr. Smith" not in smf.extract_people(lines_false)
+
+
+def test_extract_people_no_crash_on_regex_metacharacters(monkeypatch):
+    """Names containing brackets, parens, or plus signs must not crash."""
+    dangerous_names = ["C++", "Mary (Smith)", "[Admin]", "A*B"]
+    monkeypatch.setattr(smf, "KNOWN_PEOPLE", dangerous_names)
+    smf._KNOWN_NAMES_CACHE = None
+
+    # Should not raise re.error — just run without crashing
+    result = smf.extract_people(["Some text with C++ mentioned\n"])
+    assert result == ["C++"]
+
+
+@pytest.mark.parametrize("name", ["C++", "Mary (Smith)", "[Admin]", "A*B", "*x"])
+def test_extract_people_finds_names_that_contain_punctuation(monkeypatch, name):
+    """A name is found as a whole word, also when it starts or ends in punctuation."""
+    monkeypatch.setattr(smf, "KNOWN_PEOPLE", [name])
+    assert smf.extract_people([f"> {name}: talked about plans\n"]) == [name]
+    assert smf.extract_people([f"> talked with {name}, then left\n"]) == [name]
+    assert smf.extract_people([f"> x{name}y is another word\n"]) == []
 
 
 def test_extract_people_empty_when_no_config(monkeypatch):
