@@ -46,6 +46,7 @@ import urllib.parse
 from typing import Optional
 
 from . import paths
+from .ids import make_llm_closet_id_base
 from .llm_client import (
     endpoint_is_local,
     external_use_accepted_by_env,
@@ -374,10 +375,7 @@ def _regenerate_closets_owned(
             continue
 
         lines = _parsed_to_closet_lines(parsed, data["drawer_ids"], entities)
-        # Use os.path.basename so Windows-style paths survive unchanged;
-        # the naive split('/') would leave a bare path component on Windows
-        # and collide across different files under different drives.
-        closet_id_base = f"closet_{w}_{r}_{os.path.basename(source)[:30]}"
+        closet_id_base = make_llm_closet_id_base(w, r, source)
 
         # Serialize with concurrent mine operations on the same source —
         # otherwise a regex closet rebuild mid-regenerate races with our
