@@ -222,7 +222,7 @@ The hooks only capture conversations going forward. To mine **past** Claude Code
 mempalace mine ~/.claude/projects/ --mode convos
 ```
 
-This scans all JSONL transcripts from previous sessions and files them into the `conversations` wing. On a typical developer machine with months of history, this can yield 50K–200K drawers.
+This scans all JSONL transcripts from previous sessions and files them into the `wing_api` wing. A session the hooks already saved stays in its project's wing and is not filed a second time. On a typical developer machine with months of history, this can yield 50K–200K drawers.
 
 For Codex CLI sessions:
 ```bash

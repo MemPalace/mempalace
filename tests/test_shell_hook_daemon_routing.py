@@ -141,6 +141,25 @@ def test_normal_cli_keeps_default_daemon_wait(monkeypatch, tmp_path):
     assert calls[0]["wait"] is True
 
 
+def test_wait_timeout_is_not_reported_as_a_failed_submission(monkeypatch, tmp_path, capsys):
+    def submit(*args, **kwargs):
+        raise daemon.DaemonWaitTimeout("job-1", "running")
+
+    monkeypatch.setattr(daemon, "submit_job", submit)
+    with pytest.raises(SystemExit) as exc:
+        cli._submit_daemon_cli_job(
+            "mine",
+            {"source": str(tmp_path)},
+            SimpleNamespace(palace=str(tmp_path)),
+            background=False,
+            timeout=60.0,
+        )
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "job-1 is still running" in err
+    assert "submission failed" not in err
+
+
 @pytest.mark.parametrize("override", ["--daemon", "--direct", "--background", "--palace"])
 def test_hook_route_rejects_cli_overrides(monkeypatch, tmp_path, override):
     def forbidden(*args, **kwargs):
@@ -354,6 +373,45 @@ def test_precompact_does_not_claim_failed_marker_was_queued(tmp_path):
     test_shell_entrypoint_routing(
         tmp_path, "cursor/mempal_precompact_hook_cursor.sh", "explicit", 0, marker_failure=True
     )
+
+
+@POSIX_SHELL
+def test_cursor_mines_with_the_cli_when_mempal_python_lacks_mempalace(tmp_path):
+    """MEMPAL_PYTHON may be a parsing-only interpreter; the mine must still run."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n")
+    calls = tmp_path / "calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    parser = bin_dir / "parser-python"
+    # -S hides site-packages, and with it any installed mempalace.
+    parser.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -S "$@"\n')
+    launcher = bin_dir / "mempalace"
+    launcher.write_text('#!/bin/sh\necho "$*" >> "$ROUTING_CALLS"\n')
+    for script in (parser, launcher):
+        script.chmod(0o755)
+    subprocess.run(
+        ["/bin/bash", str(ROOT / "hooks/cursor/mempal_precompact_hook_cursor.sh")],
+        input=json.dumps({"conversation_id": "parser", "transcript_path": str(transcript)}),
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "MEMPAL_STATE_DIR": str(tmp_path / "state"),
+            "MEMPALACE_HOOKS_AUTO_SAVE": "true",
+            "MEMPAL_PYTHON": str(parser),
+            "ROUTING_CALLS": str(calls),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    # The hook may start the mine in the background.
+    deadline = time.monotonic() + 5
+    while not (calls.exists() and calls.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert calls.read_text().startswith("mine --hook-routing ")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell hooks")

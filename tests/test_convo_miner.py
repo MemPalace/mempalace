@@ -1582,18 +1582,18 @@ def test_one_bad_transcript_does_not_abort_the_mine(tmp_path, monkeypatch):
     )
 
 
-def test_a_collision_aborts_the_mine_instead_of_failing_one_file(tmp_path, monkeypatch):
-    """CollisionError means the palace is unsafe to write, not that one file is bad."""
+def test_an_unreadable_palace_aborts_the_mine_instead_of_failing_one_file(tmp_path, monkeypatch):
+    """MinedSetUnavailable means the palace is unusable, not that one file is bad."""
     from mempalace import convo_miner
-    from mempalace.collision_scan import CollisionError
+    from mempalace.palace import MinedSetUnavailable
 
     (tmp_path / "chat.txt").write_text(_THREE_TURNS, encoding="utf-8")
 
-    def collide(*_args, **_kwargs):
-        raise CollisionError("drawer_x maps to two sources")
+    def unreadable(*_args, **_kwargs):
+        raise MinedSetUnavailable("could not read the palace")
 
-    monkeypatch.setattr(convo_miner, "_file_chunks_locked", collide)
-    with pytest.raises(CollisionError):
+    monkeypatch.setattr(convo_miner, "_file_chunks_locked", unreadable)
+    with pytest.raises(MinedSetUnavailable):
         mine_convos(str(tmp_path), str(tmp_path / "palace"), wing="test")
 
 
@@ -1620,7 +1620,7 @@ def test_mine_convos_cleans_up_pid_file_on_clean_exit(tmp_path, monkeypatch):
 def test_mine_convos_cleans_up_pid_file_on_dry_run_and_error(tmp_path, monkeypatch):
     """Dry-run and raised errors in mine_convos also release our own PID slot."""
     from mempalace import convo_miner
-    from mempalace.collision_scan import CollisionError
+    from mempalace.palace import MinedSetUnavailable
 
     convo_dir = tmp_path / "convos"
     convo_dir.mkdir()
@@ -1637,9 +1637,9 @@ def test_mine_convos_cleans_up_pid_file_on_dry_run_and_error(tmp_path, monkeypat
     monkeypatch.setattr(
         convo_miner,
         "_file_chunks_locked",
-        lambda *_a, **_kw: (_ for _ in ()).throw(CollisionError("boom")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(MinedSetUnavailable("boom")),
     )
-    with pytest.raises(CollisionError):
+    with pytest.raises(MinedSetUnavailable):
         mine_convos(str(convo_dir), str(tmp_path / "palace"), wing="test")
     assert not pid_file.exists()
 
