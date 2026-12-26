@@ -15,6 +15,7 @@ from mempalace.layers import (
     Layer2,
     Layer3,
     MemoryStack,
+    _top_moments,
     fence_stored_memory,
 )
 
@@ -375,6 +376,24 @@ def test_layer1_importance_from_various_keys():
         result = layer.generate()
 
     assert "ESSENTIAL STORY" in result
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"importance": "5.0"},
+        {"importance": "not_a_number", "emotional_weight": "7.0"},
+        {"importance": "bad", "emotional_weight": "bad", "weight": "9.0"},
+    ],
+)
+def test_layer1_weight_falls_back_past_values_that_are_not_numbers(weights):
+    """An unreadable value must not hide the number stored under a later key."""
+    assert _top_moments([{"importance": "4"}, weights], 2) == [1, 0]
+
+
+def test_layer1_weight_defaults_to_3_when_no_value_is_a_number():
+    unreadable = {"importance": "bad", "emotional_weight": "bad", "weight": "bad"}
+    assert _top_moments([{"importance": 2}, unreadable, {"importance": 4}], 3) == [2, 1, 0]
 
 
 def test_layer1_breaks_importance_ties_by_filed_at_recency():

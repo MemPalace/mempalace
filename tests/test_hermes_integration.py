@@ -1275,3 +1275,20 @@ def test_l1_story_reads_the_newest_drawers(integration_module):
 
     story = integration_module._l1_story_from_collection(_Col(), wing="w")
     assert "A memory filed through the provider's own client." in story
+
+
+def test_l1_story_weight_falls_back_past_a_value_that_is_not_a_number(integration_module):
+    class _Col:
+        def get(self, **kwargs):
+            if kwargs.get("offset"):
+                return {"documents": [], "metadatas": []}
+            return {
+                "documents": ["plain memory", "weighty memory"],
+                "metadatas": [
+                    {"room": "r", "importance": "4"},
+                    {"room": "r", "importance": "high", "emotional_weight": "9"},
+                ],
+            }
+
+    story = integration_module._l1_story_from_collection(_Col())
+    assert story.index("weighty memory") < story.index("plain memory")

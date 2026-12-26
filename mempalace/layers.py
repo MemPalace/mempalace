@@ -456,9 +456,9 @@ def _top_moments(metas, n: int) -> list:
             if val is not None:
                 try:
                     importance = float(val)
+                    break
                 except (ValueError, TypeError):
-                    pass
-                break
+                    continue
         # By instant: naive local and UTC filed_at do not sort as text.
         # A missing or odd value sorts oldest.
         scored.append((importance, recency_key(meta.get("filed_at")), index))
