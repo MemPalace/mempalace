@@ -321,6 +321,17 @@ def _tally_wings_rooms(all_meta, wings=None, rooms=None, taxonomy=None) -> int:
     return total
 
 
+def _with_relationship_storage(result: dict) -> dict:
+    """Add hallway and tunnel storage state, without contents, to a status response."""
+    if not isinstance(result, dict):
+        return result
+    result["relationship_storage"] = {
+        "hallways": hallway_storage_state(_config),
+        "tunnels": tunnel_storage_state(_config),
+    }
+    return result
+
+
 def tool_status():
     _ensure_sqlite_integrity_status()
     if _sqlite_integrity_errors:
@@ -330,7 +341,7 @@ def tool_status():
             result["sqlite_integrity_failed"] = True
             result["error"] = "SQLite integrity check failed"
             result["partial"] = True
-        return result
+        return _with_relationship_storage(result)
 
     # Run the safe sqlite/pickle probe before we touch chromadb. With a
     # diverged HNSW index, opening the persistent client to call .count()
@@ -340,7 +351,7 @@ def tool_status():
     _refresh_vector_disabled_flag()
 
     if _vector_disabled:
-        return _tool_status_via_sqlite()
+        return _with_relationship_storage(_tool_status_via_sqlite())
 
     # Fast path: tally wing/room straight from sqlite so overview tools stay
     # responsive on large palaces instead of cold-loading the HNSW index or
@@ -356,22 +367,24 @@ def tool_status():
             wings[w] = wings.get(w, 0) + sum(room_counts.values())
             for r, n in room_counts.items():
                 rooms[r] = rooms.get(r, 0) + n
-        return {
-            "total_drawers": total,
-            "wings": wings,
-            "rooms": rooms,
-            "protocol": PALACE_PROTOCOL,
-            "aaak_dialect": AAAK_SPEC,
-            "backend": _selected_backend_name(),
-            "embedding_device": _describe_device_safe(),
-        }
+        return _with_relationship_storage(
+            {
+                "total_drawers": total,
+                "wings": wings,
+                "rooms": rooms,
+                "protocol": PALACE_PROTOCOL,
+                "aaak_dialect": AAAK_SPEC,
+                "backend": _selected_backend_name(),
+                "embedding_device": _describe_device_safe(),
+            }
+        )
 
     # Use create=True only when a palace DB already exists on disk -- this
     # bootstraps the ChromaDB collection on a valid-but-empty palace without
     # accidentally creating a palace in a non-existent directory.
     col = _get_collection(create=db_exists)
     if not col:
-        return _collection_error_or_no_palace()
+        return _with_relationship_storage(_collection_error_or_no_palace())
     count = col.count()
     wings = {}
     rooms = {}
@@ -421,7 +434,7 @@ def tool_status():
         logger.exception("tool_status metadata fetch failed")
         result["error"] = str(e)
         result["partial"] = True
-    return result
+    return _with_relationship_storage(result)
 
 
 # ── AAAK Dialect Spec ─────────────────────────────────────────────────────────

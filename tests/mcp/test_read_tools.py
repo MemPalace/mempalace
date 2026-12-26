@@ -47,6 +47,81 @@ class TestReadTools:
         assert result["total_drawers"] == 0
         assert result["wings"] == {}
 
+    def test_status_distinguishes_missing_readable_and_corrupt_relationship_files(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, _col = _get_collection(palace_path, create=True)
+        del _client
+        hallway_file = Path(config.hallway_file)
+        tunnel_file = Path(config.tunnel_file)
+
+        assert mcp_server.tool_status()["relationship_storage"] == {
+            "hallways": "missing",
+            "tunnels": "missing",
+        }
+
+        hallway_file.write_text('{"hallways": []}', encoding="utf-8")
+        tunnel_file.write_text("[]", encoding="utf-8")
+        assert mcp_server.tool_status()["relationship_storage"] == {
+            "hallways": "readable",
+            "tunnels": "readable",
+        }
+
+        hallway_file.write_text("{", encoding="utf-8")
+        tunnel_file.write_text("{}", encoding="utf-8")
+        assert mcp_server.tool_status()["relationship_storage"] == {
+            "hallways": "unreadable",
+            "tunnels": "unreadable",
+        }
+        assert mcp_server.tool_list_hallways()["total"] == 0
+        assert mcp_server.tool_list_tunnels() == []
+
+    def test_status_reports_the_hallway_database_once_it_holds_the_records(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import hallways, mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, _col = _get_collection(palace_path, create=True)
+        del _client
+        hallways._save_hallways(
+            [{"id": "h1", "wing": "w", "entity_a": "A", "entity_b": "B"}], config
+        )
+        assert not Path(config.hallway_file).exists()
+
+        assert mcp_server.tool_status()["relationship_storage"]["hallways"] == "readable"
+        assert mcp_server.tool_list_hallways()["total"] == 1
+
+        Path(hallways._get_hallway_db(config)).write_bytes(b"not a database" * 100)
+        assert mcp_server.tool_status()["relationship_storage"]["hallways"] == "unreadable"
+        assert mcp_server.tool_list_hallways()["total"] == 0
+
+    def test_status_reads_relationship_files_that_start_with_a_byte_order_mark(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import mcp_server, palace_graph
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        _client, _col = _get_collection(palace_path, create=True)
+        del _client
+        tunnel = palace_graph.create_tunnel("a", "r1", "b", "r2", kind="topic", config=config)
+        tunnel_file = Path(config.tunnel_file)
+        tunnel_file.write_text(tunnel_file.read_text(encoding="utf-8"), encoding="utf-8-sig")
+        hallway = {"id": "h1", "wing": "w", "entity_a": "A", "entity_b": "B"}
+        Path(config.hallway_file).write_text(
+            json.dumps({"hallways": [hallway]}), encoding="utf-8-sig"
+        )
+
+        assert mcp_server.tool_status()["relationship_storage"] == {
+            "hallways": "readable",
+            "tunnels": "readable",
+        }
+        assert [t["id"] for t in mcp_server.tool_list_tunnels()] == [tunnel["id"]]
+        assert mcp_server.tool_list_hallways()["hallways"] == [hallway]
+
     def test_status_with_data(self, monkeypatch, config, palace_path, seeded_collection, kg):
         _patch_mcp_server(monkeypatch, config, kg)
         from mempalace.mcp_server import tool_status

@@ -165,6 +165,47 @@ class TestImport:
         assert os.stat(sqlite_path).st_mode & 0o777 == 0o600
 
 
+class TestStorageState:
+    """``hallway_storage_state`` follows the source that list reads use."""
+
+    def test_follows_the_records_from_json_into_the_database(self, store):
+        json_path, sqlite_path = store
+        assert hallways_mod.hallway_storage_state() == "missing"
+        json_path.write_text(json.dumps({"hallways": RECORDS}), "utf-8")
+        assert hallways_mod.hallway_storage_state() == "readable"
+        assert not sqlite_path.exists()
+
+        hallways_mod.delete_hallway(RECORDS[1]["id"])
+        assert not json_path.exists()
+        assert hallways_mod.hallway_storage_state() == "readable"
+
+    def test_a_database_without_an_import_leaves_the_json_as_the_source(self, store):
+        json_path, sqlite_path = store
+        json_path.write_text('{"hallways": [', "utf-8")
+        assert hallways_mod.hallway_storage_state() == "unreadable"
+        with pytest.raises(OSError):
+            hallways_mod.drop_wing_hallways("w")
+        assert sqlite_path.exists()
+        assert hallways_mod.hallway_storage_state() == "missing"
+        json_path.write_text(json.dumps(RECORDS), "utf-8")
+        assert hallways_mod.hallway_storage_state() == "readable"
+
+    def test_a_corrupt_database_is_unreadable_even_beside_a_valid_json(self, store):
+        json_path, sqlite_path = store
+        hallways_mod._save_hallways(RECORDS)
+        sqlite_path.write_bytes(b"not a database" * 100)
+        json_path.write_text(json.dumps(RECORDS), "utf-8")
+        assert hallways_mod.hallway_storage_state() == "unreadable"
+
+    def test_a_database_that_lost_its_table_is_unreadable(self, store):
+        _, sqlite_path = store
+        hallways_mod._save_hallways(RECORDS)
+        conn = sqlite3.connect(sqlite_path)
+        conn.execute("DROP TABLE hallways")
+        conn.close()
+        assert hallways_mod.hallway_storage_state() == "unreadable"
+
+
 class TestPerWingWrites:
     DRAWERS = [
         {"wing": "w", "room": "r1", "entities": "Aya;Lumi"},

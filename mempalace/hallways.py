@@ -50,6 +50,7 @@ from typing import Iterator, Optional
 from . import paths
 from .dynamics import initialize_dynamics_fields
 from .fsio import (
+    json_document_state as _json_document_state,
     move_aside as _move_aside,
     read_json_for_update as _read_json_for_update,
     refuse_unparsed as _refuse_unparsed,
@@ -252,6 +253,34 @@ def _has_hallway_input(config=None) -> bool:
     return True
 
 
+def _json_records(document) -> Optional[list]:
+    """The record list of a parsed ``hallways.json``; ``None`` if it is not one."""
+    if isinstance(document, dict):
+        document = document.get("hallways")
+    return document if isinstance(document, list) else None
+
+
+def hallway_storage_state(config=None) -> str:
+    """Whether this palace's hallways are ``missing``, ``readable`` or ``unreadable``.
+
+    List reads answer ``[]`` for a store they cannot read, which looks like an
+    empty one. This checks the source those reads use: the database once it
+    holds the records, ``hallways.json`` until then. It opens the store and
+    reads one row; it is not an integrity check of every page.
+    """
+    try:
+        conn = _reader(config, strict=True)
+        if conn is not None:
+            with contextlib.closing(conn):
+                conn.execute("SELECT record FROM hallways LIMIT 1").fetchone()
+            return "readable"
+    except sqlite3.Error:
+        return "unreadable"
+    return _json_document_state(
+        _get_hallway_file(config), lambda document: _json_records(document) is not None
+    )
+
+
 def _import_json_once(conn: sqlite3.Connection, config=None) -> Optional[str]:
     """Inside a write transaction: import ``hallways.json`` if nothing has yet.
 
@@ -266,14 +295,9 @@ def _import_json_once(conn: sqlite3.Connection, config=None) -> Optional[str]:
         return None
     path = _get_hallway_file(config)
     loaded = _read_json_for_update(path)
-    records: list = []
-    if loaded is not None:
-        if isinstance(loaded, dict) and isinstance(loaded.get("hallways"), list):
-            records = loaded["hallways"]
-        elif isinstance(loaded, list):
-            records = loaded
-        else:
-            _refuse_unparsed(path, "is not a hallway document")
+    records = [] if loaded is None else _json_records(loaded)
+    if records is None:
+        _refuse_unparsed(path, "is not a hallway document")
     rows = [_row(h) for h in records if isinstance(h, dict)]
     conn.executemany(_UPSERT, rows)
     marker = {"source": path if loaded is not None else None, "records": len(rows)}
@@ -396,11 +420,8 @@ def _load_hallways_json(config=None) -> list[dict]:
                 "hallways: %s could not be read; treating as empty", current_hallway_file
             )
             return []
-        if isinstance(raw, dict) and isinstance(raw.get("hallways"), list):
-            records = raw["hallways"]
-        elif isinstance(raw, list):
-            records = raw
-        else:
+        records = _json_records(raw)
+        if records is None:
             logger.warning(
                 "hallways: %s is not a hallway document; reading as empty", current_hallway_file
             )
@@ -1573,11 +1594,8 @@ def delete_hallway(hallway_id: str, config=None) -> bool:
             loaded = _read_json_for_update(path)
             if loaded is None:
                 return False
-            if isinstance(loaded, dict) and isinstance(loaded.get("hallways"), list):
-                records = loaded["hallways"]
-            elif isinstance(loaded, list):
-                records = loaded
-            else:
+            records = _json_records(loaded)
+            if records is None:
                 _refuse_unparsed(path, "is not a hallway document")
             if not any(_row(h)[0] == hallway_id for h in records if isinstance(h, dict)):
                 return False

@@ -10,7 +10,9 @@ Palace overview: total drawers, wing and room counts, AAAK spec, and memory prot
 
 **Parameters:** None
 
-**Returns:** `{ total_drawers, wings, rooms, protocol, aaak_dialect, sqlite_integrity, library_versions, updates }`
+**Returns:** `{ total_drawers, wings, rooms, protocol, aaak_dialect, relationship_storage, sqlite_integrity, library_versions, updates }`
+
+`relationship_storage` gives the state of the `hallways` and `tunnels` stores as `missing`, `readable` or `unreadable`. The list tools return an empty list for an unreadable store, so check here to tell it from an empty one. `missing` can also mean a write found a file that did not parse and moved it aside: look for `hallways.json.corrupt-*` or `tunnels.json.corrupt-*` next to where the file was.
 
 `library_versions` reports the versions this server loaded and whether they still match what is installed on disk. `stale: true` means they no longer match, which happens when the package is upgraded or removed while the server is running; write tools are then refused with error `-32005` until the server is restarted, unless `MEMPALACE_MCP_ALLOW_STALE_LIBRARY=1` is set in its environment, in which case `gate_disabled_by` names that variable. An `unreadable` key lists the distributions the check is not covering — either their installed metadata could not be read, or they could not be resolved at all when the server started — so `stale: false` is never mistaken for "checked and fine" when nothing was checked.
 

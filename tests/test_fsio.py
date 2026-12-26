@@ -562,3 +562,37 @@ def test_remove_tree_with_retry_reports_a_tree_it_cannot_remove(tmp_path, monkey
 
 def test_remove_tree_with_retry_accepts_a_missing_tree(tmp_path):
     assert fsio.remove_tree_with_retry(tmp_path / "never-made") is True
+
+
+def test_json_document_state_parses_again_only_when_the_file_changes(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    reads = []
+    real_read = fsio.read_published_bytes
+
+    def counting_read(target):
+        reads.append(target)
+        return real_read(target)
+
+    monkeypatch.setattr(fsio, "read_published_bytes", counting_read)
+
+    def state():
+        return fsio.json_document_state(path, lambda document: isinstance(document, list))
+
+    assert state() == "missing"
+    fsio.atomic_write_json(path, [])
+    assert [state(), state()] == ["readable", "readable"]
+    assert len(reads) == 1
+
+    fsio.atomic_write_json(path, {})
+    assert [state(), state()] == ["unreadable", "unreadable"]
+    assert len(reads) == 2
+
+    path.unlink()
+    assert state() == "missing"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+def test_json_document_state_does_not_wait_on_a_fifo(tmp_path):
+    path = tmp_path / "state.json"
+    os.mkfifo(path)
+    assert fsio.json_document_state(path, lambda _document: True) == "unreadable"

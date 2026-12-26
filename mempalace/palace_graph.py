@@ -35,6 +35,7 @@ from .config import MempalaceConfig, normalize_wing_name
 from .dynamics import initialize_dynamics_fields, potentiate
 from .fsio import (
     atomic_write_json as _atomic_write_json,
+    json_document_state as _json_document_state,
     read_json_for_update as _read_json_for_update,
 )
 from .palace import get_collection as _get_palace_collection, mine_lock
@@ -548,6 +549,16 @@ def _validated_tunnel_records(data, path) -> list[dict]:
     if skipped:
         logger.warning("Mempalace tunnels file '%s': ignored %d invalid record(s).", path, skipped)
     return kept
+
+
+def tunnel_storage_state(config=None) -> str:
+    """Whether this palace's tunnel file is ``missing``, ``readable`` or ``unreadable``.
+
+    :func:`_load_tunnels` reads all but a valid list as empty; this tells them apart.
+    """
+    return _json_document_state(
+        _get_tunnel_file(config), lambda document: isinstance(document, list)
+    )
 
 
 def _load_tunnels(config=None, *, for_write=False):
