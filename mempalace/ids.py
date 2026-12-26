@@ -88,6 +88,17 @@ def make_drawer_id_from_content(wing: str, room: str, content: str) -> str:
     return f"drawer_{wing}_{room}_{_delimited_sha256((wing, room, content), _HASH_TRUNC_DRAWER)}"
 
 
+def make_displaced_id(row_id: str) -> str:
+    """ID for a miner's row whose own ID is held by a row that was moved.
+
+    Moving a drawer to another wing or room keeps its ID, so the miner that
+    computes that ID again needs another one that is the same on every mine.
+    Hash input is the ID that is taken; the prefix stays readable.
+    """
+    prefix = row_id.rpartition("_")[0]
+    return f"{prefix}_{_delimited_sha256(('displaced', row_id), _HASH_TRUNC_DRAWER)}"
+
+
 def make_convo_drawer_id(
     wing: str, room: str, source_file: str, extract_mode: str, chunk_index: int
 ) -> str:

@@ -47,6 +47,7 @@ def test_registered_in_tools():
     assert include_ignored["type"] == "array"
     assert include_ignored["items"]["type"] == "string"
     assert entry["input_schema"]["properties"]["include_subagents"]["type"] == "boolean"
+    assert entry["input_schema"]["properties"]["keep_wing"]["type"] == "boolean"
 
 
 # ── Guard rails ──────────────────────────────────────────────────────────
@@ -219,10 +220,9 @@ def test_projects_include_ignored_reaches_miner_with_existing_options(
     }
 
 
-@pytest.mark.parametrize("include_subagents", [True, False])
-def test_convos_include_subagents_reaches_convo_miner(
-    monkeypatch, config, tmp_path, include_subagents
-):
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("flag", ["include_subagents", "keep_wing"])
+def test_convo_flags_reach_convo_miner(monkeypatch, config, tmp_path, flag, value):
     from mempalace import mcp_server
 
     _patch(monkeypatch, config)
@@ -233,10 +233,10 @@ def test_convos_include_subagents_reaches_convo_miner(
 
     monkeypatch.setattr("mempalace.convo_miner.mine_convos", _mine_convos)
     result = mcp_server.tool_mine(
-        source=str(tmp_path), mode="convos", dry_run=True, include_subagents=include_subagents
+        source=str(tmp_path), mode="convos", dry_run=True, **{flag: value}
     )
     assert result["success"] is True
-    assert observed["include_subagents"] is include_subagents
+    assert observed[flag] is value
 
 
 def test_convos_mine_skips_subagents_unless_asked(monkeypatch, config, tmp_path):

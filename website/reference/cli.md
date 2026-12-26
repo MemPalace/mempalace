@@ -60,7 +60,8 @@ mempalace mine <dir> --wing myapp
 |--------|---------|-------------|
 | `<dir>` | — | Directory to mine |
 | `--mode` | `projects` | `projects` for code/docs, `convos` for chat exports |
-| `--wing` | directory name | Wing name override |
+| `--wing` | directory name | Wing name override. Without it, a conversation file already filed in another wing stays there |
+| `--keep-wing` | — | With `--mode convos --wing`: only new files go to that wing; files already filed elsewhere are updated where they are instead of filed a second time |
 | `--agent` | `mempalace` | Agent name tag |
 | `--limit` | `0` (all) | Max files to process |
 | `--dry-run` | — | Preview without filing |
@@ -79,6 +80,7 @@ mempalace search "query"
 mempalace search "query" --wing myapp
 mempalace search "query" --wing myapp --room auth
 mempalace search "query" --results 10
+mempalace search "query" --max-distance 0.8
 ```
 
 | Option | Default | Description |
@@ -87,6 +89,7 @@ mempalace search "query" --results 10
 | `--wing` | all | Filter by wing |
 | `--room` | all | Filter by room |
 | `--results` | `5` | Number of results |
+| `--max-distance` | no cutoff | Drop results further than this on the cosine scale (0 = identical, 2 = opposite), the same cutoff as the MCP `max_distance` parameter. Lower is stricter and may return no results |
 
 ## `mempalace split`
 
