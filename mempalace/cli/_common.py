@@ -268,3 +268,21 @@ def _exit_on_misspelled_embedding_model():
     except UnknownEmbeddingModelError as exc:
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def _exit_on_refused_index(exc: RuntimeError) -> None:
+    """Exit 1 with the reason and the repair when ``exc`` is a refused vector index.
+
+    The damaged index was left untouched, so the operator needs the repair, not
+    a traceback. Returns for any other error.
+    """
+    from ..backends.chroma import REBUILD_FROM_SQLITE_COMMAND, HNSWReplayIncompleteError
+
+    if not isinstance(exc, HNSWReplayIncompleteError):
+        return
+    print(f"mempalace: {exc}", file=sys.stderr)
+    print(
+        f"To rebuild it in place, keeping the original palace: {REBUILD_FROM_SQLITE_COMMAND}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
