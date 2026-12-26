@@ -1,7 +1,7 @@
 """chromadb's ``NotFoundError`` without importing chromadb, and its guarded import.
 
-chromadb costs ~20 MB of private memory (more with its grpc/httpx stack) and a sqlite_exact-only hub never
-touches it. Code that catches that error asks here instead of importing it at module load: if chromadb has not
+chromadb costs ~20 MB of private memory (more with its grpc/httpx stack), and a hub needs it only for the chroma
+backend or the default minilm embedder. Code that catches that error asks here instead of importing it at module load: if chromadb has not
 been imported nothing can have raised its error, so the answer is an empty tuple, which ``except`` accepts.
 """
 

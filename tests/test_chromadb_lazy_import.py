@@ -50,17 +50,31 @@ _NOISY_SERVER = textwrap.dedent(
 )
 
 
-@pytest.mark.parametrize("backend, loads_chromadb", [("chroma", True), ("sqlite_exact", False)])
+_DRAWER = {"wing": "w", "room": "r", "content": "hello"}
+
+
+# The default embedder, minilm, is a chromadb class, so a sqlite_exact palace
+# needs chromadb too unless it embeds with something else. Each server gets a
+# write, which embeds: a status call alone would not reach that import. The dead
+# proxy and API address make the embedding itself fail without any network use.
+@pytest.mark.parametrize(
+    "backend, model, loads_chromadb",
+    [
+        ("chroma", "minilm", True),
+        ("sqlite_exact", "minilm", True),
+        ("sqlite_exact", "openai-compat", False),
+    ],
+)
 @pytest.mark.parametrize(
     "module, tool, arguments",
     [
-        ("mempalace.mcp_server", "mempalace_status", {}),
-        ("mempalace.mcp_proxy", "mempalace_status", {}),
-        ("mempalace.mcp_light_server", "palace_query", {"target": "status"}),
+        ("mempalace.mcp_server", "mempalace_add_drawer", _DRAWER),
+        ("mempalace.mcp_proxy", "mempalace_add_drawer", _DRAWER),
+        ("mempalace.mcp_light_server", "palace_exec", {"action": "add_drawer", "params": _DRAWER}),
     ],
 )
 def test_chromadb_import_output_never_reaches_the_protocol(
-    tmp_path, module, tool, arguments, backend, loads_chromadb
+    tmp_path, module, tool, arguments, backend, model, loads_chromadb
 ):
     home = tmp_path / "home"
     palace = tmp_path / "palace"
@@ -68,6 +82,9 @@ def test_chromadb_import_output_never_reaches_the_protocol(
     palace.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("MEMPALACE_")}
     env.update(HOME=str(home), USERPROFILE=str(home), MEMPALACE_BACKEND=backend)
+    env.update(MEMPALACE_EMBEDDING_MODEL=model, MEMPALACE_EMBEDDING_API_MODEL="m")
+    env.update(MEMPALACE_EMBEDDING_API_URL="http://127.0.0.1:9/v1")
+    env.update(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9")
     requests = [
         {
             "jsonrpc": "2.0",

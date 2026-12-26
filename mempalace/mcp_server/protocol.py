@@ -439,7 +439,8 @@ def _installed_dist_state() -> tuple[dict[str, str], dict[str, str]]:
 # again, before the first request, if --backend changes what is watched.)
 # mempalace is in sys.modules by definition. chromadb is not: a palace that uses
 # it loads it right after this, before the first request
-# (_preload_backend_client), and any other palace never does. An upgrade that
+# (_preload_backend_client), and any other palace never does. "Uses" covers the
+# chroma backend and the minilm embedder. An upgrade that
 # lands between this snapshot and that import is served as the new version but
 # still reads as drift, so writes are refused until a restart: the safe side.
 #
