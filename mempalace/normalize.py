@@ -28,7 +28,9 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
+from ._source_state import SourceChangedDuringReadError, source_fingerprint
 from .fsio import open_source_file, read_source_text
+from .timeutil import later_timestamp
 
 
 class UnparsedCodexTranscriptError(ValueError):
@@ -150,15 +152,17 @@ def strip_noise(text: str) -> str:
 _MAX_TRANSCRIPT_BYTES = 500 * 1024 * 1024  # 500 MB safety limit
 
 
-def _read_transcript_file(filepath: str) -> str:
+def _read_transcript_file(filepath: str, *, source_metadata: Optional[dict] = None) -> str:
     """Read a transcript source file with the same safety checks normalize()
     and normalize_conversations() both need: no symlinks, regular files only,
     size-capped, BOM-tolerant.
     """
-    return _read_transcript_file_with_mtime(filepath)[0]
+    return _read_transcript_file_with_mtime(filepath, source_metadata=source_metadata)[0]
 
 
-def _read_transcript_file_with_mtime(filepath: str) -> Tuple[str, float]:
+def _read_transcript_file_with_mtime(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Tuple[str, float]:
     """``_read_transcript_file`` plus the mtime from the ``fstat`` taken
     before the read. A stat after the read can record an mtime for bytes
     the read never saw, and the next mine then skips the appended tail.
@@ -167,13 +171,28 @@ def _read_transcript_file_with_mtime(filepath: str) -> Tuple[str, float]:
     on the run as ``encoding``.
     """
     try:
-        text, encoding, mtime = read_source_text(filepath, max_bytes=_MAX_TRANSCRIPT_BYTES)
+        text, encoding, mtime = read_source_text(
+            filepath, max_bytes=_MAX_TRANSCRIPT_BYTES, source_metadata=source_metadata
+        )
+    except SourceChangedDuringReadError:
+        raise
     except OSError as e:
         raise IOError(f"Could not read {filepath}: {e}") from e
     run = _NORMALIZE_RUN.get()
     if run is not None:
         run.encoding = encoding
     return text, mtime
+
+
+class _LimitedTranscript(io.FileIO):
+    """Cap bytes before decoding, even when a growing line has no newline."""
+
+    def readinto(self, buffer):
+        remaining = _MAX_TRANSCRIPT_BYTES - self.tell()
+        count = super().readinto(memoryview(buffer)[: remaining + 1])
+        if count > remaining:
+            raise OSError(f"file too large (exceeds {_MAX_TRANSCRIPT_BYTES} bytes)")
+        return count
 
 
 @contextmanager
@@ -183,7 +202,7 @@ def _open_jsonl_lines(filepath: str):
         fd, st = open_source_file(filepath)
     except OSError as exc:
         raise IOError(f"Could not read {filepath}: {exc}") from exc
-    with os.fdopen(fd, "rb") as raw:
+    with io.BufferedReader(_LimitedTranscript(fd, "rb")) as raw:
         if st.st_size > _MAX_TRANSCRIPT_BYTES:
             raise IOError(
                 f"Could not read {filepath}: file too large ({st.st_size // (1024 * 1024)} MB)"
@@ -191,7 +210,7 @@ def _open_jsonl_lines(filepath: str):
         bom = raw.read(3) == b"\xef\xbb\xbf"
         raw.seek(0)
         with io.TextIOWrapper(raw, encoding="utf-8-sig", errors="strict", newline=None) as lines:
-            yield lines, st.st_mtime, ("utf-8-sig" if bom else "utf-8")
+            yield lines, st, ("utf-8-sig" if bom else "utf-8")
 
 
 def _detect_jsonl_line_parser(lines: Iterable[str]):
@@ -217,28 +236,44 @@ def _detect_jsonl_line_parser(lines: Iterable[str]):
     return None
 
 
-def _try_normalize_jsonl_file(filepath: str) -> Optional[Tuple[str, float, str]]:
+def _try_normalize_jsonl_file(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Optional[Tuple[str, float, str]]:
     """Stream known UTF-8 JSONL; use the original lossless reader otherwise."""
-    try:
-        with _open_jsonl_lines(filepath) as (lines, source_mtime, encoding):
+    with _open_jsonl_lines(filepath) as (lines, st, encoding):
+        try:
             parser = _detect_jsonl_line_parser(lines)
             if parser is None:
                 return None
             lines.seek(0)
             normalized = _attempt(parser, lines)
-    except UnicodeDecodeError:
-        return None
-    if not normalized:
-        if parser is _try_codex_jsonl_lines:
-            raise UnparsedCodexTranscriptError(
-                "Codex rollout contains no complete supported conversation; "
-                "refusing raw JSON fallback"
-            )
-        return None
+            if not normalized and parser is _try_codex_jsonl_lines:
+                # A session_meta header alone can precede Claude messages.
+                lines.seek(0)
+                normalized = _attempt(_try_claude_code_jsonl_lines, lines)
+                if not normalized:
+                    raise UnparsedCodexTranscriptError(
+                        "Codex rollout contains no complete supported conversation; "
+                        "refusing raw JSON fallback"
+                    )
+            if not normalized:
+                return None
+        except UnicodeDecodeError:
+            return None
+        except UnparsedCodexTranscriptError:
+            raise
+        except ValueError:
+            # Let the normal reader verify and stamp permanent parse failures.
+            return None
+        fingerprint = source_fingerprint(st)
+        if source_fingerprint(os.fstat(lines.fileno())) != fingerprint:
+            raise SourceChangedDuringReadError(f"Source changed while reading {filepath}")
+        if source_metadata is not None:
+            source_metadata.update(source_mtime=st.st_mtime, source_fingerprint=fingerprint)
     run = _NORMALIZE_RUN.get()
     if run is not None:
         run.encoding = encoding
-    return normalized, source_mtime, encoding
+    return normalized, st.st_mtime, encoding
 
 
 def normalize(filepath: str) -> str:
@@ -256,6 +291,15 @@ def normalize(filepath: str) -> str:
     if not content.strip():
         return content
 
+    ext = Path(filepath).suffix.lower()
+
+    # Try Aider markdown normalization (filename fingerprint to avoid false positives).
+    # Runs before the > check: Aider logs its own output as > lines.
+    if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
+        normalized = _try_aider_md(content)
+        if normalized:
+            return normalized
+
     # Already has > markers — pass through unchanged.
     lines = content.split("\n")
     if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
@@ -264,7 +308,6 @@ def normalize(filepath: str) -> str:
     # Try JSON normalization. strip_noise is applied inside the Claude Code
     # JSONL parser (the only format that injects system tags/hook chrome);
     # other formats pass through verbatim.
-    ext = Path(filepath).suffix.lower()
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         normalized = _try_normalize_json(content)
         if normalized:
@@ -273,22 +316,27 @@ def normalize(filepath: str) -> str:
     return content
 
 
-def normalize_conversations(filepath: str) -> list:
+def normalize_conversations(filepath: str, *, source_metadata: Optional[dict] = None) -> list:
     """Like normalize(), but keeps each conversation in a bundle export (a
     Claude.ai privacy export, a ChatGPT ``conversations.json``) as a separate
     string instead of joining them into one. Non-bundle formats normalize to a
     one-element list.
+
+    When supplied, source_metadata receives the source state verified before
+    and after reading. Persist it with the content rather than statting again.
     """
-    return normalize_conversations_with_mtime(filepath)[0]
+    return normalize_conversations_with_mtime(filepath, source_metadata=source_metadata)[0]
 
 
-def normalize_conversations_with_mtime(filepath: str) -> Tuple[list, float]:
+def normalize_conversations_with_mtime(
+    filepath: str, *, source_metadata: Optional[dict] = None
+) -> Tuple[list, float]:
     """``normalize_conversations`` plus the mtime of the bytes it read."""
     if Path(filepath).suffix.lower() == ".jsonl":
-        streamed = _try_normalize_jsonl_file(filepath)
+        streamed = _try_normalize_jsonl_file(filepath, source_metadata=source_metadata)
         if streamed is not None:
             return [streamed[0]], streamed[1]
-    content, mtime = _read_transcript_file_with_mtime(filepath)
+    content, mtime = _read_transcript_file_with_mtime(filepath, source_metadata=source_metadata)
     return _split_conversations(content, filepath), mtime
 
 
@@ -296,17 +344,86 @@ def _split_conversations(content: str, filepath: str) -> list:
     if not content.strip():
         return []
 
+    ext = Path(filepath).suffix.lower()
+
+    # An Aider history holds one conversation, so this is always a one-element
+    # list. It still has to run here: convo_miner ingests through this function,
+    # never through normalize(). Before the > check, as in normalize().
+    if ext == ".md" and Path(filepath).name == ".aider.chat.history.md":
+        normalized = _try_aider_md(content)
+        if normalized:
+            return [normalized]
+
     lines = content.split("\n")
     if sum(1 for line in lines if line.strip().startswith(">")) >= 3:
         return [content]
 
-    ext = Path(filepath).suffix.lower()
     if ext in (".json", ".jsonl") or content.strip()[:1] in ("{", "["):
         split = _try_normalize_json_split(content)
         if split:
             return split
 
     return [content]
+
+
+def _try_aider_md(content: str) -> Optional[str]:
+    """Aider chat history markdown (.aider.chat.history.md).
+
+    Aider logs its own output (startup banner, token counts, applied edits) as
+    ``> `` lines that end in two spaces. They get the ``→ `` prefix tool output
+    has in other formats, so they do not read as user turns. A ``> `` line
+    without the two spaces is a quote in the reply and stays as written.
+
+    Prompt lines end in two spaces as well, so where any does, a ``#### `` line
+    without them is a heading in the reply.
+    """
+    lines = content.split("\n")
+    hard_breaks = any(line.startswith("#### ") and line.endswith("  ") for line in lines)
+    messages = []
+    preamble = []
+    prompt_lines = None
+    assistant_lines = []
+
+    def flush():
+        prompt = "\n".join(prompt_lines).strip()
+        if prompt:
+            messages.append(("user", prompt))
+        # A reply to an empty prompt is still kept.
+        assistant_text = "\n".join(assistant_lines).strip()
+        if assistant_text:
+            messages.append(("assistant", assistant_text))
+
+    for line in lines:
+        is_prompt = line.startswith("#### ") or line == "####"
+        if is_prompt and (line.endswith("  ") or not hard_breaks):
+            # Aider writes each line of a multi-line prompt as its own
+            # "#### " line. Lines with no reply between them are one prompt.
+            if prompt_lines is not None and not "\n".join(assistant_lines).strip():
+                prompt_lines.append(line[5:])
+                assistant_lines = []
+                continue
+            if prompt_lines is not None:
+                flush()
+            prompt_lines = [line[5:]]
+            assistant_lines = []
+            continue
+
+        if line.startswith("> ") and line.endswith("  "):
+            line = f"→ {line[2:]}"
+        if prompt_lines is not None:
+            assistant_lines.append(line)
+        else:
+            preamble.append(line)
+
+    if prompt_lines is not None:
+        flush()
+
+    if len(messages) >= 2:
+        opening = "\n".join(preamble).strip()
+        if opening:
+            messages.insert(0, ("assistant", opening))
+        return _messages_to_transcript(messages)
+    return None
 
 
 def _try_normalize_json(content: str) -> Optional[str]:
@@ -422,6 +539,7 @@ def _try_claude_code_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
         message = entry.get("message", {})
         if not isinstance(message, dict):
             continue
+        sent = entry.get("timestamp")
         msg_content = message.get("content", "")
 
         # Build tool_use_map from assistant messages
@@ -445,10 +563,14 @@ def _try_claude_code_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
             if text:
                 if is_tool_only and messages and messages[-1][0] == "assistant":
                     # Append tool results to the previous assistant message
-                    prev_role, prev_text = messages[-1]
-                    messages[-1] = (prev_role, prev_text + "\n" + text)
+                    prev_role, prev_text, prev_sent = messages[-1]
+                    messages[-1] = (
+                        prev_role,
+                        prev_text + "\n" + text,
+                        later_timestamp(prev_sent, sent),
+                    )
                 elif not is_tool_only:
-                    messages.append(("user", text))
+                    messages.append(("user", text, sent))
                 else:
                     _record("tool_result_omitted")
         elif msg_type == "assistant":
@@ -459,10 +581,14 @@ def _try_claude_code_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
                 # If previous message is also assistant (multi-turn tool loop),
                 # merge into the same assistant turn
                 if messages and messages[-1][0] == "assistant":
-                    prev_role, prev_text = messages[-1]
-                    messages[-1] = (prev_role, prev_text + "\n" + text)
+                    prev_role, prev_text, prev_sent = messages[-1]
+                    messages[-1] = (
+                        prev_role,
+                        prev_text + "\n" + text,
+                        later_timestamp(prev_sent, sent),
+                    )
                 else:
-                    messages.append(("assistant", text))
+                    messages.append(("assistant", text, sent))
 
     if len(messages) >= 2:
         return _messages_to_transcript(messages)
@@ -502,6 +628,7 @@ def _try_codex_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
         if not isinstance(entry, dict):
             continue
 
+        sent = entry.get("timestamp")
         entry_type = entry.get("type", "")
         if entry_type == "session_meta":
             has_session_meta = True
@@ -526,7 +653,7 @@ def _try_codex_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
             else:
                 turn = codex_response_message(payload)
                 if turn:
-                    response_messages.append(turn)
+                    response_messages.append((*turn, sent))
             continue
 
         if entry_type != "event_msg":
@@ -541,9 +668,9 @@ def _try_codex_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
             continue
 
         if payload_type == "user_message":
-            messages.append(("user", text))
+            messages.append(("user", text, sent))
         elif payload_type == "agent_message":
-            messages.append(("assistant", text))
+            messages.append(("assistant", text, sent))
 
     if not messages and not is_subagent:
         messages = response_messages
@@ -688,10 +815,8 @@ def _try_gemini_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
         if not joined.strip():
             continue
 
-        if entry_type == "user":
-            messages.append(("user", joined))
-        else:  # "gemini"
-            messages.append(("assistant", joined))
+        role = "user" if entry_type == "user" else "assistant"  # "gemini"
+        messages.append((role, joined, entry.get("timestamp")))
 
     if len(messages) >= 2 and has_session_metadata:
         return _messages_to_transcript(messages)
@@ -746,10 +871,8 @@ def _try_pi_jsonl_lines(lines: Iterable[str]) -> Optional[str]:
             continue
         text = _extract_content(message.get("content", ""))
 
-        if role == "user" and text:
-            messages.append(("user", text))
-        elif role == "assistant" and text:
-            messages.append(("assistant", text))
+        if role in ("user", "assistant") and text:
+            messages.append((role, text, entry.get("timestamp")))
 
     if len(messages) >= 2 and has_session_header:
         return _messages_to_transcript(messages)
@@ -1343,13 +1466,22 @@ def _format_tool_result(content, tool_name: str) -> str:
 
 class NormalizeRun:
     """What one file's parse inside ``recording_transforms`` did: the RFC 002
-    transformations it applied (``applied``) and the codec its bytes decoded
-    with (``encoding``)."""
+    transformations it applied (``applied``), the codec its bytes decoded
+    with (``encoding``), and when each exchange was written
+    (``exchange_times``).
+
+    ``exchange_times`` holds one ``(start, timestamp)`` per exchange of a
+    JSONL session, in order. ``start`` is the :func:`ink_length` of the
+    transcript before the exchange. ``timestamp`` is the latest one among its
+    messages, as written in the source, or None when none is valid. The list
+    is empty for a source whose messages carry no usable timestamp.
+    """
 
     def __init__(self, spellcheck: bool):
         self.spellcheck = spellcheck
         self.applied: set = set()
         self.encoding = "utf-8"
+        self.exchange_times: list = []
 
     @property
     def transforms(self) -> str:
@@ -1375,8 +1507,20 @@ def recording_transforms(spellcheck: bool = False):
         _NORMALIZE_RUN.reset(token)
 
 
+def ink_length(text: str) -> int:
+    """How many characters of ``text`` are not whitespace.
+
+    Chunking may trim or join whitespace but keeps every other character, in
+    order, so this count is a position that a transcript and its chunks share.
+    """
+    return sum(map(len, text.split()))
+
+
 def _messages_to_transcript(messages: list) -> str:
     """Convert [(role, text), ...] to transcript format with > markers.
+
+    A message may carry the timestamp of its source line as a third item. The
+    running ``recording_transforms`` block then gets each exchange's time.
 
     Turns are kept as written unless the caller opted in to spell correction
     with ``recording_transforms(spellcheck=True)``, which only touches user
@@ -1384,9 +1528,22 @@ def _messages_to_transcript(messages: list) -> str:
     """
     run = _NORMALIZE_RUN.get()
     lines = []
+    exchange_times = []
+    ink = 0
+
+    def add(role, text, sent=None):
+        nonlocal ink
+        # An exchange is a user message and all that follows it up to the next.
+        if role == "user" or not exchange_times:
+            exchange_times.append((ink, None))
+        start, latest = exchange_times[-1]
+        exchange_times[-1] = (start, later_timestamp(latest, sent))
+        ink += ink_length(text)
+        lines.append(text)
+
     i = 0
     while i < len(messages):
-        role, text = messages[i]
+        role, text, *sent = messages[i]
         if role == "user":
             if run is not None and run.spellcheck:
                 from mempalace.spellcheck import spellcheck_user_text
@@ -1395,16 +1552,18 @@ def _messages_to_transcript(messages: list) -> str:
                 if corrected != text:
                     run.applied.add("spellcheck_user")
                 text = corrected
-            lines.append(f"> {text}")
+            add(role, f"> {text}", *sent)
             if i + 1 < len(messages) and messages[i + 1][0] == "assistant":
-                lines.append(messages[i + 1][1])
+                add(*messages[i + 1])
                 i += 2
             else:
                 i += 1
         else:
-            lines.append(text)
+            add(role, text, *sent)
             i += 1
         lines.append("")
+    if run is not None and any(latest for _, latest in exchange_times):
+        run.exchange_times = exchange_times
     return "\n".join(lines)
 
 

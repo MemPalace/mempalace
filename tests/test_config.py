@@ -1328,11 +1328,13 @@ def test_lang_explicit_ignores_entity_languages_fallback():
 
 _HYBRID_VECTOR_ENV = "MEMPALACE_HYBRID_VECTOR_WEIGHT"
 _HYBRID_BM25_ENV = "MEMPALACE_HYBRID_BM25_WEIGHT"
+_HYBRID_FUSION_ENV = "MEMPALACE_HYBRID_FUSION"
 
 
 def _clear_hybrid_env(monkeypatch) -> None:
     monkeypatch.delenv(_HYBRID_VECTOR_ENV, raising=False)
     monkeypatch.delenv(_HYBRID_BM25_ENV, raising=False)
+    monkeypatch.delenv(_HYBRID_FUSION_ENV, raising=False)
 
 
 def test_hybrid_rank_weights_default_when_unset(tmp_path, monkeypatch):
@@ -1393,6 +1395,72 @@ def test_hybrid_rank_weights_malformed_config_falls_back_to_default(tmp_path, mo
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     assert cfg.hybrid_rank_vector_weight == 0.6
     assert cfg.hybrid_rank_bm25_weight == 0.4
+
+
+def test_hybrid_rank_fusion_default_when_unset(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "weighted_linear"
+
+
+def test_hybrid_rank_fusion_from_config_file(tmp_path, monkeypatch):
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_env_overrides_config_file(tmp_path, monkeypatch):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "weighted_linear"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "rrf")
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+
+
+def test_hybrid_rank_fusion_blank_env_uses_config_file_without_warning(
+    tmp_path, monkeypatch, caplog
+):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "   ")
+
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == "rrf"
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value", ["RRF", "  rRf  ", " WEIGHTED_LINEAR "])
+def test_hybrid_rank_fusion_normalizes_case_and_whitespace(tmp_path, monkeypatch, value):
+    _clear_hybrid_env(monkeypatch)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, value)
+    assert MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion == value.strip().lower()
+
+
+@pytest.mark.parametrize("bad", ["", "unknown", "rff", 7, None, ["rrf"]])
+def test_hybrid_rank_fusion_invalid_config_value_raises_a_clear_error(tmp_path, monkeypatch, bad):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": bad}, f)
+    with pytest.raises(InvalidHybridRankFusionError) as exc_info:
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
+    message = str(exc_info.value)
+    assert f"hybrid_rank_fusion={bad!r}" in message
+    assert "use one of: rrf, weighted_linear" in message
+    assert isinstance(exc_info.value, ValueError)
+
+
+def test_hybrid_rank_fusion_invalid_env_raises_naming_the_env_var(tmp_path, monkeypatch):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    _clear_hybrid_env(monkeypatch)
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump({"hybrid_rank_fusion": "rrf"}, f)
+    monkeypatch.setenv(_HYBRID_FUSION_ENV, "borda")
+    with pytest.raises(
+        InvalidHybridRankFusionError,
+        match=r"MEMPALACE_HYBRID_FUSION='borda' is not a hybrid-rank fusion strategy",
+    ):
+        MempalaceConfig(config_dir=str(tmp_path)).hybrid_rank_fusion
 
 
 # --- XDG Base Directory ---
@@ -1577,3 +1645,40 @@ def test_a_setter_after_init_keeps_what_init_recorded(tmp_path):
     cfg.set_entity_languages(["en", "pt"])
     with open(tmp_path / "config.json") as f:
         assert json.load(f) == {"palace_path": str(palace), "entity_languages": ["en", "pt"]}
+
+
+def test_qdrant_api_key_from_file(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key\n", encoding="utf-8")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    assert cfg.qdrant_api_key == "file-key"
+
+
+def test_qdrant_api_key_and_key_file_together_are_refused(tmp_path, monkeypatch):
+    key_file = tmp_path / "qdrant_key"
+    key_file.write_text("file-key", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY", "env-key")
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(key_file))
+
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+
+    with pytest.raises(ValueError, match="MEMPALACE_QDRANT_API_KEY_FILE"):
+        cfg.qdrant_api_key
+
+
+def test_search_fingerprint_records_a_bad_qdrant_key_file(tmp_path, monkeypatch):
+    # The fingerprint must not crash the CLI before the direct-path fallback,
+    # and the bad setting must still change it (recorded as a config error).
+    monkeypatch.setenv("MEMPALACE_BACKEND", "qdrant")
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY", raising=False)
+    monkeypatch.delenv("MEMPALACE_QDRANT_API_KEY_FILE", raising=False)
+    clean = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    monkeypatch.setenv("MEMPALACE_QDRANT_API_KEY_FILE", str(tmp_path / "missing"))
+    bad = MempalaceConfig(config_dir=str(tmp_path)).search_config_fingerprint
+
+    assert bad and bad != clean

@@ -94,9 +94,11 @@ def patched_lazy_load(monkeypatch):
     each was called (e.g. confirm lazy-load caches after first call).
     """
     calls = {"hf_hub_download": 0, "InferenceSession": 0, "Tokenizer.from_file": 0}
+    calls["download_revisions"] = []
 
     def fake_download(repo, filename=None, subfolder=None, **kwargs):
         calls["hf_hub_download"] += 1
+        calls["download_revisions"].append(kwargs.get("revision"))
         return f"/tmp/fake/{subfolder or ''}/{filename}"
 
     fake_session_cls = _make_fake_session()
@@ -136,6 +138,19 @@ def test_lazy_load_runs_once(patched_lazy_load):
     assert patched_lazy_load["hf_hub_download"] == 3  # model + weights + tokenizer, once
     assert patched_lazy_load["InferenceSession"] == 1
     assert patched_lazy_load["Tokenizer.from_file"] == 1
+
+
+def test_every_download_is_pinned_to_one_commit(patched_lazy_load):
+    """Model, weights and tokenizer come from the same pinned commit.
+
+    A full 40-hex commit hash is what lets huggingface_hub serve a cached file
+    without resolving ``main`` on the Hub first; a branch or tag name would
+    still make that request on every cold load.
+    """
+    embedding.EmbeddinggemmaONNX()(["one"])
+    revision = embedding._EMBEDDINGGEMMA_REVISION
+    assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+    assert patched_lazy_load["download_revisions"] == [revision] * 3
 
 
 def test_output_shape_is_truncated_to_384(patched_lazy_load):
