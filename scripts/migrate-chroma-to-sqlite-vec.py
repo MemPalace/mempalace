@@ -104,7 +104,11 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
     from mempalace.backends.base import EmbedderIdentity
 
     all_ids, all_docs, all_metas, all_embs = read_chroma(col, name)
-    source_total = len(all_ids)
+    # Two independent measurements: the count taken at read time (what the
+    # pages were expected to yield) and the rows actually paged out. A source
+    # that loses rows during offset paging used to verify as complete because
+    # source_total was len(all_ids) itself; a mismatch is now INCOMPLETE.
+    source_total = int(col.count())
     dst = backend.create_collection(staging_path, name)
 
     identity = _source_identity(chroma_path, name)
@@ -164,6 +168,7 @@ def _copy_collection(backend, chroma_path: str, staging_path: str, name: str, co
         not failed
         and not skipped_empty
         and count == imported
+        and len(all_ids) == source_total
         and imported + failed + skipped_empty == source_total
     )
     return {
@@ -195,6 +200,7 @@ def _preserve_and_swap(staging_db: str, final_db: str) -> list[str]:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     preserved: list[str] = []
     copies: list[str] = []
+    displaced: list[tuple[str, str]] = []
     try:
         for suffix in ("", "-wal", "-shm"):
             old = final_db + suffix
@@ -208,11 +214,28 @@ def _preserve_and_swap(staging_db: str, final_db: str) -> list[str]:
                 shutil.copy2(old, target)
                 copies.append(target)
                 preserved.append(os.path.basename(target))
+        # Clear the OLD sidecars BEFORE os.replace: a stranded -wal beside the
+        # NEW database is a corruption hazard (SQLite can replay foreign
+        # frames into it, and a failed os.remove after the swap used to be
+        # silently ignored). They are moved aside, not deleted, so a failed
+        # replace puts them back exactly where they were; on success the .bak
+        # trio above already holds their bytes and the moved files are dropped.
+        for suffix in ("-wal", "-shm"):
+            old = final_db + suffix
+            if os.path.exists(old):
+                aside = final_db + ".displaced-" + stamp + suffix
+                os.replace(old, aside)
+                displaced.append((old, aside))
         os.replace(staging_db, final_db)
     except BaseException:
-        # The destination was never moved aside: retract our own partial .bak
-        # copies so a failed run leaves a clean destination and an intact
-        # staging palace to retry from.
+        # The destination was never moved aside: put back any sidecars moved
+        # aside and retract our own partial .bak copies so a failed run leaves
+        # a clean destination and an intact staging palace to retry from.
+        for old, aside in reversed(displaced):
+            try:
+                os.replace(aside, old)
+            except OSError:
+                pass
         for made in copies:
             try:
                 os.remove(made)
@@ -220,12 +243,10 @@ def _preserve_and_swap(staging_db: str, final_db: str) -> list[str]:
                 pass
         raise
     # The new database owns final_db now; the displaced database's -wal/-shm
-    # belong to a db whose bytes are preserved in the .bak trio above, so drop
-    # the stranded originals rather than let sqlite meet foreign sidecars.
-    for suffix in ("-wal", "-shm"):
+    # are preserved in the .bak trio above and no longer touch the new file.
+    for _, aside in displaced:
         try:
-            if os.path.exists(final_db + suffix):
-                os.remove(final_db + suffix)
+            os.remove(aside)
         except OSError:
             pass
     return preserved
@@ -272,6 +293,18 @@ def main(argv=None) -> None:
     else:
         to_copy = list(names)
         not_copied = []
+
+    if args.collection and os.path.exists(os.path.join(args.vec_path, _DB_FILENAME)):
+        # --collection builds a fresh staging palace from ONE collection and
+        # the swap replaces the whole destination database: on a destination
+        # that already holds a palace this silently dropped every other
+        # collection (only the .bak kept them).
+        print(
+            f"ERROR: destination {args.vec_path!r} already holds a palace; --collection "
+            "would replace the whole database and drop the collections not named. "
+            "Run without --collection, or use a fresh --vec-path."
+        )
+        raise SystemExit(1)
 
     # 2. Build in a staging palace beside the destination (same filesystem,
     # so the final swap is an atomic rename). Never delete the destination
@@ -382,7 +415,13 @@ def main(argv=None) -> None:
         os.chmod(args.vec_path, 0o700)
     except (OSError, NotImplementedError):
         pass
-    preserved = _preserve_and_swap(staging_db, final_db)
+    from mempalace.palace import mine_palace_lock
+
+    # The swap writes the destination palace: hold the same palace lease every
+    # other writer holds, so no live writer can be mid-write (or hold the old
+    # sidecars) while .bak copies and the replace happen.
+    with mine_palace_lock(SQLiteVecBackend._palace_identity(args.vec_path)):
+        preserved = _preserve_and_swap(staging_db, final_db)
     if preserved:
         print(f"   Previous destination preserved: {', '.join(preserved)}")
     shutil.rmtree(staging_path, ignore_errors=True)

@@ -153,7 +153,7 @@ def test_delete_collection_never_written(tmp_path):
     and must not raise 'no such table'."""
     backend, _ = _collection(tmp_path, name="empty_collection")
     backend.delete_collection(str(tmp_path), "empty_collection")
-    assert "drawers" not in backend.list_collection_names(str(tmp_path))
+    assert "empty_collection" not in backend.list_collection_names(str(tmp_path))
 
 
 def test_delete_collection_allows_recreate_with_new_dimension(tmp_path):
@@ -1276,3 +1276,226 @@ def test_stray_pre_seq_table_does_not_brick_legacy_upgrade(tmp_path):
     finally:
         conn.close()
     backend2.close()
+
+
+# ── Round 5: independent review (Claude, 2026-12-26) ─────────────────────
+# Each test pins one finding. The first was a blocker: a top-level operator in
+# where validated clean, matched every row, and delete(where={"$contains":
+# ...}) emptied the collection.
+
+
+def test_top_level_operator_rejected_and_delete_respects_both_ids_and_where(tmp_path):
+    from mempalace.backends.base import UnsupportedFilterError
+
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["alpha secret", "beta", "gamma"],
+        ids=["a", "b", "c"],
+        metadatas=[{"w": "keep"}, {"w": "x"}, {"w": "y"}],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3)],
+    )
+    for bad in ({"$contains": "secret"}, {"$eq": "x"}, {"$ne": "x"}, {"$gt": 1}):
+        with pytest.raises(UnsupportedFilterError):
+            col.delete(where=bad)
+        with pytest.raises(UnsupportedFilterError):
+            col.get(where=bad)
+        with pytest.raises(UnsupportedFilterError):
+            col.query(query_embeddings=[_vec(0.1)], n_results=2, where=bad)
+    assert col.count() == 3
+
+    # ids AND where: the filter excludes 'a', so nothing is deleted
+    col.delete(ids=["a"], where={"w": "nomatch"})
+    assert col.count() == 3
+    col.delete(ids=["a"], where={"w": "keep"})
+    assert sorted(col.get()["ids"]) == ["b", "c"]
+
+
+def test_range_filter_agrees_on_date_like_strings(tmp_path):
+    """$gt pushdown matched '2026-01-05' (CAST -> 2026.0) while the Python
+    evaluator dropped it (float() raises): query() and get() disagreed. Ranges
+    are evaluated in Python now, so both must return nothing."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["d1", "d2"],
+        ids=["i1", "i2"],
+        metadatas=[{"v": "2026-01-05"}, {"v": "1.2.3"}],
+        embeddings=[_vec(0.1), _vec(0.2)],
+    )
+    assert col.get(where={"v": {"$gt": 1}})["ids"] == []
+    q = col.query(query_embeddings=[_vec(0.1)], n_results=5, where={"v": {"$gt": 1}})
+    assert q["ids"][0] == []
+
+
+def test_zero_vector_does_not_crash_queries(tmp_path):
+    """Cosine distance is NULL for a zero vector; float(None) raised TypeError
+    in every query path (unfiltered, where, $or). It is +inf distance now."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["alpha", "beta", "zero"],
+        ids=["a", "b", "z"],
+        metadatas=[{"w": "x"}, {"w": "y"}, {"w": "z"}],
+        embeddings=[_vec(0.1), _vec(0.2), [0.0] * DIM],
+    )
+    r = col.query(query_embeddings=[_vec(0.1)], n_results=5)
+    assert set(r["ids"][0]) == {"a", "b", "z"}
+    assert r["distances"][0][r["ids"][0].index("z")] == float("inf")
+    r2 = col.query(query_embeddings=[_vec(0.1)], n_results=5, where={"w": {"$ne": "nope"}})
+    assert set(r2["ids"][0]) == {"a", "b", "z"}
+    r3 = col.query(
+        query_embeddings=[_vec(0.1)], n_results=5, where={"$or": [{"w": "x"}, {"w": "y"}]}
+    )
+    assert set(r3["ids"][0]) == {"a", "b"}
+
+
+def test_unfiltered_query_asks_exactly_n_results(tmp_path, monkeypatch):
+    """The reply claimed unfiltered queries ask exactly n_results; the code
+    asked max(n_results*3, 10) (k=10 for n=1). Asked exactly now, and the
+    exact-scan fallback starts above vec0's k=4096 ceiling."""
+    from mempalace.backends.sqlite_vec import SQLiteVecCollection
+
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["a", "b", "c"],
+        ids=["a", "b", "c"],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3)],
+    )
+    calls = []
+    orig = SQLiteVecCollection._knn_candidates
+
+    def spy(self, cur, collection_id, q_blob, k):
+        calls.append(k)
+        return orig(self, cur, collection_id, q_blob, k)
+
+    monkeypatch.setattr(SQLiteVecCollection, "_knn_candidates", spy)
+    col.query(query_embeddings=[_vec(0.1)], n_results=1)
+    col.query(query_embeddings=[_vec(0.1)], n_results=10)
+    assert calls == [1, 10]
+    col.query(query_embeddings=[_vec(0.1)], n_results=4097)
+    assert calls == [1, 10], "k above 4096 must take the exact-scan path, not vec0"
+
+
+def test_get_collection_missing_raises_collection_not_initialized(tmp_path):
+    from mempalace.backends.base import CollectionNotInitializedError
+
+    backend = SQLiteVecBackend()
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    other = backend.get_collection(palace=palace, collection_name="other", create=True)
+    other.add(documents=["x"], ids=["1"], embeddings=[_vec(0.1)])
+    with pytest.raises(CollectionNotInitializedError):
+        backend.get_collection(palace=palace, collection_name="nope", create=False)
+    with pytest.raises(CollectionNotInitializedError):
+        backend.get_collection(
+            palace=palace, collection_name="nope", create=False, options={"read_only": True}
+        )
+    backend.close()
+
+
+def test_unknown_maintenance_kind_raises_contract_error(tmp_path):
+    from mempalace.backends.base import UnsupportedMaintenanceKindError
+
+    backend, col = _collection(tmp_path)
+    with pytest.raises(UnsupportedMaintenanceKindError):
+        col.run_maintenance("bogus")
+
+
+def test_vec0_shadow_suffix_collection_names_rejected(tmp_path):
+    """A collection named 'a_rowids' (or _info/_chunks/_vector_chunksNN) owns
+    doc_vec_a_rowids, which is really collection 'a''s vec0 shadow table:
+    creating it dropped 'a''s index and the next query segfaulted."""
+    backend, col = _collection(tmp_path, name="a")
+    col.add(documents=["one", "two"], ids=["1", "2"], embeddings=[_vec(0.1), _vec(0.2)])
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    for bad in ("a_rowids", "a_info", "a_chunks", "a_vector_chunks00"):
+        with pytest.raises(ValueError):
+            backend.get_collection(palace=palace, collection_name=bad, create=True)
+    r = col.query(query_embeddings=[_vec(0.1)], n_results=2)
+    assert sorted(r["ids"][0]) == ["1", "2"]
+
+
+def test_delete_collection_failure_rolls_back_vec_table(tmp_path):
+    """DROP TABLE ran before any DML opened the transaction, so it committed
+    at once: after a mid-delete failure count() was 3 and query() returned
+    nothing. The DROP is inside the transaction now."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["a", "b", "c"],
+        ids=["a", "b", "c"],
+        embeddings=[_vec(0.1), _vec(0.2), _vec(0.3)],
+    )
+    db = os.path.join(str(tmp_path), "sqlite_vec.sqlite3")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "CREATE TRIGGER block_collections_delete BEFORE DELETE ON collections "
+            "BEGIN SELECT RAISE(ABORT, 'simulated mid-delete failure'); END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(sqlite3.IntegrityError):
+        backend.delete_collection(str(tmp_path), "mempalace_drawers")
+    assert col.count() == 3
+    r = col.query(query_embeddings=[_vec(0.1)], n_results=3)
+    assert sorted(r["ids"][0]) == ["a", "b", "c"]
+
+
+def test_interrupted_write_is_rolled_back_not_committed_later(tmp_path, monkeypatch):
+    """_cursor rolled back on Exception only: a KeyboardInterrupt during add
+    left the transaction open and the next read's commit() landed it."""
+    backend, col = _collection(tmp_path)
+    col.add(documents=["seed"], ids=["s"], embeddings=[_vec(0.1)])
+    orig = col._replace_fts
+
+    def boom(cur, collection_id, doc_id, document):
+        if doc_id == "x2":
+            raise KeyboardInterrupt()
+        return orig(cur, collection_id, doc_id, document)
+
+    monkeypatch.setattr(col, "_replace_fts", boom)
+    with pytest.raises(KeyboardInterrupt):
+        col.add(
+            documents=["x1", "x2"],
+            ids=["x1", "x2"],
+            embeddings=[_vec(0.2), _vec(0.3)],
+        )
+    assert col.count() == 1  # the next read must not commit the interrupted batch
+    monkeypatch.undo()
+    col.add(documents=["y"], ids=["y"], embeddings=[_vec(0.4)])
+    assert sorted(col.get()["ids"]) == ["s", "y"]
+
+
+def test_cached_open_skips_fts_probe_when_files_unchanged(tmp_path, monkeypatch):
+    """The parity probe (two COUNTs + joins) ran on EVERY cached writable
+    open. It runs only when the db/-wal files changed since last verified."""
+    backend, col = _collection(tmp_path)
+    col.add(
+        documents=["a", "b"],
+        ids=["a", "b"],
+        embeddings=[_vec(0.1), _vec(0.2)],
+    )
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    probes = []
+    orig = SQLiteVecBackend._fts_rowid_drift
+
+    def counting(cls_, conn):
+        probes.append(1)
+        return orig.__func__(cls_, conn)
+
+    monkeypatch.setattr(SQLiteVecBackend, "_fts_rowid_drift", classmethod(counting))
+    backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=False)
+    backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=False)
+    assert probes == [], "unchanged files must not pay for a full parity probe"
+    db = os.path.join(str(tmp_path), "sqlite_vec.sqlite3")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DELETE FROM docs_fts WHERE rowid = (SELECT seq FROM documents WHERE id='a')")
+        conn.commit()
+    finally:
+        conn.close()
+    backend.get_collection(palace=palace, collection_name="mempalace_drawers", create=False)
+    assert len(probes) == 1
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0] == 2
+    finally:
+        conn.close()

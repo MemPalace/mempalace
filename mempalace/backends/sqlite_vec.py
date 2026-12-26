@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -45,6 +46,7 @@ from .base import (
     PalaceRef,
     QueryResult,
     UnsupportedFilterError,
+    UnsupportedMaintenanceKindError,
     _IncludeSpec,
 )
 
@@ -55,6 +57,27 @@ _TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 _SUPPORTED_OPERATORS = frozenset(
     {"$eq", "$ne", "$in", "$nin", "$and", "$or", "$contains", "$gt", "$gte", "$lt", "$lte"}
 )
+# vec0 creates shadow tables named <vec_table>_info, _chunks, _rowids and
+# _vector_chunksNN. Since the vec table name is doc_vec_<collection>, a
+# collection called 'a_rowids' (or 'a_info', 'a_chunks', 'a_vector_chunks00')
+# owns a physical table that is really collection 'a''s shadow table: creating
+# it dropped 'a''s vec0 index as "legacy" and the next query segfaulted.
+_VEC0_SHADOW_SUFFIX_RE = re.compile(r"_(info|chunks|rowids|vector_chunks\d+)$")
+_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def _validate_collection_name(collection_name: str) -> None:
+    """One gate for every 'name goes into DDL / vec table naming' site."""
+    if not _NAME_RE.fullmatch(str(collection_name)):
+        raise ValueError(f"Invalid collection name: {collection_name!r}")
+    if _VEC0_SHADOW_SUFFIX_RE.search(str(collection_name)):
+        raise ValueError(
+            f"Invalid collection name: {collection_name!r} ends with a vec0 shadow-table "
+            "suffix (_info, _chunks, _rowids, _vector_chunksNN); doc_vec_<name> would "
+            "collide with another collection's vec0 internal table"
+        )
+
+
 _EMBEDDING_DIM = 384  # EmbeddingGemma ONNX
 
 
@@ -125,6 +148,14 @@ def _decode_vector(blob: bytes | None) -> list[float]:
     if not blob:
         return []
     return list(struct.unpack(f"{len(blob) // 4}f", blob))
+
+
+def _distance_or_inf(distance) -> float:
+    """Cosine distance can be NULL: vec_distance_cosine()/the SQL expression
+    return NULL for a zero vector (the cosine is undefined). float(None) raised
+    TypeError and took down the whole query (unfiltered, where and $or paths
+    alike). A vector with no direction is infinitely far, not an error."""
+    return math.inf if distance is None else float(distance)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -198,6 +229,8 @@ def _compare(value: Any, op: str, expected: Any) -> bool:
 def _validate_where(where: Optional[dict]) -> None:
     if where is None:
         return
+    if not isinstance(where, dict):
+        raise UnsupportedFilterError(f"where must be a dict, got {type(where).__name__}")
     for key, expected in where.items():
         if key in ("$and", "$or"):
             if not isinstance(expected, list):
@@ -205,8 +238,15 @@ def _validate_where(where: Optional[dict]) -> None:
             for clause in expected:
                 _validate_where(clause)
             continue
-        if key not in _SUPPORTED_OPERATORS and not isinstance(expected, dict):
-            continue
+        if isinstance(key, str) and key.startswith("$"):
+            # A top-level operator ($eq, $contains, ...) has no field to apply
+            # to. The shared _filters.matches_where raises UnsupportedFilterError
+            # on it; this validator used to skip it, and _matches_where then
+            # skipped the key too - every row matched, so delete(where={"$contains":
+            # "x"}) emptied the collection and query() returned everything.
+            raise UnsupportedFilterError(
+                f"operator {key!r} cannot be a top-level where key; nest it under a field"
+            )
         if isinstance(expected, dict):
             for op in expected:
                 if op not in _SUPPORTED_OPERATORS:
@@ -225,8 +265,12 @@ def _matches_where(meta: dict, where: Optional[dict]) -> bool:
             if not any(_matches_where(meta, clause) for clause in (expected or [])):
                 return False
             continue
-        if key in _SUPPORTED_OPERATORS:
-            continue
+        if isinstance(key, str) and key.startswith("$"):
+            # Same rule as _filters.matches_where: an operator at the top level
+            # is an error, never a silent "match every row".
+            raise UnsupportedFilterError(
+                f"operator {key!r} cannot be a top-level where key; nest it under a field"
+            )
         if key not in meta:
             # A missing key reads as None. Negations ($ne / $nin) must still
             # match such rows (Chroma's semantics, see _MISSING_KEY_CASES in
@@ -246,6 +290,27 @@ def _matches_where(meta: dict, where: Optional[dict]) -> bool:
         elif actual != expected:
             return False
     return True
+
+
+def _validate_where_document(where_document: Optional[dict]) -> None:
+    """where_document has its own dialect: $contains is a legal TOP-LEVEL key
+    here (where only allows $and/$or at the top level)."""
+    if where_document is None:
+        return
+    if not isinstance(where_document, dict):
+        raise UnsupportedFilterError(
+            f"where_document must be a dict, got {type(where_document).__name__}"
+        )
+    for key, value in where_document.items():
+        if key == "$contains":
+            continue
+        if key in ("$and", "$or"):
+            if not isinstance(value, list):
+                raise UnsupportedFilterError(f"{key} value must be a list")
+            for clause in value:
+                _validate_where_document(clause)
+            continue
+        raise UnsupportedFilterError(f"where_document operator {key!r} not supported")
 
 
 def _matches_where_document(document: str, where_document: Optional[dict]) -> bool:
@@ -309,6 +374,7 @@ class _SQLiteVecHandle:
         immutable: bool = False,
         immutable_signature: Optional[tuple] = None,
         palace_path: str = "",
+        db_path: str = "",
     ):
         self.conn = conn
         self.lock = lock
@@ -331,6 +397,17 @@ class _SQLiteVecHandle:
         # identity token mirrors sqlite_exact._palace_lifetimes so a retired
         # handle is not silently reconnected after an intentional close.
         self.lifetime = None
+        # Signature of (db, -wal) at the moment docs_fts parity was last
+        # verified on this handle. The parity probe costs two COUNTs plus
+        # joins over the whole table, so a cached writable open runs it only
+        # when the files changed since the last verification (our own writes
+        # refresh the signature in _cursor; a foreign writer or VACUUM moves
+        # it).
+        self.db_path = db_path
+        self.fts_probe_signature: Optional[tuple] = None
+
+    def current_signature(self):
+        return (_file_signature(self.db_path), _file_signature(self.db_path + "-wal"))
 
 
 # ── Collection ─────────────────────────────────────────────────────────────
@@ -380,28 +457,15 @@ def _pushdown_sql(clause: dict) -> Optional[tuple[str, list[Any]]]:
                     parts.append(f"({path} IS NULL OR {path} != ?)")
                     params.append(operand)
                 elif op in ("$gt", "$gte", "$lt", "$lte"):
-                    # _compare() coerces both sides with float(): a NUMERIC
-                    # string like '105' must compare as a number (the original
-                    # pushdown tests pin that), while a word like 'abc' must
-                    # match NOTHING - bare CAST turns it into 0.0 and lets it
-                    # through every $lt against a positive bound. SQLite has no
-                    # try_cast, so approximate float()'s failure class with
-                    # GLOB: keep text only when it has a digit and contains no
-                    # character outside the float syntax. Pathological values
-                    # ('e5', 'inf') stay on the wrong side, word-like values
-                    # - the real-world class - are excluded exactly.
-                    try:
-                        operand_num = float(operand)
-                    except (TypeError, ValueError):
-                        return None
-                    sql_op = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}[op]
-                    parts.append(
-                        f"(CASE WHEN typeof({path}) IN ('integer','real') "
-                        f"THEN CAST({path} AS REAL) "
-                        f"WHEN {path} GLOB '*[0-9]*' AND {path} NOT GLOB '*[^0-9.+eE-]*' "
-                        f"THEN CAST({path} AS REAL) END) {sql_op} ?"
-                    )
-                    params.append(operand_num)
+                    # No SQL pushdown for range comparisons: _compare() reads
+                    # both sides through float(), and SQLite has no expression
+                    # that agrees with it on strings. CAST('2026-01-05' AS REAL)
+                    # is 2026.0 while float('2026-01-05') raises, and the GLOB
+                    # guard only admitted [0-9.eE+-], so a date-like metadata
+                    # value matched in query() (pushdown) and was dropped by
+                    # get() (Python). Same-semantics rule wins: evaluate ranges
+                    # in the Python evaluator.
+                    return None
                 elif op in ("$in", "$nin"):
                     if not isinstance(operand, list) or not operand:
                         return None
@@ -427,9 +491,10 @@ class SQLiteVecCollection(BaseCollection):
 
     def __init__(self, handle: _SQLiteVecHandle, collection_name: str, backend=None):
         # fullmatch, not match+$.: $ accepts a trailing newline, and the name
-        # is interpolated into the vec0 table identifier.
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", collection_name):
-            raise ValueError(f"Invalid collection name: {collection_name!r}")
+        # is interpolated into the vec0 table identifier. The shadow-suffix
+        # check keeps doc_vec_<name> from colliding with another collection's
+        # vec0 internal tables (a_rowids vs a).
+        _validate_collection_name(collection_name)
         self._handle = handle
         self._collection_name = collection_name
         self._backend = backend
@@ -483,11 +548,17 @@ class SQLiteVecCollection(BaseCollection):
             cur = self._handle.conn.cursor()
             try:
                 yield cur
-            except Exception:
+            except BaseException:
+                # BaseException, not Exception: a KeyboardInterrupt/SystemExit
+                # during a write used to leave the transaction open, and the
+                # next read's commit() in this same generator committed the
+                # half-finished write later.
                 self._handle.conn.rollback()
                 raise
             else:
                 self._handle.conn.commit()
+                if write:
+                    self._handle.fts_probe_signature = self._handle.current_signature()
             finally:
                 cur.close()
 
@@ -821,7 +892,7 @@ class SQLiteVecCollection(BaseCollection):
     def _rows(self, cur, *, where=None, where_document=None, limit=None, offset=None, ids=None):
         """Retrieve all matching rows. Used by get() and lexical fallback."""
         _validate_where(where)
-        _validate_where(where_document)
+        _validate_where_document(where_document)
         collection_id = self._collection_id(cur)
         if ids is not None and where is None and where_document is None:
             # Targeted PK lookup, chunked under SQLite's variable limit:
@@ -948,7 +1019,7 @@ class SQLiteVecCollection(BaseCollection):
         this replaces.
         """
         _validate_where(where)
-        _validate_where(where_document)
+        _validate_where_document(where_document)
         needs_python_filter = False
         pushdown: Optional[tuple[str, list[Any]]] = None
         if where:
@@ -977,7 +1048,7 @@ class SQLiteVecCollection(BaseCollection):
 
         if needs_python_filter or where_document:
             out = [
-                (doc_id, float(dist), doc, meta_json, emb_blob)
+                (doc_id, _distance_or_inf(dist), doc, meta_json, emb_blob)
                 for doc_id, doc, meta_json, emb_blob, dist in cur.execute(
                     sql + " ORDER BY rowid", params
                 )
@@ -995,7 +1066,7 @@ class SQLiteVecCollection(BaseCollection):
             return out[: max(0, int(n_results))]
         rows = cur.execute(sql + " ORDER BY _dist LIMIT ?", params + [int(n_results)]).fetchall()
         return [
-            (doc_id, float(dist), doc, meta_json, emb_blob)
+            (doc_id, _distance_or_inf(dist), doc, meta_json, emb_blob)
             for doc_id, doc, meta_json, emb_blob, dist in rows
         ]
 
@@ -1056,14 +1127,16 @@ class SQLiteVecCollection(BaseCollection):
                 dists_out: list[float] = []
                 embs_out: list[list[float]] = []
 
-                if where is None and where_document is None and max(n_results * 3, 10) <= 4096:
+                if where is None and where_document is None and n_results <= 4096:
                     # vec0 refuses k above 4096 outright ("k value in knn
                     # query too large", measured on sqlite-vec 0.1.9), so a
                     # deep page falls through to the exact-scan candidate
                     # path - same ranking (cosine), same rows, more work.
-                    vec_rows = self._knn_candidates(
-                        cur, collection_id, q_blob, max(n_results * 3, 10)
-                    )
+                    # Ask for exactly n_results: with no filter there is
+                    # nothing to discard afterwards, and the old
+                    # max(n_results*3, 10) over-fetch both wasted work and
+                    # pushed the exact-scan fallback down to k=1365.
+                    vec_rows = self._knn_candidates(cur, collection_id, q_blob, n_results)
                 else:
                     vec_rows = self._filtered_query_candidates(
                         cur, collection_id, q_blob, n_results, where, where_document
@@ -1076,7 +1149,7 @@ class SQLiteVecCollection(BaseCollection):
                     if spec.metadatas:
                         metas_out.append(_json_loads(meta_json))
                     if spec.distances:
-                        dists_out.append(float(distance))
+                        dists_out.append(_distance_or_inf(distance))
                     if spec.embeddings:
                         embs_out.append(_decode_vector(emb_blob))
                     if len(ids_out) >= n_results:
@@ -1168,11 +1241,18 @@ class SQLiteVecCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
+        _validate_where(where)
         with self._cursor(write=True) as cur:
             collection_id = self._collection_id(cur)
             if ids is None:
                 rows = self._rows(cur, where=where)
                 ids = [row["id"] for row in rows]
+            elif where is not None:
+                # ids AND where: the caller named ids and a filter, so a row is
+                # deleted only if it satisfies both. Ignoring where deleted ids
+                # the filter excluded.
+                allowed = {row["id"] for row in self._rows(cur, where=where)}
+                ids = [doc_id for doc_id in ids if doc_id in allowed]
             # A created-but-never-written collection has no vec0 table yet.
             vec_table_exists = (
                 cur.execute(
@@ -1276,6 +1356,10 @@ class SQLiteVecCollection(BaseCollection):
                     conn.execute("VACUUM")
                 finally:
                     conn.isolation_level = prev
+                # VACUUM rewrites the file outside the cursor path; refresh
+                # the parity signature so the next cached open does not treat
+                # its own compaction as foreign drift.
+                self._handle.fts_probe_signature = self._handle.current_signature()
             after = self.maintenance_state()
             reclaimed = max(0, before.get("page_count", 0) - after.get("page_count", 0))
             return MaintenanceResult(
@@ -1287,7 +1371,7 @@ class SQLiteVecCollection(BaseCollection):
                     "pages_reclaimed": reclaimed,
                 },
             )
-        raise ValueError(f"Unknown maintenance kind: {kind}")
+        raise UnsupportedMaintenanceKindError(f"Unknown maintenance kind: {kind}")
 
 
 # ── Backend ────────────────────────────────────────────────────────────────
@@ -1397,41 +1481,47 @@ class SQLiteVecBackend(BaseBackend):
                 # lease defers the repair to the next open instead of making
                 # a read-only use of the backend fail like a write.
                 with cached.lock:
-                    if self._fts_rowid_drift(cached.conn):
-                        try:
-                            with mine_palace_lock(palace_path):
-                                self._rebuild_fts_rows(cached.conn)
-                                # The repair must FINISH inside the lease: the
-                                # DELETE+INSERT leaves a write transaction
-                                # open, and a dangling one both keeps other
-                                # processes out of the palace after the lease
-                                # is gone (SQLITE_BUSY behind an unlocked file)
-                                # and lets some later, unrelated cursor commit
-                                # the half-rebuilt index on failure.
-                                cached.conn.commit()
-                        except Exception:
+                    if cached.current_signature() != cached.fts_probe_signature:
+                        repaired = True
+                        if self._fts_rowid_drift(cached.conn):
                             try:
-                                cached.conn.rollback()
-                            except sqlite3.Error:
-                                pass
-                            logger.warning(
-                                "sqlite_vec: docs_fts parity repair deferred for %s "
-                                "(palace lease held or repair failed)",
-                                palace_path,
-                                exc_info=True,
-                            )
+                                with mine_palace_lock(palace_path):
+                                    self._rebuild_fts_rows(cached.conn)
+                                    # The repair must FINISH inside the lease: the
+                                    # DELETE+INSERT leaves a write transaction
+                                    # open, and a dangling one both keeps other
+                                    # processes out of the palace after the lease
+                                    # is gone (SQLITE_BUSY behind an unlocked file)
+                                    # and lets some later, unrelated cursor commit
+                                    # the half-rebuilt index on failure.
+                                    cached.conn.commit()
+                            except Exception:
+                                repaired = False
+                                try:
+                                    cached.conn.rollback()
+                                except sqlite3.Error:
+                                    pass
+                                logger.warning(
+                                    "sqlite_vec: docs_fts parity repair deferred for %s "
+                                    "(palace lease held or repair failed)",
+                                    palace_path,
+                                    exc_info=True,
+                                )
+                        if repaired:
+                            cached.fts_probe_signature = cached.current_signature()
                 return cached
             conn = sqlite3.connect(db_path, check_same_thread=False)
             try:
                 conn.row_factory = sqlite3.Row
                 lock = threading.RLock()
-                handle = _SQLiteVecHandle(conn, lock, palace_path=palace_path)
+                handle = _SQLiteVecHandle(conn, lock, palace_path=palace_path, db_path=db_path)
                 handle.lifetime = self._palace_lifetimes.setdefault(palace_path, object())
                 # Schema setup mutates the palace (tables, WAL, legacy
                 # rebuild), so it holds the same write lease as any add().
                 with handle.lock:
                     with mine_palace_lock(palace_path):
                         self._init_schema(conn)
+                handle.fts_probe_signature = handle.current_signature()
             except BaseException:
                 conn.close()
                 raise
@@ -1592,6 +1682,7 @@ class SQLiteVecBackend(BaseBackend):
                     # writes on the ro connection still report against the
                     # right lease and the lifetime token matches _connect.
                     palace_path=palace_path,
+                    db_path=db_path,
                 )
                 handle.lifetime = self._palace_lifetimes.setdefault(handle.palace_path, object())
             except BaseException:
@@ -1762,6 +1853,16 @@ class SQLiteVecBackend(BaseBackend):
                     "INSERT OR IGNORE INTO collections(name, created_at) VALUES (?, ?)",
                     (collection_name, _utcnow()),
                 )
+        else:
+            # Same contract as sqlite_exact: a missing collection is refused
+            # at open with CollectionNotInitializedError, not handed back as a
+            # live-looking handle that only fails on first use.
+            with collection._cursor() as cur:
+                row = cur.execute(
+                    "SELECT 1 FROM collections WHERE name = ?", (collection_name,)
+                ).fetchone()
+            if row is None:
+                raise CollectionNotInitializedError(collection_name)
         return collection
 
     @staticmethod
@@ -1874,8 +1975,7 @@ class SQLiteVecBackend(BaseBackend):
         # pass the SAME identifier charset the collection constructor enforces
         # (multi-statement is refused by sqlite3.execute, but a rejected name
         # must be a clean ValueError, not a crash at prepare time).
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(collection_name)):
-            raise ValueError(f"Invalid collection name: {collection_name!r}")
+        _validate_collection_name(collection_name)
         from ..palace import mine_palace_lock
 
         handle = self._connect(palace_path, create=False)
@@ -1895,12 +1995,6 @@ class SQLiteVecBackend(BaseBackend):
                     cid = int(row[0])
                     table_name = f"doc_vec_{collection_name}"
 
-                    # Drop the vec0 table unconditionally: a never-written
-                    # collection has none yet, and dropping removes the shadow
-                    # tables so a recreate with a different dimension cannot
-                    # reuse stale state. Quoted: hyphenated names are legal.
-                    cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-
                     # FTS before documents: the rowid-keyed cleanup needs the
                     # documents.seq rows alive. Guarded on availability the
                     # same way _fts_available does - a build without FTS5 has
@@ -1915,6 +2009,17 @@ class SQLiteVecBackend(BaseBackend):
                             (cid,),
                         )
                     cur.execute("DELETE FROM documents WHERE collection_id = ?", (cid,))
+                    # Drop the vec0 table unconditionally (a never-written
+                    # collection has none; dropping removes the shadow tables
+                    # so a recreate with a new dimension cannot reuse stale
+                    # state). It sits AFTER a DML statement on purpose: under
+                    # Python's legacy transaction control a DDL executed first
+                    # commits immediately, so a mid-delete failure left the
+                    # vec table dropped while documents stayed (count()=3,
+                    # query() empty). Inside the transaction the rollback
+                    # undoes the DROP as well. Quoted: hyphenated names are
+                    # legal.
+                    cur.execute(f'DROP TABLE IF EXISTS "{table_name}"')
                     cur.execute("DELETE FROM collections WHERE id = ?", (cid,))
 
                     # Problem B: Clean up collection-scoped metadata
@@ -1927,12 +2032,13 @@ class SQLiteVecBackend(BaseBackend):
                         (f"embedder_model:{collection_name}",),
                     )
                     handle.conn.commit()
-                except Exception:
+                except BaseException:
                     # A mid-delete failure must not leave an open write
                     # transaction on the SHARED writer connection: the
                     # already-dropped vec table and deleted document rows would
                     # stay visible to every other collection using this handle
-                    # until someone else commits.
+                    # until someone else commits. BaseException so an interrupt
+                    # rolls back too.
                     handle.conn.rollback()
                     raise
                 finally:

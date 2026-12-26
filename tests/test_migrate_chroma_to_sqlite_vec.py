@@ -386,3 +386,107 @@ def test_dimension_zero_sidecar_falls_back_to_real_embedding(tmp_path, monkeypat
         assert identity.dimension == 8, "staged identity kept the zero, not the fallback width"
     finally:
         backend.close()
+
+
+# ── Round 5: independent review (Claude, 2026-12-26) ─────────────────────
+
+
+def test_stale_wal_is_displaced_before_swap_and_restored_on_failure(tmp_path, monkeypatch):
+    """Finding 2 (blocker): os.replace installed the new database while the
+    old -wal was still beside it; the failed removal after the swap was
+    silently ignored, so a crash in the gap could let SQLite replay old
+    frames into the new database. Sidecars are displaced BEFORE the swap and
+    put back if the swap fails."""
+    import os as _os
+
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3})
+    dst.mkdir(parents=True)
+    final_db = dst / "sqlite_vec.sqlite3"
+    final_db.write_bytes(b"ORIGINAL-BYTES")
+    (dst / "sqlite_vec.sqlite3-wal").write_bytes(b"STALE-WAL")
+    (dst / "sqlite_vec.sqlite3-shm").write_bytes(b"STALE-SHM")
+
+    script = _load_script()
+    real_replace = _os.replace
+
+    def explode(a, b, *args, **kwargs):
+        if str(b) == str(final_db):
+            raise PermissionError("simulated: reader still holds the destination")
+        return real_replace(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(script.os, "replace", explode)
+    with pytest.raises(PermissionError):
+        script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    assert (dst / "sqlite_vec.sqlite3-wal").read_bytes() == b"STALE-WAL"
+    assert (dst / "sqlite_vec.sqlite3-shm").read_bytes() == b"STALE-SHM"
+    assert not list(dst.glob("sqlite_vec.sqlite3.displaced-*"))
+    assert not list(dst.glob("sqlite_vec.sqlite3.bak-*"))
+
+    monkeypatch.undo()
+    _load_script().main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    assert not list(dst.glob("sqlite_vec.sqlite3.displaced-*"))
+    assert list(dst.glob("sqlite_vec.sqlite3.bak-*"))
+    backend, col = _open_vec_collection(dst, "mempalace_drawers")
+    try:
+        assert col.count() == 3
+    finally:
+        backend.close()
+
+
+def test_collection_subset_refuses_existing_destination(tmp_path, capsys):
+    """Finding 7: --collection on a destination that already holds a palace
+    rebuilt the whole database from that one collection (the others survived
+    only in .bak)."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3, "mempalace_closets": 2})
+    script = _load_script()
+    script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+
+    with pytest.raises(SystemExit) as caught:
+        script.main(
+            [
+                "--chroma-path",
+                str(src),
+                "--vec-path",
+                str(dst),
+                "--collection",
+                "mempalace_drawers",
+            ]
+        )
+    assert caught.value.code == 1
+    assert "already holds a palace" in capsys.readouterr().out
+
+    from mempalace.backends.sqlite_vec import SQLiteVecBackend
+
+    backend = SQLiteVecBackend()
+    try:
+        assert sorted(backend.list_collection_names(str(dst))) == [
+            "mempalace_closets",
+            "mempalace_drawers",
+        ]
+    finally:
+        backend.close()
+
+
+def test_source_count_is_verified_independently(tmp_path, monkeypatch, capsys):
+    """Finding 8: source_total was len(all_ids) itself, so rows lost from the
+    source during offset paging still verified as complete."""
+    src = tmp_path / "chroma"
+    dst = tmp_path / "vec"
+    _build_chroma_source(src, {"mempalace_drawers": 3})
+    script = _load_script()
+    real_read = script.read_chroma
+
+    def short(col, name):
+        ids, docs, metas, embs = real_read(col, name)
+        return ids[:-1], docs[:-1], metas[:-1], list(embs)[:-1]
+
+    monkeypatch.setattr(script, "read_chroma", short)
+    with pytest.raises(SystemExit) as caught:
+        script.main(["--chroma-path", str(src), "--vec-path", str(dst)])
+    assert caught.value.code == 1
+    assert "INCOMPLETE" in capsys.readouterr().out
+    assert not (dst / "sqlite_vec.sqlite3").exists()
