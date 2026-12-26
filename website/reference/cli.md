@@ -269,7 +269,7 @@ mempalace hook run --hook session-start --harness codex
 | Option | Values | Description |
 |--------|--------|-------------|
 | `--hook` | `session-start`, `stop`, `precompact` | Hook name |
-| `--harness` | `claude-code`, `codex` | Harness type |
+| `--harness` | `claude-code`, `codex`, `dsh`, `hermes` | Harness type |
 
 ## `mempalace instructions`
 
