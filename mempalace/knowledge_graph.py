@@ -467,7 +467,10 @@ class KnowledgeGraph:
 
     @_sqlite_retry()
     def _init_db(self):
-        conn = self._conn()
+        self._ensure_schema(self._conn())
+
+    def _ensure_schema(self, conn):
+        """Create the tables and indexes that are missing, and migrate old ones."""
         conn.executescript("""
             PRAGMA journal_mode=WAL;
 
@@ -546,6 +549,10 @@ class KnowledgeGraph:
                 conn.execute("PRAGMA wal_autocheckpoint=1000")
                 conn.execute("PRAGMA journal_size_limit=67108864")
                 conn.row_factory = sqlite3.Row
+                # The file can have been deleted since this object was built.
+                # sqlite3 then opens a new empty one, so every fresh connection
+                # needs the schema, not only the first.
+                self._ensure_schema(conn)
             except BaseException:
                 conn.close()
                 raise

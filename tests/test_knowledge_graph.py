@@ -9,6 +9,7 @@ multi-process locking, the SQLite retry decorator, and connection pragmas.
 import gc
 import json
 import multiprocessing
+import os
 import sqlite3
 import weakref
 
@@ -477,6 +478,23 @@ class TestWALMode:
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         conn.close()
         assert mode == "wal"
+
+    def test_reconnect_recreates_schema_after_db_deleted(self, kg):
+        db_path = kg.db_path
+
+        kg.close()
+        os.remove(db_path)
+
+        stats = kg.stats()
+        assert stats["entities"] == 0
+        assert stats["triples"] == 0
+
+        # The provenance columns are part of the schema the new file needs.
+        triple_id = kg.add_triple(
+            "Alice", "knows", "Bob", source_drawer_id="drawer_1", adapter_name="convos"
+        )
+        assert triple_id.startswith("t_alice_knows_bob_")
+        assert [fact["object"] for fact in kg.query_entity("Alice")] == ["Bob"]
 
     def test_busy_timeout_survives_a_peer_checkpoint(self, kg):
         """10s (sqlite3's ``timeout=10``) is not enough to sit out a
