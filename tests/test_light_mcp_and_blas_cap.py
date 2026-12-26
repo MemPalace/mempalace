@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -323,7 +324,8 @@ def test_light_hub_proxy_rewrites_pql_and_enriches_tunnels_without_loading_serve
     palace_dir = tmp_path / "palace"
     palace_dir.mkdir()
     tunnel_path = Path(MempalaceConfig(palace_path=str(palace_dir)).tunnel_file)
-    assert tunnel_path == tmp_path / "tunnels.json"
+    # PR #2903 keys each state file per palace (#2710), so verify keyed filename format
+    assert re.match(r"^tunnels_[0-9a-f]{24}\.json$", tunnel_path.name) is not None
     tunnel_path.write_text(
         json.dumps(
             [
