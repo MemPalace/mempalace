@@ -248,12 +248,13 @@ class _LocalServer:
                     palace=args.palace, backend=args.backend, read_only=args.read_only
                 )
 
-                for start in (
-                    mcp_server._start_idle_exit_watchdog,
-                    mcp_server._start_write_stall_watchdog,
+                # Idle exit stays off by default, as on the full server's stdio loop.
+                for start, kwargs in (
+                    (mcp_server._start_idle_exit_watchdog, {"default_hours": 0.0}),
+                    (mcp_server._start_write_stall_watchdog, {}),
                 ):
                     try:
-                        start()
+                        start(**kwargs)
                     except Exception:
                         logger.debug("local service %s failed to start", start, exc_info=True)
                 self._module = mcp_server

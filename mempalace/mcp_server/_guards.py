@@ -135,8 +135,9 @@ _palace_flag_given: bool = globals().get("_palace_flag_given", False)
 # MCP server idle auto-exit.  Stale MCP servers from ended Claude
 # Code sessions do not self-terminate, accumulating ChromaDB/HNSW file
 # handles on Windows.  When MEMPALACE_MCP_IDLE_HOURS is set (or defaults
-# to 8 h), a background daemon thread exits the process once no request
-# has been handled for that long.  Set to 0 to disable.
+# to 8 h for HTTP servers; stdio servers default to off), a background
+# daemon thread exits the process once no request has been handled for that
+# long.  Set to 0 to disable.
 _MCP_IDLE_HOURS_ENV = "MEMPALACE_MCP_IDLE_HOURS"
 _MCP_IDLE_HOURS_DEFAULT = 8.0
 _last_request_time: float = time.monotonic()
@@ -938,13 +939,16 @@ def _mcp_sqlite_integrity_refusal(req_id, tool_name: str):
     }
 
 
-def _mcp_idle_timeout_secs() -> float:
+def _mcp_idle_timeout_secs(default_hours: float = _MCP_IDLE_HOURS_DEFAULT) -> float:
     """Return the configured MCP idle timeout in seconds (0 = disabled).
 
+    ``default_hours`` applies when MEMPALACE_MCP_IDLE_HOURS is unset: HTTP
+    servers keep the 8-hour default, stdio servers pass 0 (their host closes
+    stdin when it exits, so an idle server does not need to exit itself).
     An unparseable value disables the timeout rather than meaning the default.
     """
     if env_str(_MCP_IDLE_HOURS_ENV) is None:
-        return _MCP_IDLE_HOURS_DEFAULT * 3600
+        return default_hours * 3600
     return max(0.0, env_float(_MCP_IDLE_HOURS_ENV, 0.0)) * 3600
 
 

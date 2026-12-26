@@ -1297,9 +1297,13 @@ class _LightHubProxy:
         if not self._local_initialized:
             srv = _get_mcp_server()
             srv._apply_server_flags(palace=self.palace_path or None)
-            for start in (srv._start_idle_exit_watchdog, srv._start_write_stall_watchdog):
+            # Idle exit stays off by default, as on the direct stdio loop.
+            for start, kwargs in (
+                (srv._start_idle_exit_watchdog, {"default_hours": 0.0}),
+                (srv._start_write_stall_watchdog, {}),
+            ):
                 try:
-                    start()
+                    start(**kwargs)
                 except Exception:
                     logger.debug("watchdog did not start", exc_info=True)
             self._local_initialized = True
@@ -1569,7 +1573,8 @@ def main():
     # Run stdio protocol loop with lightweight dispatcher
     logger.info("MemPalace Lightweight MCP Server starting (3 consolidated tools)...")
     srv._maybe_eager_warmup_embedder()
-    srv._start_idle_exit_watchdog()
+    # Off by default on stdio; MEMPALACE_MCP_IDLE_HOURS opts in.
+    srv._start_idle_exit_watchdog(default_hours=0.0)
     srv._start_write_stall_watchdog()
 
     while True:

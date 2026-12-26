@@ -263,11 +263,10 @@ messages between machines.
   to refuse immediately. A backend or lock-directory failure is never waited
   on.
 - **Idle shutdown**: the server exits by itself once `MEMPALACE_MCP_IDLE_HOURS`
-  have passed with no MCP request (default `8`). That default is there to reap
-  the per-session stdio servers that would otherwise pile up holding ChromaDB
-  and HNSW file handles, which is not the case a dedicated always-on server is
-  in. Set `MEMPALACE_MCP_IDLE_HOURS=0` to disable it, and make sure your
-  supervisor restarts on a *clean* exit (`Restart=always` rather than
+  have passed with no MCP request (default `8` for HTTP servers; stdio servers
+  default to off because stdin EOF already ends them). Set
+  `MEMPALACE_MCP_IDLE_HOURS=0` to disable it, and make sure your supervisor
+  restarts on a *clean* exit (`Restart=always` rather than
   `Restart=on-failure`), because the watchdog exits `0`.
 - **Fronting proxies (Tailscale, nginx)**: the recommended personal-fleet
   setup is a loopback bind behind a tailnet-only proxy — nothing touches the
