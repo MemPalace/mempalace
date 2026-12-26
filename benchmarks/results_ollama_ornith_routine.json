@@ -333,8 +333,8 @@
       "tool_args": {
         "action": "task_create",
         "project": "mempalace",
-        "from_agent": "windows:antigravity:mempalace",
-        "to_agent": "windows:claude:mempalace",
+        "from_agent": "example:planner:mempalace",
+        "to_agent": "example:coder:mempalace",
         "goal": "Implement Passkey WebAuthn endpoints",
         "branch": "feat/passkeys",
         "base_commit": "a1b2c3d4e5f6",
@@ -354,7 +354,7 @@
       "tool_called": true,
       "tool_name": "palace_coordinate",
       "tool_args": {
-        "command": "EVENT LIST stream:project/mempalace to:windows:antigravity:mempalace",
+        "command": "EVENT LIST stream:project/mempalace to:example:planner:mempalace",
         "action": "event_list",
         "stream": "project/mempalace"
       },
@@ -363,7 +363,7 @@
       "execution_error": null,
       "latency_sec": 1.5756753999994544,
       "multi_turn_success": true,
-      "final_response_preview": "Here are all coordination events in stream `project/mempalace` sent to agent `windows:antigravity:mempalace`:  | # | Eve"
+      "final_response_preview": "Here are all coordination events in stream `project/mempalace` sent to agent `example:planner:mempalace`:  | # | Eve"
     },
     {
       "test_id": "coord_mesh_peers",
@@ -380,7 +380,7 @@
       "execution_error": null,
       "latency_sec": 0.7527441999991424,
       "multi_turn_success": true,
-      "final_response_preview": "## Coordination Mesh Status  **Your hub:** `X870E-9950X3D` - **Replica ID:** `rep_6a60115d76d0bb49fe34a3aa474d525d` - **"
+      "final_response_preview": "## Coordination Mesh Status  **Your hub:** `<host>` - **Replica ID:** `rep_<replica-id>` - **"
     }
   ],
   "legacy_results": [
@@ -673,8 +673,8 @@
       "tool_name": "mempalace_task_create",
       "tool_args": {
         "project": "mempalace",
-        "from_agent": "windows:antigravity:mempalace",
-        "to_agent": "windows:claude:mempalace",
+        "from_agent": "example:planner:mempalace",
+        "to_agent": "example:coder:mempalace",
         "goal": "Implement Passkey WebAuthn endpoints",
         "branch": "feat/passkeys",
         "base_commit": "a1b2c3d4e5f6",
@@ -685,7 +685,7 @@
       "execution_error": null,
       "latency_sec": 1.6623021999985212,
       "multi_turn_success": true,
-      "final_response_preview": "The task has been delegated and I'm now acting as the receiving agent `windows:claude:mempalace`. Let me claim this task"
+      "final_response_preview": "The task has been delegated and I'm now acting as the receiving agent `example:coder:mempalace`. Let me claim this task"
     },
     {
       "test_id": "coord_event_list",
@@ -695,14 +695,14 @@
       "tool_name": "mempalace_event_list",
       "tool_args": {
         "stream": "project/mempalace",
-        "to_agent": "windows:antigravity:mempalace"
+        "to_agent": "example:planner:mempalace"
       },
       "selection_correct": true,
       "execution_success": true,
       "execution_error": null,
       "latency_sec": 0.9309514000015042,
       "multi_turn_success": true,
-      "final_response_preview": "Here are all coordination events in stream **`project/mempalace`** sent to agent **`windows:antigravity:mempalace`**:  |"
+      "final_response_preview": "Here are all coordination events in stream **`project/mempalace`** sent to agent **`example:planner:mempalace`**:  |"
     },
     {
       "test_id": "coord_mesh_peers",
@@ -716,7 +716,7 @@
       "execution_error": null,
       "latency_sec": 0.7464905000015278,
       "multi_turn_success": true,
-      "final_response_preview": "## Coordination Mesh Status  **Your Hub:** | Field | Value | |-------|-------| | **Replica ID** | `rep_6a60115d76d0bb49f"
+      "final_response_preview": "## Coordination Mesh Status  **Your Hub:** | Field | Value | |-------|-------| | **Replica ID** | `rep_<replica-id>"
     }
   ]
 }

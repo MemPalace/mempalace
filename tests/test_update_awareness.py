@@ -193,7 +193,15 @@ def test_cached_agent_status_and_plan_never_apply_the_upgrade(tmp_path):
     }
     assert plan["actions"][1] == {
         "kind": "command",
-        "argv": ["npx", "skills", "update", "mempalace", "mempalace-recall", "mempalace-task"],
+        "argv": [
+            "npx",
+            "skills",
+            "update",
+            "mempalace",
+            "mempalace-recall",
+            "mempalace-task",
+            "mempalace-logstream",
+        ],
     }
     assert plan["actions"][2] == {
         "kind": "instruction",

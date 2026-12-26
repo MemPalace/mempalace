@@ -19,7 +19,7 @@ class BriefBuilder:
         self.repo = repo
 
     def build_brief(self, entry: ReadyQueueEntry) -> str:
-        """Format an individual executive brief for maintainer Igor."""
+        """Format an individual executive brief for the maintainer."""
         now_str = entry.enqueued_at or datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         )

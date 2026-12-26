@@ -62,7 +62,7 @@ LEGACY_DECOMPOSED_FILES = {
     "mempalace/palace.py": "mempalace/palace/",
 }
 
-# Structural hazard patterns learned from Copilot multi-round reviews (advisory flags for Neon)
+# Structural hazard patterns learned from Copilot multi-round reviews (advisory flags for the reviewer)
 WIN32_SKIPIF_RE = re.compile(r"skipif\s*\([^)]*win32", re.IGNORECASE)
 FIXED_TMP_SUFFIX_RE = re.compile(r"""(?:\+\s*["']\.tmp["']|f["'][^"']*\.tmp["'])""")
 UNIQUE_TMP_TOKEN_RE = re.compile(r"(?:getpid|urandom|uuid|mkstemp|token_hex|get_ident)")
@@ -239,7 +239,7 @@ class ASTInvariantAuditor:
     def audit_structural_hazards(diff_text: str, changed_files: list[str]) -> list[str]:
         """0-token advisory flags for structural hazards surfaced across train reviews.
 
-        Returns human/Neon-facing warning strings (never hard-blocks on its own).
+        Returns human-facing warning strings (never hard-blocks on its own).
         """
         if not diff_text:
             return []

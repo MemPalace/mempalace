@@ -2,9 +2,9 @@
 
 Combines all three local NInfer APIs cleanly (all at $0 cloud cost):
 - Pass 1 (0 tokens): explicit closing_issues, regex `#N` refs, competing PR quality ranking
-- Pass 1.5 (`embeddinggemma-2` on `:8011`, ~1.5s): 768-dim cosine semantic index over all
+- Pass 1.5 (local embeddings): cosine semantic index over all
   open PRs, open issues, repo files, and recent develop commits (replaces crude lexical filter)
-- Pass 2 (`ninfer-choice-rerank-v1` on `:8010/v1/rerank`): high-precision cross-encoder scoring
+- Pass 2 (`/rerank`): high-precision cross-encoder scoring
   of semantic top-K PR<->Issue, duplicate PR, and recent-commit ALREADY_FIXED candidates
 - Pass 3 (`POST /v1/systemone`, 0 output tokens!): calibrated next-token probability routing
   for subsystem, verdict, and real target file choice (ZERO JSON truncation errors; never approves!)
@@ -90,7 +90,7 @@ SUBSYSTEM_CRITERIA: dict[str, str] = {
 
 VERDICT_CRITERIA: dict[str, str] = {
     "READY": "Clear, actionable bug or small feature solvable by a targeted local patch worker",
-    "ESCALATE_NEON": "Complex architecture, storage corruption, security, multi-subsystem redesign, or Rust/Python FFI",
+    "ESCALATE_REVIEW": "Complex architecture, storage corruption, security, multi-subsystem redesign, or Rust/Python FFI",
     "ALREADY_FIXED": "Clearly already resolved by one of the provided recent develop commits or existing modules",
     "NEEDS_INFO": "Too vague, missing reproduction steps, or open-ended discussion without concrete spec",
     "REJECT": "Violates MemPalace CLAUDE.md principles (cloud sync/storage, telemetry, lossy drawer summarization, default external API) or third-party announcement",
@@ -99,7 +99,7 @@ VERDICT_CRITERIA: dict[str, str] = {
 ISSUE_ROUTE_FALLBACK_SYSTEM = (
     "You are a strict triage classifier for MemPalace. Return ONLY a JSON array of objects "
     'with keys: "number" (int), "subsystem" (str), "target_files" (list[str]), '
-    '"verdict" ("READY"|"NEEDS_INFO"|"ESCALATE_NEON"|"ALREADY_FIXED"|"REJECT"), '
+    '"verdict" ("READY"|"NEEDS_INFO"|"ESCALATE_REVIEW"|"ALREADY_FIXED"|"REJECT"), '
     '"confidence" (float), "reason" (str).'
 )
 
@@ -233,20 +233,20 @@ class BacklogDedupeLinker:
         if analysis.gate_status == GateStatus.CLEAN:
             if analysis.risk_tier == RiskTier.HIGH:
                 return (
-                    "ESCALATE_NEON",
-                    "Clean bugfix/perf PR (HIGH risk — schedule Neon wave audit)",
+                    "ESCALATE_REVIEW",
+                    "Clean bugfix/perf PR (HIGH risk — schedule review wave audit)",
                 )
             return "READY", "Clean bugfix/perf/docs PR ready for Track 1 batch train"
         if analysis.gate_status == GateStatus.PRODUCT_QUEUE:
             return (
-                "ESCALATE_NEON",
+                "ESCALATE_REVIEW",
                 analysis.gate_reasons[0]
                 if analysis.gate_reasons
                 else "Feature / public-surface PR -> Maintainer Product Queue",
             )
         if analysis.gate_status == GateStatus.GOVERNANCE_STANDALONE:
             return (
-                "ESCALATE_NEON",
+                "ESCALATE_REVIEW",
                 analysis.gate_reasons[0]
                 if analysis.gate_reasons
                 else "Release/governance file PR -> standalone Maintainer Queue",
@@ -333,7 +333,7 @@ class BacklogDedupeLinker:
                     loser
                 ].reason = f"Competing PR for Issue #{inum}; superseded by PR #{winner}"
 
-        # 2) Competing PRs with file+title overlap OR high embeddinggemma-2 semantic similarity + shared files
+        # 2) Competing PRs with file+title overlap OR high embedding semantic similarity + shared files
         pr_list_sorted = sorted(
             prs,
             key=lambda p: _pr_quality_rank(p, analyses.get(p.number)),
@@ -369,7 +369,7 @@ class BacklogDedupeLinker:
                     if best_dup is None or score > best_dup[1]:
                         best_dup = (cand_num, score, "file+title overlap")
 
-            # Semantic duplicate check via embeddinggemma-2 (catches differently worded duplicates!)
+            # Semantic duplicate check via embeddings (catches differently worded duplicates!)
             if best_dup is None and sem_ready and self.semantic_index is not None:
                 for cand_num, cos_score in self.semantic_index.top_similar_prs(
                     pr.number, top_k=3, min_score=0.86
@@ -380,7 +380,7 @@ class BacklogDedupeLinker:
                         continue
                     cand_files = set(pr_by_num[cand_num].files)
                     if prod_files and cand_files and (prod_files & cand_files):
-                        best_dup = (cand_num, cos_score, "embeddinggemma-2 semantic match")
+                        best_dup = (cand_num, cos_score, "embedding semantic match")
                         break
 
             if best_dup is not None:
@@ -481,7 +481,7 @@ class BacklogDedupeLinker:
         ) -> tuple[int, Optional[tuple[int, float]], Optional[tuple[str, float]]]:
             query = f"{issue.title}\n{issue.body[:500]}"
 
-            # Retrieve top-10 candidate PRs via embeddinggemma-2 (or lexical fallback)
+            # Retrieve top-10 candidate PRs via embeddings (or lexical fallback)
             if sem_ready and self.semantic_index is not None:
                 top_prs = [
                     n
@@ -563,7 +563,7 @@ class BacklogDedupeLinker:
         issue_results: dict[int, TriageLinkResult],
         sem_ready: bool,
     ) -> None:
-        """0-output-token calibrated routing via `/v1/systemone` + `embeddinggemma-2` file candidates."""
+        """0-output-token calibrated routing via `/v1/systemone` + embedding file candidates."""
         targets = [
             issue
             for issue in unlinked_issues
@@ -575,7 +575,7 @@ class BacklogDedupeLinker:
 
         def _route_one(issue: BacklogIssue) -> tuple[int, dict]:
             tr = issue_results[issue.number]
-            # Combine static AST hints + top embeddinggemma-2 semantic repo files (all guaranteed real!)
+            # Combine static AST hints + top embedding-similar repo files (all guaranteed real!)
             cand_files: list[str] = list(tr.target_files)
             if sem_ready and self.semantic_index is not None:
                 for fp, _sc in self.semantic_index.top_files_for_issue(issue.number, top_k=10):

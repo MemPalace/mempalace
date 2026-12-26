@@ -5,8 +5,8 @@
 # when a particular run is worth attaching to history (analysis report
 # committed alongside, etc.). Future runs on other machines remain
 # gitignored by default.
-!2026-05-10-z690-ex-glacial.csv
+!2026-05-10-rtx3090.csv
 !2026-05-10-spotcheck-qwen3.csv
-!2026-05-10-cloud-z690-ex-glacial.csv
-!2026-05-11-cloud-z690-ex-glacial.csv
-!2026-05-11-modern-z690-ex-glacial.csv
+!2026-05-10-cloud-rtx3090.csv
+!2026-05-11-cloud-rtx3090.csv
+!2026-05-11-modern-rtx3090.csv

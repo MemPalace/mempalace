@@ -239,6 +239,9 @@ class _FakeHub:
                 authorization = self.headers.get("Authorization")
                 outer.auth_headers.append(authorization)
                 if required_token is not None and authorization != f"Bearer {required_token}":
+                    # Like the real hub: read the body before refusing, or the
+                    # close can reset the connection ahead of the 401 on Windows.
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     self.send_error(401)
                     return
                 length = int(self.headers.get("Content-Length", "0"))
@@ -816,6 +819,36 @@ class TestForwardSearchToHub:
         monkeypatch.setattr(builtins, "__import__", import_without_local_searcher)
         cli.cmd_search(args)
         assert len(fake_hub.requests) == 1
+
+    def test_max_distance_is_forwarded_to_a_hub_that_supports_it(self, isolated_home, fake_hub):
+        # A live hub owns the palace index: a search with --max-distance must
+        # reach it with the cutoff, not cold-load a second index or lose it.
+        palace = str(isolated_home / "palace")
+        _register_hub(
+            palace, fake_hub, capabilities=["search_cli_compatible", "search_cli_max_distance"]
+        )
+        args = _search_args(max_distance=0.5)
+        assert cli._search_args_forwardable(args) is True
+        assert cli._forward_search_to_hub(args, palace) is True
+        (request,) = fake_hub.requests
+        assert request["params"]["arguments"]["max_distance"] == 0.5
+
+    def test_max_distance_keeps_direct_path_on_a_hub_without_support(self, isolated_home, fake_hub):
+        # An older hub refuses max_distance in cli-compatible mode. The direct
+        # search honours the cutoff; forwarding without it would drop it.
+        palace = str(isolated_home / "palace")
+        _register_hub(palace, fake_hub)
+        assert cli._forward_search_to_hub(_search_args(max_distance=0.5), palace) is False
+        assert fake_hub.requests == []
+
+    def test_search_without_max_distance_does_not_send_one(self, isolated_home, fake_hub):
+        palace = str(isolated_home / "palace")
+        _register_hub(
+            palace, fake_hub, capabilities=["search_cli_compatible", "search_cli_max_distance"]
+        )
+        assert cli._forward_search_to_hub(_search_args(), palace) is True
+        (request,) = fake_hub.requests
+        assert "max_distance" not in request["params"]["arguments"]
 
     def test_explicit_backend_is_not_forwardable(self):
         assert cli._search_args_forwardable(_search_args()) is True
@@ -1555,6 +1588,9 @@ class TestServeHttpRegistersServerinfo:
         assert observed["during"]["read_only"] is mcp_server._READ_ONLY
         assert "mine_include_ignored" in observed["during"]["capabilities"]
         assert "mine_include_subagents" in observed["during"]["capabilities"]
+        assert "mine_keep_wing" in observed["during"]["capabilities"]
+        # Lets `mempalace search --max-distance` forward instead of searching directly.
+        assert "search_cli_max_distance" in observed["during"]["capabilities"]
         # A fresh listener key per hub run, so local clients can verify it.
         assert len(observed["during"]["listener_key"]) >= 32
         # The key the record names is the one this server proves with.
@@ -1709,6 +1745,21 @@ class TestCmdMineIntegration:
         cli.cmd_mine(_mine_args(tmp_path / "convos", palace=palace))
         (request,) = fake_hub.requests
         assert "include_subagents" not in request["params"]["arguments"]
+
+    @pytest.mark.parametrize("supported", [True, False])
+    def test_keep_wing_reaches_a_hub_that_supports_it(
+        self, isolated_home, tmp_path, fake_hub, capsys, supported
+    ):
+        # The save hooks always pass it, so an older hub still gets the mine:
+        # refusing would leave the session unsaved.
+        palace = str(isolated_home / "palace")
+        _register_hub(palace, fake_hub, capabilities=["mine_keep_wing"] if supported else [])
+        cli.cmd_mine(_mine_args(tmp_path / "convos", palace=palace, wing="alpha", keep_wing=True))
+        (request,) = fake_hub.requests
+        arguments = request["params"]["arguments"]
+        assert arguments["wing"] == "alpha"
+        assert arguments.get("keep_wing") is (True if supported else None)
+        assert ("does not support --keep-wing" in capsys.readouterr().err) is not supported
 
     def test_include_subagents_outside_convos_mode_is_not_forwarded(
         self, isolated_home, tmp_path, fake_hub, monkeypatch
