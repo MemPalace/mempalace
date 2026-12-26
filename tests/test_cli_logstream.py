@@ -7,6 +7,7 @@ of test_cli.py.
 """
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -265,6 +266,7 @@ class TestTaskCli:
             calls.append((command, kwargs))
             return subprocess.CompletedProcess(command, 0)
 
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
         monkeypatch.setattr(subprocess, "run", fake_run)
         cmd_task(
             SimpleNamespace(
@@ -281,11 +283,162 @@ class TestTaskCli:
         prompt = created["handoff"]
         assert calls == [
             (
-                ["codex", "exec", "--cd", str(tmp_path.resolve()), prompt],
+                ["/opt/bin/codex", "exec", "--cd", str(tmp_path.resolve()), prompt],
                 {"check": False},
             )
         ]
         assert f"Launching {correlation_id} with codex as windows-codex" in capsys.readouterr().out
+
+    def test_launch_passes_codex_model_config_and_executable(
+        self, palace_path, tmp_path, capsys, monkeypatch
+    ):
+        base_commit = _task_workspace(tmp_path)
+        cmd_task(_task_create_args(palace_path, base_commit=base_commit, json=True))
+        created = json.loads(capsys.readouterr().out)
+        correlation_id = created["task"]["correlation_id"]
+        executable = tmp_path.parent / "codex-test"
+        executable.write_text("runner", encoding="utf-8")
+        calls = []
+        real_run = subprocess.run
+
+        def fake_run(command, **kwargs):
+            if command[0] == "git":
+                return real_run(command, **kwargs)
+            calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        cmd_task(
+            SimpleNamespace(
+                palace=palace_path,
+                task_action="launch",
+                correlation_id=correlation_id,
+                runner="codex",
+                workspace=str(tmp_path),
+                agent=None,
+                codex_path=str(executable),
+                codex_model="gpt-6-sol",
+                codex_config=[
+                    'model_reasoning_effort="max"',
+                    "hide_agent_reasoning=true",
+                ],
+                json=False,
+            )
+        )
+
+        prompt = created["handoff"]
+        assert calls == [
+            (
+                [
+                    str(executable),
+                    "exec",
+                    "--cd",
+                    str(tmp_path.resolve()),
+                    "-m",
+                    "gpt-6-sol",
+                    "-c",
+                    'model_reasoning_effort="max"',
+                    "-c",
+                    "hide_agent_reasoning=true",
+                    prompt,
+                ],
+                {"check": False},
+            )
+        ]
+
+    def _launch(self, palace_path, tmp_path, capsys, monkeypatch, runner, *options):
+        """Run ``task launch`` through the real argument parser; return the child command."""
+        base_commit = _task_workspace(tmp_path)
+        agent = f"windows-{runner}"
+        cmd_task(_task_create_args(palace_path, base_commit=base_commit, to_agent=agent, json=True))
+        created = json.loads(capsys.readouterr().out)
+        calls = []
+        real_run = subprocess.run
+
+        def fake_run(command, **kwargs):
+            if command[0] == "git":
+                return real_run(command, **kwargs)
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        argv = ["mempalace", "--palace", palace_path, "task", "launch"]
+        argv += [created["task"]["correlation_id"], "--workspace", str(tmp_path)]
+        argv += ["--runner", runner, *options]
+        monkeypatch.setattr(sys, "argv", argv)
+        main()
+        assert len(calls) == 1
+        return calls[0], created["handoff"]
+
+    def test_launch_parses_model_and_repeated_config(
+        self, palace_path, tmp_path, capsys, monkeypatch
+    ):
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
+        options = ["-m", "some-model", "-c", "a=1", "-c", "b=2"]
+        command, prompt = self._launch(
+            palace_path, tmp_path, capsys, monkeypatch, "codex", *options
+        )
+        assert command[:2] == ["/opt/bin/codex", "exec"]
+        assert command[4:] == ["-m", "some-model", "-c", "a=1", "-c", "b=2", prompt]
+
+    @pytest.mark.parametrize(
+        "option", [["-m", "opus"], ["-c", "a=b"], ["--codex-path", "/nope/codex"]]
+    )
+    def test_launch_refuses_codex_options_for_another_runner(
+        self, palace_path, tmp_path, capsys, monkeypatch, option
+    ):
+        with pytest.raises(SystemExit) as exc:
+            self._launch(palace_path, tmp_path, capsys, monkeypatch, "claude", *option)
+        assert exc.value.code == 1
+        assert "only for --runner codex" in capsys.readouterr().err
+
+    def test_launch_reports_codex_missing_from_path(
+        self, palace_path, tmp_path, capsys, monkeypatch
+    ):
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: None)
+        with pytest.raises(SystemExit) as exc:
+            self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex")
+        assert exc.value.code == 1
+        assert "not found on PATH; pass --codex-path" in capsys.readouterr().err
+
+    @pytest.mark.skipif(os.name != "nt", reason="batch files run through cmd.exe only on Windows")
+    @pytest.mark.parametrize("name", ["codex.cmd", "codex.BAT"])
+    @pytest.mark.parametrize("explicit", [True, False])
+    def test_launch_refuses_a_batch_wrapper(
+        self, palace_path, tmp_path, capsys, monkeypatch, name, explicit
+    ):
+        wrapper = tmp_path.parent / name
+        wrapper.write_text("@echo off\n", encoding="utf-8")
+        monkeypatch.setattr("shutil.which", lambda *a, **k: str(wrapper))
+        options = ["--codex-path", str(wrapper)] if explicit else []
+        with pytest.raises(SystemExit) as exc:
+            self._launch(palace_path, tmp_path, capsys, monkeypatch, "codex", *options)
+        assert exc.value.code == 1
+        assert "batch wrapper" in capsys.readouterr().err
+
+    def test_launch_rejects_missing_codex_executable(self, palace_path, tmp_path, capsys):
+        base_commit = _task_workspace(tmp_path)
+        cmd_task(_task_create_args(palace_path, base_commit=base_commit, json=True))
+        correlation_id = json.loads(capsys.readouterr().out)["task"]["correlation_id"]
+
+        with pytest.raises(SystemExit) as exc:
+            cmd_task(
+                SimpleNamespace(
+                    palace=palace_path,
+                    task_action="launch",
+                    correlation_id=correlation_id,
+                    runner="codex",
+                    workspace=str(tmp_path),
+                    agent=None,
+                    codex_path=str(tmp_path.parent / "missing-codex"),
+                    codex_model=None,
+                    codex_config=[],
+                    json=True,
+                )
+            )
+
+        assert exc.value.code == 1
+        assert "codex executable not found" in json.loads(capsys.readouterr().out)["error"]
 
     def test_launch_refuses_a_workspace_at_the_wrong_base_commit(
         self, palace_path, tmp_path, capsys, monkeypatch
@@ -399,6 +552,7 @@ class TestTaskCli:
             calls.append((command, kwargs))
             return subprocess.CompletedProcess(command, 0)
 
+        monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/opt/bin/{name}")
         monkeypatch.setattr(subprocess, "run", fake_run)
         cmd_task(
             SimpleNamespace(
@@ -413,7 +567,7 @@ class TestTaskCli:
             )
         )
 
-        assert calls[0][0][:3] == ["codex", "exec", "--cd"]
+        assert calls[0][0][:3] == ["/opt/bin/codex", "exec", "--cd"]
         assert created["task"]["correlation_id"] in calls[0][0][-1]
 
     def test_launch_rejects_incomplete_remote_task_with_a_controlled_error(self, tmp_path, capsys):
