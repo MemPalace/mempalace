@@ -1198,9 +1198,11 @@ def _extract_content(content, tool_use_map: dict = None) -> str:
 def _format_tool_use(block: dict) -> str:
     """Format a tool_use block into a human-readable one-liner."""
     name = block.get("name", "Unknown")
-    inp = block.get("input", {})
-    if isinstance(inp, list):
-        inp = {}
+    raw_input = block.get("input", {})
+    if isinstance(raw_input, list):
+        raw_input = {}
+    # Built-in tools read named fields. Keep scalar inputs for the generic formatter.
+    inp = raw_input if isinstance(raw_input, dict) else {}
 
     if name == "Bash":
         cmd = inp.get("command", "")
@@ -1240,7 +1242,7 @@ def _format_tool_use(block: dict) -> str:
         return f"[{name} {path}]"
 
     # Unknown tool — serialize input, truncate
-    summary = json.dumps(inp, separators=(",", ":"))
+    summary = json.dumps(raw_input, separators=(",", ":"))
     if len(summary) > 200:
         _record("conversations.tool_input_summarize")
         summary = summary[:200] + "..."

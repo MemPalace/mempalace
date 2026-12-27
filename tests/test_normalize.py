@@ -351,6 +351,10 @@ def test_format_tool_use_unknown_tool():
     assert "firmware probe" in result
 
 
+def test_format_tool_use_unknown_tool_preserves_scalar_input():
+    assert _format_tool_use({"name": "Custom", "input": "hello"}) == '[Custom] "hello"'
+
+
 def test_format_tool_use_unknown_tool_truncates():
     block = {"type": "tool_use", "id": "t1", "name": "SomeTool", "input": {"data": "x" * 300}}
     result = _format_tool_use(block)
@@ -478,6 +482,23 @@ def test_claude_code_jsonl_valid():
     assert result is not None
     assert "> What is X?" in result
     assert "X is Y." in result
+
+
+@pytest.mark.parametrize("tool_input", [None, "not an object", 42, []])
+def test_claude_code_jsonl_non_object_tool_input(tmp_path, tool_input):
+    tool = {"type": "tool_use", "id": "t1", "name": "Read", "input": tool_input}
+    lines = [
+        json.dumps({"type": "user", "message": {"content": "Check the file"}}),
+        json.dumps({"type": "assistant", "message": {"content": [tool]}}),
+        json.dumps({"type": "assistant", "message": {"content": "Please specify a path."}}),
+    ]
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("\n".join(lines), encoding="utf-8")
+
+    result = normalize(str(transcript))
+    assert "> Check the file" in result
+    assert "[Read ?]" in result
+    assert "Please specify a path." in result
 
 
 def test_claude_code_jsonl_user_type():
