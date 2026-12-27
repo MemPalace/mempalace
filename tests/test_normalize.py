@@ -1240,6 +1240,27 @@ def test_chatgpt_json_valid():
     assert "> Hello ChatGPT" in result
 
 
+def test_chatgpt_json_keeps_voice_transcripts():
+    def node(parent, child, role, text):
+        parts = [
+            {"content_type": "audio_transcription", "text": text},
+            {"content_type": "audio_asset_pointer", "asset_pointer": "sediment://file_1"},
+        ]
+        content = {"content_type": "multimodal_text", "parts": parts}
+        message = {"author": {"role": role}, "content": content}
+        return {"parent": parent, "children": [child], "message": message}
+
+    data = {
+        "mapping": {
+            "root": {"parent": None, "message": None, "children": ["q"]},
+            "q": node("root", "a", "user", "When is the wedding?"),
+            "a": node("q", None, "assistant", "On the ninth of June."),
+        }
+    }
+
+    assert _try_chatgpt_json(data) == "> When is the wedding?\nOn the ninth of June.\n"
+
+
 def test_chatgpt_json_no_mapping():
     result = _try_chatgpt_json({"data": []})
     assert result is None

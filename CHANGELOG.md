@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- **Mining a ChatGPT export keeps what was said in voice conversations.** A
+  voice turn stores its words as an `audio_transcription` object, which the
+  parser skipped, so a voice-only conversation left nothing in the palace.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

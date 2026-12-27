@@ -995,6 +995,13 @@ def _chatgpt_messages(path: list) -> list:
         parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(parts, list):
             parts = []
+        # A voice turn carries its words in an audio_transcription object.
+        parts = [
+            p.get("text")
+            if isinstance(p, dict) and p.get("content_type") == "audio_transcription"
+            else p
+            for p in parts
+        ]
         texts = [p for p in parts if isinstance(p, str) and p]
         if len(texts) < len([p for p in parts if p]):
             # Image pointers and other non-text parts.
