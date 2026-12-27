@@ -503,7 +503,7 @@ def test_a_failed_server_import_leaves_the_proxy_answering_on_stdout():
         code = (
             "import io, sys\n"
             f"sys.path.insert(0, {package_root!r})\n"
-            "sys.modules['chromadb'] = None\n"
+            "sys.modules['mempalace.query_sanitizer'] = None\n"
             "from mempalace import mcp_proxy\n"
             "mcp_proxy.HubClient.discover = classmethod(lambda cls, p: None)\n"
             f"{before_the_loop}"
@@ -528,7 +528,7 @@ def test_a_failed_server_import_leaves_the_proxy_answering_on_stdout():
     out = run("")
     answers = [json.loads(line) for line in out.stdout.splitlines()]
     assert [answer["id"] for answer in answers] == [1], out.stderr
-    assert "chromadb" in answers[0]["error"]["message"]
+    assert "query_sanitizer" in answers[0]["error"]["message"]
 
 
 def test_local_fallback_serves_the_palace_the_proxy_was_started_for(monkeypatch, tmp_path):

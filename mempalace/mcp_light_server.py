@@ -1297,6 +1297,7 @@ class _LightHubProxy:
         if not self._local_initialized:
             srv = _get_mcp_server()
             srv._apply_server_flags(palace=self.palace_path or None)
+            srv._preload_backend_client()
             for start in (srv._start_idle_exit_watchdog, srv._start_write_stall_watchdog):
                 try:
                     start()
@@ -1563,6 +1564,7 @@ def main():
 
     srv = _get_mcp_server()
     srv._apply_server_flags(palace=args.palace, backend=args.backend, read_only=args.read_only)
+    srv._preload_backend_client()
     if args.collection:
         srv._config.collection_name = args.collection
 

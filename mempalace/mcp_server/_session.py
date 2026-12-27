@@ -423,7 +423,7 @@ def _get_collection(create=False):
                 # collections, the same way the backend layer does.
                 try:
                     raw = client.get_collection(_config.collection_name, **ef_kwargs)
-                except _ChromaNotFoundError:
+                except _chroma_not_found_errors():
                     raw = client.create_collection(
                         _config.collection_name,
                         metadata={
@@ -619,6 +619,31 @@ def _is_chroma_backend() -> bool:
     except Exception:
         logger.debug("backend resolution failed", exc_info=True)
         return False
+
+
+def _embeds_with_chromadb() -> bool:
+    try:
+        return _config.embedding_model == "minilm"
+    except Exception:
+        # A misspelled model embeds nothing; the first tool call reports it.
+        return False
+
+
+def _preload_backend_client() -> None:
+    """Load chromadb now if this palace needs it, with its output kept off stdout.
+
+    Importing the server no longer loads it, so without this its first import
+    would happen inside a tool call, when stdout already carries JSON-RPC. Two
+    things need it: the chroma backend, and the default ``minilm`` embedder,
+    which is a chromadb class on every backend. A failed import is left for the
+    first tool call to report, as an answer the client can read.
+    """
+    if not _is_chroma_backend() and not _embeds_with_chromadb():
+        return
+    try:
+        _import_chromadb_off_stdout()
+    except Exception:
+        logger.warning("chromadb could not be imported at startup", exc_info=True)
 
 
 def _palace_known_wings() -> frozenset:
