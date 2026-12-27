@@ -196,31 +196,51 @@ class TestSearchMemories:
         """Brief returns a deduplicated overview."""
         result = brief(palace_path=palace_path)
         assert "Brief" in result
-        assert "topics" in result
+        assert "drawers" in result
+        assert "topics" not in result
 
     def test_brief_empty_palace(self, palace_path, collection):
-        """Brief surfaces the L2 'no drawers' message instead of crashing."""
+        """Brief surfaces the 'no drawers' message instead of crashing."""
         result = brief(palace_path=palace_path)
         assert result.startswith("No ")
 
     def test_brief_dedupes_near_identical_drawers(self, palace_path, collection):
-        """Brief collapses drawers whose summary lines overlap heavily."""
+        """Brief collapses near-duplicate drawers, keeping the newer one."""
         collection.add(
-            ids=["dup_a", "dup_b", "distinct_c"],
+            ids=["dup_old", "dup_new", "distinct_c"],
             documents=[
                 "The authentication module uses JWT tokens for session management.",
                 "The authentication module uses JWT tokens for session management.",
                 "Database migrations are handled by Alembic with PostgreSQL 15.",
             ],
             metadatas=[
-                {"wing": "project", "room": "backend", "source_file": "auth_a.py"},
-                {"wing": "project", "room": "backend", "source_file": "auth_b.py"},
-                {"wing": "project", "room": "backend", "source_file": "db.py"},
+                {
+                    "wing": "project",
+                    "room": "backend",
+                    "source_file": "auth_old.py",
+                    "filed_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "wing": "project",
+                    "room": "backend",
+                    "source_file": "auth_new.py",
+                    "filed_at": "2026-03-01T00:00:00Z",
+                },
+                {
+                    "wing": "project",
+                    "room": "backend",
+                    "source_file": "db.py",
+                    "filed_at": "2026-02-01T00:00:00Z",
+                },
             ],
         )
         result = brief(palace_path=palace_path, wing="project")
         assert result.count("authentication module uses JWT") == 1
+        assert "auth_new.py" in result
+        assert "auth_old.py" not in result
         assert "Database migrations" in result
+        assert "showing 2 of 3 recent drawers" in result
+        assert "1 similar drawer left out" in result
 
     def test_search_memories_query_error(self):
         """search_memories returns error dict when query raises."""

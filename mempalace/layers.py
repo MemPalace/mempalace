@@ -162,7 +162,7 @@ def _read_with_retry(read, deadline, no_retry: tuple):
 
 
 def fetch_recent_window(
-    col, *, wing=None, max_scan: int = 2000, budget=_RECENT_READ_BUDGET
+    col, *, wing=None, room=None, max_scan: int = 2000, budget=_RECENT_READ_BUDGET
 ) -> tuple[list, list]:
     """``(documents, metadatas)`` for the ``max_scan`` most recently filed drawers.
 
@@ -183,7 +183,7 @@ def fetch_recent_window(
     palace_missing = _palace_missing()
     no_retry = missing + (palace_missing,)
     deadline = None if budget is None else time.monotonic() + budget
-    where = build_where_filter(wing, col=col) or None
+    where = build_where_filter(wing, room, col=col) or None
     try:
         getter = getattr(col, "get_recent", None)
         if getter is not None:
@@ -198,13 +198,17 @@ def fetch_recent_window(
                     deadline,
                     no_retry,
                 )
-                return _without_bookkeeping(result.documents or [], result.metadatas or [])
+                return _without_bookkeeping(
+                    result.documents or [],
+                    result.metadatas or [],
+                    getattr(result, "ids", None),
+                )
             except missing:
                 pass  # capability missing — page it manually
 
         # Fetch in batches to avoid SQLite variable limit (~999)
         batch_size = 500
-        docs, metas = [], []
+        docs, metas, ids = [], [], []
         offset = 0
         while True:
             kwargs = {"include": ["documents", "metadatas"], "limit": batch_size, "offset": offset}
@@ -213,21 +217,29 @@ def fetch_recent_window(
             batch = _read_with_retry(lambda kwargs=kwargs: col.get(**kwargs), deadline, no_retry)
             batch_docs = batch.get("documents") or []
             batch_metas = batch.get("metadatas") or []
+            batch_ids = batch.get("ids") or []
             if not batch_docs:
                 break
             docs.extend(batch_docs)
             metas.extend(batch_metas)
+            if isinstance(batch_ids, (list, tuple)) and len(batch_ids) == len(batch_docs):
+                ids.extend(batch_ids)
+            else:
+                ids.extend([None] * len(batch_docs))
             offset += len(batch_docs)
             if len(batch_docs) < batch_size or len(docs) >= max_scan:
                 break
-        return _without_bookkeeping(docs, metas)
+        return _without_bookkeeping(docs, metas, ids)
     except palace_missing:
         return [], []
 
 
-def _without_bookkeeping(docs, metas) -> tuple[list, list]:
+def _without_bookkeeping(docs, metas, ids=None) -> tuple[list, list]:
     """Drop registry rows and sentinels: they track sources, they hold no memory."""
-    kept = [(d, m) for d, m in zip(docs, metas) if not is_bookkeeping(m)]
+    if isinstance(ids, (list, tuple)) and len(ids) == len(docs):
+        kept = [(d, m) for d, m, i in zip(docs, metas, ids) if not is_bookkeeping(m, i)]
+    else:
+        kept = [(d, m) for d, m in zip(docs, metas) if not is_bookkeeping(m)]
     return [d for d, _ in kept], [m for _, m in kept]
 
 
@@ -683,51 +695,98 @@ class MemoryStack:
         """Deep L3 semantic search."""
         return self.l3.search(query, wing=wing, room=room, n_results=n_results)
 
+    BRIEF_MAX_CHARS = 2000
+
     def brief(self, wing: str = None, room: str = None, n_results: int = 20) -> str:
-        """Compressed overview of a wing/room - deduplicated top drawers."""
-        # Use L2 to get drawers but with more results for broader coverage
-        raw = self.l2.retrieve(wing=wing, room=room, n_results=n_results)
-        if raw.startswith(("No ", "Retrieval error", "## Palace is busy")):
-            return raw
+        """Condensed overview of a wing/room — newest deduplicated drawers."""
+        try:
+            col = _open_for_read(self.palace_path)
+        except Exception as exc:
+            return _read_open_failure(exc)
 
-        # Parse the L2 output to get individual drawer lines
-        lines = raw.split("\n")
-        content_lines = [
-            line.strip() for line in lines if line.strip() and not line.startswith("## ")
-        ]
-
-        # Deduplicate: skip lines with >70% overlap with already-seen content
-        seen = []
-        unique = []
-        for line in content_lines:
-            words = set(line.lower().split())
-            is_dupe = False
-            for prev_words in seen:
-                if len(words & prev_words) > 0.7 * max(len(words), len(prev_words), 1):
-                    is_dupe = True
-                    break
-            if not is_dupe:
-                unique.append(line)
-                seen.append(words)
-
-        # Format as brief overview
         label_parts = []
         if wing:
             label_parts.append(f"wing={wing}")
         if room:
             label_parts.append(f"room={room}")
+        scope = " ".join(label_parts)
+
+        if n_results <= 0:
+            return f"No drawers found for {scope}." if scope else "No drawers found."
+
+        max_scan = max(Layer1.MAX_SCAN, n_results)
+        try:
+            docs, metas = fetch_recent_window(
+                col, wing=wing, room=room, max_scan=max_scan, budget=None
+            )
+        except Exception as e:
+            return f"Retrieval error: {e}"
+
+        if not docs:
+            return f"No drawers found for {scope}." if scope else "No drawers found."
+
+        # Order newest first so n_results keeps the newest drawers and the
+        # near-duplicate pass keeps the newer copy of similar drawers.
+        pairs = [(doc or "", meta or {}) for doc, meta in zip(docs, metas)]
+        pairs.sort(key=lambda item: recency_key(item[1].get("filed_at")), reverse=True)
+        recent = pairs[:n_results]
+        total_recent = len(recent)
+
+        # Deduplicate: skip drawers with >70% word overlap with a newer drawer.
+        seen = []
+        unique = []
+        for doc, meta in recent:
+            room_name = " ".join(str(meta.get("room", "?")).split())[:MAX_NAME_LENGTH] or "?"
+            source = Path(meta.get("source_file", "")).name if meta.get("source_file") else ""
+            source = " ".join(source.split())
+            snippet = " ".join(doc.split())
+            if len(snippet) > 300:
+                snippet = snippet[:297] + "..."
+            words = set(snippet.lower().split())
+            if any(
+                len(words & prev_words) > 0.7 * max(len(words), len(prev_words), 1)
+                for prev_words in seen
+            ):
+                continue
+            entry = f"[{room_name}] {snippet}"
+            if source:
+                entry += f"  ({source})"
+            unique.append(entry)
+            seen.append(words)
+
+        similar_omitted = total_recent - len(unique)
         label = ", ".join(label_parts) if label_parts else "all"
 
-        header = f"## Brief - {label} ({len(unique)} topics)"
-        # Truncate to ~2000 chars total
-        result_lines = [header]
-        total = len(header)
-        for line in unique:
-            if total + len(line) > 2000:
-                result_lines.append("  ...")
+        def _make_header(shown: int) -> str:
+            drawer_word = "drawer" if total_recent == 1 else "drawers"
+            if shown == total_recent:
+                summary = f"{shown} recent {drawer_word}"
+            else:
+                summary = f"showing {shown} of {total_recent} recent {drawer_word}"
+            if similar_omitted:
+                sim_word = "drawer" if similar_omitted == 1 else "drawers"
+                summary += f", {similar_omitted} similar {sim_word} left out"
+            return f"## Brief - {label} ({summary})"
+
+        # Truncate to BRIEF_MAX_CHARS total, counting only printed drawers.
+        ellipsis = "  ..."
+        shown_lines = []
+        truncated = False
+        body_len = 0
+        for i, line in enumerate(unique):
+            header_len = len(_make_header(len(shown_lines) + 1))
+            new_body_len = body_len + 1 + len(line)
+            tail_len = (1 + len(ellipsis)) if i < len(unique) - 1 else 0
+            if header_len + new_body_len + tail_len > self.BRIEF_MAX_CHARS and shown_lines:
+                truncated = True
                 break
-            result_lines.append(line)
-            total += len(line)
+            shown_lines.append(line)
+            body_len = new_body_len
+
+        header = _make_header(len(shown_lines))
+        result_lines = [header, *shown_lines]
+        if truncated:
+            result_lines.append(ellipsis)
 
         return "\n".join(result_lines)
 

@@ -1393,6 +1393,19 @@ def test_main_brief_dispatches_with_palace_after_subcommand():
         assert (args.wing, args.room, args.palace) == ("project", "backend", "/p")
 
 
+def test_brief_help_and_command_list(capsys):
+    import mempalace.cli as cli_mod
+
+    assert "mempalace brief" in (cli_mod.__doc__ or "")
+    with patch("sys.argv", ["mempalace", "brief", "--help"]), pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "Wing to show" in out
+    assert "Room to show" in out
+    assert "summarize" not in out.lower()
+
+
 def test_main_split_dispatches():
     with (
         patch("sys.argv", ["mempalace", "split", "/chats"]),

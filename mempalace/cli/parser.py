@@ -366,8 +366,8 @@ def main():
 
     # brief
     p_brief = sub.add_parser("brief", help="Condensed overview of a wing or room")
-    p_brief.add_argument("--wing", default=None, help="Wing to summarize")
-    p_brief.add_argument("--room", default=None, help="Room to summarize")
+    p_brief.add_argument("--wing", default=None, help="Wing to show")
+    p_brief.add_argument("--room", default=None, help="Room to show")
     p_brief.add_argument(
         "--palace",
         default=argparse.SUPPRESS,

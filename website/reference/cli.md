@@ -106,6 +106,23 @@ mempalace split <dir> --output-dir ~/split-output/
 | `--dry-run` | — | Preview without writing |
 | `--min-sessions` | `2` | Only split files with N+ sessions |
 
+## `mempalace brief`
+
+Show a condensed overview of the newest drawers in the palace, a wing, or a room.
+Near-duplicate drawers are collapsed (keeping the newest) and output is capped at
+2000 characters.
+
+```bash
+mempalace brief
+mempalace brief --wing myapp
+mempalace brief --wing myapp --room backend
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--wing` | all | Wing to show |
+| `--room` | all | Room to show |
+
 ## `mempalace wake-up`
 
 Show L0 + L1 wake-up context (~600–900 tokens).
