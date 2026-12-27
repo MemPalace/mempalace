@@ -3,35 +3,34 @@
 What is and isn't affected by the upgrade, and how to recover a palace whose
 vector index reports `DIVERGED` right after you upgrade.
 
-## `search … --wing` is stable across v3.0.x → v3.9.x
+## Search flags and wrapper compatibility
 
-`mempalace search "<query>" --wing <name>` (and `--room`) keeps the same
-shape and meaning from v3.0.0 through the current v3.9.x line. External
-callers and legacy CLI wrappers that shell out to these commands need **no
-source changes**: the flags are still accepted, still filter to one project,
-and still return hybrid results (vector similarity re-ranked with BM25).
+`mempalace search "<query>" --wing <name>` and `--room` remain available
+for scoping searches. Accepted flags do **not** guarantee identical output
+formatting or ranking across versions. External CLI wrappers should check
+how they parse results after upgrading; flag compatibility alone is not a
+promise that they need no source changes or that results remain identical.
 
-## A `DIVERGED` index right after upgrading is expected, not a bug
+## Understanding `DIVERGED` after an upgrade
 
-Immediately after a package upgrade, a large palace can report
-`repair-status` = `DIVERGED` — the SQLite row count is ahead of the flushed
-HNSW vector count (flush-lag plus a rebuild boundary). In the reporter's case
-that was 119,862 SQLite rows → 119,000 HNSW vectors → an 862-row gap (~0.7%):
-less than one flush of the default 1,000-row `sync_threshold`, i.e. recent
-writes that haven't reached the next flush yet.
+In #2449, `repair-status` reported `DIVERGED` after upgrading, with 119,862
+SQLite rows and 119,000 flushed HNSW vectors — an 862-row gap (~0.7%). That
+is below the default 1,000-row `sync_threshold`, but the count alone does not
+establish index health or the cause of the gap.
 
 `DIVERGED` does **not** mean "within flush-lag tolerance and safe" — it is the
 opposite result of the same check (`hnsw_capacity_status` in
 `mempalace/backends/chroma.py`). On a palace with no recorded `hnsw:sync_threshold`
 (older palaces), even a gap this small turns into `DIVERGED` once the index
-metadata is more than 300 seconds old. A palace that does record
+metadata is at least 300 seconds old. A palace that does record
 `hnsw:sync_threshold` stays `ok` within tolerance however stale the metadata
 gets. The v3.9.0 code applies the same rule, which also explains why #2449's
 reporter saw 862 as `DIVERGED` before the rebuild and `OK` after it.
 
-What that means in practice: **the drawers are intact in SQLite**, but vector
-search is off while the status is `DIVERGED`, and waiting does not clear it —
-only a rebuild does (next section).
+What that means in practice: vector search is off while the status is
+`DIVERGED`. This count check does not establish the integrity of every SQLite
+row. Follow the rebuild guidance below rather than assuming that waiting will
+restore a healthy index.
 
 ## Rebuilding from SQLite is required, not optional
 
@@ -58,13 +57,15 @@ unflushed; what changes is the status, not the count.
 a ChromaDB client against the diverged palace), re-embeds under your configured
 embedding function, rebuilds FTS5, VACUUMs, and requires a clean final
 `PRAGMA quick_check`. `--archive-existing` renames the current palace to
-`<palace>.pre-rebuild-<timestamp>` first, so nothing is lost.
+`<palace>.pre-rebuild-<timestamp>` to retain the original for recovery. Keep
+that archive until the rebuilt palace and its contents have been verified;
+the archive is not a guarantee that every source row was recoverable.
 
 ## Cross-references
 
-- `CHANGELOG.md` (3.9.0) — "Diverged-index recovery now points at
-  `repair --mode from-sqlite`, not a re-mine"; "SQLite recovery is bounded,
-  atomic, and honest."
+- `CHANGELOG.md` (3.5.0) — "Diverged-index recovery now points at
+  `repair --mode from-sqlite`, not a re-mine."
+- `CHANGELOG.md` (3.6.0) — "SQLite recovery is bounded, atomic, and honest."
 - `.claude-plugin/skills/mempalace-recall/SKILL.md` — "Palace index corrupt /
   compactor error" (the same command, in the agent-facing skill).
 - `docs/recovery/index-metadata-recovery.md` — the *distinct* `dimensionality:
