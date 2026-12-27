@@ -62,7 +62,9 @@ than CPU, so both ``auto`` and an explicit ``coreml`` resolve to CPU for it.
 The same applies to an accelerator that runs but computes the model wrongly:
 ``embeddinggemma`` on CoreML returns NaN or all-zero vectors without raising,
 so ``auto`` never selects CoreML for it and an explicitly requested one is
-rejected by a witness embedding at load time.
+rejected by a witness embedding at load time. ``generic-onnx`` and ``e5-small``
+can fail on batches under CoreML, so ``auto`` never selects it for them either;
+an explicit ``coreml`` is used as requested.
 """
 
 from __future__ import annotations
@@ -174,8 +176,17 @@ _UNSUPPORTED_MODEL_PROVIDERS = {
 # (7.9 vs 16.0 docs/s on an M4 Max), so nothing is lost by skipping it.
 # An explicit embedding_device=coreml is still honoured — the witness probe in
 # EmbeddinggemmaONNX._lazy_load catches it and falls back to CPU.
+#
+# generic-onnx and its e5-small preset × CoreML: with multilingual-e5-small and
+# multilingual-e5-base, every call with more than one text raised ``Unable to
+# compute the prediction using a neural network model`` (onnxruntime 1.23.2,
+# macOS 15.8, x86_64). Single texts work, so opening a palace looks fine and the
+# first mine fails. CoreML was also slower than CPU for single texts there.
+# An explicit embedding_device=coreml is still honoured, with no CPU fallback.
 _AUTO_PROVIDER_DENYLIST = {
     "embeddinggemma": {"CoreMLExecutionProvider"},
+    "generic-onnx": {"CoreMLExecutionProvider"},
+    "e5-small": {"CoreMLExecutionProvider"},
 }
 
 # Providers whose InferenceSession must not take two ``run()`` calls at once.
