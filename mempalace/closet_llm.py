@@ -62,10 +62,14 @@ from .palace import (
     upsert_closet_lines,
 )
 from .search_util import palace_wing_aliases
+from .secret_env import read_secret_env
 from .timeutil import utc_now_iso
 
 MAX_CONTENT_CHARS = 30000
 MAX_OUTPUT_TOKENS = 1500
+# max_completion_tokens also counts reasoning tokens, which can use up a small
+# budget before any visible output. OpenAI recommends reserving at least this.
+MAX_COMPLETION_TOKENS = 25000
 HTTP_TIMEOUT_S = 60
 
 PROMPT_TEMPLATE = """You are reading content filed in a memory palace. Generate a
@@ -110,8 +114,9 @@ class LLMConfig:
         accept_external: Optional[bool] = None,
     ):
         self.endpoint = (endpoint or os.environ.get("MEMPALACE_LLM_ENDPOINT", "")).rstrip("/")
-        self.key = key or os.environ.get("MEMPALACE_LLM_KEY", "")
+        self.key = key or read_secret_env("MEMPALACE_LLM_KEY") or ""
         self.model = model or os.environ.get("MEMPALACE_LLM_MODEL", "")
+        self.token_limit = {"max_tokens": MAX_OUTPUT_TOKENS}
         if accept_external is None:
             accept_external = external_use_accepted_by_env()
         self.accept_external = bool(accept_external)
@@ -145,9 +150,10 @@ class LLMConfig:
 
 
 def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: str):
-    """Single LLM call via OpenAI-compatible /chat/completions.
+    """Request a closet object via OpenAI-compatible /chat/completions.
 
-    Returns (parsed_json_dict_or_None, usage_dict_or_None).
+    Returns the parsed closet object and cumulative reported token usage.
+    Either can be None independently of the other.
     A non-local endpoint is not contacted unless consent was set on ``cfg``.
     """
     if cfg.egress_error():
@@ -170,21 +176,45 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
 
     body = {
         "model": cfg.model,
-        "max_tokens": MAX_OUTPUT_TOKENS,
+        **cfg.token_limit,
         "messages": [{"role": "user", "content": prompt}],
     }
     headers = {"Authorization": f"Bearer {cfg.key}"} if cfg.key else {}
     url = f"{cfg.endpoint}/chat/completions"
+    usage_totals = None
 
     for attempt in range(3):
         try:
             payload = post_json(url, body, headers, timeout=HTTP_TIMEOUT_S)
-            parsed = parse_json_reply(payload["choices"][0]["message"]["content"], expect=dict)
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                if usage_totals is None:
+                    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0}
+                for field in usage_totals:
+                    count = usage.get(field)
+                    if type(count) is int and count >= 0:
+                        usage_totals[field] += count
+
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") == "length":
+                return None, usage_totals
+            parsed = parse_json_reply(choice["message"]["content"], expect=dict)
             if not isinstance(parsed.get("topics"), list):
                 # The wrong object would purge the regex closets for nothing.
                 raise ValueError("LLM reply is not a closet object")
-            return parsed, payload.get("usage")
+            return parsed, usage_totals
         except Exception as e:
+            # OpenAI's reasoning models reject max_tokens and name its
+            # replacement. Keep it for the rest of the run.
+            if (
+                getattr(e, "status", None) == 400
+                and "max_completion_tokens" in str(e)
+                and "max_tokens" in body
+            ):
+                del body["max_tokens"]
+                cfg.token_limit = {"max_completion_tokens": MAX_COMPLETION_TOKENS}
+                body.update(cfg.token_limit)
+                continue
             # Retry a reply with no usable closet JSON, a malformed response,
             # or a 429/503; give up on everything else.
             retry = (
@@ -195,8 +225,8 @@ def _call_llm(cfg: LLMConfig, source_file: str, wing: str, room: str, content: s
             if retry and attempt < 2:
                 time.sleep(2**attempt)
                 continue
-            return None, None
-    return None, None
+            return None, usage_totals
+    return None, usage_totals
 
 
 def _parsed_to_closet_lines(parsed, drawer_ids, entities_str):
@@ -334,14 +364,14 @@ def _regenerate_closets_owned(
             continue
 
         parsed, usage = _call_llm(cfg, source, w, r, content)
+        if usage:
+            total_input += usage.get("prompt_tokens", 0)
+            total_output += usage.get("completion_tokens", 0)
+
         if not parsed:
             failed += 1
             print(f"  [{i}/{len(sources)}] [FAIL] {os.path.basename(source)} - LLM failed")
             continue
-
-        if usage:
-            total_input += usage.get("prompt_tokens", 0)
-            total_output += usage.get("completion_tokens", 0)
 
         lines = _parsed_to_closet_lines(parsed, data["drawer_ids"], entities)
         # Use os.path.basename so Windows-style paths survive unchanged;

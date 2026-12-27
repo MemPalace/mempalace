@@ -7,6 +7,8 @@ regex extraction on narrative content) could hide drawers that direct
 search would have found.
 """
 
+import pytest
+
 import mempalace.searcher as searcher_mod
 from mempalace.palace import (
     get_backend_for_palace,
@@ -16,6 +18,8 @@ from mempalace.palace import (
 )
 from mempalace.searcher import (
     _hybrid_rank,
+    _resolve_hybrid_rank_fusion,
+    _resolve_hybrid_rank_settings,
     _resolve_hybrid_rank_weights,
     search_memories,
 )
@@ -329,3 +333,312 @@ def test_hybrid_rank_weights_change_the_blend_and_therefore_order():
     assert custom_order[0] == "quantum entanglement", (
         "a BM25-heavy blend must favour the lexical hit"
     )
+
+
+def test_resolve_hybrid_rank_fusion_falls_back_when_config_raises(monkeypatch):
+    """A broken config must not prevent search from using the stable default."""
+
+    class _Boom:
+        def __init__(self):
+            raise RuntimeError("config dir unreadable")
+
+    monkeypatch.setattr(searcher_mod, "MempalaceConfig", _Boom)
+    assert _resolve_hybrid_rank_fusion() == "weighted_linear"
+
+
+def test_resolve_hybrid_rank_settings_uses_one_config_instance(monkeypatch):
+    instances = []
+
+    class _Config:
+        hybrid_rank_vector_weight = 0.7
+        hybrid_rank_bm25_weight = 0.3
+        hybrid_rank_fusion = "rrf"
+
+        def __init__(self):
+            instances.append(self)
+
+    monkeypatch.setattr(searcher_mod, "MempalaceConfig", _Config)
+
+    assert _resolve_hybrid_rank_settings() == (0.7, 0.3, "rrf")
+    assert len(instances) == 1
+
+
+def test_rrf_ordering_can_disagree_with_weighted_linear():
+    query = "quantum entanglement"
+    vector_hit = {"text": "zebra quark", "distance": 0.0}
+    lexical_hit = {"text": query, "distance": 1.0}
+
+    weighted = _hybrid_rank([dict(vector_hit), dict(lexical_hit)], query)
+    rrf = _hybrid_rank([dict(vector_hit), dict(lexical_hit)], query, fusion="rrf")
+    rrf_with_weights = _hybrid_rank(
+        [dict(vector_hit), dict(lexical_hit)],
+        query,
+        vector_weight=100.0,
+        bm25_weight=0.0,
+        fusion="rrf",
+    )
+
+    assert weighted[0]["text"] == "zebra quark"
+    # vector_hit = 1/(60+1); lexical_hit = 1/(60+2) + 1/(60+1).
+    assert [result["text"] for result in rrf] == [query, "zebra quark"]
+    assert [result["text"] for result in rrf_with_weights] == [query, "zebra quark"]
+
+
+def test_rrf_vector_rank_includes_closet_boost():
+    boosted = {"text": "alpha", "distance": 0.3, "closet_boost": 0.4}
+    plain = {"text": "beta", "distance": 0.2}
+
+    ranked = _hybrid_rank([plain, boosted], "unrelated", fusion="rrf")
+
+    assert ranked[0] is boosted
+
+
+def test_rrf_clamped_vector_ties_use_raw_distance():
+    farther = {"text": "a", "distance": 1.9}
+    nearer = {"text": "b", "distance": 1.1}
+
+    ranked = _hybrid_rank([farther, nearer], "zz", fusion="rrf")
+
+    assert ranked == [nearer, farther]
+
+
+def test_rrf_equal_bm25_scores_share_competition_rank(monkeypatch):
+    monkeypatch.setattr(searcher_mod, "bm25_scores", lambda *args, **kwargs: [2.0, 2.0, 1.0])
+    vector_first = {"text": "first", "distance": 0.1}
+    bm25_tied = {"text": "tied", "distance": 0.3}
+    vector_second = {"text": "second", "distance": 0.2}
+
+    ranked = _hybrid_rank(
+        [vector_first, bm25_tied, vector_second],
+        "query",
+        fusion="rrf",
+    )
+
+    # BM25 ranks are 1, 1, 3, so the second tied candidate outranks the
+    # candidate with vector rank 2 and BM25 rank 3.
+    assert ranked == [vector_first, bm25_tied, vector_second]
+
+
+def test_rrf_candidate_with_no_distance_has_no_vector_rank():
+    query = "quantum entanglement"
+    vector_only = {"text": "zebra quark", "distance": 0.0}
+    bm25_only = {"text": query, "distance": None}
+
+    ranked = _hybrid_rank([dict(vector_only), dict(bm25_only)], query, fusion="rrf")
+
+    # Each candidate receives exactly 1/(60+1); the existing distance tie-break
+    # keeps the vector candidate first. Giving distance=None a vector rank would
+    # instead put the BM25-only candidate first.
+    assert [result["text"] for result in ranked] == ["zebra quark", query]
+
+
+def test_rrf_candidate_with_zero_bm25_has_no_bm25_rank():
+    query = "quantum entanglement"
+    vector_only = {"text": "zebra quark", "distance": 0.0}
+    combined = {"text": query, "distance": 1.0}
+
+    ranked = _hybrid_rank([dict(vector_only), dict(combined)], query, fusion="rrf")
+
+    # combined = 1/(60+2) + 1/(60+1), while vector_only = 1/(60+1).
+    # Assigning a BM25 rank to the zero-score candidate would make them tie.
+    assert [result["text"] for result in ranked] == [query, "zebra quark"]
+
+
+def test_hybrid_rank_default_matches_explicit_weighted_linear():
+    results = [
+        {"text": "zebra quark", "distance": 0.0},
+        {"text": "quantum entanglement", "distance": 1.0},
+    ]
+
+    implicit = _hybrid_rank([dict(result) for result in results], "quantum entanglement")
+    explicit = _hybrid_rank(
+        [dict(result) for result in results],
+        "quantum entanglement",
+        fusion="weighted_linear",
+    )
+
+    assert implicit == explicit
+
+
+def test_hybrid_rank_normalizes_fusion_and_rejects_unknown_values():
+    result = {"text": "alpha", "distance": 0.2}
+
+    assert _hybrid_rank([result], "alpha", fusion=" RrF ") == [result]
+    with pytest.raises(ValueError, match="fusion must be one of"):
+        _hybrid_rank([result], "alpha", fusion="bogus")
+
+
+# ── default-fusion parity ─────────────────────────────────────────────────
+# ``_reference_weighted_linear_rank`` is the re-rank exactly as it stood before
+# the fusion setting existed. The default (and explicit ``weighted_linear``)
+# must reproduce it bit for bit: same scores, same order, same bm25_score.
+
+
+def _reference_weighted_linear_rank(results, query, vector_weight, bm25_weight, metric):
+    import math
+
+    from mempalace.lexical import bm25_scores
+    from mempalace.search_util import (
+        _boosted_cosine_distance,
+        _distance_to_similarity,
+        _metric_scale_distance,
+    )
+    from mempalace.timeutil import recency_key
+
+    if not results:
+        return results
+    docs = [r.get("text", "") for r in results]
+    bm25_raw = bm25_scores(query, docs, stop_words=frozenset())
+    max_bm25 = max(bm25_raw) if bm25_raw else 0.0
+    bm25_norm = [s / max_bm25 for s in bm25_raw] if max_bm25 > 0 else [0.0] * len(bm25_raw)
+    scored = []
+    for r, raw, norm in zip(results, bm25_raw, bm25_norm):
+        distance = r.get("distance")
+        boost = r.get("closet_boost") or 0.0
+        if boost and distance is not None:
+            boosted = _boosted_cosine_distance(distance, boost, metric)
+            distance = _metric_scale_distance(boosted, metric)
+        vec_sim = _distance_to_similarity(distance, metric)
+        r["bm25_score"] = round(raw, 3)
+        scored.append((vector_weight * vec_sim + bm25_weight * norm, r))
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            -pair[1]["distance"] if pair[1].get("distance") is not None else -math.inf,
+            recency_key(
+                pair[1].get("authored_at") or pair[1].get("metadata", {}).get("authored_at")
+            ),
+        ),
+        reverse=True,
+    )
+    results[:] = [r for _, r in scored]
+    return results
+
+
+def _random_candidates(rng, metric):
+    words = ["auth", "jwt", "token", "kafka", "timeout", "postgres", "query", "zebra"]
+    candidates = []
+    for index in range(rng.randint(1, 12)):
+        text = " ".join(rng.choice(words) for _ in range(rng.randint(0, 6)))
+        if metric == "ip":
+            distance = rng.choice([None, round(rng.uniform(-0.5, 1.5), 2)])
+        else:
+            distance = rng.choice([None, round(rng.uniform(0.0, 2.0), 2), 0.5])
+        candidate = {"id": index, "text": text, "distance": distance}
+        if rng.random() < 0.3:
+            candidate["closet_boost"] = rng.choice([0.1, 0.4])
+        if rng.random() < 0.3:
+            candidate["authored_at"] = rng.choice(
+                ["2026-06-21T10:00:00Z", "2026-06-27T10:00:00Z", "2026-06-27T12:00:00+02:00"]
+            )
+        candidates.append(candidate)
+    return candidates
+
+
+@pytest.mark.parametrize("metric", ["cosine", "l2", "ip"])
+@pytest.mark.parametrize("weights", [{}, {"vector_weight": 0.2, "bm25_weight": 0.8}])
+@pytest.mark.parametrize("fusion", [{}, {"fusion": "weighted_linear"}])
+def test_default_fusion_is_bit_identical_to_the_pre_setting_rank(metric, weights, fusion):
+    import copy
+    import random
+
+    rng = random.Random(f"{metric}-{sorted(weights.items())}-{sorted(fusion.items())}")
+    query = "auth token timeout"
+    for _ in range(200):
+        candidates = _random_candidates(rng, metric)
+        expected = _reference_weighted_linear_rank(
+            copy.deepcopy(candidates),
+            query,
+            weights.get("vector_weight", 0.6),
+            weights.get("bm25_weight", 0.4),
+            metric,
+        )
+        actual = _hybrid_rank(copy.deepcopy(candidates), query, metric=metric, **weights, **fusion)
+        assert actual == expected
+
+
+def test_resolved_default_settings_are_the_pre_setting_blend(monkeypatch, tmp_path):
+    for name in (
+        "MEMPALACE_HYBRID_VECTOR_WEIGHT",
+        "MEMPALACE_HYBRID_BM25_WEIGHT",
+        "MEMPALACE_HYBRID_FUSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    settings = _resolve_hybrid_rank_settings()
+    assert settings == (0.6, 0.4, "weighted_linear")
+    assert [type(value) for value in settings] == [float, float, str]
+
+
+def test_rrf_scores_are_the_reciprocal_rank_sum():
+    """Each candidate scores 1/(60 + vector rank) + 1/(60 + BM25 rank)."""
+    query = "kafka timeout"
+    candidates = [
+        {"text": "kafka", "distance": 0.1},  # vector 1, BM25 2
+        {"text": "unrelated words", "distance": 0.2},  # vector 2, no BM25
+        {"text": "kafka timeout", "distance": 0.9},  # vector 3, BM25 1
+    ]
+    ranked = _hybrid_rank([dict(c) for c in candidates], query, fusion="rrf")
+
+    # kafka = 1/61 + 1/62 = 0.03252; kafka timeout = 1/63 + 1/61 = 0.03227;
+    # unrelated = 1/62 = 0.01613.
+    assert [r["text"] for r in ranked] == ["kafka", "kafka timeout", "unrelated words"]
+    assert all("bm25_score" in r for r in ranked)
+
+
+# ── an unknown fusion strategy is a clear error, never a silent default ──
+
+
+def test_resolve_hybrid_rank_settings_raises_on_unknown_fusion(monkeypatch):
+    from mempalace.config import InvalidHybridRankFusionError
+
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+    with pytest.raises(InvalidHybridRankFusionError, match="MEMPALACE_HYBRID_FUSION='rff'"):
+        _resolve_hybrid_rank_settings()
+    # The weights alone still resolve: only the fusion choice is unusable.
+    assert _resolve_hybrid_rank_weights() == (0.6, 0.4)
+
+
+def test_search_memories_reports_an_unknown_fusion(tmp_path, monkeypatch):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+
+    result = search_memories("Kafka rebalance timeout", palace, n_results=3)
+
+    assert result["results"] == []
+    assert result["error"] == (
+        "MEMPALACE_HYBRID_FUSION='rff' is not a hybrid-rank fusion strategy; "
+        "use one of: rrf, weighted_linear"
+    )
+    assert "weighted_linear" in result["hint"]
+
+
+def test_cli_search_reports_an_unknown_fusion(tmp_path, monkeypatch, capsys):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rff")
+
+    with pytest.raises(searcher_mod.SearchError, match="MEMPALACE_HYBRID_FUSION='rff'"):
+        searcher_mod.search("Kafka rebalance timeout", palace, n_results=3)
+    assert "MEMPALACE_HYBRID_FUSION='rff'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fusion", ["weighted_linear", "rrf"])
+def test_search_memories_ranks_with_each_strategy(tmp_path, monkeypatch, fusion):
+    palace = str(tmp_path / "palace")
+    _seed_drawers(palace)
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", fusion)
+    seen = []
+    real_hybrid_rank = searcher_mod._hybrid_rank
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs.get("fusion"))
+        return real_hybrid_rank(*args, **kwargs)
+
+    monkeypatch.setattr(searcher_mod, "_hybrid_rank", _spy)
+    result = _search("Kafka rebalance timeout", palace, n_results=3)
+
+    assert "error" not in result
+    assert "fixture_D4.md" in [h["source_file"] for h in result["results"]]
+    assert seen and set(seen) == {fusion}

@@ -120,6 +120,28 @@ def test_default_search_excludes_assets_and_keeps_legacy_hit_schema(indexed_medi
     assert all("result_type" not in hit and "asset_id" not in hit for hit in found["results"])
 
 
+@pytest.mark.parametrize(
+    ("max_distance", "expected"),
+    [
+        (None, ["asset", "text"]),
+        (0.0, ["asset", "text"]),
+        (-1.0, ["asset", "text"]),
+        (0.1, ["asset"]),
+    ],
+)
+def test_media_search_max_distance_matches_default_cutoff_contract(
+    indexed_media, max_distance, expected
+):
+    # None, 0 or a negative max_distance means no cutoff, as on the
+    # drawer-only path; only a positive value drops hits past it.
+    palace, _, _ = indexed_media
+    found = search_memories(
+        "find the screenshot", palace, include_media=True, max_distance=max_distance
+    )
+    assert not found.get("error"), found
+    assert [r["result_type"] for r in found["results"]] == expected
+
+
 def test_media_search_refuses_disabled_vector_index(indexed_media):
     palace, provider, _ = indexed_media
     found = search_memories("screenshot", palace, include_media=True, vector_disabled=True)

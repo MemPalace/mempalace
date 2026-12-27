@@ -1,7 +1,7 @@
 ---
 name: mempalace
 description: "Recall past work or facts; save memories; update relationships; set up or troubleshoot MemPalace in OpenClaw."
-version: 3.12.0
+version: 3.13.0
 homepage: https://github.com/MemPalace/mempalace
 user-invocable: true
 metadata:

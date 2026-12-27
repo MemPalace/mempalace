@@ -5,7 +5,10 @@ Usage:
         --candidates tier1 \\
         --tasks all \\
         --dataset-dir benchmarks/model_eval/datasets \\
-        --output benchmarks/model_eval/results/$(date -u +%Y-%m-%d)-$(hostname).csv
+        --output benchmarks/model_eval/results/$(date -u +%Y-%m-%d)-<label>.csv
+
+The host column and per-language file names use MEMPALACE_BENCH_HOST_LABEL
+(default: local), never the machine's hostname.
 
 The matrix per default:
     candidates: all `tier1` entries from candidates.yaml
@@ -18,7 +21,6 @@ import argparse
 import csv
 import dataclasses
 import json
-import socket
 import sys
 import time
 from dataclasses import asdict
@@ -27,6 +29,7 @@ from typing import Iterable
 
 import yaml
 
+from .metrics import host_label
 from .runner import Result, _EMBED_MODEL, _result_to_dict, run
 
 
@@ -210,7 +213,7 @@ def main():
     # from long multilingual runs stay grouped by locale and are easier to diff.
     # --output writes everything to one CSV (one shared file handle to avoid
     # interleaved buffer corruption across languages).
-    _host = socket.gethostname()
+    _host = host_label()
     _date = time.strftime("%Y-%m-%d")
 
     def _csv_path(language: str) -> Path:

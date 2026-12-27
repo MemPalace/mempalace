@@ -193,7 +193,7 @@ def test_readiness_and_result_share_snapshot(monkeypatch, tmp_path, reader):
         else:
             actual = list(
                 cb.ChromaCollection(
-                    SimpleNamespace(name="independent_repairs"), palace_path=str(tmp_path)
+                    SimpleNamespace(name="independent_repairs", id="col"), palace_path=str(tmp_path)
                 ).iter_metadata()
             )
         assert actual == [{"wing": "original"}], actual
@@ -217,7 +217,7 @@ def test_pending_foreign_collection_does_not_hide_ready_collection(tmp_path, rea
         else:
             actual = list(
                 cb.ChromaCollection(
-                    SimpleNamespace(name="independent_repairs"), palace_path=str(tmp_path)
+                    SimpleNamespace(name="independent_repairs", id="col"), palace_path=str(tmp_path)
                 ).iter_metadata()
             )
         assert actual == [{"wing": "original"}]
@@ -236,7 +236,7 @@ def test_invalid_watermark_refuses_fast_read(tmp_path, watermark, reader):
             assert cb.sqlite_list_id_metadata(str(tmp_path), "independent_repairs") is None
         else:
             stream = cb.ChromaCollection(
-                SimpleNamespace(name="independent_repairs"), palace_path=str(tmp_path)
+                SimpleNamespace(name="independent_repairs", id="col"), palace_path=str(tmp_path)
             ).iter_metadata()
             with pytest.raises(sqlite3.Error):
                 list(stream)

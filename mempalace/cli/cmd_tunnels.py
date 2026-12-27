@@ -15,7 +15,7 @@ def _wings_from_sqlite(config, palace_path):
 def cmd_tunnels(args):
     from ..hallways import list_hallways
     from ..palace import mine_lock
-    from ..palace_graph import _get_tunnel_file, _load_tunnels, _save_tunnels
+    from ..palace_graph import _get_tunnel_file, _is_tunnel_record, _load_tunnels, _save_tunnels
     from ..tunnels_tool import (
         apply_proposal,
         load_proposal,
@@ -50,7 +50,14 @@ def cmd_tunnels(args):
             with mine_lock(_get_tunnel_file(config)):
                 kept, report = prune_tunnels(_load_tunnels(config), wings)
                 if report["removed"]:
-                    _save_tunnels(kept, config)
+                    # `kept` has no rows the readers ignore: put them back.
+                    try:
+                        rows = _load_tunnels(config, for_write=True)
+                        ignored = [t for t in rows if not _is_tunnel_record(t)]
+                        _save_tunnels(kept + ignored, config)
+                    except OSError as exc:
+                        print(f"  Nothing removed: {exc}")
+                        sys.exit(1)
         print(
             f"  {report['removed']} of {report['total']} tunnels are artifacts: "
             f"{report['generic']} generic tokens, {report['dangling']} dangling endpoints, "
@@ -116,7 +123,11 @@ def cmd_tunnels(args):
         print(f"  Every proposed tunnel names a wing that no longer exists ({stale} rows).")
         print("  Re-run `mempalace tunnels propose` against the current wings.")
         sys.exit(1)
-    created = apply_proposal({**plan, "tunnels": fresh}, config=config)
+    try:
+        created = apply_proposal({**plan, "tunnels": fresh}, config=config)
+    except OSError as exc:
+        print(f"  Could not write the tunnels: {exc}")
+        sys.exit(1)
     note = f" Skipped {stale} row(s) naming a wing that no longer exists." if stale else ""
     existing = len(fresh) - created
     if existing:

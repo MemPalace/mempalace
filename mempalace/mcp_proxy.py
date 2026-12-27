@@ -25,14 +25,17 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.error
 
+from ._blas_threads import cap_server_blas_threads
 from .hub_client import (
     FORWARD_ERRORS,
     SEARCH_TOOL_NAMES,
     HubClient,
     proxy_error_response,
     search_settings_overridden,
+    sent_nothing,
 )
 from .stored_text import dumps_client
 from .update_awareness import cached_update_status, schedule_update_check
@@ -201,6 +204,18 @@ class _LocalServer:
         self._module = None
         self._load_error: BaseException | None = None
 
+    def note_forwarded_request(self) -> None:
+        """Count a request the hub answers as activity for the idle-exit watchdog.
+
+        ``load`` starts that watchdog, and it reads a clock only the local
+        server's own request handling refreshes. Without this, a session that
+        served one request locally and then went back to the hub would look
+        idle however busy it is. A session that never loaded the local server
+        has no watchdog to feed, and must not import the server to find out.
+        """
+        if self._module is not None:
+            self._module._last_request_time = time.monotonic()
+
     def load(self):
         if self._load_error is not None:
             raise self._load_error
@@ -303,6 +318,7 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
         return module.handle_request(request)
     hub = HubClient.discover(palace_path)
     if hub is not None:
+        local.note_forwarded_request()
         base_url = hub.base_url
         try:
             return _annotate_forwarded_update_status(request, hub.post(request))
@@ -322,7 +338,11 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
                     load_exc,
                 )
                 return _proxy_error(request, base_url, exc, local_error=load_exc)
-            if isinstance(exc, urllib.error.HTTPError) or module._request_is_mutating(request):
+            # A listener that failed to prove it is the hub received nothing,
+            # so even a mutating call is still ours to run.
+            if isinstance(exc, urllib.error.HTTPError) or (
+                module._request_is_mutating(request) and not sent_nothing(exc)
+            ):
                 return _proxy_error(request, base_url, exc)
             logger.warning("Hub at %s unreachable (%s); handling request locally", base_url, exc)
             return _annotate_degraded(module.handle_request(request))
@@ -405,6 +425,8 @@ def main() -> None:
     for a plain stdio session with no hub to proxy to — in both cases the
     heavy import was going to happen regardless.
     """
+    # A long-lived server: cap BLAS/OpenMP pools before mcp_server loads numpy.
+    cap_server_blas_threads()
     argv = sys.argv[1:]
     if not _is_plain_stdio_invocation(argv):
         from . import mcp_server

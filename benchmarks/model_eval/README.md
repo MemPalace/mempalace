@@ -120,9 +120,9 @@ Output: a markdown report with per-task rankings, production picks, open-set via
 
 The committed baseline CSVs are in `benchmarks/model_eval/results/`:
 
-- `2026-05-10-z690-ex-glacial.csv` — full local matrix (RTX 3090)
-- `2026-05-11-cloud-z690-ex-glacial.csv` — cloud tier
-- `2026-05-11-modern-z690-ex-glacial.csv` — modern tier (Gemma 4, Granite 4.1, Ministral 3, Qwen 3.5)
+- `2026-05-10-rtx3090.csv` — full local matrix (RTX 3090)
+- `2026-05-11-cloud-rtx3090.csv` — cloud tier
+- `2026-05-11-modern-rtx3090.csv` — modern tier (Gemma 4, Granite 4.1, Ministral 3, Qwen 3.5)
 - `2026-05-10-spotcheck-qwen3.csv` — reproducibility spot-check
 
 For **accuracy**, your numbers should land within ~1% of the baseline. Bigger drift suggests something different in your setup (different Ollama version, different model digest, different system prompt rendering).
@@ -190,7 +190,7 @@ No new HTTP plumbing. No reimplementation of provider abstraction. The harness b
 
 ## Hardware reporting
 
-Every result file includes the test machine's metadata (CPU, GPU, VRAM total, Ollama version, OS, hostname). Speed numbers are **not portable across machines** — use them for relative ranking on a single setup. Accuracy numbers cross-port cleanly.
+Every result file includes the test machine's metadata (CPU, GPU, VRAM total, Ollama version, OS, and a host label). The label comes from `MEMPALACE_BENCH_HOST_LABEL` (default `local`), never the machine's hostname, since result files may be committed. Speed numbers are **not portable across machines** — use them for relative ranking on a single setup. Accuracy numbers cross-port cleanly.
 
 ## Contributions welcome
 

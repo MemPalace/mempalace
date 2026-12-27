@@ -502,6 +502,19 @@ def test_scan_formats_skips_hidden_dirs(tmp_path: Path):
     assert "hidden.pdf" not in found
 
 
+def test_scan_formats_decides_python_environments_by_contents(tmp_path: Path):
+    """Same rule as the project miner: env/ without a virtualenv is mined."""
+    (tmp_path / "env" / "prod").mkdir(parents=True)
+    (tmp_path / "env" / "prod" / "runbook.pdf").write_bytes(b"pdf")
+    (tmp_path / "env2").mkdir()
+    (tmp_path / "env2" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (tmp_path / "env2" / "share" / "doc").mkdir(parents=True)
+    (tmp_path / "env2" / "share" / "doc" / "vendored.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert "runbook.pdf" in found
+    assert "vendored.pdf" not in found
+
+
 def test_scan_formats_skips_ds_store(tmp_path: Path):
     (tmp_path / ".DS_Store").write_bytes(b"")
     (tmp_path / "real.pdf").write_bytes(b"pdf")
@@ -1778,3 +1791,63 @@ def test_an_unreadable_mined_set_aborts_the_format_mine(tmp_path, monkeypatch):
 
     assert palace.extracted == extracted
     assert palace.rows() == before
+
+
+def test_scan_formats_skips_legacy_virtualenvs(tmp_path: Path):
+    """virtualenv < 20 has no pyvenv.cfg; activate + site-packages marks it."""
+    legacy = tmp_path / "py27env"
+    (legacy / "bin").mkdir(parents=True)
+    (legacy / "bin" / "activate").write_text("# activate\n")
+    (legacy / "lib" / "python2.7" / "site-packages").mkdir(parents=True)
+    (legacy / "share" / "doc").mkdir(parents=True)
+    (legacy / "share" / "doc" / "manual.pdf").write_bytes(b"pdf")
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert found == {"notes.pdf"}
+
+
+def test_scan_formats_mines_a_folder_holding_an_in_place_virtualenv(tmp_path: Path):
+    """``virtualenv .`` inside a source folder prunes only the env internals."""
+    backend = tmp_path / "backend"
+    (backend / "bin").mkdir(parents=True)
+    (backend / "bin" / "activate").write_text("# activate\n")
+    (backend / "lib" / "python2.7" / "site-packages").mkdir(parents=True)
+    (backend / "lib" / "python2.7" / "site-packages" / "vendored.pdf").write_bytes(b"pdf")
+    (backend / "design.pdf").write_bytes(b"pdf")
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    found = {f.relative_to(tmp_path).as_posix() for f in scan_formats(tmp_path)}
+    assert found == {"backend/design.pdf", "notes.pdf"}
+
+
+def test_scan_formats_survives_a_directory_it_cannot_inspect(tmp_path: Path, monkeypatch):
+    """A PermissionError while probing for a Python environment must not abort."""
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    locked = tmp_path / "locked"
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    found = {f.name for f in scan_formats(tmp_path)}
+    assert found == {"notes.pdf"}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_formats_skips_an_unreadable_directory(tmp_path: Path):
+    """A mode-000 folder (another user's volume, lost+found) is walked past."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (tmp_path / "notes.pdf").write_bytes(b"pdf")
+    locked.chmod(0)
+    try:
+        found = {f.name for f in scan_formats(tmp_path)}
+    finally:
+        locked.chmod(0o700)
+    assert found == {"notes.pdf"}

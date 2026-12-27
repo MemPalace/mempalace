@@ -1,9 +1,20 @@
 # Authored dates and search-result provenance
 
 Conversation transcripts carry a per-line ISO-8601 `timestamp` (both Claude Code and
-Codex JSONL). The miner records the most recent one per file as the drawer's
-**`authored_at`**. Where transcript timestamps are available, this records a
-source timestamp rather than the time the transcript was imported.
+Codex JSONL). The miner records the most recent one of each exchange (a user message and
+everything up to the next one) as the **`authored_at`** of that exchange's drawers, so a
+session that spans several days keeps the date of each part. Where transcript timestamps
+are available, this records a source timestamp rather than the time the transcript was
+imported.
+
+- An exchange split over several drawers has one date for all of them. If it was first
+  saved while the answer was still being written, the drawers filed then keep the date
+  they had.
+- A drawer that also holds a very short next exchange has the date of the first one.
+- An exchange without a valid timestamp falls back to `filed_at`. If its drawers are already
+  filed and nothing else about them changes, they keep the date they have.
+- `--extract general` files memories, not exchanges, and gives them the most recent date
+  in the file.
 
 This is distinct from the ingest date:
 
@@ -63,15 +74,25 @@ existing behavior. Content-date filtering would require a separate explicit API.
 
 ## Backfilling existing memory
 
-New conversation mines populate `authored_at` automatically. Drawers mined before this feature only have
-`filed_at`. Re-mining does **not** fix them — the scanner skips files already mined at the
-current `NORMALIZE_VERSION`. The same applies to drawers whose timestamp was
-previously selected by text order across different UTC offsets or fractional
-precision. With the updated timestamp selector, the existing backfill also
-corrects those values from the retained source transcripts. Two options:
+New conversation mines populate `authored_at` automatically. Drawers mined before this
+feature only have `filed_at`, and drawers mined by 3.12 and earlier have the most recent
+date of the whole transcript. When a mine reads such a transcript again, it replaces a date
+that is too late with the exchange's own; the text and its embedding are kept. A drawer that
+needs only this correction also keeps its `filed_at`, so `since` and `before` find it as they
+did. Drawers without a verified source fingerprint, such as those from 3.12.1, are refiled once
+as described next, and that sets a new `filed_at`.
 
-1. **In-place backfill for Chroma (recommended — no re-embedding).** `scripts/backfill_authored_at.py`
-   reads each convos drawer's source transcript and updates only the `authored_at` metadata.
+Normal mining reprocesses legacy transcripts without a
+verified source fingerprint once; it skips unchanged, verified transcripts at the
+current normalization and chunker versions. The same applies to verified drawers whose
+timestamp was previously selected by text order across different UTC offsets or fractional
+precision. For a metadata-only backfill or an explicit rebuild:
+
+1. **In-place backfill for Chroma, for transcripts that have moved (no re-embedding).** `scripts/backfill_authored_at.py`
+   reads each convos drawer's source transcript and updates only the `authored_at` metadata. It sets
+   the most recent date of the file on drawers that have no date from it. A date that occurs in the
+   transcript is kept, and so is every stored date when the transcript cannot be parsed. Only a
+   transcript without dated exchanges has an earlier date from it replaced.
    Idempotent and safe to re-run; embeddings are untouched.
 
    ```bash

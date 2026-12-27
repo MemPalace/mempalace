@@ -122,6 +122,17 @@ def _print_hub_search_result(args, result: dict) -> bool:
     return True
 
 
+def _abort_live_hub_search(reason: str) -> None:
+    """Reject a second HNSW load when a compatible live hub cannot serve us."""
+    print(
+        f"mempalace: {reason}; not falling back to a local search because that "
+        "would load a second HNSW index. Fix the hub credentials or health, "
+        f"or set {_HUB_FORWARD_ENV}=0 to explicitly opt into a direct search.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 def _forward_search_to_hub(args, palace_path: str) -> bool:
     """Run a CLI search in the palace's HTTP hub, if one is alive.
 
@@ -135,8 +146,17 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
     hub = HubClient.discover(palace_path, include_self=True)
     if hub is None or "search_cli_compatible" not in hub.capabilities:
         return False
-    if not search_fingerprint_matches(hub.info, palace_path) or not hub.healthy():
+    max_distance = getattr(args, "max_distance", None)
+    # A hub older than ``search --max-distance`` refuses the cutoff in its
+    # cli-compatible mode; search directly rather than drop it.
+    if max_distance is not None and "search_cli_max_distance" not in hub.capabilities:
         return False
+    # A compatible, configuration-matching hub already owns the palace index.
+    # A transient health failure must not cold-load a second copy.
+    if not search_fingerprint_matches(hub.info, palace_path):
+        return False
+    if not hub.healthy():
+        _abort_live_hub_search("the registered palace hub is not responding")
 
     arguments = {
         "query": args.query,
@@ -147,16 +167,16 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
         value = getattr(args, name, None)
         if value:
             arguments[name] = value
+    if max_distance is not None:
+        arguments["max_distance"] = max_distance
 
     try:
         payload = hub.call_tool("mempalace_search", arguments, timeout=_HUB_SEARCH_TIMEOUT_S)
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            # Authentication failed before the Hub accepted the search, so
-            # direct execution is still safe. This covers Hubs started with
-            # an explicit/env token that is intentionally not persisted in
-            # the per-palace token file, as well as a stale local token.
-            return False
+            # Authentication was refused before dispatch, but the hub still
+            # owns the palace index. Retrying locally would duplicate its RSS.
+            _abort_live_hub_search("the registered palace hub rejected authentication")
         print(f"mempalace: hub rejected search ({exc.code} {exc.reason})", file=sys.stderr)
         sys.exit(1)
     except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
@@ -269,6 +289,19 @@ def _forward_mine_to_hub(args, palace_path: str, *, include_ignored=None) -> boo
         arguments["include_ignored"] = include_ignored
     if include_subagents:
         arguments["include_subagents"] = True
+    if mode == "convos" and args.wing and getattr(args, "keep_wing", False):
+        # Not refused on an older hub like the overrides above: the save hooks
+        # always pass it, and a second copy in --wing beats a session not saved.
+        if "mine_keep_wing" in hub.capabilities:
+            arguments["keep_wing"] = True
+        else:
+            print(
+                f"mempalace: palace hub {hub.base_url} (pid {hub.pid}) does not support "
+                f"--keep-wing; a session already filed in another wing may get a second "
+                f"copy in {args.wing!r}. Upgrade MemPalace in the hub's environment and "
+                "restart the hub.",
+                file=sys.stderr,
+            )
 
     print(f"mempalace: forwarding mine to palace hub {hub.base_url} (pid {hub.pid})")
     try:
@@ -339,6 +372,10 @@ def _print_hub_sync_report(report: dict, dry_run: bool) -> None:
     print(f"  Unresolved:     {report['unresolved']}  (kept)")
     print(f"  No source:      {report['no_source']}  (kept)")
     print(f"  Out of scope:   {report['out_of_scope']}  (kept)")
+    if report.get("preserved"):
+        print(
+            f"  Preserved:      {report['preserved']}  (kept: conversation, diary or manual memory)"
+        )
 
     by_source = report.get("by_source") or {}
     if by_source:

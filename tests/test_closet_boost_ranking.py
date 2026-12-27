@@ -66,6 +66,10 @@ def test_boosted_hits_closer_than_their_boost_keep_vector_order():
 
     assert ranked == hits
 
+    rrf_ranked = _hybrid_rank(list(reversed(hits)), "unrelated", metric="cosine", fusion="rrf")
+
+    assert rrf_ranked == hits
+
 
 def test_a_closet_boosted_drawer_stays_first_after_the_hybrid_rank():
     drawers_col = MagicMock()
