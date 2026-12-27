@@ -325,6 +325,18 @@ class TestInvalidation:
         assert ended["valid_to"] == "2026-06-02T12:00:00Z"
         assert kg.query_entity("Alice", as_of="2026-06-02T12:00:00Z", direction="outgoing") == []
 
+    def test_invalidate_implicit_end_handles_utc_date_boundary(self, kg, monkeypatch):
+        import mempalace.knowledge_graph as knowledge_graph
+
+        monkeypatch.setattr(knowledge_graph, "utc_now_z", lambda: "2026-06-01T23:00:00Z")
+        kg.add_triple("Alice", "works_at", "Acme", valid_from="2026-06-02")
+
+        assert kg.invalidate("Alice", "works_at", "Acme") == 1
+
+        ended = kg.query_entity("Alice", direction="outgoing")[0]
+        assert ended["valid_to"] == "2026-06-02T00:00:00Z"
+        assert kg.query_entity("Alice", as_of="2026-06-02T00:00:00Z", direction="outgoing") == []
+
     def test_invalidate_rejects_ended_before_valid_from(self, kg):
         kg.add_triple(
             "Alice",

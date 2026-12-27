@@ -52,8 +52,7 @@ class TestKGTools:
         from mempalace.mcp_server import tool_kg_invalidate, tool_kg_query
 
         kg.add_triple("Ann", "works_at", "Acme Corp", valid_from="2020-01-01")
-        times = iter(["2026-06-02T12:00:00Z", "2026-06-02T12:00:01Z"])
-        monkeypatch.setattr(mcp_server, "utc_now_z", lambda: next(times))
+        monkeypatch.setattr(mcp_server, "utc_now_z", lambda: "2026-06-02T12:00:00Z")
 
         result = tool_kg_invalidate(subject="Ann", predicate="works_at", object="Acme Corp")
         query = tool_kg_query(entity="Ann")
@@ -62,6 +61,27 @@ class TestKGTools:
         assert result["ended"] == "2026-06-02T12:00:00Z"
         assert query["active_facts"] == []
         assert [fact["object"] for fact in query["historical_facts"]] == ["Acme Corp"]
+
+    def test_kg_invalidate_implicit_end_handles_utc_date_boundary(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        import mempalace.mcp_server as mcp_server
+        from mempalace.mcp_server import tool_kg_invalidate, tool_kg_query
+
+        # 08:00 on 2 June in UTC+9 is still 1 June in UTC. Ending a fact
+        # without an explicit `ended` must not invert its local-date interval.
+        monkeypatch.setattr(mcp_server, "utc_now_z", lambda: "2026-06-01T23:00:00Z")
+        kg.add_triple("Ann", "works_at", "Acme Corp", valid_from="2026-06-02")
+
+        result = tool_kg_invalidate(subject="Ann", predicate="works_at", object="Acme Corp")
+        query = tool_kg_query(entity="Ann")
+
+        assert result["success"] is True
+        assert result["ended"] == "2026-06-02T00:00:00Z"
+        assert query["active_facts"] == []
+        assert [fact["object"] for fact in query["future_facts"]] == ["Acme Corp"]
+        assert kg.query_entity("Ann", as_of="2026-06-02T00:00:00Z") == []
 
     def test_kg_supersede(self, monkeypatch, config, palace_path, kg):
         _patch_mcp_server(monkeypatch, config, kg)
