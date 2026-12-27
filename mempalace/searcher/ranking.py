@@ -201,6 +201,18 @@ def _lexical_hit_vector_distances(drawers_col, query: str, lexical_hits: list, m
     return distances
 
 
+def _competition_ranks(keys: dict) -> dict:
+    """Rank candidates by ascending sort key, assigning ties ranks 1, 1, 3."""
+    ranks = {}
+    previous = None
+    for position, candidate in enumerate(sorted(keys, key=keys.__getitem__), 1):
+        if position == 1 or keys[candidate] != previous:
+            rank = position
+            previous = keys[candidate]
+        ranks[candidate] = rank
+    return ranks
+
+
 def _hybrid_rank(
     results: list,
     query: str,
@@ -225,9 +237,10 @@ def _hybrid_rank(
     * A candidate with a ``closet_boost`` is scored from its boosted
       distance (cosine scale, taken back to ``metric``'s scale), the distance
       the vector pass ranked it by, so re-scoring doesn't drop the boost.
-    * ``fusion="rrf"`` uses reciprocal-rank fusion with ``k=60``. Candidates
-      without a vector distance or with a zero BM25 score omit that signal's
-      reciprocal-rank term. The vector and BM25 weights are ignored for RRF.
+    * ``fusion="rrf"`` uses reciprocal-rank fusion with ``k=60``. Ties share
+      the same rank within each signal. Candidates without a vector distance
+      or with a zero BM25 score omit that signal's reciprocal-rank term.
+      The vector and BM25 weights are ignored for RRF.
 
     Candidates with ``distance=None`` are treated as vector-unknown
     (no vector signal available) and scored on BM25 contribution alone.
@@ -263,25 +276,16 @@ def _hybrid_rank(
 
     scored = []
     if fusion == "rrf":
-        vector_order = sorted(
-            (i for i, r in enumerate(results) if r.get("distance") is not None),
-            key=lambda i: (-prepared[i][3], results[i]["distance"]),
+        # Keep the raw distance tie-break for clamped similarities. The search
+        # path also has an unrounded sort key for distances that display alike.
+        vector_ranks = _competition_ranks(
+            {
+                i: (-similarity, hit["distance"], hit.get("_sort_key", hit["distance"]))
+                for i, (hit, _, _, similarity) in enumerate(prepared)
+                if hit.get("distance") is not None
+            }
         )
-        bm25_order = sorted(
-            (i for i, raw in enumerate(bm25_raw) if raw > 0),
-            key=bm25_raw.__getitem__,
-            reverse=True,
-        )
-        vector_ranks = {candidate: rank for rank, candidate in enumerate(vector_order, 1)}
-        bm25_ranks = {}
-        previous_score = None
-        previous_rank = None
-        for position, candidate in enumerate(bm25_order, 1):
-            raw = bm25_raw[candidate]
-            if previous_score is None or raw != previous_score:
-                previous_rank = position
-                previous_score = raw
-            bm25_ranks[candidate] = previous_rank
+        bm25_ranks = _competition_ranks({i: -raw for i, raw in enumerate(bm25_raw) if raw > 0})
         for i, r in enumerate(results):
             score = 0.0
             if i in vector_ranks:

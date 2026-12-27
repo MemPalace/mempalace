@@ -226,7 +226,8 @@ class TestSourceFileFilter:
         assert set(ids) <= {"fixture_D4.md"}
 
 
-def test_hybrid_rank_breaks_score_ties_by_authored_at():
+@pytest.mark.parametrize("fusion", ["weighted_linear", "rrf"])
+def test_hybrid_rank_breaks_score_ties_by_authored_at(fusion):
     """Identical-content hits get identical vector + BM25 scores; the tie must break
     toward the more recently authored drawer, not arbitrary backend order."""
     older = {
@@ -241,7 +242,7 @@ def test_hybrid_rank_breaks_score_ties_by_authored_at():
     }
     # Input order puts the older drawer first; the tiebreak should reorder it.
     results = [older, newer]
-    _hybrid_rank(results, "alpha beta gamma")
+    _hybrid_rank(results, "alpha beta gamma", fusion=fusion)
     assert results[0]["metadata"]["authored_at"] == "2026-06-27T10:00:00.000Z"
     assert results[1]["metadata"]["authored_at"] == "2026-06-21T10:00:00.000Z"
 
@@ -400,6 +401,57 @@ def test_rrf_clamped_vector_ties_use_raw_distance():
     ranked = _hybrid_rank([farther, nearer], "zz", fusion="rrf")
 
     assert ranked == [nearer, farther]
+
+
+@pytest.mark.parametrize("strategy", ["vector", "union"])
+def test_rrf_equal_vectors_let_the_stronger_keyword_match_win(tmp_path, monkeypatch, strategy):
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "sqlite_exact")
+    monkeypatch.setenv("MEMPALACE_HYBRID_FUSION", "rrf")
+    monkeypatch.setattr(
+        "mempalace.backends.embedding_wrapper._embed_texts", lambda *a, **kw: [[1, 0]]
+    )
+    palace = str(tmp_path / "palace")
+    col = get_collection(palace, create=True)
+    col.add(
+        ids=["retry", "broker", "exact"],
+        documents=["kafka retry", "kafka broker", "kafka timeout"],
+        metadatas=[{"source_file": f"{i}.md"} for i in range(3)],
+        # The distance rounds up to 0.2929. A union hit must use the same
+        # precision as a vector hit to share its rank.
+        embeddings=[[1.0, 1.0]] * 3,
+    )
+
+    result = search_memories("kafka timeout", palace, n_results=1, candidate_strategy=strategy)
+
+    assert result["results"][0]["drawer_id"] == "exact"
+    assert "_sort_key" not in result["results"][0]
+
+
+def test_rrf_distinct_vector_distances_that_round_alike_keep_their_order():
+    nearer = {"text": "kafka", "distance": 0.2, "_sort_key": 0.20001}
+    farther = {
+        "text": "kafka",
+        "distance": 0.2,
+        "_sort_key": 0.20004,
+        "authored_at": "2026-06-27T10:00:00Z",
+    }
+
+    ranked = _hybrid_rank([nearer, farther], "kafka", fusion="rrf")
+
+    assert ranked == [nearer, farther]
+
+
+def test_rrf_equal_vectors_share_competition_rank(monkeypatch):
+    monkeypatch.setattr(searcher_mod, "bm25_scores", lambda *args, **kwargs: [2.0, 1.0, 3.0])
+    first = {"text": "first", "distance": 0.1}
+    tied = {"text": "tied", "distance": 0.1}
+    farther = {"text": "farther", "distance": 0.2}
+
+    ranked = _hybrid_rank([first, tied, farther], "query", fusion="rrf")
+
+    # Vector ranks 1, 1, 3 and BM25 ranks 2, 3, 1. The last two have the
+    # same reciprocal sum, so the closer one wins the distance tie-break.
+    assert ranked == [first, tied, farther]
 
 
 def test_rrf_equal_bm25_scores_share_competition_rank(monkeypatch):
