@@ -199,7 +199,13 @@ def _read_with_retry(read, deadline, no_retry: tuple):
 
 
 def fetch_recent_window(
-    col, *, wing=None, room=None, max_scan: int = 2000, budget=_RECENT_READ_BUDGET
+    col,
+    *,
+    wing=None,
+    room=None,
+    max_scan: int = 2000,
+    budget=_RECENT_READ_BUDGET,
+    _scan_info=None,
 ) -> tuple[list, list]:
     """``(documents, metadatas)`` for the ``max_scan`` most recently filed drawers.
 
@@ -215,6 +221,9 @@ def fetch_recent_window(
     ``budget=None`` reads inline on the calling thread with no deadline, for a
     caller that holds a lock the read must not outlive.
     """
+    # Optional diagnostics for callers that must distinguish a bounded scan.
+    if _scan_info is not None:
+        _scan_info["capped"] = False
     # Resolved before the clock starts.
     missing = _capability_missing()
     palace_missing = _palace_missing()
@@ -235,6 +244,8 @@ def fetch_recent_window(
                     deadline,
                     no_retry,
                 )
+                if _scan_info is not None:
+                    _scan_info["capped"] = len(result.documents or []) >= max_scan
                 return _without_bookkeeping(
                     result.documents or [],
                     result.metadatas or [],
@@ -248,7 +259,16 @@ def fetch_recent_window(
         docs, metas, ids = [], [], []
         offset = 0
         while True:
-            kwargs = {"include": ["documents", "metadatas"], "limit": batch_size, "offset": offset}
+            page_size = min(batch_size, max_scan - offset)
+            if page_size <= 0:
+                if _scan_info is not None:
+                    _scan_info["capped"] = True
+                break
+            kwargs = {
+                "include": ["documents", "metadatas"],
+                "limit": page_size,
+                "offset": offset,
+            }
             if where:
                 kwargs["where"] = where
             batch = _read_with_retry(lambda kwargs=kwargs: col.get(**kwargs), deadline, no_retry)
@@ -264,7 +284,11 @@ def fetch_recent_window(
             else:
                 ids.extend([None] * len(batch_docs))
             offset += len(batch_docs)
-            if len(batch_docs) < batch_size or len(docs) >= max_scan:
+            if len(docs) >= max_scan:
+                if _scan_info is not None:
+                    _scan_info["capped"] = True
+                break
+            if len(batch_docs) < page_size:
                 break
         return _without_bookkeeping(docs, metas, ids)
     except palace_missing:
@@ -916,31 +940,45 @@ class MemoryStack:
     BRIEF_MAX_CHARS = 2000
 
     def brief(self, wing: str = None, room: str = None, n_results: int = 20) -> str:
-        """Condensed overview of a wing/room — newest deduplicated drawers."""
+        """Condensed overview, ordered newest-first within the backend read window."""
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
             return _read_open_failure(exc)
 
+        def display_label(value):
+            text = " ".join(str(value).split())
+            return text if len(text) <= MAX_NAME_LENGTH else text[: MAX_NAME_LENGTH - 3] + "..."
+
         label_parts = []
         if wing:
-            label_parts.append(f"wing={wing}")
+            label_parts.append(f"wing={display_label(wing)}")
         if room:
-            label_parts.append(f"room={room}")
+            label_parts.append(f"room={display_label(room)}")
         scope = " ".join(label_parts)
 
         if n_results <= 0:
             return f"No drawers found for {scope}." if scope else "No drawers found."
 
         max_scan = max(Layer1.MAX_SCAN, n_results)
+        scan_info = {}
         try:
             docs, metas = fetch_recent_window(
-                col, wing=wing, room=room, max_scan=max_scan, budget=None
+                col,
+                wing=wing,
+                room=room,
+                max_scan=max_scan,
+                budget=None,
+                _scan_info=scan_info,
             )
         except Exception as e:
             return f"Retrieval error: {e}"
 
+        scan_notice = "Scan limit reached; other drawers may exist outside this window."
         if not docs:
+            if scan_info.get("capped"):
+                suffix = f" for {scope}" if scope else ""
+                return f"No drawers found in the scanned window{suffix}. {scan_notice}"
             return f"No drawers found for {scope}." if scope else "No drawers found."
 
         # Order newest first so n_results keeps the newest drawers and the
@@ -956,7 +994,7 @@ class MemoryStack:
         for doc, meta in recent:
             room_name = " ".join(str(meta.get("room", "?")).split())[:MAX_NAME_LENGTH] or "?"
             source = Path(meta.get("source_file", "")).name if meta.get("source_file") else ""
-            source = " ".join(source.split())
+            source = display_label(source)
             snippet = " ".join(doc.split())
             if len(snippet) > 300:
                 snippet = snippet[:297] + "..."
@@ -991,11 +1029,12 @@ class MemoryStack:
         shown_lines = []
         truncated = False
         body_len = 0
+        notice_len = 1 + len(scan_notice) if scan_info.get("capped") else 0
         for i, line in enumerate(unique):
             header_len = len(_make_header(len(shown_lines) + 1))
             new_body_len = body_len + 1 + len(line)
             tail_len = (1 + len(ellipsis)) if i < len(unique) - 1 else 0
-            if header_len + new_body_len + tail_len > self.BRIEF_MAX_CHARS and shown_lines:
+            if header_len + new_body_len + tail_len + notice_len > self.BRIEF_MAX_CHARS:
                 truncated = True
                 break
             shown_lines.append(line)
@@ -1005,6 +1044,8 @@ class MemoryStack:
         result_lines = [header, *shown_lines]
         if truncated:
             result_lines.append(ellipsis)
+        if scan_info.get("capped"):
+            result_lines.append(scan_notice)
 
         return "\n".join(result_lines)
 

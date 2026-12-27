@@ -126,6 +126,14 @@ mempalace brief --wing myapp --room backend
 | `--wing` | all | Wing to show |
 | `--room` | all | Room to show |
 
+The brief reads a bounded window (at least 2,000 rows) and orders the returned
+drawers newest-first. Backends without recency pushdown scan in storage order,
+so this is not a guarantee of the globally newest drawers. Bookkeeping rows
+count toward the read limit but are not displayed. A scan-limit notice means
+other drawers may remain outside the window, even if none were found inside it.
+Displayed scope and source labels are shortened when needed to fit the output
+limit; retrieval still uses the original wing and room filters.
+
 ## `mempalace wake-up`
 
 Show L0 + L1 wake-up context (~600–900 tokens).

@@ -1857,3 +1857,84 @@ def test_layer1_does_not_read_twice_when_the_reader_times_out(tmp_path):
         text = Layer1(palace_path=path).generate()
     assert text.startswith("## L1 — ")
     assert "memory number" not in text
+
+
+def _brief_with_collection(col, **kwargs):
+    with patch("mempalace.layers._open_for_read", return_value=col):
+        return MemoryStack(palace_path="/fake").brief(**kwargs)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_brief_bookkeeping_beyond_window_does_not_claim_empty_scope(paged):
+    from types import SimpleNamespace
+
+    docs = ["registry"] * 2100 + ["Older real drawer"]
+    metas = [{"ingest_mode": "registry", "filed_at": "2026-05-01"}] * 2100 + [
+        {"room": "notes", "filed_at": "2026-01-01"}
+    ]
+    col = _RecencyOrderCollection(docs, metas)
+    calls = []
+    if paged:
+
+        def get(**kwargs):
+            calls.append(kwargs)
+            return col.get(**kwargs)
+
+        reader = SimpleNamespace(get=get)
+    else:
+        reader = col
+    result = _brief_with_collection(reader, wing="proj")
+    assert "No drawers found in the scanned window" in result
+    assert "other drawers may exist outside this window" in result
+    assert "Older real drawer" not in result
+    if paged:
+        assert sum(c["limit"] for c in calls) == Layer1.MAX_SCAN
+        assert max(c["offset"] + c["limit"] for c in calls) == Layer1.MAX_SCAN
+
+
+def test_brief_long_labels_and_first_entry_stay_within_character_limit():
+    col = _StorageOrderCollection(
+        ["The actual drawer content."],
+        [
+            {
+                "room": "r" * 3000,
+                "source_file": "/" + "s" * 3000,
+                "filed_at": "2026-05-01",
+            }
+        ],
+    )
+    result = _brief_with_collection(col, wing="w" * 3000, room="r" * 3000)
+    assert len(result) <= MemoryStack.BRIEF_MAX_CHARS
+    assert "(1 recent drawer)" in result.splitlines()[0]
+    assert "The actual drawer content." in result
+    assert len([line for line in result.splitlines() if line.startswith("[")]) == 1
+    assert "..." in result
+
+
+def test_brief_nonempty_capped_window_discloses_limit_and_counts_printed_rows():
+    docs = [f"entry{i} " + f"word{i} " * 50 for i in range(2101)]
+    metas = [
+        {"room": "notes", "filed_at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"}
+        for i in range(2101)
+    ]
+    result = _brief_with_collection(_RecencyOrderCollection(docs, metas))
+    lines = result.splitlines()
+    printed = len([line for line in lines if line.startswith("[")])
+    assert 0 < printed < 20
+    assert lines[0] == f"## Brief - all (showing {printed} of 20 recent drawers)"
+    assert lines[-1] == "Scan limit reached; other drawers may exist outside this window."
+    assert len(result) <= MemoryStack.BRIEF_MAX_CHARS
+
+
+def test_recent_window_fallback_respects_non_page_aligned_limit():
+    from types import SimpleNamespace
+
+    from mempalace.layers import fetch_recent_window
+
+    col = _StorageOrderCollection(["a", "b", "c", "d"], [{}] * 4)
+    info = {}
+    docs, _ = fetch_recent_window(
+        SimpleNamespace(get=col.get), max_scan=3, budget=None, _scan_info=info
+    )
+    assert docs == ["a", "b", "c"]
+    assert info == {"capped": True}
