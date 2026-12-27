@@ -1199,6 +1199,15 @@ def _format_tool_use(block: dict) -> str:
     """Format a tool_use block into a human-readable one-liner."""
     name = block.get("name", "Unknown")
     raw_input = block.get("input", {})
+    if (
+        not isinstance(raw_input, dict)
+        and raw_input not in (None, "", [])
+        and (
+            isinstance(raw_input, list) or name in ("Bash", "Read", "Grep", "Glob", "Edit", "Write")
+        )
+    ):
+        # These fallbacks discard arguments, including meaningful false/zero scalars.
+        _record("conversations.tool_input_summarize")
     if isinstance(raw_input, list):
         raw_input = {}
     # Built-in tools read named fields. Keep scalar inputs for the generic formatter.
