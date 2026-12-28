@@ -9,6 +9,7 @@ from pathlib import Path
 from ..backends.base import CollectionNotInitializedError, PalaceNotFoundError
 from ..config import MempalaceConfig
 from ..date_window import filed_at_in_window, parse_window
+from ..expiry import Expiry
 from ..palace import get_collection, resolve_backend_name
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def search_with_media(
     before=None,
     max_distance: float = 0.0,
     collection_name=None,
+    expiry: Expiry | None = None,
 ) -> dict:
     """Merge candidates by cosine distance in one verified embedding space.
 
@@ -45,6 +47,7 @@ def search_with_media(
         build_where_filter,
     )
 
+    expiry = expiry or Expiry.load()
     try:
         if MempalaceConfig().embedding_model != "embeddinggemma2":
             raise ValueError("Media and code task search require embedding_model='embeddinggemma2'")
@@ -60,7 +63,9 @@ def search_with_media(
             raise ValueError("n_results must be an integer between 1 and 100")
         since_dt, before_dt = parse_window(since, before)
         date_active = since_dt is not None or before_dt is not None
-        pool_size = min(5000 if date_active else 500, n_results * (100 if date_active else 4))
+        # Both filters apply after retrieval, so either one needs a wide pool.
+        wide = date_active or expiry.configured
+        pool_size = min(5000 if wide else 500, n_results * (100 if wide else 4))
         collections = []
         names = [("text", collection_name)]
         if include_media:
@@ -112,6 +117,8 @@ def search_with_media(
                 ids, raw["documents"][0], raw["metadatas"][0], raw["distances"][0]
             ):
                 metadata = metadata or {}
+                if expiry.hides(metadata):
+                    continue
                 if not math.isfinite(distance):
                     continue
                 if _beyond_max_distance(distance, max_distance, "cosine"):
@@ -132,6 +139,7 @@ def search_with_media(
                     "distance": round(distance, 4),
                     "matched_via": "shared_vector",
                     **_result_date_fields(metadata),
+                    **expiry.result_fields(metadata),
                 }
                 if result_type == "asset":
                     hit.update(

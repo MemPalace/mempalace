@@ -24,6 +24,7 @@ Located at `~/.mempalace/config.json`:
 | `max_backups` | `10` | How many timestamped palace backups to keep before the oldest are pruned. Applies to `mempalace migrate` (`<palace>.pre-migrate.*`) and `mempalace repair max-seq-id` (`chroma.sqlite3.max-seq-id-backup-*`), which each write a full copy every run. Set to `0` to keep every backup (e.g. when an external retention policy manages cleanup). |
 | `post_mine_integrity_check` | `scoped` | What a mine that wrote anything checks at its end. `scoped` scans the rows it wrote for a raw NUL or invalid UTF-8 and quick_checks the `embeddings` / `embedding_metadata` tables, in a child process; the whole-database `PRAGMA quick_check` (which checks FTS5 on SQLite 3.44+) runs on the first mine after a writer died mid-write, when the last clean full check is older than `integrity_full_check_interval_hours`, or on demand with `mempalace integrity-check`. `full` restores the whole-database check after every writing mine. |
 | `integrity_full_check_interval_hours` | `24` | How long a clean full check stays fresh before a writing mine runs another. `0` turns the interval off; a batch runner can then run `mempalace integrity-check` once at the end. |
+| `expiry` | `{}` | When drawers expire. Nothing expires unless you set it: see [Drawer expiry](#drawer-expiry). |
 | `min_free_disk_mb` | `1024` | Free space (MiB) the palace volume must keep. Below it every ChromaDB add, upsert and update is refused before it reaches Chroma, with an error naming the shortfall; deletes still run. `0` turns the check off. |
 | `hnsw_max_link_ratio` | `10` | Largest `link_lists.bin` / `data_level0.bin` size ratio a ChromaDB write accepts in any HNSW segment of the palace (only once `link_lists.bin` occupies over 64 MiB on disk). Past it writes are refused, so a runaway index cannot fill the disk; stop MemPalace processes and run `mempalace repair rebuild-index`. `0` turns the check off. |
 
@@ -34,6 +35,42 @@ when there is none, and records only what you chose: `--palace`, `--lang`
 and `--backend`. Defaults stay out of the file, so a later release's defaults
 still reach you, and a `MEMPALACE_PALACE_PATH` set in your shell is not
 copied into it.
+
+## Drawer expiry
+
+MemPalace keeps every drawer unless you ask it not to. To let old text age out
+of search, set a lifetime in days in `config.json`:
+
+```json
+{
+  "expiry": {
+    "mined_days": 180,
+    "wings": { "scratch": 30, "decisions": null }
+  }
+}
+```
+
+The most specific rule wins:
+
+1. a drawer's own `expires_at`, set by `ttl_days` on `mempalace_add_drawer`;
+2. its wing's entry in `expiry.wings` (`null` or `0` keeps that wing for good);
+3. `expiry.mined_days`, for text the miners, save hooks and sweeper captured.
+   Diaries, `add_drawer` notes, source-adapter drawers and mined drawers whose
+   text you replaced are not covered.
+
+A lifetime counts from when the drawer was filed (`filed_at`), not from when
+the text was written, so an old transcript mined today gets its full time. The
+settings are applied when drawers are read: changing one takes effect at once,
+for drawers already filed too.
+
+Expired drawers are left out of search, drawer listings, diary reads, duplicate
+checks and wake-up. They stay on disk, in the counts `mempalace status` shows
+and in exports, and `mempalace_get_drawer` still returns one by id. Search with
+`--include-expired` (`include_expired` over MCP) to see them.
+
+To delete them, run [`mempalace purge-expired`](/reference/cli#mempalace-purge-expired).
+Expiry covers drawers only; knowledge-graph facts keep their own
+`valid_from` / `valid_to`.
 
 ## Embedding models and devices
 

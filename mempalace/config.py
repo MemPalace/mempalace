@@ -986,6 +986,12 @@ class MempalaceConfig:
         return hooks.get("auto_save", True)
 
     @property
+    def expiry(self) -> dict:
+        """The raw ``expiry`` settings (see :mod:`mempalace.expiry`); empty when unset."""
+        value = self._file_config.get("expiry")
+        return value if isinstance(value, dict) else {}
+
+    @property
     def convo_spellcheck(self):
         """Whether the conversation miner spell-corrects user turns. Off by default.
 

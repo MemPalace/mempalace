@@ -195,15 +195,13 @@ def _scaled_pool_limits(limits: tuple, scale: int) -> tuple:
     )
 
 
-def _pool_left_results_short(
-    hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped=0
-) -> bool:
-    """Whether folded copies or skipped bookkeeping rows left the page short
+def _pool_left_results_short(hits, n_results, candidates_fetched, pool_size, skipped=0) -> bool:
+    """Whether folded copies or skipped rows (bookkeeping, expired) left the page short
     while the pool came back full, so more candidates exist."""
     return (
         len(hits) < n_results
         and candidates_fetched >= pool_size
-        and (bookkeeping_dropped > 0 or any(hit.get("also_in") for hit in hits))
+        and (skipped > 0 or any(hit.get("also_in") for hit in hits))
     )
 
 
@@ -220,15 +218,14 @@ def _lexical_only_search(
     before_dt,
     date_window_active: bool,
     n_results: int,
+    expiry: Expiry,
 ) -> dict:
     """Run FTS5/BM25 lexical search directly without loading the embedder or vector matrix."""
     where = build_where_filter(wing, room, source_file, col=drawers_col)
     pool_size = max(n_results * 3, n_results) if date_window_active else n_results
     try:
-        lex = drawers_col.lexical_search(
-            query=query,
-            n_results=pool_size,
-            where=where or None,
+        raw_hits, fetched = _live_lexical_hits(
+            drawers_col, query=query, n_results=pool_size, where=where, expiry=expiry
         )
     except UnsupportedCapabilityError:
         return _search_error_result(
@@ -238,7 +235,6 @@ def _lexical_only_search(
                 "Use candidate_strategy='vector' or select a backend that supports lexical search."
             ),
         )
-    raw_hits = getattr(lex, "hits", []) or []
     hits = []
     for hit in raw_hits:
         meta = hit.metadata if isinstance(getattr(hit, "metadata", None), dict) else {}
@@ -258,6 +254,7 @@ def _lexical_only_search(
                 "source_file": Path(full_source).name if full_source else "?",
                 "source_path": full_source,
                 **_result_date_fields(meta),
+                **expiry.result_fields(meta),
                 "bm25_score": round(float(getattr(hit, "score", 0.0) or 0.0), 3),
                 "similarity": None,
                 "match_type": "fts5",
@@ -274,7 +271,7 @@ def _lexical_only_search(
         since=since,
         before=before,
         hits=hits,
-        candidates_fetched=len(raw_hits),
+        candidates_fetched=fetched,
         pool_size=pool_size,
         date_window_active=date_window_active,
     )
@@ -299,6 +296,7 @@ def search_memories(
     _pool_scale: int = 1,
     include_media: bool = False,
     query_task: str = "search",
+    include_expired: bool = False,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -361,11 +359,15 @@ def search_memories(
             ``MEMPAL_LANG`` or ``config.json["lang"]``. Palaces without an
             explicit language skip filtering entirely, preserving pre-PR
             byte-identical scoring.
+        include_expired: Also return drawers past their expiry, marked
+            ``expired: True``. They are left out by default (see
+            :mod:`mempalace.expiry`).
     """
     # Validate the strategy eagerly so invalid values fail the same way
     # regardless of whether the call routes through the vector path or
     # the BM25-only fallback below.
     _validate_candidate_strategy(candidate_strategy)
+    expiry = Expiry.load(include_expired=include_expired)
 
     if include_media or query_task != "search":
         if candidate_strategy == "lexical":
@@ -391,6 +393,7 @@ def search_memories(
             before=before,
             max_distance=max_distance,
             collection_name=collection_name,
+            expiry=expiry,
         )
 
     # Resolve stop words once up-front so every BM25 site (the vector path's
@@ -410,6 +413,7 @@ def search_memories(
         collection_name=collection_name,
         source_file=source_file,
         stop_words=stop_words,
+        expiry=expiry,
     )
     if short_circuit is not None:
         return short_circuit
@@ -435,6 +439,7 @@ def search_memories(
             since_dt=since_dt,
             before_dt=before_dt,
             stop_words=stop_words,
+            expiry=expiry,
         )
         result["vector_disabled"] = True
         result["vector_disabled_reason"] = str(e)
@@ -456,6 +461,7 @@ def search_memories(
             before_dt=before_dt,
             date_window_active=date_window_active,
             n_results=n_results,
+            expiry=expiry,
         )
 
     metric = _metric_for_collection(drawers_col)
@@ -513,7 +519,7 @@ def search_memories(
     # Every candidate the vector path measured, kept or dropped, so union
     # mode neither re-admits nor re-counts a drawer this loop already gated.
     measured: dict = {}
-    bookkeeping_dropped = 0
+    skipped = 0
     drawer_docs = _first_or_empty(drawer_results, "documents")
     stored_drawer_ids = _aligned_query_ids(drawer_results, len(drawer_docs))
     for stored_drawer_id, doc, meta, dist in zip(
@@ -526,8 +532,8 @@ def search_memories(
         doc = doc or ""
         if stored_drawer_id:
             measured[stored_drawer_id] = dist
-        if is_bookkeeping(meta, stored_drawer_id):
-            bookkeeping_dropped += 1
+        if is_bookkeeping(meta, stored_drawer_id) or expiry.hides(meta):
+            skipped += 1
             continue
         gate = _candidate_out_of_scope(dist, meta, max_distance, since_dt, before_dt, metric)
         if gate == "distance":
@@ -559,6 +565,7 @@ def search_memories(
             "source_file": Path(source).name if source else "?",
             "source_path": source,
             **_result_date_fields(meta),
+            **expiry.result_fields(meta),
             # Similarity is the raw vector score. Closet boost ranks via
             # effective_distance but must not inflate the advertised score.
             "similarity": round(_distance_to_similarity(dist, metric), 3),
@@ -582,7 +589,7 @@ def search_memories(
     scored.sort(key=lambda h: h["_sort_key"])
     hits = scored[:pre_enrichment_limit]
 
-    hits = _enrich_closet_hits(hits, drawers_col)
+    hits = _enrich_closet_hits(hits, drawers_col, expiry)
 
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K
@@ -606,6 +613,7 @@ def search_memories(
         before_dt=before_dt,
         stats=stats,
         known_distances=measured,
+        expiry=expiry,
     )
     if strategy_error:
         return strategy_error
@@ -625,9 +633,7 @@ def search_memories(
         stats=stats,
         distance_metric=metric,
     )
-    if _pool_left_results_short(
-        hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped
-    ):
+    if _pool_left_results_short(hits, n_results, candidates_fetched, pool_size, skipped):
         if _pool_scale < _MAX_POOL_SCALE and pool_size < _MAX_FOLD_POOL:
             return search_memories(
                 query,
@@ -644,6 +650,7 @@ def search_memories(
                 collection_name=collection_name,
                 lang=lang,
                 _pool_scale=_pool_scale * 4,
+                include_expired=include_expired,
             )
         envelope["distinct_results_truncated"] = True
     return envelope

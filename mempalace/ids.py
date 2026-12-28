@@ -119,6 +119,15 @@ def make_convo_sentinel_id(source_file: str, extract_mode: str) -> str:
     return f"_reg_{_delimited_sha256((source_file, extract_mode), _HASH_TRUNC_DRAWER)}"
 
 
+def make_expired_marker_id(*scope: object) -> str:
+    """ID of the row ``purge-expired`` leaves so a source is not mined again.
+
+    ``scope`` names what was purged (producer, mode, wing, source). The
+    ``sentinel_`` prefix marks it as bookkeeping (``is_bookkeeping``).
+    """
+    return f"sentinel_expired_{_delimited_sha256(('expired', *scope), _HASH_TRUNC_DRAWER)}"
+
+
 def make_exchange_drawer_id(
     wing: str, room: str, source_file: str, filed_at: str, content: str
 ) -> str:

@@ -332,8 +332,28 @@ def main():
         help="Actually delete drawers (overrides --dry-run; requires --wing or a project root)",
     )
 
-    # search
+    # purge-expired
     add_cli_write_routing_flags(p_sync)
+    p_purge = sub.add_parser(
+        "purge-expired",
+        help="Delete drawers past their expiry (previews unless --apply is given)",
+    )
+    p_purge.add_argument("--wing", default=None, help="Limit to one wing")
+    p_purge.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=True,
+        help="Preview only (default)",
+    )
+    p_purge.add_argument(
+        "--apply",
+        dest="dry_run",
+        action="store_false",
+        help="Actually delete the expired drawers",
+    )
+
+    # search
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument(
@@ -378,6 +398,11 @@ def main():
         "--before",
         default=None,
         help="Only drawers filed strictly before this ISO date/datetime (exclusive)",
+    )
+    p_search.add_argument(
+        "--include-expired",
+        action="store_true",
+        help="Also show drawers past their expiry, which search leaves out by default",
     )
 
     # compress
@@ -1259,6 +1284,7 @@ def main():
         "search": cmd_search,
         "sweep": cmd_sweep,
         "sync": cmd_sync,
+        "purge-expired": cmd_purge_expired,
         "mcp": cmd_mcp,
         "serve": cmd_serve,
         "compress": cmd_compress,

@@ -27,6 +27,8 @@ def cmd_search(args):
         experimental["query_task"] = args.query_task
     if getattr(args, "max_distance", None) is not None:
         experimental["max_distance"] = args.max_distance
+    if getattr(args, "include_expired", False):
+        experimental["include_expired"] = True
     try:
         search(
             query=args.query,

@@ -30,6 +30,23 @@ def _result_date_fields(meta: dict) -> dict:
     }
 
 
+def _live_lexical_hits(col, *, query: str, n_results: int, where, expiry: Expiry) -> tuple:
+    """``(hits, fetched)``: a backend's lexical hits without expired drawers.
+
+    ``fetched`` counts the rows read, expired ones included. The read widens
+    while expired rows hold places a live drawer could have.
+    """
+    pool = n_results
+    while True:
+        result = col.lexical_search(query=query, n_results=pool, where=where or None)
+        rows = list(getattr(result, "hits", None) or [])
+        live = [hit for hit in rows if not expiry.hides(getattr(hit, "metadata", None) or {})]
+        full = len(rows) >= pool and pool < _MAX_FOLD_POOL
+        if len(live) == len(rows) or len(live) >= n_results or not full:
+            return live[:n_results], len(rows)
+        pool = min(pool * 4, _MAX_FOLD_POOL)
+
+
 def _window_sql_prefilters(since_dt, before_dt) -> list:
     """(operator, bound-string) pairs for the SQL date-window narrowing.
 
@@ -124,6 +141,7 @@ def _bm25_only_via_sqlite(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    expiry: Optional[Expiry] = None,
 ) -> dict:
     """BM25-only search reading drawers directly from chroma.sqlite3.
 
@@ -141,6 +159,7 @@ def _bm25_only_via_sqlite(
     ``max_candidates`` rows so we still return *something* rather than
     nothing.
     """
+    expiry = expiry or Expiry.load()
     db_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.isfile(db_path):
         return _search_error_result(
@@ -252,6 +271,10 @@ def _bm25_only_via_sqlite(
         text, meta = text or "", meta or {}
         if is_bookkeeping(meta, stored_drawer_id):
             continue
+        if expiry.hides(meta):
+            # A full page read past nothing: live matches may sit beyond it.
+            candidates_truncated = candidates_truncated or len(rows) >= max_candidates
+            continue
         if wings and meta.get("wing") not in wings:
             continue
         if room and meta.get("room") != room:
@@ -270,6 +293,7 @@ def _bm25_only_via_sqlite(
                 "source_file": Path(full_source).name if full_source else "?",
                 "source_path": full_source,
                 **_result_date_fields(meta),
+                **expiry.result_fields(meta),
                 # No vector distance available in BM25-only mode.
                 "similarity": None,
                 "distance": None,
@@ -327,6 +351,7 @@ def _merge_bm25_union_candidates(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    expiry: Optional[Expiry] = None,
 ) -> None:
     """Append top-K backend lexical candidates into ``hits`` in place.
 
@@ -355,12 +380,11 @@ def _merge_bm25_union_candidates(
     """
     stats = {} if stats is None else stats
     known_distances = known_distances or {}
+    expiry = expiry or Expiry.load()
     where = build_where_filter(wing, room, source_file, col=drawers_col)
     try:
-        lexical = drawers_col.lexical_search(
-            query=query,
-            n_results=n_results * 3,
-            where=where or None,
+        lexical_hits, _ = _live_lexical_hits(
+            drawers_col, query=query, n_results=n_results * 3, where=where, expiry=expiry
         )
     except UnsupportedCapabilityError:
         raise
@@ -370,7 +394,7 @@ def _merge_bm25_union_candidates(
         return
 
     metric = _metric_for_collection(drawers_col)
-    unmeasured = [hit for hit in lexical.hits if hit.id not in known_distances]
+    unmeasured = [hit for hit in lexical_hits if hit.id not in known_distances]
     # Vector distances for lexical hits are always resolved when stored
     # embeddings exist: without them a BM25-recovered drawer re-enters with
     # distance=None and is scored on BM25 alone, making union results depend
@@ -381,7 +405,7 @@ def _merge_bm25_union_candidates(
     )
 
     bm25_extra = []
-    for hit in lexical.hits:
+    for hit in lexical_hits:
         meta = hit.metadata or {}
         if is_bookkeeping(meta, hit.id):
             continue
@@ -412,6 +436,7 @@ def _merge_bm25_union_candidates(
             "source_file": Path(full_source).name if full_source else "?",
             "source_path": full_source,
             **_result_date_fields(meta),
+            **expiry.result_fields(meta),
             "similarity": (
                 None if distance is None else round(_distance_to_similarity(distance, metric), 3)
             ),

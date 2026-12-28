@@ -370,6 +370,11 @@ TOOLS = {
                     "enum": ["search", "code"],
                     "description": "EmbeddingGemma 2 task prompt: general search (default) or native code retrieval.",
                 },
+                "include_expired": {
+                    "type": "boolean",
+                    "x-mempalace-strict": True,
+                    "description": "Also return drawers past their expiry, marked expired (default false).",
+                },
                 "context": {
                     "type": "string",
                     "description": "Background context for the search (optional). NOT used for embedding — only for future re-ranking.",
@@ -410,6 +415,10 @@ TOOLS = {
                 },
                 "source_file": {"type": "string", "description": "Where this came from (optional)"},
                 "added_by": {"type": "string", "description": "Who is filing this (default: mcp)"},
+                "ttl_days": {
+                    "type": "number",
+                    "description": "Expire this drawer that many days after filing (optional; default: keep). Expired drawers are left out of search and listings.",
+                },
                 "created_by": {
                     "type": "string",
                     "description": "Alias for 'added_by' (artifact_put's spelling). 'added_by' wins if both are given.",

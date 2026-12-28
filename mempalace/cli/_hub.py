@@ -24,6 +24,8 @@ _HUB_SEARCH_MAX_RESULTS = 100
 
 def _search_args_forwardable(args) -> bool:
     """Return whether ``mempalace_search`` preserves this CLI search exactly."""
+    if getattr(args, "include_expired", False):
+        return False
     if getattr(args, "include_media", False) or getattr(args, "query_task", "search") != "search":
         return False
     if not 1 <= args.results <= _HUB_SEARCH_MAX_RESULTS:

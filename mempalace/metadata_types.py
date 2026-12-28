@@ -27,7 +27,7 @@ INT_FIELDS = frozenset(
 )
 FLOAT_FIELDS = frozenset({"source_mtime", "compression_ratio"})
 BOOL_FIELDS = frozenset({"is_sentinel"})
-TIMESTAMP_FIELDS = frozenset({"filed_at", "created_at"})
+TIMESTAMP_FIELDS = frozenset({"filed_at", "created_at", "expires_at"})
 
 _INT_TEXT = re.compile(r"[+-]?[0-9]+")
 _FLOAT_TEXT = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")

@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Drawers can expire.** Set a lifetime for mined text (`expiry.mined_days`)
+  or for a wing (`expiry.wings`) in `config.json`, or for one drawer with
+  `ttl_days` on `mempalace_add_drawer`. Expired drawers are left out of search,
+  listings and wake-up unless asked for (`--include-expired`,
+  `include_expired`), and `mempalace purge-expired --apply` deletes them without
+  the next mine filing them again. Nothing expires by default.
+  ([#3091](https://github.com/MemPalace/mempalace/issues/3091))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

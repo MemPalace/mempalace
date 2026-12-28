@@ -71,6 +71,7 @@ Semantic search. Returns verbatim drawer content with similarity scores.
 | `since` | string | No | Include drawers filed on or after this ISO date/datetime |
 | `before` | string | No | Include drawers filed strictly before this ISO date/datetime |
 | `max_distance` | number | No | Distance cutoff on the cosine scale (0 = identical, 2 = opposite), applied the same way whatever metric the palace uses. Default: no cutoff |
+| `include_expired` | boolean | No | Also return drawers past their [expiry](/guide/configuration#drawer-expiry), marked `expired: true` (default: false) |
 
 **Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity }] }`
 
@@ -132,6 +133,7 @@ File verbatim content into the palace. Identical content (same deterministic dra
 | `content` | string | **Yes** | Verbatim content to store |
 | `source_file` | string | No | Where this came from |
 | `added_by` | string | No | Who is filing (default: "mcp") |
+| `ttl_days` | number | No | Expire this drawer that many days after filing (default: keep). Filing the same text after it expired files it again |
 | `created_by` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 | `from_agent` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 
