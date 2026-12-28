@@ -135,6 +135,27 @@ def test_slugify_room():
     assert slugify_room("..odd..") == "odd"
 
 
+@pytest.mark.parametrize(
+    ("name", "slug"),
+    [
+        ("Процесс релиза", "процесс-релиза"),
+        ("База_данных API v1.2", "база-данных-api-v1.2"),
+        ("数据库 设计", "数据库-设计"),
+        ("API接口", "api接口"),
+        ("И\u0306од", "йод"),
+        ("ø", "ø"),
+        ("🎉", ""),
+        ("д" * 59 + " отчёт", "д" * 59),
+        # Stored rooms carry these slugs.
+        ("Café menu", "caf-menu"),
+        ("Réunion à Paris", "r-union-paris"),
+        ("Mühasibatlıq şöbəsi", "m-hasibatl-q-b-si"),
+    ],
+)
+def test_slugify_room_keeps_the_letters_of_other_scripts(name, slug):
+    assert slugify_room(name) == slug
+
+
 def test_room_set_round_trip_and_validation(tmp_path):
     cfg = MempalaceConfig(palace_path=str(tmp_path))
     rs = RoomSet(wing="w", rooms=[RoomSpec("releases", "Release work", ["tag"])])
@@ -245,6 +266,24 @@ def test_snap_to_existing_never_collapses_two_rooms_onto_one_name():
     assert renames == [("release-3-6-0", "release-3.6.0")]
     assert rs.names() == ["release-3.6.0", "release_3_6_0", "x"]
     RoomSet.from_dict(rs.to_dict())  # still a valid, unique set
+
+
+def test_propose_rooms_keeps_rooms_in_other_scripts_apart():
+    provider = FakeProvider(
+        json.dumps(
+            {
+                "rooms": [
+                    {"name": name, "description": "d"}
+                    for name in ("Релизы", "База API", "Документы API", "API")
+                ],
+                "assignments": [{"excerpt": 1, "room": "Документы API"}],
+            }
+        )
+    )
+    samples = sample_drawers(FakeCollection(_rows()), "w", n=1)
+    rs = propose_rooms("w", samples, provider, existing=["Дневник", "База_API", "日记 API"])
+    assert rs.names() == ["релизы", "База_API", "документы-api", "api"]
+    assert [len(r.exemplars) for r in rs.rooms] == [0, 0, 1, 0]
 
 
 def test_propose_rooms_rejects_empty_or_garbage():

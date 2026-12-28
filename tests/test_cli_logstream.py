@@ -199,6 +199,22 @@ class TestLogstreamCli:
 
 
 class TestTaskCli:
+    @pytest.mark.parametrize(
+        ("project", "stream"),
+        [
+            ("Бухгалтерия", "project/бухгалтерия"),
+            ("Сайт клиента", "project/сайт_клиента"),
+            ("倉庫 API", "project/倉庫_api"),
+            ("Café", "project/caf"),
+            ("🎉", "project/project"),
+        ],
+    )
+    def test_create_gives_each_project_its_own_stream(self, palace_path, capsys, project, stream):
+        cmd_task(_task_create_args(palace_path, project=project))
+        capsys.readouterr()
+        cmd_logstream(_list_args(palace_path, stream=stream))
+        assert len(json.loads(capsys.readouterr().out)["events"]) == 1
+
     def test_create_posts_canonical_request_and_prints_pasteable_handoff(self, palace_path, capsys):
         cmd_task(_task_create_args(palace_path))
 
