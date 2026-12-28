@@ -87,6 +87,8 @@ _EXPLICIT_BACKEND_ENV = "MEMPALACE_BACKEND_EXPLICIT"
 # (e.g., new noise-stripping rules). `file_already_mined` treats drawers with
 # a missing or stale `normalize_version` as "not mined", so the next mine pass
 # silently rebuilds them — users don't need to manually erase + re-mine.
+# For a parser change that only affects conversations, bump both versions in
+# ``CHUNKER_VERSIONS`` instead, so that project files are not re-mined.
 #
 # v2 (2026-04): introduced strip_noise() for Claude Code JSONL; previous
 #               drawers stored system tags / hook chrome verbatim.
@@ -111,14 +113,17 @@ NORMALIZE_VERSION = 3
 # v3 (2026-12): paragraphs keep the indentation of their first line. Sessions
 #               with one or two prompts lost it at every paragraph. A slice of
 #               a long blank run is no longer filed as a drawer of its own.
-CONVO_CHUNKER_VERSION = 3
+# v4 (2026-12): not a chunker change. The ChatGPT parser skipped the words of
+#               voice turns, so conversation files are read once more.
+CONVO_CHUNKER_VERSION = 4
 
 # Revision of ``general_extractor.extract_memories``, stamped on general-mode
 # convo rows as ``general_extractor_version`` under the same rule.
 #
 # v2 (2026-10): paragraphs that match no marker, or are under 20 characters,
 #               are kept as ``general`` instead of dropped.
-GENERAL_EXTRACTOR_VERSION = 2
+# v3 (2026-12): same reason as ``CONVO_CHUNKER_VERSION`` v4.
+GENERAL_EXTRACTOR_VERSION = 3
 
 # Per-mode chunker stamp: extract_mode -> (metadata key, current revision).
 CHUNKER_VERSIONS = {

@@ -5,11 +5,14 @@ mine re-files all of them. Drawers whose text comes out the same keep the
 vector already stored, so that pass costs reads, not embeddings.
 """
 
+import json
+
 import pytest
 
 import mempalace.backends.embedding_wrapper as embedding_wrapper
 import mempalace.embedding as embedding_mod
 from mempalace.palace import (
+    CHUNKER_VERSIONS,
     NORMALIZE_VERSION,
     _reusable_vector,
     file_already_mined,
@@ -135,6 +138,90 @@ def test_reused_vector_still_drops_a_key_the_new_metadata_lacks(tmp_path, embedd
     assert embedded == []
     for _, meta, _ in _palace_rows(palace).values():
         assert "stale_key" not in meta
+
+
+def _chatgpt_conversation(turns):
+    mapping = {"root": {"parent": None, "message": None, "children": ["0"]}}
+    for i, (role, text, spoken) in enumerate(turns):
+        part = {"content_type": "audio_transcription", "text": text} if spoken else text
+        mapping[str(i)] = {
+            "parent": str(i - 1) if i else "root",
+            "children": [str(i + 1)] if i + 1 < len(turns) else [],
+            "message": {"author": {"role": role}, "content": {"parts": [part]}},
+        }
+    return {"mapping": mapping}
+
+
+@pytest.mark.parametrize(
+    "extract_mode, version_key, filed_version",
+    [("exchange", "convo_chunker_version", 3), ("general", "general_extractor_version", 2)],
+)
+def test_next_mine_adds_voice_text_missing_from_an_export_mined_before(
+    tmp_path, embedded, monkeypatch, extract_mode, version_key, filed_version
+):
+    from mempalace import convo_miner, normalize
+    from mempalace.searcher import search_memories
+
+    typed = [
+        ("user", "Please write the garage code down.", False),
+        ("assistant", "The garage code is stored in the safe.", False),
+    ]
+    spoken = [
+        ("user", "Where is the spare key kept?", True),
+        ("assistant", "Under the blue flower pot.", True),
+    ]
+    only_spoken = [
+        ("user", "When is the wedding?", True),
+        ("assistant", "On the ninth of June.", True),
+    ]
+    src = (tmp_path / "chats").resolve()
+    src.mkdir()
+    export = [_chatgpt_conversation(typed + spoken), _chatgpt_conversation(only_spoken)]
+    (src / "conversations.json").write_text(json.dumps(export), encoding="utf-8")
+    palace = str(tmp_path / "palace")
+
+    def mine():
+        convo_miner.mine_convos(str(src), palace, wing="chats", extract_mode=extract_mode)
+
+    def texts():
+        rows = _palace_rows(palace).values()
+        return sorted(doc for doc, meta, _ in rows if meta["ingest_mode"] == "convos")
+
+    parse = normalize._chatgpt_messages
+
+    def parse_without_voice(path):
+        for node in path:
+            for part in (node.get("message") or {}).get("content", {}).get("parts", []):
+                if isinstance(part, dict):
+                    part["content_type"] = "unread"
+        return parse(path)
+
+    with monkeypatch.context() as filed:
+        filed.setitem(CHUNKER_VERSIONS, extract_mode, (version_key, filed_version))
+        with monkeypatch.context() as old_parser:
+            old_parser.setattr(normalize, "_chatgpt_messages", parse_without_voice)
+            mine()
+        before = texts()
+        assert len(before) == 1 and "garage code" in before[0]
+        # The parser fix alone does not reach a file that counts as mined.
+        mine()
+        assert texts() == before
+
+    embedded.clear()
+    mine()
+
+    after = texts()
+    assert before[0] in after
+    assert len(after) == len(set(after)) == len(before) + len(embedded)
+    for words in ("Under the blue flower pot.", "On the ninth of June."):
+        assert sum(words in text for text in after) == 1
+        assert words in search_memories(words, palace, n_results=1)["results"][0]["text"]
+
+    rows = _palace_rows(palace)
+    embedded.clear()
+    mine()
+    assert embedded == []
+    assert _palace_rows(palace).keys() == rows.keys()
 
 
 def _paragraphs(texts):
