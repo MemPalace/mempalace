@@ -185,3 +185,11 @@ def assert_where_filters_conform(backend, col, *, embedding=None, missing_key_ma
     for where, expected in cases:
         got = set(col.get(where=where).ids)
         assert got == expected, f"where={where!r}: got {sorted(got)}, want {sorted(expected)}"
+
+    # A missing or empty selector must never turn into a collection-wide delete.
+    import pytest
+
+    for kwargs in ({}, {"where": {}}):
+        with pytest.raises(ValueError):
+            col.delete(**kwargs)
+        assert set(col.get().ids) == set(add_kwargs["ids"])

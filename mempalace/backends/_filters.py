@@ -24,6 +24,12 @@ SUPPORTED_OPERATORS = frozenset(
 )
 
 
+def require_delete_selector(ids: Optional[list[str]], where: Optional[dict]) -> None:
+    """An omitted selector must not fall through to a match-all read."""
+    if ids is None and not where:
+        raise ValueError("delete requires either ids= or a non-empty where=")
+
+
 def validate_where(where: Optional[dict]) -> None:
     """Raise ``UnsupportedFilterError`` for any unknown operator in ``where``.
 
