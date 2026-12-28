@@ -410,6 +410,28 @@ def test_format_tool_result_write_omitted():
     assert result == ""
 
 
+def test_format_tool_result_mempalace_read_tools_omitted():
+    """MemPalace's own read-tool results are palace content; mining them
+    back files copies as new drawers (#3321)."""
+    for name in (
+        "mcp__mempalace__mempalace_search",
+        "mcp__plugin_mempalace_mempalace__mempalace_get_drawer",
+        "mempalace_list_drawers",
+        "mempalace_diary_read",
+    ):
+        assert _format_tool_result('{"results": [{"text": "Tuesday"}]}', name) == ""
+
+
+def test_format_tool_result_mempalace_write_and_other_mcp_kept():
+    """Only MemPalace read tools are omitted; write results and other
+    servers' tools keep the unknown-tool handling."""
+    assert _format_tool_result("drawer filed", "mcp__mempalace__mempalace_add_drawer") == (
+        "→ drawer filed"
+    )
+    assert _format_tool_result("some output", "mcp__other__mempalace_search") == ""
+    assert _format_tool_result("some output", "mcp__other__search") == "→ some output"
+
+
 def test_format_tool_result_grep_short():
     """Short Grep output is kept."""
     content = "src/foo.py\nsrc/bar.py\nsrc/baz.py"

@@ -30,6 +30,7 @@ from typing import Optional, Tuple
 from ._source_state import SourceChangedDuringReadError
 from .fsio import read_source_text
 from .timeutil import later_timestamp
+from .tool_capabilities import TOOL_CAPABILITIES
 
 
 class UnparsedCodexTranscriptError(ValueError):
@@ -1264,6 +1265,19 @@ def _record_truncation() -> None:
     _record("synthesized_marker")
 
 
+def _is_mempalace_read_tool(tool_name: str) -> bool:
+    """True for MemPalace's own read-only MCP tools, however namespaced.
+
+    Transcripts carry names like ``mcp__mempalace__mempalace_search`` or
+    ``mcp__plugin_mempalace_mempalace__mempalace_search``; the bare tool
+    name is the segment after the last ``__``. Write/maintenance tools
+    are not matched — only results that read palace content back out.
+    """
+    bare = tool_name.rsplit("__", 1)[-1]
+    capability = TOOL_CAPABILITIES.get(bare)
+    return capability is not None and capability[0] == "read"
+
+
 def _format_tool_result(content, tool_name: str) -> str:
     """Format a tool_result based on the originating tool's type.
 
@@ -1293,8 +1307,12 @@ def _format_tool_result(content, tool_name: str) -> str:
     if not text:
         return ""
 
-    # Read/Edit/Write — omit result (content is in palace or git)
-    if tool_name in ("Read", "Edit", "Write"):
+    # Read/Edit/Write — omit result (content is in palace or git).
+    # MemPalace's own read tools — omit too: their results are palace
+    # content, and mining them back files copies as new drawers, so a
+    # deleted drawer stays searchable through the copy (#3321). The
+    # tool_use line still shows the call happened.
+    if tool_name in ("Read", "Edit", "Write") or _is_mempalace_read_tool(tool_name):
         _record("tool_result_omitted")
         return ""
 
