@@ -113,6 +113,19 @@ def test_code_task_and_date_scope(indexed_media):
     assert not filtered["results"]
 
 
+def test_media_search_reports_and_filters_trust(indexed_media):
+    palace, _, _ = indexed_media
+    found = search_memories("screenshot", palace, include_media=True)
+    assert found["results"]
+    assert all(hit["provenance"]["trust"] == "unknown" for hit in found["results"])
+
+    none_left = search_memories("screenshot", palace, include_media=True, exclude_trust=["unknown"])
+    assert not none_left.get("error"), none_left
+    assert none_left["results"] == []
+    assert none_left["filters"]["exclude_trust"] == ["unknown"]
+    assert "trust_filter_pool_truncated" not in none_left
+
+
 def test_default_search_excludes_assets_and_keeps_legacy_hit_schema(indexed_media):
     palace, _, _ = indexed_media
     found = search_memories("authentication", palace)

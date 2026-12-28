@@ -85,6 +85,7 @@ def _dispatch_stdio_request(request: dict):
 
     from ..hub_client import FORWARD_ERRORS, proxy_error_response, sent_nothing
 
+    request = stdio_client.tag(request)
     hub = _hub_proxy_target()
     if hub is None:
         return handle_request(request)

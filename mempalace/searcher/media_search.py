@@ -28,6 +28,7 @@ def search_with_media(
     before=None,
     max_distance: float = 0.0,
     collection_name=None,
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     """Merge candidates by cosine distance in one verified embedding space.
 
@@ -42,7 +43,9 @@ def search_with_media(
         _distance_to_similarity,
         _result_date_fields,
         _search_result_envelope,
+        _trust_excluded,
         build_where_filter,
+        drawer_provenance,
     )
 
     try:
@@ -60,7 +63,8 @@ def search_with_media(
             raise ValueError("n_results must be an integer between 1 and 100")
         since_dt, before_dt = parse_window(since, before)
         date_active = since_dt is not None or before_dt is not None
-        pool_size = min(5000 if date_active else 500, n_results * (100 if date_active else 4))
+        filtered = date_active or bool(exclude_trust)
+        pool_size = min(5000 if filtered else 500, n_results * (100 if filtered else 4))
         collections = []
         names = [("text", collection_name)]
         if include_media:
@@ -120,6 +124,8 @@ def search_with_media(
                     metadata.get("filed_at"), since_dt, before_dt
                 ):
                     continue
+                if _trust_excluded(metadata, exclude_trust):
+                    continue
                 path = metadata.get("source_path", metadata.get("source_file", ""))
                 hit = {
                     "result_type": result_type,
@@ -132,6 +138,7 @@ def search_with_media(
                     "distance": round(distance, 4),
                     "matched_via": "shared_vector",
                     **_result_date_fields(metadata),
+                    "provenance": drawer_provenance(metadata),
                 }
                 if result_type == "asset":
                     hit.update(
@@ -164,7 +171,11 @@ def search_with_media(
             candidates_fetched=fetched,
             pool_size=pool_size,
             date_window_active=date_active and pool_full,
+            exclude_trust=exclude_trust,
         )
+        if not pool_full:
+            # ``fetched`` sums the collections, so it can pass one pool's size.
+            result.pop("trust_filter_pool_truncated", None)
         result["ranking"] = "shared_cosine"
         result["query_task"] = query_task
         return result

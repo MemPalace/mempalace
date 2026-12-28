@@ -71,8 +71,27 @@ Semantic search. Returns verbatim drawer content with similarity scores.
 | `since` | string | No | Include drawers filed on or after this ISO date/datetime |
 | `before` | string | No | Include drawers filed strictly before this ISO date/datetime |
 | `max_distance` | number | No | Distance cutoff on the cosine scale (0 = identical, 2 = opposite), applied the same way whatever metric the palace uses. Default: no cutoff |
+| `exclude_trust` | string[] | No | Leave out drawers with these trust levels: `agent`, `mined`, `unknown` |
 
-**Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity }] }`
+**Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity, provenance }] }`
+
+`provenance` is `{ trust, written_via, client }`:
+
+| `trust` | Meaning |
+|---------|---------|
+| `agent` | An agent stored the text through a write tool |
+| `mined` | A miner or a save hook copied the text from a file or transcript |
+| `unknown` | Filed before trust was recorded, and nothing in the drawer settles it |
+
+The server sets `trust` and `written_via` (`mcp`, `hook`, `miner` or `api`) from
+the path the write took. No tool argument can set them. `client` is the name the
+MCP client gave for itself, so it can say anything: use it for attribution, not
+as proof. `mined` says where the text came from, not that it is safe or correct.
+
+`exclude_trust: ["agent"]` keeps `unknown` drawers. To leave those out as well,
+pass `["agent", "unknown"]`. The filter runs after retrieval, over a wider pool of
+candidates; `trust_filter_pool_truncated: true` means the pool was full and more
+matches may exist.
 
 When `max_distance` drops results, the response says how many in
 `filtered_by_max_distance`. With `candidate_strategy: "union"`, a lexical-only

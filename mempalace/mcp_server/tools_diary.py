@@ -97,6 +97,7 @@ def tool_diary_write(
             "agent": agent_name,
             "filed_at": filed_at,
             "date": now.strftime("%Y-%m-%d"),
+            **write_stamp(),
         }
         chunk_size = _config.chunk_size
         if len(entry) <= chunk_size:
@@ -223,6 +224,7 @@ def _sqlite_diary_read(agent_name: str, last_n: int, wing: str):
                     "timestamp": meta.get("filed_at", ""),
                     "topic": meta.get("topic", ""),
                     "content": doc,
+                    "provenance": drawer_provenance(meta),
                 }
             )
         return _diary_read_response(agent_name, entries, total)
@@ -300,6 +302,7 @@ def tool_diary_read(agent_name: str, last_n: int = 10, wing: str = ""):
                         "timestamp": meta.get("filed_at", ""),
                         "topic": meta.get("topic", ""),
                         "content": doc,
+                        "provenance": drawer_provenance(meta),
                     }
                 )
 

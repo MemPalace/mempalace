@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Drawers record who wrote them, and search can leave out what agents
+  wrote.** `add_drawer`, `update_drawer` (when it changes the text),
+  `checkpoint` and `diary_write` store a trust level (`agent` or `mined`), the
+  channel the write arrived on, and the name the MCP client gave in
+  `initialize`. The server sets the first two from the code path that ran, so
+  no argument can change them; the client name is self-asserted and is for
+  attribution only. Search results, diary entries and exports show them as
+  `provenance`. `mempalace_search` takes `exclude_trust`, for example
+  `["agent"]`. Drawers filed before this release are reported as `mined` when
+  a miner's own metadata shows it and as `unknown` otherwise, and `unknown`
+  drawers stay in results unless you exclude them too. Nothing is migrated or
+  re-embedded. Part of
+  [#3090](https://github.com/MemPalace/mempalace/issues/3090).
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

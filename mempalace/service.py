@@ -524,18 +524,21 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
     _apply_backend(payload.get("backend"))
 
     from .mcp_server import tool_diary_write
+    from .write_provenance import CHANNEL_HOOK, writing_via
 
-    result = tool_diary_write(
-        agent_name=payload.get("agent_name") or "mempalace",
-        entry=payload.get("entry") or "",
-        topic=payload.get("topic") or "general",
-        wing=payload.get("wing") or "",
-        **(
-            {"idempotency_key": payload["idempotency_key"]}
-            if payload.get("idempotency_key")
-            else {}
-        ),
-    )
+    # Only the save hooks queue this kind; an agent's diary write is an mcp_tool.
+    with writing_via(CHANNEL_HOOK):
+        result = tool_diary_write(
+            agent_name=payload.get("agent_name") or "mempalace",
+            entry=payload.get("entry") or "",
+            topic=payload.get("topic") or "general",
+            wing=payload.get("wing") or "",
+            **(
+                {"idempotency_key": payload["idempotency_key"]}
+                if payload.get("idempotency_key")
+                else {}
+            ),
+        )
     if not isinstance(result, dict):
         return {"success": False, "error": "Malformed diary write result", "exit_code": 1}
     result = dict(result)
@@ -599,7 +602,8 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     local call would have. Such a call is not ``internal``: the client sees
     what it would have seen locally, not the daemon's fuller error text.
     """
-    from .daemon_forward import MCP_ERROR_KEY, MCP_REPLY_FLAG, MCP_RESULT_KEY
+    from .daemon_forward import MCP_CLIENT_KEY, MCP_ERROR_KEY, MCP_REPLY_FLAG, MCP_RESULT_KEY
+    from .write_provenance import CLIENT_INFO_META_KEY
 
     reply_as_mcp = bool(payload.get(MCP_REPLY_FLAG))
     name = payload.get("name")
@@ -624,9 +628,13 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
     if name not in mcp_server.TOOLS:
         return {"success": False, "error": f"unknown MCP tool: {name}", "exit_code": 2}
-    refusal, result = mcp_server.call_tool(
-        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=not reply_as_mcp
-    )
+    params = {
+        "name": name,
+        "arguments": arguments,
+    }
+    if payload.get(MCP_CLIENT_KEY):
+        params["_meta"] = {CLIENT_INFO_META_KEY: {"name": payload[MCP_CLIENT_KEY]}}
+    refusal, result = mcp_server.call_tool("daemon-mcp-tool", params, internal=not reply_as_mcp)
     if refusal is not None:
         out = _daemon_result_from_mcp_refusal(refusal["error"])
         if reply_as_mcp:

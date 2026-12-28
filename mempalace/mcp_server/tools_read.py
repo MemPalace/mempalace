@@ -625,6 +625,7 @@ def tool_search(
     cli_compatible: bool = False,
     include_media: bool = False,
     query_task: str = "search",
+    exclude_trust: list = None,
 ):
     limit = max(1, min(limit, _MAX_RESULTS))
     try:
@@ -638,11 +639,13 @@ def tool_search(
     # types and enums are checked against the schema at dispatch.
     if cli_compatible and (include_media or query_task != "search"):
         return {"error": "cli_compatible cannot be combined with media/code task search"}
-    experimental = {
+    # Passed only when set, so a plain search keeps its historical call.
+    optional = {
         name: value
         for name, value, default in (
             ("include_media", include_media, False),
             ("query_task", query_task, "search"),
+            ("exclude_trust", exclude_trust or None, None),
         )
         if value != default
     }
@@ -661,6 +664,8 @@ def tool_search(
             unsupported_controls.append("min_similarity")
         if context is not None:
             unsupported_controls.append("context")
+        if exclude_trust:
+            unsupported_controls.append("exclude_trust")
         if unsupported_controls:
             return {
                 "error": "cli-compatible search does not support " + ", ".join(unsupported_controls)
@@ -740,7 +745,7 @@ def tool_search(
         vector_disabled=_vector_disabled,
         candidate_strategy=candidate_strategy,
         collection_name=_config.collection_name,
-        **experimental,
+        **optional,
     )
     if _is_transient_index_error(result):
         # Post-bulk-write HNSW flush window: drop caches, give
@@ -762,7 +767,7 @@ def tool_search(
             vector_disabled=_vector_disabled,
             candidate_strategy=candidate_strategy,
             collection_name=_config.collection_name,
-            **experimental,
+            **optional,
         )
         if not _is_transient_index_error(result):
             result["index_recovered"] = True

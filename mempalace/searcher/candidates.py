@@ -54,6 +54,11 @@ def _candidate_pool_limits(
     return widened, widened
 
 
+def _trust_excluded(meta, exclude_trust: frozenset) -> bool:
+    """Whether an ``exclude_trust`` filter leaves this drawer out."""
+    return bool(exclude_trust) and drawer_trust(meta) in exclude_trust
+
+
 def _source_chunk_index(metadata, fallback: int) -> int:
     if isinstance(metadata, dict):
         chunk_index = metadata.get("chunk_index", fallback)
@@ -62,17 +67,25 @@ def _source_chunk_index(metadata, fallback: int) -> int:
     return chunk_index if isinstance(chunk_index, int) else fallback
 
 
-def _ordered_source_chunks(source_drawers) -> list:
+def _ordered_source_chunks(source_drawers, exclude_trust: frozenset = frozenset()) -> list:
     docs = list(getattr(source_drawers, "documents", None) or [])
     metadatas = list(getattr(source_drawers, "metadatas", None) or [])
     indexed = []
     for index, (document, metadata) in enumerate(zip(docs, metadatas)):
+        if _trust_excluded(metadata, exclude_trust):
+            continue
         indexed.append((_source_chunk_index(metadata, index), document or ""))
     indexed.sort(key=lambda pair: pair[0])
     return indexed
 
 
-def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawer_id):
+def _load_source_chunks(
+    cache: dict,
+    drawers_col,
+    full_source: str,
+    parent_drawer_id,
+    exclude_trust: frozenset = frozenset(),
+):
     cache_key = (full_source, parent_drawer_id)
     if cache_key in cache:
         return cache[cache_key]
@@ -85,7 +98,7 @@ def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawe
         logger.debug("Neighbor fetch failed for %s", full_source, exc_info=True)
         cache[cache_key] = None
         return None
-    cache[cache_key] = _ordered_source_chunks(source_drawers)
+    cache[cache_key] = _ordered_source_chunks(source_drawers, exclude_trust)
     return cache[cache_key]
 
 
@@ -120,12 +133,13 @@ def _neighbor_context(indexed: list, matched: int) -> str:
     return context
 
 
-def _enrich_closet_hits(hits: list, drawers_col) -> list:
+def _enrich_closet_hits(hits: list, drawers_col, exclude_trust: frozenset = frozenset()) -> list:
     """Keep each closet hit's own drawer text and attach neighbor context.
 
     ``text`` is the matched drawer, verbatim. Chunks beside that drawer's
     own chunk index go in ``context``. Closets boost ranking; they do not
-    replace the drawer they pointed at.
+    replace the drawer they pointed at. A neighbor ``exclude_trust`` rules out
+    is left out of the context as it is out of the results.
     """
     source_cache: dict = {}
 
@@ -140,6 +154,7 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
             drawers_col,
             full_source,
             hit.get("_parent_drawer_id") or None,
+            exclude_trust,
         )
         if not indexed or len(indexed) <= 1:
             continue
@@ -268,6 +283,7 @@ def _apply_candidate_strategy(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    exclude_trust: frozenset = frozenset(),
 ) -> None:
     """Dispatch to the registered merger for ``strategy``.
 
@@ -291,6 +307,7 @@ def _apply_candidate_strategy(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            exclude_trust=exclude_trust,
         )
 
 
@@ -310,6 +327,7 @@ def _finalize_candidate_hits(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    exclude_trust: frozenset = frozenset(),
 ) -> tuple:
     try:
         _apply_candidate_strategy(
@@ -326,6 +344,7 @@ def _finalize_candidate_hits(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            exclude_trust=exclude_trust,
         )
     except UnsupportedCapabilityError:
         return [], _search_error_result(
@@ -414,13 +433,15 @@ def _search_result_envelope(
     date_window_active: bool,
     stats: dict = None,
     distance_metric: str = None,
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     """Assemble the ``search_memories`` response dict.
 
     When a date window is active and the widened candidate pool came back
     full, drawers beyond the pool never got a chance to match the window —
     ``date_filter_pool_truncated`` flags it so a thin result under a date
-    filter is never mistaken for "that's all there was". ``stats`` adds what
+    filter is never mistaken for "that's all there was", and
+    ``trust_filter_pool_truncated`` does the same for ``exclude_trust``. ``stats`` adds what
     a filter dropped (``filtered_by_max_distance``) or a candidate source
     that failed (``candidate_strategy_fallback``). ``distance_metric`` names
     the scale each hit's raw ``distance`` is on.
@@ -441,6 +462,10 @@ def _search_result_envelope(
         result["distance_metric"] = distance_metric
     if date_window_active and candidates_fetched >= pool_size:
         result["date_filter_pool_truncated"] = True
+    if exclude_trust:
+        result["filters"]["exclude_trust"] = sorted(exclude_trust)
+        if candidates_fetched >= pool_size:
+            result["trust_filter_pool_truncated"] = True
     if stats:
         result.update(stats)
     return result
@@ -459,6 +484,7 @@ def _window_and_fallback_gate(
     collection_name,
     source_file,
     stop_words: frozenset = frozenset(),
+    exclude_trust: frozenset = frozenset(),
 ):
     """Front gate for ``search_memories``: parse the window, route the fallback.
 
@@ -492,6 +518,7 @@ def _window_and_fallback_gate(
                 since_dt=since_dt,
                 before_dt=before_dt,
                 stop_words=stop_words,
+                exclude_trust=exclude_trust,
             ),
         )
     return since_dt, before_dt, active, None
@@ -541,6 +568,7 @@ def _vector_disabled_with_window(
     since_dt,
     before_dt,
     stop_words: frozenset = frozenset(),
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     """Run the BM25-only route and echo the raw window strings.
 
@@ -559,10 +587,13 @@ def _vector_disabled_with_window(
         since_dt=since_dt,
         before_dt=before_dt,
         stop_words=stop_words,
+        exclude_trust=exclude_trust,
     )
     if "filters" in result:
         result["filters"]["since"] = since
         result["filters"]["before"] = before
+        if exclude_trust:
+            result["filters"]["exclude_trust"] = sorted(exclude_trust)
     return result
 
 
@@ -578,6 +609,7 @@ def _vector_disabled_search(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     try:
         backend_name = resolve_backend_name(palace_path)
@@ -603,4 +635,5 @@ def _vector_disabled_search(
         stop_words=stop_words,
         since_dt=since_dt,
         before_dt=before_dt,
+        exclude_trust=exclude_trust,
     )

@@ -370,6 +370,17 @@ TOOLS = {
                     "enum": ["search", "code"],
                     "description": "EmbeddingGemma 2 task prompt: general search (default) or native code retrieval.",
                 },
+                "exclude_trust": {
+                    "type": "array",
+                    "x-mempalace-strict": True,
+                    "items": {"type": "string", "enum": list(TRUST_LEVELS)},
+                    "description": (
+                        "Leave out drawers with these trust levels, as shown in each result's "
+                        "'provenance'. 'agent' = written by an agent through a tool, 'mined' = "
+                        "copied from a file or transcript, 'unknown' = filed before trust was "
+                        "recorded (kept unless listed)."
+                    ),
+                },
                 "context": {
                     "type": "string",
                     "description": "Background context for the search (optional). NOT used for embedding — only for future re-ranking.",

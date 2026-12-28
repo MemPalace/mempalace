@@ -39,6 +39,7 @@ from .hub_client import (
 )
 from .stored_text import dumps_client
 from .update_awareness import cached_update_status, schedule_update_check
+from .write_provenance import stdio_client
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +309,7 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
     if not isinstance(request, dict):
         # What the full server answers it with.
         return _json_rpc_error(None, -32600, "Invalid Request")
+    request = stdio_client.tag(request)
     if _search_stays_local(request, backend):
         # The hub is fine; this one search just runs with this session's settings.
         try:

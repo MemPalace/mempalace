@@ -1308,6 +1308,7 @@ def _diary_write_locked(tool_diary_write, **kwargs) -> dict:
     """
     from . import mcp_server as mcp
     from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .write_provenance import CHANNEL_HOOK, writing_via
 
     already_owned = mcp._MCP_WRITER_LOCK_CM is not None
     acquired, reason = mcp._acquire_mcp_writer_lock()
@@ -1320,7 +1321,8 @@ def _diary_write_locked(tool_diary_write, **kwargs) -> dict:
             }
         return {"success": False, "error": reason}
     try:
-        result = tool_diary_write(**kwargs)
+        with writing_via(CHANNEL_HOOK):
+            result = tool_diary_write(**kwargs)
     finally:
         if not already_owned:
             mcp._release_mcp_writer_lock()

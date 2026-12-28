@@ -59,6 +59,12 @@ from .tool_capabilities import (  # noqa: E402
     TOOL_CAPABILITIES,
 )
 from .version import __version__  # noqa: E402
+from .write_provenance import (  # noqa: E402
+    CHANNEL_MCP,
+    request_client,
+    stdio_client,
+    writing_via,
+)
 
 # Drawer tools name the writer 'added_by'; the shared-brain rules used to say
 # 'from_agent/created_by' (the event and artifact spellings). Declared here
@@ -1004,7 +1010,10 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
         try:
             handler = LIGHT_TOOLS[tool_name]["handler"]
-            with srv._write_stall_watch(underlying_name):
+            with (
+                srv._write_stall_watch(underlying_name),
+                writing_via(CHANNEL_MCP, request_client(params)),
+            ):
                 result = handler(arguments)
             return {
                 "jsonrpc": "2.0",
@@ -1085,6 +1094,14 @@ def _alias_args_for_handler(handler, params: Dict[str, Any]) -> Dict[str, Any]:
     return _alias_args_for_names(names, params, has_var_keyword=has_var_keyword)
 
 
+def _underlying_params(underlying: str, arguments: Dict[str, Any], original) -> Dict[str, Any]:
+    """tools/call params for the core tool, keeping the caller's ``_meta``."""
+    params = {"name": underlying, "arguments": arguments}
+    if isinstance(original, dict) and "_meta" in original:
+        params["_meta"] = original["_meta"]
+    return params
+
+
 def _rewrite_tools_call_for_hub(request: Dict[str, Any], *, read_lock=nullcontext):
     """Translate palace_* tools/call into the underlying mempalace_* JSON-RPC."""
     params = request.get("params") or {}
@@ -1125,7 +1142,7 @@ def _rewrite_tools_call_for_hub(request: Dict[str, Any], *, read_lock=nullcontex
         "jsonrpc": request.get("jsonrpc", "2.0"),
         "id": request.get("id"),
         "method": "tools/call",
-        "params": {"name": underlying, "arguments": parsed},
+        "params": _underlying_params(underlying, parsed, params),
         "_light_tool": tool_name,
         "_taxonomy_wing": taxonomy_wing,
     }
@@ -1184,7 +1201,7 @@ def _stdio_reply_light(line: str, dispatch) -> Optional[str]:
             {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         )
     try:
-        response = dispatch(request)
+        response = dispatch(stdio_client.tag(request))
     except Exception:
         logger.exception("Server error")
         req_id = request.get("id") if isinstance(request, dict) else None
@@ -1334,7 +1351,7 @@ class _LightHubProxy:
             "jsonrpc": request.get("jsonrpc", "2.0"),
             "id": request.get("id"),
             "method": "tools/call",
-            "params": {"name": underlying, "arguments": parsed},
+            "params": _underlying_params(underlying, parsed, request.get("params")),
         }
         resp = self._forward(forwarded)
         return forwarded, taxonomy_wing, resp
@@ -1453,7 +1470,7 @@ class _LightHubProxy:
 
 def dispatch_light_stdio_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Translate palace_* calls and dispatch them through the stdio transport."""
-    return _dispatch_light_request(request, _dispatch_light_stdio_tool)
+    return _dispatch_light_request(stdio_client.tag(request), _dispatch_light_stdio_tool)
 
 
 def _dispatch_light_stdio_tool(request):
