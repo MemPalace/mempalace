@@ -33,8 +33,11 @@ def _preferred_spelling(slug: str, stored: list) -> str:
 
     Writes canonicalize their wing, so only a canonical name lands in the wing
     it names. ``wing_<slug>`` is reused when it is the only canonical one.
+    A slug such as ``_demo`` is not a valid wing alone, so it keeps the prefix.
     """
     prefixed = f"wing_{slug}"
+    if normalize_wing_name(slug) != slug:
+        return prefixed
     return prefixed if slug not in stored and prefixed in stored else slug
 
 
@@ -87,7 +90,9 @@ def resolve_project_wing(
         slugs = (
             [slug]
             if slug in stored_by_slug
-            else dict.fromkeys(slug_of[name] for name in wing_aliases(slug) if name in slug_of)
+            else dict.fromkeys(
+                slug_of[name] for name in wing_aliases(slug, slug_of) if name in slug_of
+            )
         )
         for match in slugs:
             matched_by.setdefault(match, []).append(hint)
@@ -101,7 +106,8 @@ def resolve_project_wing(
         chosen, reason = _preferred_spelling(selected, stored_by_slug[selected]), "existing"
     else:
         selected = _project_slug(hints[0])
-        chosen, reason = selected, "suggested"
+        # `wing__demo` leaves `_demo`, which is not a valid wing name.
+        chosen, reason = normalize_wing_name(selected), "suggested"
 
     stored_as = stored_by_slug.get(selected, [])
     return {

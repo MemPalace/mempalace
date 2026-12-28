@@ -502,12 +502,18 @@ def _palace_has_no_wings() -> bool:
     except (BackendMismatchError, KeyError):
         return False
     if backend_name == "chroma":
-        if not os.path.exists(os.path.join(_config.palace_path, "chroma.sqlite3")):
-            return True
-        return sqlite_wing_names(_config.palace_path) == []
-    if backend_name in {"sqlite_exact", "rust_exact"}:
-        return not os.path.exists(os.path.join(_config.palace_path, "sqlite_exact.sqlite3"))
-    return False
+        filename = "chroma.sqlite3"
+    elif backend_name in {"sqlite_exact", "rust_exact"}:
+        filename = "sqlite_exact.sqlite3"
+    else:
+        return False
+    try:
+        os.stat(os.path.join(_config.palace_path, filename), follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return backend_name == "chroma" and sqlite_wing_names(_config.palace_path) == []
 
 
 def _list_wing_counts() -> dict:
