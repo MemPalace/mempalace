@@ -1093,6 +1093,32 @@ def test_claude_ai_privacy_export_non_dict_items():
     assert result is not None
 
 
+def test_claude_ai_privacy_export_skips_leading_non_conversations(tmp_path):
+    export = [
+        None,
+        {"name": "Empty chat"},
+        {
+            "chat_messages": [
+                {"sender": "human", "text": "Q1"},
+                {"sender": "assistant", "text": "A1"},
+            ]
+        },
+        {"messages": [{"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"}]},
+    ]
+    path = tmp_path / "conversations.json"
+    path.write_text(json.dumps(export))
+
+    assert normalize_conversations(str(path)) == ["> Q1\nA1\n", "> Q2\nA2\n"]
+
+
+def test_claude_ai_flat_messages_with_extra_fields():
+    data = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A", "messages": []},
+    ]
+    assert _try_claude_ai_json(data) == "> Q\nA\n"
+
+
 def test_claude_ai_privacy_export_messages_key():
     """Privacy export using 'messages' key instead of 'chat_messages'."""
     data = [

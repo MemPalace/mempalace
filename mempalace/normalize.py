@@ -856,9 +856,13 @@ def _try_claude_ai_json_split(data) -> Optional[list]:
     if not isinstance(data, list):
         return None
 
-    # Privacy export: array of conversation objects, each containing its own
-    # message list under "chat_messages" or "messages" (both variants seen in the wild).
-    if data and isinstance(data[0], dict) and ("chat_messages" in data[0] or "messages" in data[0]):
+    # Skip empty entries when distinguishing a privacy export from a flat
+    # message list. Once we see a message, later fields can't change the format.
+    fields = {"chat_messages", "messages", "role", "sender"}
+    first = next(
+        (item for item in data if isinstance(item, dict) and not fields.isdisjoint(item)), {}
+    )
+    if "chat_messages" in first or "messages" in first:
         transcripts = []
         for convo in data:
             if not isinstance(convo, dict):
@@ -1029,8 +1033,8 @@ def _try_chatgpt_export_json_split(data) -> Optional[list]:
     Runs after ``_try_gemini_json`` and ``_try_claude_ai_json_split`` and before
     the ``_try_chatgpt_json``/``_try_continue_json``/``_try_slack_json`` loop.
     That position is safe in both directions: Gemini requires a ``role="model"``
-    entry and Claude.ai requires ``chat_messages``/``messages`` on the first
-    element, neither of which a ChatGPT conversation object has, while Slack
+    entry and Claude.ai requires a ``chat_messages``/``messages`` wrapper,
+    neither of which a ChatGPT conversation object has, while Slack
     entries carry no ``mapping`` and Continue.dev sessions are not arrays at
     all, so this parser declines them and they fall through unchanged.
     """
