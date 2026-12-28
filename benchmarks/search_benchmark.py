@@ -14,7 +14,7 @@ import random
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Mapping, Protocol, Sequence
 
@@ -120,6 +120,10 @@ class SearchSource(Protocol):
     def vector_ranking(self, case: BenchmarkCase, depth: int) -> Sequence[SearchHit]: ...
 
     def lexical_ranking(self, case: BenchmarkCase, depth: int) -> Sequence[SearchHit]: ...
+
+    def lexical_candidates(
+        self, case: BenchmarkCase, depth: int
+    ) -> list[tuple[SearchHit, str]]: ...
 
     def current_ranking(
         self,
@@ -261,6 +265,10 @@ class LocalPalaceSearchSource:
         return hits
 
     def lexical_ranking(self, case: BenchmarkCase, depth: int) -> Sequence[SearchHit]:
+        return [hit for hit, _ in self.lexical_candidates(case, depth)]
+
+    def lexical_candidates(self, case: BenchmarkCase, depth: int) -> list[tuple[SearchHit, str]]:
+        """Keep verbatim text inside the retrieval adapter only."""
         from mempalace.date_window import filed_at_in_window, parse_window
         from mempalace.query_sanitizer import sanitize_query
         from mempalace.searcher import _result_drawer_id, build_where_filter
@@ -283,7 +291,7 @@ class LocalPalaceSearchSource:
             n_results=fetch_depth,
             where=where or None,
         )
-        hits: list[SearchHit] = []
+        hits: list[tuple[SearchHit, str]] = []
         seen: set[str] = set()
         for hit in result.hits:
             metadata = hit.metadata or {}
@@ -295,7 +303,7 @@ class LocalPalaceSearchSource:
             if not drawer_id or drawer_id in seen:
                 continue
             seen.add(drawer_id)
-            hits.append(SearchHit(drawer_id=drawer_id, score=float(hit.score)))
+            hits.append((SearchHit(drawer_id, float(hit.score)), hit.document or ""))
             if len(hits) >= depth:
                 break
         return hits
@@ -441,6 +449,74 @@ class _SourceAlgorithm:
         return self._source.current_ranking(case, limit, candidate_strategy=strategy)[:limit]
 
 
+class _EvidenceAlgorithm:
+    """One seed, at most one extra lookup, and a fixed passage scoring budget.
+
+    Both arms keep the top BM25 seed and score against the same seed
+    cues. Only the expansion arm may replace the tail of the candidate
+    pool with new drawers. Raw backend scores across queries are incomparable.
+    """
+
+    latency_scope = "in_process"
+
+    def __init__(self, name, source, depth, scorer):
+        self.name = name
+        self._retrieve = source.lexical_candidates
+        self._depth = depth
+        self._score = scorer
+        self.degraded = False
+
+    def search(self, case: BenchmarkCase, limit: int) -> Sequence[SearchHit]:
+        from mempalace.lexical import bm25_scores, tokenize
+
+        self.degraded = False
+        self.scored_passages = 0
+        depth = max(limit, self._depth)
+        initial = self._retrieve(case, depth)
+        baseline = [hit for hit, _ in initial[:limit]]
+        if not initial or depth == 1:
+            return baseline
+
+        # Prefer specific terms over short function words. Stable ties follow
+        # their first occurrence in the seed. Bound both input and query size.
+        original = set(tokenize(case.query))
+        terms = dict.fromkeys(
+            term
+            for term in tokenize(initial[0][1][:4096])
+            if 3 <= len(term) <= 48 and term not in original and not term.isdigit()
+        )
+        cues = " ".join(sorted(terms, key=len, reverse=True)[:6])
+        if not cues:
+            return baseline
+
+        pool = initial
+        if self.name == "evidence_expand":
+            extra = self._retrieve(replace(case, query=cues), depth)
+            seen = {hit.drawer_id for hit, _ in initial}
+            novel = [pair for pair in extra if pair[0].drawer_id not in seen][: depth // 2]
+            pool = initial[: depth - len(novel)] + novel
+
+        documents = [text for _, text in pool]
+        self.scored_passages = len(documents)
+        try:
+            # The seed already covers the question. Reward complementary
+            # evidence instead of another occurrence of the original query.
+            values = (
+                bm25_scores(cues, documents)
+                if self._score is None
+                else self._score(case.query, cues, documents)
+            )
+            scores = [float(value) for value in values]
+            if len(scores) != len(pool) or not all(map(math.isfinite, scores)):
+                raise ValueError("invalid evidence scores")
+        except Exception:
+            # Scorer exceptions may contain private text. Do not log them.
+            self.degraded = True
+            return baseline
+        ranked = [SearchHit(hit.drawer_id, score) for (hit, _), score in zip(pool, scores)]
+        return [ranked[0], *sorted(ranked[1:], key=lambda hit: -hit.score)][:limit]
+
+
 class _FusionAlgorithm:
     def __init__(
         self,
@@ -479,10 +555,13 @@ def build_search_algorithms(
     rank_constant: int = 60,
     vector_weight: float = 0.6,
     bm25_weight: float = 0.4,
+    evidence_scorer: Callable[[str, str, list[str]], Sequence[float]] | None = None,
 ) -> list[SearchAlgorithm]:
     """Build the fixed algorithm matrix over one Palace search source."""
 
-    supported = frozenset({"vector", "bm25", "current", "union", "rrf", "weighted_rrf"})
+    supported = frozenset(
+        {"vector", "bm25", "current", "union", "rrf", "weighted_rrf", "evidence", "evidence_expand"}
+    )
     unknown = sorted(set(names) - supported)
     if unknown:
         raise ValueError(f"unknown search algorithms: {', '.join(unknown)}")
@@ -493,7 +572,9 @@ def build_search_algorithms(
 
     algorithms: list[SearchAlgorithm] = []
     for name in names:
-        if name in {"vector", "bm25", "current", "union"}:
+        if name in {"evidence", "evidence_expand"}:
+            algorithms.append(_EvidenceAlgorithm(name, source, candidate_depth, evidence_scorer))
+        elif name in {"vector", "bm25", "current", "union"}:
             algorithms.append(_SourceAlgorithm(name, source, candidate_depth))
         else:
             weights = (
@@ -672,6 +753,7 @@ def evaluate_ranking(
         top = clean_ranking[:k]
         relevant_count = sum(drawer_id in positive for drawer_id in top)
         metrics[f"hit_rate@{k}"] = float(relevant_count > 0)
+        metrics[f"recall_all@{k}"] = float(relevant_count == len(positive))
         metrics[f"pooled_recall@{k}"] = relevant_count / len(positive)
         metrics[f"judgment_coverage@{k}"] = (
             sum(drawer_id in case.judgments for drawer_id in top) / len(top) if top else 0.0
@@ -739,6 +821,8 @@ def run_benchmark(
         for algorithm, case in schedule:
             algorithm.search(case, limit)
 
+    degraded = {name: 0 for name in names}
+    scored = {name: 0 for name in names}
     timings: dict[str, list[float]] = {name: [] for name in names}
     rankings: dict[str, dict[str, list[str]]] = {name: {} for name in names}
     for _ in range(repeats):
@@ -749,6 +833,9 @@ def run_benchmark(
             hits = algorithm.search(case, limit)
             elapsed_ms = (clock() - started) * 1000.0
             timings[algorithm.name].append(elapsed_ms)
+            scored[algorithm.name] += getattr(algorithm, "scored_passages", 0)
+            if getattr(algorithm, "degraded", False):
+                degraded[algorithm.name] += 1
             if case.id not in rankings[algorithm.name]:
                 rankings[algorithm.name][case.id] = _unique_ids(hit.drawer_id for hit in hits)[
                     :limit
@@ -775,6 +862,8 @@ def run_benchmark(
         algorithm_reports[algorithm.name] = {
             "latency_scope": getattr(algorithm, "latency_scope", "in_process"),
             "quality": quality,
+            "degraded_runs": degraded[algorithm.name],
+            "scored_passages": scored[algorithm.name],
             "latency_ms": {
                 "samples": len(samples),
                 "mean": sum(samples) / len(samples),
@@ -883,6 +972,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         command_parser.add_argument("--backend")
         command_parser.add_argument(
             "--algorithms",
+            help="Comma-separated algorithms. Compare bm25,evidence,evidence_expand "
+            "for a local lexical baseline, seed reranking and one extra lookup.",
             default="vector,bm25,current,rrf,weighted_rrf",
         )
         command_parser.add_argument("--candidate-depth", type=int, default=50)
