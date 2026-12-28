@@ -167,6 +167,7 @@ _UNSUPPORTED_MODEL_PROVIDERS = {
 # EmbeddinggemmaONNX._lazy_load catches it and falls back to CPU.
 _AUTO_PROVIDER_DENYLIST = {
     "embeddinggemma": {"CoreMLExecutionProvider"},
+    "embeddinggemma-retrieval": {"CoreMLExecutionProvider"},
 }
 
 # Providers whose InferenceSession must not take two ``run()`` calls at once.
@@ -534,6 +535,19 @@ _EMBEDDINGGEMMA_ONNX = "model_quantized.onnx"
 # load even though the model is cached.
 _EMBEDDINGGEMMA_REVISION = "5090578d9565bb06545b4552f76e6bc2c93e4a66"
 _EMBEDDINGGEMMA_PREFIX = "task: sentence similarity | query: "
+# The model card's retrieval prompts. The prefix above is the symmetric
+# "do these two texts mean the same" task and goes on documents and queries
+# alike; retrieval is asymmetric, and the model was trained with one prompt
+# for the stored side and another for the question. ``embeddinggemma`` keeps
+# the symmetric prefix because every palace filed under that name holds
+# vectors embedded with it: changing it there would compare new-prompt
+# queries against old-prompt documents. ``embeddinggemma-retrieval`` is the
+# same weights under its own recorded name, so moving a palace to it goes
+# through the usual model-change path (identity mismatch, then a re-embed).
+_EMBEDDINGGEMMA_DOCUMENT_PREFIX = "title: none | text: "
+_EMBEDDINGGEMMA_QUERY_PREFIX = "task: search result | query: "
+# Names served by the EmbeddingGemma ONNX session.
+_EMBEDDINGGEMMA_ONNX_MODELS = frozenset({"embeddinggemma", "embeddinggemma-retrieval"})
 _EMBEDDINGGEMMA_DIM = 384  # Matryoshka truncation — first 384 dims of the 768
 _EMBEDDINGGEMMA_MAX_LEN = 2048
 # Default docs per session.run. The ONNX graph has no internal batching,
@@ -759,15 +773,17 @@ def _sanitize_embeddinggemma_input_ids(tokenizer, input_ids, np):
     return sanitized
 
 
-def _embeddinggemma_forward(session, tokenizer, output_idx, np, texts):
-    """Run one sub-batch through the ONNX graph.
+def _embeddinggemma_forward(
+    session, tokenizer, output_idx, np, texts, prefix: str = _EMBEDDINGGEMMA_PREFIX
+):
+    """Run one sub-batch through the ONNX graph, each text behind ``prefix``.
 
     Returns the MRL-truncated, *unnormalized* ``sentence_embedding`` rows.
     Shared by ``__call__`` and the provider witness probe so both exercise
     exactly the same path — a probe that ran a different graph would not
     prove anything about the vectors we hand back.
     """
-    encs = tokenizer.encode_batch([_EMBEDDINGGEMMA_PREFIX + text for text in texts])
+    encs = tokenizer.encode_batch([prefix + text for text in texts])
     input_ids = np.asarray([e.ids for e in encs], dtype=np.int64)
     input_ids = _sanitize_embeddinggemma_input_ids(tokenizer, input_ids, np)
     attention_mask = np.asarray([e.attention_mask for e in encs], dtype=np.int64)
@@ -818,6 +834,11 @@ class EmbeddinggemmaONNX:
         # mismatched EF — that's the signal that forces users to rebuild_index
         # when switching models. Keep it stable.
         return "embeddinggemma_300m"
+
+    # Prompt put in front of a stored text and of a question. The same one
+    # here; EmbeddinggemmaRetrievalONNX sets the model's retrieval pair.
+    _document_prefix = _EMBEDDINGGEMMA_PREFIX
+    _query_prefix = _EMBEDDINGGEMMA_PREFIX
 
     def __init__(
         self,
@@ -945,7 +966,11 @@ class EmbeddinggemmaONNX:
             self._session = session
 
     def __call__(self, input: str | list[str] | None) -> list[list[float]]:  # noqa: A002 — ChromaDB EF protocol
-        """Embed ``input``, returning one vector per document in input order.
+        """Embed ``input`` as stored documents (see :meth:`_embed`)."""
+        return self._embed(input, self._document_prefix)
+
+    def _embed(self, input: str | list[str] | None, prefix: str) -> list[list[float]]:  # noqa: A002
+        """Embed ``input`` behind ``prefix``, one vector per text in input order.
 
         Documents are grouped by size before the sub-batch split. The
         tokenizer pads every row of a sub-batch to the longest sequence in
@@ -999,6 +1024,7 @@ class EmbeddinggemmaONNX:
                     self._output_idx,
                     np,
                     [input[i] for i in idxs],
+                    prefix,
                 )
             # L2-normalize so cosine similarity == dot product (matches what the
             # MTEB methodology assumes; ChromaDB's distance is configured for it).
@@ -1016,12 +1042,38 @@ class EmbeddinggemmaONNX:
         return embeddings
 
     def embed_query(self, input: list[str]) -> list[list[float]]:  # noqa: A002 — ChromaDB EF protocol
-        """Embed query documents (ChromaDB EF protocol)."""
-        return self(input)
+        """Embed questions (ChromaDB EF protocol), behind the query prompt."""
+        return self._embed(input, self._query_prefix)
 
     def embed_documents(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         """Embed a batch of documents (ChromaDB EF protocol)."""
         return self(input)
+
+
+class EmbeddinggemmaRetrievalONNX(EmbeddinggemmaONNX):
+    """EmbeddinggemmaONNX with the model card's asymmetric retrieval prompts.
+
+    Stored text is embedded behind ``title: none | text: `` and a question
+    behind ``task: search result | query: ``, instead of the one symmetric
+    sentence-similarity prefix on both. Same weights, same 384-dim output,
+    but a different vector space as far as a palace is concerned: selected by
+    ``embedding_model="embeddinggemma-retrieval"`` and recorded under that
+    name, so a palace filed with ``embeddinggemma`` is refused until it is
+    re-embedded (``mempalace repair rebuild-index``).
+
+    Callers that compare a stored text with stored texts through
+    ``query_texts`` (duplicate detection) embed it as a question here, as
+    they already do under ``embeddinggemma2``.
+    """
+
+    _document_prefix = _EMBEDDINGGEMMA_DOCUMENT_PREFIX
+    _query_prefix = _EMBEDDINGGEMMA_QUERY_PREFIX
+
+    @staticmethod
+    def name() -> str:
+        # Persisted on the collection like the parent's; distinct so ChromaDB
+        # also refuses to read symmetric-prefix vectors with this function.
+        return "embeddinggemma_300m_retrieval"
 
 
 # ── OpenAI-compatible embedding API ──────────────────────────────────────
@@ -1195,7 +1247,7 @@ class OpenAICompatEmbeddingFunction:
 
 
 _KNOWN_EMBEDDING_MODELS = frozenset(
-    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat"}
+    {"minilm", "embeddinggemma", "embeddinggemma-retrieval", "embeddinggemma2", "openai-compat"}
 )
 # Families whose near misses refuse instead of falling back to MiniLM: each
 # entry is (prefix, suggested names). A name is a near miss of a family when it
@@ -1645,8 +1697,13 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
             return cached
 
         threads = _resolve_intra_op_threads()
-        if model == "embeddinggemma":
-            ef = EmbeddinggemmaONNX(
+        if model in _EMBEDDINGGEMMA_ONNX_MODELS:
+            gemma_cls = (
+                EmbeddinggemmaRetrievalONNX
+                if model == "embeddinggemma-retrieval"
+                else EmbeddinggemmaONNX
+            )
+            ef = gemma_cls(
                 preferred_providers=providers,
                 intra_op_num_threads=threads,
                 batch_size=_resolve_embeddinggemma_batch_size(),
@@ -1696,7 +1753,7 @@ def describe_device(device: Optional[str] = None, model: Optional[str] = None) -
     ef = _EF_CACHE.get((model, tuple(providers)))
     # MiniLM's model is a cached_property: reading it normally would load
     # weights during status. Inspect only an already-published session.
-    session_key = "_session" if model == "embeddinggemma" else "model"
+    session_key = "_session" if model in _EMBEDDINGGEMMA_ONNX_MODELS else "model"
     session = getattr(ef, "__dict__", {}).get(session_key)
     if session is not None:
         active = session.get_providers()

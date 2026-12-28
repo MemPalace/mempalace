@@ -103,10 +103,18 @@ def main():
     p_init.add_argument(
         "--embedding-model",
         default=None,
-        choices=["embeddinggemma", "embeddinggemma2", "minilm", "openai-compat"],
+        choices=[
+            "embeddinggemma",
+            "embeddinggemma-retrieval",
+            "embeddinggemma2",
+            "minilm",
+            "openai-compat",
+        ],
         help=(
             "Embedding model to record in config.json for this palace. "
-            "embeddinggemma is multilingual (~300 MB download); minilm is "
+            "embeddinggemma is multilingual (~300 MB download); "
+            "embeddinggemma-retrieval is the same model with separate prompts for "
+            "stored text and questions; minilm is "
             "English-only (~30 MB). Left unset, the configured or default model applies."
         ),
     )
