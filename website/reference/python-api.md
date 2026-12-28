@@ -26,6 +26,27 @@ results = search_memories(
 # }
 ```
 
+## Project Wings
+
+Find the wing a project already uses, for example after its folder was renamed.
+The function does no I/O: you pass the stored wing names in `known`.
+
+```python
+from mempalace.wing_resolution import resolve_project_wing
+
+resolve_project_wing(
+    "Research",
+    aliases=["Field Notes"],          # optional earlier names
+    known=["field_notes", "recipes"],
+)
+# {"wing": "field_notes", "reason": "existing", "exists": True,
+#  "stored_as": ["field_notes"], "conflicts": []}
+```
+
+`wing=` sets an explicit choice, which always wins. If the hints match different
+projects, `wing` is `None` and `conflicts` lists them. If nothing matches, `wing`
+is a suggested name and `exists` is `False`.
+
 ## Memory Stack
 
 The 4-layer memory system with a unified interface.

@@ -62,7 +62,7 @@ This protocol is what turns storage into memory — the AI knows to verify befor
 | Tool | What |
 |------|------|
 | `mempalace_status` | Palace overview + AAAK spec + memory protocol |
-| `mempalace_list_wings` | Wings with counts |
+| `mempalace_list_wings` | Wings with counts, or the wing a `project` resolves to |
 | `mempalace_list_rooms` | Rooms within a wing |
 | `mempalace_get_taxonomy` | Full wing → room → count tree |
 | `mempalace_search` | Semantic search with wing/room filters |

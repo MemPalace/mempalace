@@ -28,11 +28,30 @@ must be planned on the hub host; a client's local plan applies only to
 
 ### `mempalace_list_wings`
 
-List all wings with drawer counts.
+List all wings with drawer counts, or resolve which wing a project uses.
 
-**Parameters:** None
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project` | string | No | Project name to resolve. A name, not a path |
+| `wing` | string | No | Explicitly configured wing for the project. Needs `project` |
+| `aliases` | string[] | No | Other names the project has had (max 32). Needs `project` |
 
 **Returns:** `{ wings: { "wing_name": count } }`
+
+With `project`, the tool returns
+`{ project, wing, reason, exists, stored_as, conflicts }` instead. It does not
+create a wing or move drawers. `reason` is one of:
+
+| `reason` | Meaning |
+|----------|---------|
+| `explicit` | You passed `wing`. Other matches are in `conflicts` |
+| `existing` | The hints match one stored project. Use `wing` |
+| `ambiguous` | The hints match different projects. `wing` is `null`; choose from `conflicts` |
+| `suggested` | Nothing matches. `wing` is a suggested name that does not exist yet |
+
+`stored_as` lists the spellings the project's drawers are filed under. Search and
+the other wing filters match all of them. If the palace cannot be read, the tool
+returns an error and no suggestion.
 
 ---
 

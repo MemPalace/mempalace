@@ -12,8 +12,25 @@ TOOLS = {
         "handler": tool_status,
     },
     "mempalace_list_wings": {
-        "description": "List all wings with drawer counts",
-        "input_schema": {"type": "object", "properties": {}},
+        "description": "List all wings with drawer counts. Pass project to resolve which wing that project uses instead: returns the wing, why it was chosen, and any conflicting wings, without creating anything.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Project name (not a path) to resolve to a wing (optional)",
+                },
+                "wing": {
+                    "type": "string",
+                    "description": "Explicitly configured wing for the project; always wins (optional, needs project)",
+                },
+                "aliases": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Other names the project has had, e.g. its folder before a rename (optional, needs project)",
+                },
+            },
+        },
         "handler": tool_list_wings,
     },
     "mempalace_list_rooms": {

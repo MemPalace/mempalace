@@ -45,7 +45,8 @@ the number of facts and text length; result limits do not set a token budget.
 Use discovery tools when scope or navigation needs clarification:
 
 - mempalace_list_wings -- Discover all available wings. Use when the user asks
-  what categories exist or you need to resolve a wing name.
+  what categories exist. Pass project (and aliases, its earlier names) to
+  resolve which wing a project uses.
 - mempalace_list_rooms(wing) -- List rooms within a specific wing. Use to help
   the user navigate or to resolve a room name.
 - mempalace_get_taxonomy -- Retrieve the full wing/room/drawer tree. Use when

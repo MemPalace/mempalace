@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Clients can ask which wing a project uses.** `mempalace_list_wings` takes an
+  optional `project`, with `wing` and `aliases` as hints, and returns the wing,
+  the reason and any conflicting wings. A renamed project finds its existing
+  wing, two matching projects are both returned without a choice, and an unknown
+  project gets a suggested name. Nothing is written. Python code can call
+  `mempalace.wing_resolution.resolve_project_wing`.
+  ([#3245](https://github.com/MemPalace/mempalace/issues/3245))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
