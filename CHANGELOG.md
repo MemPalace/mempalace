@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`embedding_model=embeddinggemma-retrieval`: EmbeddingGemma with the
+  model's retrieval prompts.** `embeddinggemma` puts one prefix,
+  `task: sentence similarity | query: `, in front of stored text and
+  questions alike. That is the model's prompt for judging whether two texts
+  mean the same, not for finding the text that answers a question. The new
+  value uses the same weights and the same 384 dimensions with the model
+  card's retrieval pair: `title: none | text: ` for stored text and
+  `task: search result | query: ` for a question. `embeddinggemma` is
+  unchanged, so existing palaces keep working as they are. A palace filed
+  with it is recorded under that name and is refused under the new one until
+  it is re-embedded with `mempalace repair rebuild-index`. (#2298)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

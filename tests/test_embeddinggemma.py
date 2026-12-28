@@ -920,3 +920,128 @@ def test_out_of_range_added_token_is_remapped_to_unknown(
     assert np.asarray(result).shape == (1, 384)
     assert "remapping to <unk>" in caplog.text
     assert patched_lazy_load["hf_hub_download"] == 3
+
+
+# -- embeddinggemma-retrieval: asymmetric prompts (#2298) ------------------
+
+
+def _capture_tokenized(monkeypatch):
+    """Record every text handed to the tokenizer, prefix included."""
+    captured = []
+    original_encode_batch = _FakeTokenizer.encode_batch
+
+    def recording_encode_batch(self, texts):
+        captured.extend(texts)
+        return original_encode_batch(self, texts)
+
+    monkeypatch.setattr(_FakeTokenizer, "encode_batch", recording_encode_batch)
+    return captured
+
+
+def test_retrieval_documents_and_queries_get_different_prompts(patched_lazy_load, monkeypatch):
+    captured = _capture_tokenized(monkeypatch)
+    ef = embedding.EmbeddinggemmaRetrievalONNX()
+
+    ef(["a stored note"])
+    ef.embed_documents(["another stored note"])
+    ef.embed_query(["where is the note"])
+
+    assert captured == [
+        "title: none | text: a stored note",
+        "title: none | text: another stored note",
+        "task: search result | query: where is the note",
+    ]
+
+
+def test_legacy_embeddinggemma_keeps_one_prefix_on_both_sides(patched_lazy_load, monkeypatch):
+    """Palaces filed under ``embeddinggemma`` hold symmetric-prefix vectors.
+
+    A query embedded any other way would be compared against documents from
+    a different prompt, so this path must not change.
+    """
+    captured = _capture_tokenized(monkeypatch)
+    ef = embedding.EmbeddinggemmaONNX()
+
+    ef(["a stored note"])
+    ef.embed_documents(["another stored note"])
+    ef.embed_query(["where is the note"])
+
+    prefix = "task: sentence similarity | query: "
+    assert captured == [
+        prefix + "a stored note",
+        prefix + "another stored note",
+        prefix + "where is the note",
+    ]
+
+
+def test_retrieval_query_output_matches_document_shape(patched_lazy_load):
+    ef = embedding.EmbeddinggemmaRetrievalONNX()
+    arr = np.asarray(ef.embed_query(["one", "two"]))
+    assert arr.shape == (2, 384)
+    assert np.allclose(np.linalg.norm(arr, axis=1), 1.0, atol=1e-5)
+
+
+def test_retrieval_query_empty_input_skips_the_model(patched_lazy_load):
+    ef = embedding.EmbeddinggemmaRetrievalONNX()
+    assert ef.embed_query([]) == []
+    assert patched_lazy_load["InferenceSession"] == 0
+
+
+def test_retrieval_large_batch_keeps_the_document_prompt(patched_lazy_load, monkeypatch):
+    """The prompt survives the size-sorted sub-batch split."""
+    captured = _capture_tokenized(monkeypatch)
+    ef = embedding.EmbeddinggemmaRetrievalONNX()
+    n = embedding._EMBEDDINGGEMMA_BATCH_SIZE + 3
+    out = ef([f"{'x' * i} doc" for i in range(n)])
+
+    assert len(out) == n
+    assert all(t.startswith("title: none | text: ") for t in captured)
+
+
+def test_retrieval_has_its_own_collection_name():
+    """ChromaDB persists the name; sharing it would let it read old vectors."""
+    assert embedding.EmbeddinggemmaRetrievalONNX.name() == "embeddinggemma_300m_retrieval"
+    assert embedding.EmbeddinggemmaONNX.name() == "embeddinggemma_300m"
+
+
+def test_witness_probe_uses_the_legacy_prefix_by_default(patched_lazy_load, monkeypatch):
+    """_embeddinggemma_forward without a prefix argument is the old behavior."""
+    captured = _capture_tokenized(monkeypatch)
+    session = _make_fake_session()()
+    embedding._embeddinggemma_forward(session, _FakeTokenizer(), 1, np, ["probe"])
+    assert captured == ["task: sentence similarity | query: probe"]
+
+
+def test_get_embedding_function_dispatches_to_retrieval(monkeypatch):
+    monkeypatch.setattr(
+        embedding,
+        "_resolve_providers",
+        lambda device, model=None: (["CPUExecutionProvider"], "cpu"),
+    )
+    ef = embedding.get_embedding_function(device="cpu", model="embeddinggemma-retrieval")
+    assert type(ef) is embedding.EmbeddinggemmaRetrievalONNX
+    legacy = embedding.get_embedding_function(device="cpu", model="embeddinggemma")
+    assert type(legacy) is embedding.EmbeddinggemmaONNX
+    assert ef is not legacy
+
+
+def test_retrieval_is_a_distinct_recorded_model_name():
+    """The palace identity check is what forces a re-embed between the two."""
+    assert embedding.current_model_name("embeddinggemma-retrieval") == "embeddinggemma-retrieval"
+    assert embedding.current_model_name("EmbeddingGemma-Retrieval ") == "embeddinggemma-retrieval"
+    assert embedding._normalize_stored_model_name("embeddinggemma-retrieval") == (
+        "embeddinggemma-retrieval"
+    )
+    assert embedding.current_model_name("embeddinggemma") == "embeddinggemma"
+
+
+def test_retrieval_skips_coreml_under_auto_like_embeddinggemma():
+    assert (
+        embedding._AUTO_PROVIDER_DENYLIST["embeddinggemma-retrieval"]
+        == (embedding._AUTO_PROVIDER_DENYLIST["embeddinggemma"])
+    )
+
+
+def test_retrieval_typo_is_still_refused():
+    with pytest.raises(embedding.UnknownEmbeddingModelError, match="did you mean"):
+        embedding._resolve_embedding_model("embeddinggemma-retreival")
