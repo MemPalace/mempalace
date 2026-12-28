@@ -1,16 +1,16 @@
 """Tests for mempalace.spellcheck — spell-correction utilities."""
 
+import re
 from unittest.mock import patch
+
+import pytest
 
 from mempalace.spellcheck import (
     _edit_distance,
     _get_system_words,
     _should_skip,
-    spellcheck_transcript,
-    spellcheck_transcript_line,
     spellcheck_user_text,
 )
-
 
 # --- _should_skip ---
 
@@ -124,37 +124,17 @@ def test_spellcheck_preserves_technical_terms():
             assert "WRONG" not in result
 
 
-# --- spellcheck_transcript_line ---
+@pytest.mark.parametrize("opening, closing", [("(", ")"), ('"', '"'), ("'", "'"), ("“", "”")])
+def test_spellcheck_user_text_reads_a_word_past_its_opening_punctuation(opening, closing):
+    """A quoted or bracketed name is protected like a bare one; a typo is still fixed."""
+    fixes = {"Niamh": "Name", "mempalace": "palace", "knoe": "know"}
 
+    def speller(word):
+        # autocorrect looks past punctuation and corrects the word inside it
+        return re.sub(r"\w+", lambda m: fixes.get(m.group(0), m.group(0)), word)
 
-def test_transcript_line_user_turn():
-    """Lines starting with '>' should be processed."""
-    with patch("mempalace.spellcheck.spellcheck_user_text", return_value="corrected"):
-        result = spellcheck_transcript_line("> hello world")
-        assert "corrected" in result
-
-
-def test_transcript_line_assistant_turn():
-    """Lines not starting with '>' should pass through unchanged."""
-    line = "This is an assistant response"
-    assert spellcheck_transcript_line(line) == line
-
-
-def test_transcript_line_empty_user_turn():
-    """A '> ' line with no message content should pass through."""
-    line = "> "
-    assert spellcheck_transcript_line(line) == line
-
-
-# --- spellcheck_transcript ---
-
-
-def test_spellcheck_transcript_processes_content():
-    """Full transcript: only '>' lines are touched."""
-    content = "Assistant line\n> user line\nAnother assistant line"
-    with patch("mempalace.spellcheck.spellcheck_user_text", return_value="fixed"):
-        result = spellcheck_transcript(content)
-        lines = result.split("\n")
-        assert lines[0] == "Assistant line"
-        assert "fixed" in lines[1]
-        assert lines[2] == "Another assistant line"
+    with patch("mempalace.spellcheck._get_speller", return_value=speller):
+        with patch("mempalace.spellcheck._get_system_words", return_value=set()):
+            text = f"{opening}Niamh{closing} {opening}mempalace{closing} {opening}knoe{closing}"
+            result = spellcheck_user_text(text, known_names={"mempalace"})
+            assert result == text.replace("knoe", "know")
