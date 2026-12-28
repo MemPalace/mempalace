@@ -491,8 +491,20 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _drop_replaced_rows(col, old_ids: list, new_ids: list) -> None:
+    """Delete an expired drawer's rows that filing its text again did not reuse."""
+    stale = [old_id for old_id in old_ids if old_id not in set(new_ids)]
+    if stale:
+        col.delete(ids=stale)
+
+
 def tool_add_drawer(
-    wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
+    wing: str,
+    room: str,
+    content: str,
+    source_file: str = None,
+    added_by: str = "mcp",
+    ttl_days: float = None,
 ):
     """File verbatim content into a wing/room. Checks for duplicates first.
 
@@ -504,9 +516,14 @@ def tool_add_drawer(
     ``tool_get_drawer(drawer_id)`` automatically hydrates and reassembles all
     chunks, and ``tool_delete_drawer(drawer_id)`` removes both the logical group
     and all constituent physical chunks.
+
+    ``ttl_days`` expires the drawer that many days after it is filed (see
+    :mod:`mempalace.expiry`). Filing text whose earlier drawer has expired
+    files it again from now, rather than reporting a hidden drawer.
     """
     global _metadata_cache
     try:
+        ttl_days = validate_ttl_days(ttl_days)
         wing = canonical_wing(wing, "wing")
         room = sanitize_name(room, "room")
         content = sanitize_content(content)
@@ -530,6 +547,7 @@ def tool_add_drawer(
             "room": room,
             "added_by": added_by,
             "content_length": len(content),
+            "ttl_days": ttl_days,
             "content_preview": content[:200],
         },
     )
@@ -551,6 +569,10 @@ def tool_add_drawer(
         base_meta.update(identity_metadata(source_file))
 
     base_meta["last_modified"] = base_meta["filed_at"]
+    if ttl_days is not None:
+        expires_at = expiry_after(parse_timestamp(base_meta["filed_at"]), ttl_days)
+        if expires_at is not None:
+            base_meta[EXPIRES_AT_KEY] = expires_at.isoformat(timespec="microseconds")
     # Idempotency. Three cases to detect a prior committed write:
     # (a) Single-doc path: drawer_id row exists (the only id used).
     # (b) Chunked path: probe the LAST chunk id — its presence implies
@@ -565,9 +587,17 @@ def tool_add_drawer(
     else:
         last_chunk_idx = (len(content) - 1) // chunk_size
         idempotency_probe_ids = [drawer_id, f"{drawer_id}_chunk_{last_chunk_idx:06d}"]
+    expired_ids: list = []
     try:
-        existing = col.get(ids=idempotency_probe_ids, include=[])
-        if _get_result_ids(existing):
+        existing = col.get(ids=idempotency_probe_ids, include=["metadatas"])
+        expiry = Expiry.load()
+        found = _chroma_field(existing, "metadatas", []) or []
+        if found and all(expiry.is_expired(meta) for meta in found):
+            record = _collection_logical_drawer_record(col, drawer_id)
+            expired_ids = list(record["ids"]) if record else list(_get_result_ids(existing))
+            # Backends merge metadata on upsert: an old expiry must not survive.
+            base_meta.setdefault(EXPIRES_AT_KEY, "")
+        elif _get_result_ids(existing):
             outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
             _wal_result("add_drawer", outcome)
             return outcome
@@ -590,6 +620,7 @@ def tool_add_drawer(
                     "Drawer write was acknowledged but the new ID is not readable. "
                     "The palace index may be stale; run reconnect or repair."
                 )
+            _drop_replaced_rows(col, expired_ids, [drawer_id])
             _invalidate_overview_caches()
             logger.info(f"Filed drawer: {drawer_id} -> {wing}/{room}")
             outcome = {
@@ -599,6 +630,8 @@ def tool_add_drawer(
                 "room": room,
                 "chunks": 1,
             }
+            if base_meta.get(EXPIRES_AT_KEY):
+                outcome["expires_at"] = base_meta[EXPIRES_AT_KEY]
             _wal_result("add_drawer", outcome)
             return outcome
 
@@ -627,6 +660,7 @@ def tool_add_drawer(
                 "Drawer write was acknowledged but the new ID is not readable. "
                 "The palace index may be stale; run reconnect or repair."
             )
+        _drop_replaced_rows(col, expired_ids, chunk_ids)
         _invalidate_overview_caches()
         logger.info(f"Filed drawer: {drawer_id} -> {wing}/{room} ({len(chunk_ids)} chunks)")
         outcome = {
@@ -637,6 +671,8 @@ def tool_add_drawer(
             "chunks": len(chunk_ids),
             "chunk_ids": chunk_ids,
         }
+        if base_meta.get(EXPIRES_AT_KEY):
+            outcome["expires_at"] = base_meta[EXPIRES_AT_KEY]
         _wal_result("add_drawer", outcome)
         return outcome
     except Exception as e:
@@ -1489,9 +1525,14 @@ def tool_list_drawers(
     try:
         known = _palace_known_wings() if wing else frozenset()
         where = build_where_filter(wing, room, known=known) or None
+        expiry = Expiry.load()
 
         def make_page(ids, metadatas):
-            kept = [(i, m) for i, m in zip(ids, metadatas) if not is_bookkeeping(m, i)]
+            kept = [
+                (i, m)
+                for i, m in zip(ids, metadatas)
+                if not is_bookkeeping(m, i) and not expiry.hides(m)
+            ]
             drawers = _collapse_drawer_rows([i for i, _ in kept], [], [m for _, m in kept])
             if since_dt is not None or before_dt is not None:
                 drawers = [
@@ -1519,6 +1560,7 @@ def tool_list_drawers(
 
         if _is_chroma_backend() and _config.palace_path:
             from ..backends.chroma_sqlite import (
+                sqlite_has_metadata_key,
                 sqlite_list_drawer_page,
                 sqlite_list_id_metadata,
                 sqlite_metadata_snapshot,
@@ -1529,7 +1571,14 @@ def tool_list_drawers(
             with sqlite_metadata_snapshot(_config.palace_path, _config.collection_name) as conn:
                 if conn is not None:
                     result = None
-                    if sort_order == "storage" and since_dt is None and before_dt is None:
+                    if (
+                        sort_order == "storage"
+                        and since_dt is None
+                        and before_dt is None
+                        # SQL cuts this page, so it cannot leave drawers out.
+                        and not expiry.configured
+                        and not sqlite_has_metadata_key(conn, EXPIRES_AT_KEY)
+                    ):
                         paged = sqlite_list_drawer_page(
                             _config.palace_path,
                             _config.collection_name,
@@ -1591,7 +1640,7 @@ def tool_list_drawers(
                     page_items = []
                     for i, doc_id in enumerate(r_ids):
                         meta = _safe_meta(r_metas[i] if i < len(r_metas) else None)
-                        if is_bookkeeping(meta, doc_id):
+                        if is_bookkeeping(meta, doc_id) or expiry.hides(meta):
                             continue
                         doc = (r_docs[i] if i < len(r_docs) else "") or ""
                         pub_meta = _public_drawer_metadata(meta)

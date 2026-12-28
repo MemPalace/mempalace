@@ -62,17 +62,21 @@ def _source_chunk_index(metadata, fallback: int) -> int:
     return chunk_index if isinstance(chunk_index, int) else fallback
 
 
-def _ordered_source_chunks(source_drawers) -> list:
+def _ordered_source_chunks(source_drawers, expiry: Expiry) -> list:
     docs = list(getattr(source_drawers, "documents", None) or [])
     metadatas = list(getattr(source_drawers, "metadatas", None) or [])
     indexed = []
     for index, (document, metadata) in enumerate(zip(docs, metadatas)):
+        if expiry.hides(metadata):
+            continue
         indexed.append((_source_chunk_index(metadata, index), document or ""))
     indexed.sort(key=lambda pair: pair[0])
     return indexed
 
 
-def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawer_id):
+def _load_source_chunks(
+    cache: dict, drawers_col, full_source: str, parent_drawer_id, expiry: Expiry
+):
     cache_key = (full_source, parent_drawer_id)
     if cache_key in cache:
         return cache[cache_key]
@@ -85,7 +89,7 @@ def _load_source_chunks(cache: dict, drawers_col, full_source: str, parent_drawe
         logger.debug("Neighbor fetch failed for %s", full_source, exc_info=True)
         cache[cache_key] = None
         return None
-    cache[cache_key] = _ordered_source_chunks(source_drawers)
+    cache[cache_key] = _ordered_source_chunks(source_drawers, expiry)
     return cache[cache_key]
 
 
@@ -120,7 +124,7 @@ def _neighbor_context(indexed: list, matched: int) -> str:
     return context
 
 
-def _enrich_closet_hits(hits: list, drawers_col) -> list:
+def _enrich_closet_hits(hits: list, drawers_col, expiry: Optional[Expiry] = None) -> list:
     """Keep each closet hit's own drawer text and attach neighbor context.
 
     ``text`` is the matched drawer, verbatim. Chunks beside that drawer's
@@ -128,6 +132,7 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
     replace the drawer they pointed at.
     """
     source_cache: dict = {}
+    expiry = expiry or Expiry.load()
 
     for hit in hits:
         if hit.get("matched_via") == "drawer":
@@ -140,6 +145,7 @@ def _enrich_closet_hits(hits: list, drawers_col) -> list:
             drawers_col,
             full_source,
             hit.get("_parent_drawer_id") or None,
+            expiry,
         )
         if not indexed or len(indexed) <= 1:
             continue
@@ -268,6 +274,7 @@ def _apply_candidate_strategy(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    expiry: Optional[Expiry] = None,
 ) -> None:
     """Dispatch to the registered merger for ``strategy``.
 
@@ -291,6 +298,7 @@ def _apply_candidate_strategy(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            expiry=expiry,
         )
 
 
@@ -310,6 +318,7 @@ def _finalize_candidate_hits(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    expiry: Optional[Expiry] = None,
 ) -> tuple:
     try:
         _apply_candidate_strategy(
@@ -326,6 +335,7 @@ def _finalize_candidate_hits(
             before_dt=before_dt,
             stats=stats,
             known_distances=known_distances,
+            expiry=expiry,
         )
     except UnsupportedCapabilityError:
         return [], _search_error_result(
@@ -459,6 +469,7 @@ def _window_and_fallback_gate(
     collection_name,
     source_file,
     stop_words: frozenset = frozenset(),
+    expiry: Optional[Expiry] = None,
 ):
     """Front gate for ``search_memories``: parse the window, route the fallback.
 
@@ -492,6 +503,7 @@ def _window_and_fallback_gate(
                 since_dt=since_dt,
                 before_dt=before_dt,
                 stop_words=stop_words,
+                expiry=expiry,
             ),
         )
     return since_dt, before_dt, active, None
@@ -541,6 +553,7 @@ def _vector_disabled_with_window(
     since_dt,
     before_dt,
     stop_words: frozenset = frozenset(),
+    expiry: Optional[Expiry] = None,
 ) -> dict:
     """Run the BM25-only route and echo the raw window strings.
 
@@ -559,6 +572,7 @@ def _vector_disabled_with_window(
         since_dt=since_dt,
         before_dt=before_dt,
         stop_words=stop_words,
+        expiry=expiry,
     )
     if "filters" in result:
         result["filters"]["since"] = since
@@ -578,6 +592,7 @@ def _vector_disabled_search(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    expiry: Optional[Expiry] = None,
 ) -> dict:
     try:
         backend_name = resolve_backend_name(palace_path)
@@ -603,4 +618,5 @@ def _vector_disabled_search(
         stop_words=stop_words,
         since_dt=since_dt,
         before_dt=before_dt,
+        expiry=expiry,
     )

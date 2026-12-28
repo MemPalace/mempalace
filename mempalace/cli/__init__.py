@@ -86,6 +86,7 @@ _FRAGMENTS = (
     "_hub.py",
     "cmd_mine.py",
     "cmd_sync.py",
+    "cmd_expiry.py",
     "cmd_query.py",
     "cmd_audit.py",
     "cmd_rooms.py",

@@ -192,6 +192,24 @@ def get_palace_cursor(collection, session_id: str) -> Optional[str]:
     return max(timestamps)
 
 
+def _purged_through(collection, session_id: str) -> Optional[str]:
+    """Timestamp of the newest message ``purge-expired`` removed from a session.
+
+    The cursor alone would re-file messages that share that timestamp, because
+    a sweep retries the boundary in case a crash cut it short.
+    """
+    try:
+        data = collection.get(
+            where={"$and": [{"session_id": session_id}, {"is_sentinel": True}]},
+            include=["metadatas"],
+        )
+    except Exception:
+        logger.warning("sweeper: purge marker lookup failed for %s", session_id, exc_info=True)
+        return None
+    stamps = [m.get("timestamp") for m in data.get("metadatas") or [] if m and m.get("timestamp")]
+    return max(stamps, default=None)
+
+
 # ── Sweep ────────────────────────────────────────────────────────────
 
 
@@ -231,6 +249,7 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
     """
     collection = get_collection(palace_path, create=True)
     cursors: dict = {}
+    purged: dict = {}
 
     drawers_added = 0
     drawers_already_present = 0
@@ -304,9 +323,13 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
         sid = rec["session_id"]
         if sid not in cursors:
             cursors[sid] = get_palace_cursor(collection, sid)
+            # No cursor means no row at all, so no purge marker either.
+            purged[sid] = _purged_through(collection, sid) if cursors[sid] else None
 
         cursor = cursors[sid]
-        if cursor is not None and rec["timestamp"] < cursor:
+        if (cursor is not None and rec["timestamp"] < cursor) or (
+            purged[sid] is not None and rec["timestamp"] <= purged[sid]
+        ):
             drawers_skipped += 1
             continue
 

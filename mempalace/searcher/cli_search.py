@@ -13,6 +13,7 @@ def _print_search_results_bm25_only(
     since_dt=None,
     before_dt=None,
     max_distance=None,
+    expiry: Optional[Expiry] = None,
 ) -> None:
     """CLI fallback printer for when HNSW divergence fences off vector search.
 
@@ -43,6 +44,7 @@ def _print_search_results_bm25_only(
         stop_words=stop_words,
         since_dt=since_dt,
         before_dt=before_dt,
+        expiry=expiry,
     )
     hits = result.get("results", [])
 
@@ -73,6 +75,7 @@ def _print_search_results_bm25_only(
 
         print(f"  [{i}] {wing_name} / {room_name}")
         print(f"      Source: {source}")
+        _print_expired(hit)
         _print_also_in(hit)
         print(f"      Match:  bm25={bm25}  (vector disabled)")
         print()
@@ -100,6 +103,11 @@ def _cli_hit_ref(hit: dict) -> dict:
     }
 
 
+def _print_expired(fields: dict) -> None:
+    if fields.get("expired"):
+        print(f"      Expired: {fields['expires_at']}")
+
+
 def _print_also_in(hit: dict) -> None:
     """Name the other files holding this exact passage (folded copies)."""
     copies = hit.get("also_in") or []
@@ -111,10 +119,10 @@ def _print_also_in(hit: dict) -> None:
 
 
 def _cli_ranked_hits(
-    col, query, *, fetch, n_results, where, wing, room, window, metric, stop_words
+    col, query, *, fetch, n_results, where, wing, room, window, metric, stop_words, expiry
 ):
     """``(hits, fetched, skipped)``: the top ``fetch`` drawers, re-ranked and
-    folded, and how many bookkeeping rows the fetch held.
+    folded, and how many bookkeeping and expired rows the fetch held.
 
     ``hits`` is not cut to ``n_results``; the caller widens ``fetch`` when
     folded copies or skipped rows leave it short.
@@ -166,9 +174,9 @@ def _cli_ranked_hits(
     hits = [
         {"text": doc or "", "distance": float(dist), "metadata": meta or {}}
         for doc, meta, dist in zip(docs, metas, dists)
-        if not is_bookkeeping(meta)
+        if not is_bookkeeping(meta) and not expiry.hides(meta)
     ]
-    # Bookkeeping rows held slots in the fetch, so the caller widens for them too.
+    # Skipped rows held slots in the fetch, so the caller widens for them too.
     skipped = len(docs) - len(hits)
     try:
         vector_weight, bm25_weight, fusion = _resolve_hybrid_rank_settings()
@@ -219,6 +227,7 @@ def search(
     include_media: bool = False,
     query_task: str = "search",
     max_distance: float = None,
+    include_expired: bool = False,
 ):
     """
     Search the palace. Returns verbatim drawer content.
@@ -229,7 +238,8 @@ def search(
     ``max_distance`` drops hits further than it on the cosine scale, the
     same cutoff ``search_memories`` applies; ``None``, ``0`` or a negative
     value applies none. The BM25-only fallback has no vector distance, so
-    it ignores the cutoff and says so.
+    it ignores the cutoff and says so. ``include_expired`` also shows drawers
+    past their expiry.
     """
     if include_media or query_task != "search":
         result = search_memories(
@@ -243,6 +253,7 @@ def search(
             include_media=include_media,
             query_task=query_task,
             max_distance=max_distance,
+            include_expired=include_expired,
         )
         if result.get("error"):
             if result.get("error_class"):
@@ -280,6 +291,7 @@ def search(
         print(f"\n  {e}")
         raise SearchError(str(e)) from e
     date_window_active = since_dt is not None or before_dt is not None
+    expiry = Expiry.load(include_expired=include_expired)
 
     # Probe a Chroma palace before get_collection(). Opening the client can
     # load native index state, and embedder-identity enforcement may call
@@ -308,6 +320,7 @@ def search(
                 since_dt=since_dt,
                 before_dt=before_dt,
                 max_distance=max_distance,
+                expiry=expiry,
             )
 
         col = _open_collection_or_explain(palace_path, opener=get_collection, read_only=True)
@@ -336,8 +349,9 @@ def search(
             window=(since_dt, before_dt) if date_window_active else None,
             metric=metric,
             stop_words=stop_words,
+            expiry=expiry,
         )
-        # Folded copies or skipped bookkeeping rows can leave the page short
+        # Folded copies or skipped rows (bookkeeping, expired) can leave the page short
         # while the fetch came back full, so more candidates exist: widen, as
         # search_memories does.
         if (
@@ -380,6 +394,7 @@ def search(
 
         print(f"  [{i}] {wing_name} / {room_name}")
         print(f"      Source: {source}")
+        _print_expired(expiry.result_fields(meta))
         _print_also_in(hit)
         print(f"      Match:  {metric}_sim={vec_sim}  bm25={bm25}")
         print()

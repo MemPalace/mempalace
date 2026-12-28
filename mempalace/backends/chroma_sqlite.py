@@ -251,6 +251,16 @@ def _scalar_rows(rows) -> list[tuple]:
     ]
 
 
+def sqlite_has_metadata_key(conn, key: str) -> bool:
+    """Whether any row stores a non-empty string under ``key``."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM embedding_metadata WHERE key = ? AND string_value > '' LIMIT 1", (key,)
+        ).fetchone()
+        is not None
+    )
+
+
 def not_bookkeeping_sql(conn, row_id: str = "e.id") -> str:
     """SQL predicate: the row is no registry row or sentinel (``is_bookkeeping``)."""
     columns = _metadata_value_columns(conn)
@@ -1853,7 +1863,7 @@ def sqlite_diary_rows(
     *,
     agent_name: str,
     wing=(),
-    limit: int = 10,
+    limit: Optional[int] = 10,
 ) -> Optional[tuple[int, list[tuple[str, Optional[str], dict]]]]:
     """Count physical diary rows and hydrate only the newest ``limit`` rows.
 
@@ -1864,12 +1874,14 @@ def sqlite_diary_rows(
     or an unavailable schema return ``None`` for that path to handle instead.
     Queued writes ahead of the metadata watermark also require Chroma's
     recovery path. A missing stored document remains ``None`` as it does in
-    Chroma's get. ``limit`` is bounded to the diary API's range of 1..100.
+    Chroma's get. ``limit`` is bounded to the diary API's range of 1..100;
+    ``None`` reads every row, for a caller that still has to filter them.
     ``wing`` is one wing or a list of wings, any of which matches.
     """
-    if _db_file(palace_path) is None or not isinstance(limit, int):
+    if _db_file(palace_path) is None or not isinstance(limit, (int, type(None))):
         return None
-    limit = max(1, min(limit, 100))
+    if limit is not None:
+        limit = max(1, min(limit, 100))
     equalities = [("room", ("diary",)), ("agent", (encode_filter(agent_name),))]
     wings = [wing] if isinstance(wing, str) else list(wing or ())
     wings = tuple(encode_filter(w) for w in wings if w)

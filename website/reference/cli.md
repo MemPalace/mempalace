@@ -90,6 +90,7 @@ mempalace search "query" --max-distance 0.8
 | `--room` | all | Filter by room |
 | `--results` | `5` | Number of results |
 | `--max-distance` | no cutoff | Drop results further than this on the cosine scale (0 = identical, 2 = opposite), the same cutoff as the MCP `max_distance` parameter. Lower is stricter and may return no results |
+| `--include-expired` | off | Also show drawers past their [expiry](/guide/configuration#drawer-expiry), marked `Expired:` |
 
 ## `mempalace split`
 
@@ -246,6 +247,29 @@ recovered text with backups and transcripts, and review queued writes before
 using `repair --mode from-sqlite --source /path/to/new-salvage --palace
 /path/to/another-new-palace`. Knowledge graph and media files need separate
 recovery. Missing document text cannot be reconstructed from HNSW vectors.
+
+## `mempalace purge-expired`
+
+Delete drawers past their [expiry](/guide/configuration#drawer-expiry), with
+their closets, summaries and saved revisions. Previews by default.
+
+```bash
+mempalace purge-expired                  # show what would be deleted
+mempalace purge-expired --wing scratch
+mempalace purge-expired --apply          # delete, for good
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--wing` | every wing | Limit to one wing |
+| `--apply` | off | Actually delete the expired drawers |
+
+A purged file is not mined again while it stays unchanged. A file that changes
+is mined again as new. A mined file is deleted only once all of its drawers have
+expired; until then its expired drawers stay hidden and are counted as `Held`.
+
+The command needs the palace write lock, so stop `mempalace serve` first if
+it is running on the same palace.
 
 ## `mempalace mcp`
 

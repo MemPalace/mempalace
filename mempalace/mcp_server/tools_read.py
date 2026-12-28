@@ -625,6 +625,7 @@ def tool_search(
     cli_compatible: bool = False,
     include_media: bool = False,
     query_task: str = "search",
+    include_expired: bool = False,
 ):
     limit = max(1, min(limit, _MAX_RESULTS))
     try:
@@ -643,6 +644,7 @@ def tool_search(
         for name, value, default in (
             ("include_media", include_media, False),
             ("query_task", query_task, "search"),
+            ("include_expired", include_expired, False),
         )
         if value != default
     }
@@ -661,6 +663,8 @@ def tool_search(
             unsupported_controls.append("min_similarity")
         if context is not None:
             unsupported_controls.append("context")
+        if include_expired:
+            unsupported_controls.append("include_expired")
         if unsupported_controls:
             return {
                 "error": "cli-compatible search does not support " + ", ".join(unsupported_controls)
@@ -806,6 +810,7 @@ def tool_check_duplicate(content: str, threshold: float = 0.9):
             include=["metadatas", "documents", "distances"],
         )
         duplicates = []
+        expiry = Expiry.load()
         if results["ids"] and results["ids"][0]:
             metric = _metric_for_collection(col)
             for i, drawer_id in enumerate(results["ids"][0]):
@@ -815,6 +820,9 @@ def tool_check_duplicate(content: str, threshold: float = 0.9):
                     # Chroma 1.5.x can return None for partially-flushed rows;
                     # coerce to empty sentinels so downstream .get() is safe.
                     meta = _safe_meta(results["metadatas"][0][i])
+                    if expiry.hides(meta):
+                        # Hidden from every reader, so the text is not on file.
+                        continue
                     doc = results["documents"][0][i] or ""
                     duplicates.append(
                         {

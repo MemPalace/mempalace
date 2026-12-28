@@ -204,16 +204,22 @@ def _sqlite_diary_read(agent_name: str, last_n: int, wing: str):
     try:
         from ..backends.chroma_sqlite import sqlite_diary_rows
 
+        # A diary entry expires only by its wing's TTL. The page can be cut in
+        # SQL unless one is set; then every entry is read and cut here.
+        expiry = Expiry.load()
         result = sqlite_diary_rows(
             _config.palace_path,
             _config.collection_name,
             agent_name=agent_name,
             wing=_palace_wing_aliases(wing) if wing else "",
-            limit=last_n,
+            limit=None if expiry.expires_wings else last_n,
         )
         if result is None:
             return None
         total, rows = result
+        if expiry.expires_wings:
+            rows = [row for row in rows if not expiry.hides(row[2])]
+            total, rows = len(rows), rows[:last_n]
         entries = []
         for _drawer_id, doc, meta in rows:
             meta = _safe_meta(meta)
@@ -272,6 +278,7 @@ def tool_diary_read(agent_name: str, last_n: int = 10, wing: str = ""):
 
     try:
         where = {"$and": conditions}
+        expiry = Expiry.load()
         entries = []
         total = 0
         offset = 0
@@ -289,11 +296,13 @@ def tool_diary_read(agent_name: str, last_n: int = 10, wing: str = ""):
 
             documents = _chroma_field(results, "documents", []) or []
             metadatas = _chroma_field(results, "metadatas", []) or []
-            total += len(batch_ids)
 
             for index in range(len(batch_ids)):
                 doc = documents[index] if index < len(documents) else ""
                 meta = _safe_meta(metadatas[index] if index < len(metadatas) else None)
+                if expiry.hides(meta):
+                    continue
+                total += 1
                 entries.append(
                     {
                         "date": meta.get("date", ""),

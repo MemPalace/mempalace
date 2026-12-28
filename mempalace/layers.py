@@ -29,6 +29,7 @@ from typing import Optional
 
 from . import paths
 from .config import MAX_NAME_LENGTH, MempalaceConfig
+from .expiry import Expiry
 from .metadata_types import is_bookkeeping
 from .search_util import (
     _distance_to_similarity,
@@ -221,6 +222,7 @@ def fetch_recent_window(
     no_retry = missing + (palace_missing,)
     deadline = None if budget is None else time.monotonic() + budget
     where = build_where_filter(wing, col=col) or None
+    expiry = Expiry.load()
     try:
         getter = getattr(col, "get_recent", None)
         if getter is not None:
@@ -235,7 +237,7 @@ def fetch_recent_window(
                     deadline,
                     no_retry,
                 )
-                return _without_bookkeeping(result.documents or [], result.metadatas or [])
+                return _live_drawers(result.documents or [], result.metadatas or [], expiry)
             except missing:
                 pass  # capability missing — page it manually
 
@@ -257,14 +259,14 @@ def fetch_recent_window(
             offset += len(batch_docs)
             if len(batch_docs) < batch_size or len(docs) >= max_scan:
                 break
-        return _without_bookkeeping(docs, metas)
+        return _live_drawers(docs, metas, expiry)
     except palace_missing:
         return [], []
 
 
-def _without_bookkeeping(docs, metas) -> tuple[list, list]:
-    """Drop registry rows and sentinels: they track sources, they hold no memory."""
-    kept = [(d, m) for d, m in zip(docs, metas) if not is_bookkeeping(m)]
+def _live_drawers(docs, metas, expiry: Expiry) -> tuple[list, list]:
+    """Drop expired drawers, and registry rows and sentinels, which hold no memory."""
+    kept = [(d, m) for d, m in zip(docs, metas) if not is_bookkeeping(m) and not expiry.hides(m)]
     return [d for d, _ in kept], [m for _, m in kept]
 
 
@@ -273,12 +275,13 @@ _MAX_QUERY_POOL = 1000
 
 
 def _get_drawer_rows(col, kwargs: dict, n: int, max_scan: int = 2000) -> tuple[list, list, bool]:
-    """Page ``col.get`` until ``n`` drawers that are not bookkeeping rows.
+    """Page ``col.get`` until ``n`` drawers that are neither bookkeeping nor expired.
 
     Returns ``(docs, metas, capped)``. The scan stops at the end of the scope or
     after ``max_scan`` rows; ``capped`` says it stopped there short of ``n``.
     """
     docs, metas = [], []
+    expiry = Expiry.load()
     offset = 0
     page = max(n, 500)
     while len(docs) < n:
@@ -286,7 +289,7 @@ def _get_drawer_rows(col, kwargs: dict, n: int, max_scan: int = 2000) -> tuple[l
             return docs, metas, True
         batch = col.get(**kwargs, limit=page, offset=offset)
         batch_docs = batch.get("documents") or []
-        kept_docs, kept_metas = _without_bookkeeping(batch_docs, batch.get("metadatas") or [])
+        kept_docs, kept_metas = _live_drawers(batch_docs, batch.get("metadatas") or [], expiry)
         docs.extend(kept_docs)
         metas.extend(kept_metas)
         if len(batch_docs) < page:
@@ -297,7 +300,8 @@ def _get_drawer_rows(col, kwargs: dict, n: int, max_scan: int = 2000) -> tuple[l
 
 def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
     """``(doc, meta, distance)`` for the ``n`` nearest drawers, widening the
-    pool while bookkeeping rows leave it short."""
+    pool while bookkeeping or expired rows leave it short."""
+    expiry = Expiry.load()
     pool = max(n, 1)
     while True:
         results = col.query(**kwargs, n_results=pool)
@@ -308,7 +312,7 @@ def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
                 _first_or_empty(results, "distances"),
             )
         )
-        kept = [row for row in rows if not is_bookkeeping(row[1])]
+        kept = [row for row in rows if not is_bookkeeping(row[1]) and not expiry.hides(row[1])]
         if len(kept) >= n or len(rows) < pool or pool >= _MAX_QUERY_POOL:
             return kept[:n]
         pool = min(pool * 4, _MAX_QUERY_POOL)
@@ -501,6 +505,8 @@ class Layer1:
         """
         no_retry = _capability_missing() + (_palace_missing(),)
         where = build_where_filter(self.wing, col=reader) or None
+        expiry = Expiry.load()
+        scoring_keys = tuple(dict.fromkeys((*_SCORING_KEYS, *expiry.metadata_keys)))
         deadline = time.monotonic() + _RECENT_READ_BUDGET
         window = _read_with_retry(
             lambda: reader.get_recent(
@@ -508,12 +514,16 @@ class Layer1:
                 where=where,
                 order_field="filed_at",
                 include=["metadatas"],
-                metadata_keys=_SCORING_KEYS,
+                metadata_keys=scoring_keys,
             ),
             deadline,
             no_retry,
         )
-        kept = [(i, m) for i, m in zip(window.ids, window.metadatas) if not is_bookkeeping(m)]
+        kept = [
+            (i, m)
+            for i, m in zip(window.ids, window.metadatas)
+            if not is_bookkeeping(m) and not expiry.hides(m)
+        ]
         chosen = [kept[at][0] for at in _top_moments([m for _, m in kept], self.MAX_DRAWERS)]
         if not chosen:
             return []
