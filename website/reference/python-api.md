@@ -7,10 +7,12 @@ High-level overview of the key Python interfaces you'd use to integrate MemPalac
 The primary way to query the palace programmatically.
 
 ```python
+from mempalace.config import MempalaceConfig
 from mempalace.searcher import search_memories
 
 results = search_memories(
     query="why did we switch to GraphQL",
+    palace_path=MempalaceConfig().palace_path,
     wing="myapp",          # optional filter
     room="architecture",   # optional filter
     n_results=5,
