@@ -667,26 +667,40 @@ class MilvusCollection(BaseCollection):
     ) -> GetResult:
         spec = _IncludeSpec.resolve(include, default_distances=False)
         output_fields = self._output_fields(spec)
+        filter_expr = _combine_filter(
+            translate_where(where),
+            translate_where_document(where_document),
+        )
         if ids is not None:
             if not ids:
                 return GetResult.empty()
-            if not self._remote_exists():
-                if self._marker_exists():
-                    raise CollectionNotInitializedError(self._collection_name)
-                return GetResult.empty()
-            records = self._client.get(
-                collection_name=self._remote_collection,
-                ids=list(ids),
-                output_fields=output_fields,
-                consistency_level=self._config.consistency_level,
-            )
+            if filter_expr:
+                records = self._collect_by_filter(
+                    filter_expr=_combine_filter(
+                        _translate_field(FIELD_ID, {"$in": list(ids)}), filter_expr
+                    ),
+                    output_fields=output_fields,
+                    limit=len(ids),
+                )
+            else:
+                if not self._remote_exists():
+                    if self._marker_exists():
+                        raise CollectionNotInitializedError(self._collection_name)
+                    return GetResult.empty()
+                records = self._client.get(
+                    collection_name=self._remote_collection,
+                    ids=list(ids),
+                    output_fields=output_fields,
+                    consistency_level=self._config.consistency_level,
+                )
+            # Page only after restoring caller order, including repeated IDs.
             by_id = {str(row.get(FIELD_ID)): row for row in records or []}
             rows = [by_id[str(doc_id)] for doc_id in ids if str(doc_id) in by_id]
+            if offset:
+                rows = rows[offset:]
+            if limit is not None:
+                rows = rows[:limit]
         else:
-            filter_expr = _combine_filter(
-                translate_where(where),
-                translate_where_document(where_document),
-            )
             rows = self._collect_by_filter(
                 filter_expr=filter_expr,
                 output_fields=output_fields,
