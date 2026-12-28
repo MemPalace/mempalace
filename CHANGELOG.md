@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- **Mining a ChatGPT export keeps what was said in voice conversations.** A
+  voice turn stores its words as an `audio_transcription` object, which the
+  parser skipped, so a voice-only conversation could be missing from the
+  palace. The next `mempalace mine --mode convos` reads conversation files that
+  were mined before once more and adds the missing text. Project files are not
+  re-mined.
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
