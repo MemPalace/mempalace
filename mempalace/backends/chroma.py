@@ -2428,6 +2428,9 @@ def _load_hnsw_metadata_stable(meta_path: str, *, sleep=time.sleep) -> tuple[str
     return "corrupt", f"invalid index_metadata.pickle: {failure}"
 
 
+_MISSING_DIMENSION = "labels present but dimensionality is missing or invalid (None)"
+
+
 def _invalid_hnsw_segments(
     palace_path: str, *, sound: Optional[dict] = None
 ) -> Iterator[tuple[str, str]]:
@@ -2487,10 +2490,7 @@ def _invalid_hnsw_segments(
                             persisted, id_to_label, seg_dir
                         )
                     ):
-                        reason = (
-                            "labels present but dimensionality is missing or invalid "
-                            f"({dimensionality!r})"
-                        )
+                        reason = _MISSING_DIMENSION
                     elif (
                         has_labels
                         and dimensionality is not None
@@ -2509,6 +2509,55 @@ def _invalid_hnsw_segments(
             sound[seg_dir] = (signature, len(id_to_label) if id_to_label is not None else None)
 
 
+def _repair_hnsw_collisions(seg_dir: str) -> bool:
+    """Recheck a suspect native map under the palace lock before replacing it."""
+    from ._hnsw_collisions import prune_collisions, publish_repair
+
+    meta = os.path.join(seg_dir, "index_metadata.pickle")
+
+    def snapshot():
+        return (
+            _segment_signature(seg_dir),
+            _stat_signature(os.path.join(seg_dir, "length.bin")),
+            _hnsw_metadata_snapshot(meta),
+        )
+
+    before = snapshot()
+    outcome, state = _load_hnsw_metadata_stable(meta)
+    if outcome != "loaded" or not before[-1][1]:
+        raise OSError("Could not confirm HNSW metadata during collision repair")
+    if not isinstance(state, dict):
+        return False
+    if isinstance(state.get("id_to_label"), dict) and _missing_dimensionality_appears_recoverable(
+        state, state["id_to_label"], seg_dir
+    ):
+        raise OSError("HNSW metadata changed since the quarantine scan")
+    dropped = prune_collisions(state)
+    if not dropped or not _missing_dimensionality_appears_recoverable(
+        state, state["id_to_label"], seg_dir
+    ):
+        return False
+
+    def unchanged() -> bool:
+        return snapshot() == before and not _segment_is_held(seg_dir)
+
+    for _ in range(_HNSW_METADATA_STABILITY_ATTEMPTS):
+        time.sleep(_HNSW_METADATA_STABILITY_DELAY_SECONDS)
+        if snapshot() != before:
+            raise OSError("HNSW segment changed during collision repair")
+    backup = publish_repair(Path(seg_dir), state, dropped, unchanged)
+    if backup is None:
+        return False
+    logger.warning(
+        "Repaired HNSW label collisions in %s. Original preserved at %s. "
+        "Re-mine or repair these unindexed drawer IDs: %r",
+        seg_dir,
+        backup,
+        dropped,
+    )
+    return True
+
+
 def quarantine_invalid_hnsw_metadata(
     palace_path: str, *, require_replay: bool = False
 ) -> list[str]:
@@ -2518,7 +2567,9 @@ def quarantine_invalid_hnsw_metadata(
     labels but invalid or partial metadata, current Chroma versions can accept
     the pickle and crash later in the Rust loader. We rename the entire segment
     out of the way before ``PersistentClient`` opens so Chroma can rebuild
-    cleanly instead of touching known-bad metadata.
+    cleanly instead of touching known-bad metadata. On Linux a small, isolated
+    label collision can instead be repaired by exchanging a verified copy
+    with the original, keeping both the original segment and SQLite rows.
 
     ``require_replay`` refuses a native pre-open pass before renaming if the
     retained queue cannot establish complete vector coverage.
@@ -2531,6 +2582,8 @@ def quarantine_invalid_hnsw_metadata(
         stamp = filename_stamp()
         target = f"{seg_dir}{_CORRUPT_SUFFIX}{stamp}"
         try:
+            if reason == _MISSING_DIMENSION and _repair_hnsw_collisions(seg_dir):
+                continue
             _quarantine_segment_dir(
                 palace_path, seg_dir, target, reason, require_replay=require_replay
             )
