@@ -8,6 +8,31 @@ required so the MCP stdio JSON stream isn't corrupted by C-level library
 banners). In a non-MCP process — e.g. the daemon worker or ``mempalace sync`` —
 that redirect is an unwanted import side effect that misroutes operator output,
 so the WAL machinery is kept here, free of any such side effects.
+
+Recovery contract
+-----------------
+Every write is two lines. The *intent* is appended before the mutation and
+carries ``params``, a fresh ``wal_id`` and the ``target`` store it goes to. The
+*outcome* follows the mutation and carries the same ``wal_id``. Several
+processes append to one file, so the id, and not the line order, pairs them.
+
+Guaranteed:
+
+* An intent is fsynced before the mutation starts, so it survives power loss.
+  ``MEMPALACE_WAL_FSYNC=0`` trades that for speed: the intent then survives a
+  crash of the process, but not of the machine.
+* A line torn by a crash costs only itself; the next append starts a new line.
+* An intent with no outcome is a write that may not have landed.
+  ``mempalace wal replay`` compares each one with the palace.
+
+Not guaranteed:
+
+* Outcomes are not fsynced. A lost outcome leaves a finished write looking
+  pending; replay finds it in place and settles it.
+* Drawer and diary text is redacted here, so replay can say that such a write
+  was lost but cannot redo it. Knowledge-graph writes are logged in full and
+  can be redone.
+* A WAL failure (full disk, read-only home) is logged and never fails the write.
 """
 
 from __future__ import annotations
@@ -15,7 +40,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
+from typing import Iterator, Optional
 
+from ._env import env_bool
+from .fsio import _fsync_file, fsync_directory
 from .paths import config_dir
 from .timeutil import utc_now_iso
 
@@ -71,7 +100,55 @@ def _ensure_wal() -> None:
     _WAL_INITIALIZED_DIR = wal_dir
 
 
-def _wal_log(operation: str, params: dict, result: dict = None):
+def _append(entry: dict, durable: bool = False) -> None:
+    """Append one entry as one line, fsynced when ``durable``.
+
+    The line goes out in a single ``write`` so that appends from other
+    processes cannot land inside it.
+    """
+    _ensure_wal()
+    line = (json.dumps(entry, default=str) + "\n").encode("utf-8")
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(_WAL_FILE), flags, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        if size:
+            # A crash can leave the last line unfinished. Without a newline
+            # first, this entry would be glued to it and lost as well.
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                line = b"\n" + line
+        view = memoryview(line)
+        while view:
+            view = view[os.write(fd, view) :]
+        if durable:
+            _fsync_file(fd)
+    finally:
+        os.close(fd)
+    if durable and not size:
+        fsync_directory(_WAL_FILE.parent)
+
+
+def read_entries() -> Iterator[Optional[dict]]:
+    """Yield each WAL entry in file order, and ``None`` for an unreadable line."""
+    try:
+        handle = open(_WAL_FILE, "rb")
+    except FileNotFoundError:
+        return
+    with handle:
+        for raw in handle:
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                entry = None
+            yield entry if isinstance(entry, dict) else None
+
+
+def _wal_log(
+    operation: str, params: dict, result: dict = None, target: Optional[str] = None
+) -> str:
     """Append a write operation to the write-ahead log.
 
     Preserves the existing contract: callers write *before* the backend
@@ -85,6 +162,12 @@ def _wal_log(operation: str, params: dict, result: dict = None):
     (``result: {...success...}``). Consumers that select by
     ``result is None`` naturally pick up the intent entry; consumers that
     select by ``result == {"success": True, ...}`` pick up the outcome.
+
+    ``target`` is the store the write goes to: the palace directory, or the
+    graph file for a knowledge-graph write. One WAL serves every palace, so
+    replay needs it to avoid redoing a write in the wrong one.
+
+    Returns the ``wal_id`` to hand to :func:`_wal_result`.
     """
     # Redact sensitive content from params before logging
     safe_params = {}
@@ -93,24 +176,28 @@ def _wal_log(operation: str, params: dict, result: dict = None):
             safe_params[k] = f"[REDACTED {len(v)} chars]" if isinstance(v, str) else "[REDACTED]"
         else:
             safe_params[k] = v
+    wal_id = uuid.uuid4().hex
     entry = {
+        "wal_id": wal_id,
         "timestamp": utc_now_iso(),
         "operation": operation,
         "params": safe_params,
         "result": result,
     }
+    if target:
+        entry["target"] = os.path.realpath(os.path.expanduser(target))
     try:
         # Dir setup shares the append's exception handler below: any WAL
         # failure is logged and non-fatal, never crashing the tool call.
-        _ensure_wal()
-        fd = os.open(str(_WAL_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
+        # An entry that already has its result records a finished write, so
+        # recovery does not depend on it.
+        _append(entry, durable=result is None and env_bool("MEMPALACE_WAL_FSYNC", True))
     except Exception as e:
         logger.error(f"WAL write failed: {e}")
+    return wal_id
 
 
-def _wal_result(operation: str, result: dict):
+def _wal_result(operation: str, result: dict, wal_id: Optional[str] = None):
     """Append an outcome entry to the write-ahead log for a prior intent.
 
     Called by write tools after the backend mutation completes — either on
@@ -119,7 +206,8 @@ def _wal_result(operation: str, result: dict):
     :func:`_wal_log` (``result: null``) followed by this outcome (``result``
     populated). The WAL answers "did this land?" with the tool's actual
     return value, so a replay script can distinguish completed writes (skip
-    them) from pending ones (redo them) using the intent entry as the key.
+    them) from pending ones (redo them) using ``wal_id``, the id
+    :func:`_wal_log` returned for the intent, as the key.
 
     The entry deliberately carries no ``params`` (the intent line owns those);
     this line is outcome-only: timestamp, operation, result. Same file, same
@@ -131,10 +219,9 @@ def _wal_result(operation: str, result: dict):
         "operation": operation,
         "result": result,
     }
+    if wal_id:
+        entry["wal_id"] = wal_id
     try:
-        _ensure_wal()
-        fd = os.open(str(_WAL_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
+        _append(entry)
     except Exception as e:
         logger.error(f"WAL result write failed: {e}")

@@ -522,7 +522,7 @@ def tool_add_drawer(
 
     drawer_id = make_drawer_id_from_content(wing, room, content)
 
-    _wal_log(
+    wal_id = _wal_log(
         "add_drawer",
         {
             "drawer_id": drawer_id,
@@ -532,6 +532,7 @@ def tool_add_drawer(
             "content_length": len(content),
             "content_preview": content[:200],
         },
+        target=_config.palace_path,
     )
 
     chunk_size = _config.chunk_size
@@ -569,12 +570,12 @@ def tool_add_drawer(
         existing = col.get(ids=idempotency_probe_ids, include=[])
         if _get_result_ids(existing):
             outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
-            _wal_result("add_drawer", outcome)
+            _wal_result("add_drawer", outcome, wal_id)
             return outcome
     except Exception as e:
         logger.warning("Idempotency pre-check failed for %s", idempotency_probe_ids, exc_info=True)
         outcome = {"success": False, "error": f"Idempotency check failed before write: {e}"}
-        _wal_result("add_drawer", outcome)
+        _wal_result("add_drawer", outcome, wal_id)
         return outcome
 
     try:
@@ -599,7 +600,7 @@ def tool_add_drawer(
                 "room": room,
                 "chunks": 1,
             }
-            _wal_result("add_drawer", outcome)
+            _wal_result("add_drawer", outcome, wal_id)
             return outcome
 
         # Oversized content: split into bounded per-chunk drawers so the
@@ -637,11 +638,11 @@ def tool_add_drawer(
             "chunks": len(chunk_ids),
             "chunk_ids": chunk_ids,
         }
-        _wal_result("add_drawer", outcome)
+        _wal_result("add_drawer", outcome, wal_id)
         return outcome
     except Exception as e:
         outcome = _embed_failure(e, success=False)
-        _wal_result("add_drawer", outcome)
+        _wal_result("add_drawer", outcome, wal_id)
         return outcome
 
 
@@ -662,22 +663,26 @@ def _delete_record(col, drawer_id: str, record, *, bulk: bool = False):
     }
     if bulk:
         details["bulk"] = True
-    _wal_log("delete_drawer", details)
+    wal_id = _wal_log("delete_drawer", details, target=_config.palace_path)
 
-    col.delete(ids=record["ids"])
-    _invalidate_overview_caches()
+    try:
+        col.delete(ids=record["ids"])
+        _invalidate_overview_caches()
 
-    from ..palace import drawers_removed
+        from ..palace import drawers_removed
 
-    source_file = record["metadata"].get("source_file")
-    removed_ids = [drawer_id, *record["ids"]]
-    purged = drawers_removed(
-        _config.palace_path,
-        aaak_ids=removed_ids,
-        closet_sources=[source_file] if source_file else (),
-        # A batch purges revisions once for every id it deleted (tool_delete_drawers).
-        revision_ids=None if bulk else removed_ids,
-    )
+        source_file = record["metadata"].get("source_file")
+        removed_ids = [drawer_id, *record["ids"]]
+        purged = drawers_removed(
+            _config.palace_path,
+            aaak_ids=removed_ids,
+            closet_sources=[source_file] if source_file else (),
+            # A batch purges revisions once for every id it deleted (tool_delete_drawers).
+            revision_ids=None if bulk else removed_ids,
+        )
+    except Exception as e:
+        _wal_result("delete_drawer", {"success": False, "error": str(e)}, wal_id)
+        raise
     closets_deleted = purged.pop("closets_deleted", 0)
 
     logger.info(
@@ -696,6 +701,7 @@ def _delete_record(col, drawer_id: str, record, *, bulk: bool = False):
         "closets_deleted": closets_deleted,
     }
     outcome.update(purged)
+    _wal_result("delete_drawer", outcome, wal_id)
     return outcome
 
 
@@ -1196,9 +1202,10 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             **purged,
         }
 
-    _wal_log(
+    wal_id = _wal_log(
         "delete_by_source",
         {"source_file": source_file, "match_count": match_count, "sample": sample},
+        target=_config.palace_path,
     )
     try:
         col.delete(where=where)
@@ -1216,7 +1223,7 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             closets_deleted,
             source_file,
         )
-        return {
+        outcome = {
             "success": True,
             "dry_run": False,
             "source_file": source_file,
@@ -1226,7 +1233,9 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             **purged,
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        outcome = {"success": False, "error": str(e)}
+    _wal_result("delete_by_source", outcome, wal_id)
+    return outcome
 
 
 def tool_sync(project_dir: str = None, wing: str = None, apply: bool = False):
@@ -1657,6 +1666,7 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
     if not col:
         return _collection_error_or_no_palace()
 
+    wal_id = None
     try:
         record = _logical_drawer_record(col, drawer_id)
         if record is None:
@@ -1722,7 +1732,7 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                     "error": f"could not record prior drawer text: {exc}",
                 }
 
-        _wal_log(
+        wal_id = _wal_log(
             "update_drawer",
             {
                 "drawer_id": drawer_id,
@@ -1734,6 +1744,7 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                 "content_preview": new_doc[:200] if content is not None else None,
                 "revision_id": revision_id,
             },
+            target=_config.palace_path,
         )
 
         outcome = {
@@ -1785,11 +1796,11 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
         _invalidate_overview_caches()
         if revision_id:
             outcome["revision_id"] = revision_id
-        _wal_result("update_drawer", outcome)
+        _wal_result("update_drawer", outcome, wal_id)
         return outcome
     except Exception as e:
         outcome = _embed_failure(e, success=False)
-        _wal_result("update_drawer", outcome)
+        _wal_result("update_drawer", outcome, wal_id)
         return outcome
 
 

@@ -91,6 +91,7 @@ _FRAGMENTS = (
     "cmd_rooms.py",
     "cmd_wings.py",
     "cmd_kg.py",
+    "cmd_wal.py",
     "cmd_tunnels.py",
     "cmd_update.py",
     "cmd_coord.py",

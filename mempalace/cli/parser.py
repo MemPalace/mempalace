@@ -854,6 +854,17 @@ def main():
         help="Graph file to copy from (default: ~/.mempalace/knowledge_graph.sqlite3)",
     )
     p_kg_import.add_argument("--yes", action="store_true", help="Write the copied rows")
+    p_wal = sub.add_parser("wal", help="Recover writes a crash interrupted")
+    wal_sub = p_wal.add_subparsers(dest="wal_action")
+    p_wal_replay = wal_sub.add_parser(
+        "replay",
+        help="List writes the write-ahead log never saw finish; --apply redoes the "
+        "knowledge-graph ones",
+    )
+    p_wal_replay.add_argument(
+        "--apply", action="store_true", help="Redo and settle them (default: only list them)"
+    )
+    p_wal_replay.add_argument("--json", action="store_true", help="Machine-readable output")
     p_tunnels = sub.add_parser("tunnels", help="Propose or prune cross-wing tunnels")
     tunnels_sub = p_tunnels.add_subparsers(dest="tunnels_action")
     p_tunnels_propose = tunnels_sub.add_parser(
@@ -1273,6 +1284,7 @@ def main():
         "rooms": cmd_rooms,
         "wings": cmd_wings,
         "kg": cmd_kg,
+        "wal": cmd_wal,
         "tunnels": cmd_tunnels,
         "export": cmd_export,
         "status": cmd_status,

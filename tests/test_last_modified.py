@@ -189,6 +189,7 @@ def test_add_drawer_stores_matching_creation_and_modification_time(
         "_config",
         SimpleNamespace(
             chunk_size=800,
+            palace_path="palace",
         ),
     )
 

@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`mempalace wal replay` finds writes that a crash interrupted.** It lists
+  every logged write that has no outcome and checks it against the palace.
+  `--apply` redoes the knowledge-graph ones; drawer and diary text is not in
+  the log, so those are only reported.
+  ([#3050](https://github.com/MemPalace/mempalace/issues/3050))
+
+### Changed
+
+- **Write-ahead log entries are flushed to disk before the write starts**, so
+  they survive a power loss. Set `MEMPALACE_WAL_FSYNC=0` to turn this off. Each
+  entry now has a `wal_id` that its outcome repeats, so writes from several
+  processes can be told apart, and diary writes, deletes and `kg_supersede`
+  log their outcome too.
+  ([#3050](https://github.com/MemPalace/mempalace/issues/3050))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
