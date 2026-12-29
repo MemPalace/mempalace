@@ -83,6 +83,11 @@ def tool_kg_query(entity: str, as_of: str = None, direction: str = "both"):
     return _with_kg_notice(payload)
 
 
+def _kg_wal_target() -> str:
+    """The graph file a KG write goes to, so ``wal replay`` finds the same one."""
+    return _canonicalize_kg_path(_resolve_kg_path())
+
+
 def tool_kg_add(
     subject: str,
     predicate: str,
@@ -111,7 +116,7 @@ def tool_kg_add(
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
-    _wal_log(
+    wal_id = _wal_log(
         "kg_add",
         {
             "subject": subject,
@@ -123,6 +128,7 @@ def tool_kg_add(
             "source_file": source_file,
             "source_drawer_id": source_drawer_id,
         },
+        target=_kg_wal_target(),
     )
 
     try:
@@ -144,14 +150,14 @@ def tool_kg_add(
         # turns into a -32000 response with context). Record the intent's
         # outcome in the WAL before re-raising so the audit trail shows the
         # error instead of a bare ``result: null``.
-        _wal_result("kg_add", {"success": False, "error": str(e)})
+        _wal_result("kg_add", {"success": False, "error": str(e)}, wal_id)
         raise
     outcome = {
         "success": True,
         "triple_id": triple_id,
         "fact": f"{subject} → {predicate} → {object}",
     }
-    _wal_result("kg_add", outcome)
+    _wal_result("kg_add", outcome, wal_id)
     return _with_kg_notice(outcome)
 
 
@@ -179,7 +185,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
 
     resolved_ended = ended or date.today().isoformat()
 
-    _wal_log(
+    wal_id = _wal_log(
         "kg_invalidate",
         {
             "subject": subject,
@@ -187,6 +193,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
             "object": object,
             "ended": resolved_ended,
         },
+        target=_kg_wal_target(),
     )
 
     # The intent entry above is written before the graph knows whether any
@@ -197,7 +204,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
             lambda kg: kg.invalidate(subject, predicate, object, ended=resolved_ended)
         )
     except Exception as e:
-        _wal_result("kg_invalidate", {"success": False, "error": str(e)})
+        _wal_result("kg_invalidate", {"success": False, "error": str(e)}, wal_id)
         raise
     matched = int(matched or 0)
     if matched == 0:
@@ -209,7 +216,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
             ),
             "matched": 0,
         }
-        _wal_result("kg_invalidate", outcome)
+        _wal_result("kg_invalidate", outcome, wal_id)
         return outcome
     outcome = {
         "success": True,
@@ -217,7 +224,7 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
         "ended": resolved_ended,
         "matched": matched,
     }
-    _wal_result("kg_invalidate", outcome)
+    _wal_result("kg_invalidate", outcome, wal_id)
     return _with_kg_notice(outcome)
 
 
@@ -248,7 +255,7 @@ def tool_kg_supersede(
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
-    _wal_log(
+    wal_id = _wal_log(
         "kg_supersede",
         {
             "subject": subject,
@@ -257,21 +264,28 @@ def tool_kg_supersede(
             "new_object": new_object,
             "at": at,
         },
+        target=_kg_wal_target(),
     )
 
     # Domain ValueErrors from kg.supersede (e.g. inverted boundary) are left to
     # bubble to the dispatcher, matching tool_kg_add / tool_kg_invalidate: the
     # -32000 response carries error_class + message in error.data. Only input
     # sanitization above returns the {success: False} envelope.
-    triple_id = _call_kg(lambda kg: kg.supersede(subject, predicate, old_object, new_object, at=at))
-    return _with_kg_notice(
-        {
-            "success": True,
-            "triple_id": triple_id,
-            "fact": f"{subject} → {predicate} → {new_object}",
-            "superseded": old_object,
-        }
-    )
+    try:
+        triple_id = _call_kg(
+            lambda kg: kg.supersede(subject, predicate, old_object, new_object, at=at)
+        )
+    except Exception as e:
+        _wal_result("kg_supersede", {"success": False, "error": str(e)}, wal_id)
+        raise
+    outcome = {
+        "success": True,
+        "triple_id": triple_id,
+        "fact": f"{subject} → {predicate} → {new_object}",
+        "superseded": old_object,
+    }
+    _wal_result("kg_supersede", outcome, wal_id)
+    return _with_kg_notice(outcome)
 
 
 def tool_kg_timeline(entity: str = None, limit: int = 100, offset: int = 0):

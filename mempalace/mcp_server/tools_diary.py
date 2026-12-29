@@ -51,6 +51,7 @@ def tool_diary_write(
         f"{hashlib.sha256(entry.encode()).hexdigest()[:12]}"
     )
 
+    wal_id = None
     try:
         if idempotency_key:
             digest = hashlib.sha256(
@@ -74,7 +75,7 @@ def tool_diary_write(
                     replay.update(chunk_ids=chunks, chunks=len(chunks))
                 return replay
 
-        _wal_log(
+        wal_id = _wal_log(
             "diary_write",
             {
                 "agent_name": agent_name,
@@ -82,6 +83,7 @@ def tool_diary_write(
                 "entry_id": entry_id,
                 "entry_preview": entry[:200],
             },
+            target=_config.palace_path,
         )
 
         # TODO: Future versions should expand AAAK before embedding to improve
@@ -106,7 +108,7 @@ def tool_diary_write(
                 metadatas=[{**base_metadata, "chunk_index": 0}],
             )
             logger.info(f"Diary entry: {entry_id} -> {wing}/diary/{topic}")
-            return {
+            outcome = {
                 "success": True,
                 "entry_id": entry_id,
                 "agent": agent_name,
@@ -114,6 +116,8 @@ def tool_diary_write(
                 "timestamp": filed_at,
                 "chunks": 1,
             }
+            _wal_result("diary_write", outcome, wal_id)
+            return outcome
 
         # Oversized entry: split into bounded per-chunk drawers so the
         # embedding model never sees a document above ``chunk_size``.
@@ -153,7 +157,7 @@ def tool_diary_write(
             )
         col.add(ids=chunk_ids, documents=chunk_docs, metadatas=chunk_metas)
         logger.info(f"Diary entry: {entry_id} -> {wing}/diary/{topic} ({len(chunk_ids)} chunks)")
-        return {
+        outcome = {
             "success": True,
             "entry_id": entry_id,
             "agent": agent_name,
@@ -162,6 +166,8 @@ def tool_diary_write(
             "chunks": len(chunk_ids),
             "chunk_ids": chunk_ids,
         }
+        _wal_result("diary_write", outcome, wal_id)
+        return outcome
     except MineAlreadyRunning as e:
         # Order matters: this typed handler precedes the bare Exception below,
         # mirroring tool_mine / tool_sync. The lock wraps ``col.add`` itself, so
@@ -172,13 +178,16 @@ def tool_diary_write(
         # and the queued diary entry is dropped. The daemon's constant, not a
         # literal: the two sides are a wire contract, and drift on either end
         # silently drops refused entries again.
-        return {
+        outcome = {
             "success": False,
             "error": f"another mine is in progress: {e}",
             "error_class": LOCK_REFUSAL_ERROR_CLASS,
         }
     except Exception as e:
-        return _embed_failure(e, success=False)
+        outcome = _embed_failure(e, success=False)
+    if wal_id:
+        _wal_result("diary_write", outcome, wal_id)
+    return outcome
 
 
 def _diary_read_response(agent_name: str, entries: list, total: int) -> dict:

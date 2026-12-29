@@ -247,6 +247,37 @@ using `repair --mode from-sqlite --source /path/to/new-salvage --palace
 /path/to/another-new-palace`. Knowledge graph and media files need separate
 recovery. Missing document text cannot be reconstructed from HNSW vectors.
 
+## `mempalace wal`
+
+List writes that a crash or power loss interrupted, and redo the ones that can
+be redone.
+
+```bash
+mempalace wal replay           # only list them, nothing is written
+mempalace wal replay --apply   # redo them
+mempalace wal replay --json
+```
+
+MemPalace logs each MCP write before it starts and again when it ends, in
+`wal/write_log.jsonl` next to `config.json`. Replay takes the writes with no ending,
+compares each one with the palace and gives it a state:
+
+| State | Meaning |
+|-------|---------|
+| `redo` | A knowledge-graph write that did not land. `--apply` redoes it |
+| `landed` | The write is in the palace; only the end of it was not logged |
+| `outdated` | A later write covers the same fact, so this one is not redone |
+| `lost` | A drawer or diary entry that did not land. The log does not keep its text, so file it again from the source |
+| `review` | A delete or update that may be unfinished. Replay never redoes these |
+| `unverified` | The drawers could not be opened to check |
+| `failed` | The redo raised an error. It is tried again on the next run |
+
+`--apply` needs the palace write lock, so stop a running `mempalace serve` or
+MCP server that writes to the palace first. Running it more than once is safe.
+Entries logged before this command existed have no ID or palace; they are
+counted but never replayed. Mining is not in this log: run `mempalace mine`
+again instead.
+
 ## `mempalace mcp`
 
 Helper command that outputs setup syntax (like `claude mcp add...`) to connect MemPalace to your AI client, automatically handling paths.

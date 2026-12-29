@@ -92,6 +92,19 @@ def open_graph(path: str, read: bool = False) -> "KnowledgeGraph":
     return KnowledgeGraph(db_path=path)
 
 
+def scratch_copy(path: str) -> "KnowledgeGraph":
+    """An in-memory copy of the graph at ``path``, to try writes on.
+
+    The file is opened read-only. A missing file gives an empty graph.
+    """
+    kg = KnowledgeGraph.empty()
+    if Path(path).is_file():
+        with contextlib.closing(_read_only(path)) as source:
+            source.backup(kg._conn())
+        kg._init_db()  # an older file may lack columns added since
+    return kg
+
+
 def _read_only(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -1368,6 +1381,22 @@ class KnowledgeGraph:
             "extracted_at",
         ),
     }
+
+    @_sqlite_retry()
+    def fact_rows(self, subject: str, predicate: str, obj: str) -> list:
+        """Every stored row, open or closed, for one subject/predicate/object."""
+        pred = predicate.lower().replace(" ", "_")
+        with self._lock:
+            conn = self._conn()
+            rows = conn.execute(
+                "SELECT * FROM triples WHERE subject=? AND predicate=? AND object=? ORDER BY rowid",
+                (
+                    self._resolve_entity_id(conn, subject),
+                    pred,
+                    self._resolve_entity_id(conn, obj),
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @_sqlite_retry()
     def dump_rows(self, table: str, after_rowid: int = 0, limit: int = 500) -> list:

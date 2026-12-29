@@ -339,6 +339,7 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_MAX_BACKUPS` | Override `max_backups` retention count (`0` disables pruning) |
 | `MEMPALACE_POST_MINE_INTEGRITY_CHECK` | Override `post_mine_integrity_check` (`scoped` or `full`) |
 | `MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS` | Override `integrity_full_check_interval_hours` (`0` disables the interval trigger) |
+| `MEMPALACE_WAL_FSYNC` | `0` stops MemPalace from flushing each [write-ahead log](/reference/cli#mempalace-wal) entry to disk before the write (default `1`). Writes are then slightly faster, but a power loss can take the entry with it |
 | `MEMPALACE_MIN_FREE_DISK_MB` | Override `min_free_disk_mb` (`0` disables the free-space check) |
 | `MEMPALACE_HNSW_MAX_LINK_RATIO` | Override `hnsw_max_link_ratio` (`0` disables the segment-growth check) |
 | `MEMPALACE_HYBRID_FUSION` | Override `hybrid_rank_fusion` (`weighted_linear` or `rrf`; default `weighted_linear`; any other value is an error) |
