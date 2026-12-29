@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 # Payload flag asking the daemon's mcp_tool job to keep the exact reply.
 MCP_REPLY_FLAG = "mcp_reply"
+# Payload key naming the MCP client whose write this is (attribution only).
+MCP_CLIENT_KEY = "mcp_client"
 # Job-result keys carrying that reply: the tool's own result, or the JSON-RPC
 # error object a refused call answered with.
 MCP_RESULT_KEY = "mcp_result"
@@ -170,12 +172,14 @@ def forward_write(
     holder_pid: Optional[int],
     *,
     wait_seconds: Optional[float] = None,
+    client_name: str = "",
 ):
     """Run one refused write in the palace's daemon.
 
     Returns ``(error_response, result)`` shaped like ``call_tool``'s return.
     Raises :class:`NotForwarded` when no forward happened and nothing was
-    queued, so the caller's refusal still stands.
+    queued, so the caller's refusal still stands. ``client_name`` is the MCP
+    client the write is attributed to.
     """
     if classify_tool(tool_name) != "write":
         raise NotForwarded(f"{tool_name} is not a daemon-forwardable write tool")
@@ -213,6 +217,8 @@ def forward_write(
         "palace_path": canonical,
         MCP_REPLY_FLAG: True,
     }
+    if client_name:
+        payload[MCP_CLIENT_KEY] = client_name
     try:
         job_id = client.submit("mcp_tool", payload)["id"]
     except Exception as exc:

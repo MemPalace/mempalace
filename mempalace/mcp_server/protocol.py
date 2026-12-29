@@ -917,6 +917,15 @@ def validate_tool_arguments(tool_name: str, arguments: dict) -> dict:
 
 
 def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
+    """Run one tools/call, attributing what it stores to the MCP channel.
+
+    See :func:`_run_tool_call` for the arguments and the return value.
+    """
+    with writing_via(CHANNEL_MCP, request_client(params)):
+        return _run_tool_call(req_id, params, internal, forward_refused_writes)
+
+
+def _run_tool_call(req_id, params: dict, internal: bool, forward_refused_writes: bool):
     """Validate, gate, and run one tools/call.
 
     Returns ``(error_response, None)`` when the call is refused or fails, and

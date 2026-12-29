@@ -124,6 +124,7 @@ def _bm25_only_via_sqlite(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     """BM25-only search reading drawers directly from chroma.sqlite3.
 
@@ -260,6 +261,8 @@ def _bm25_only_via_sqlite(
             continue
         if window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
             continue
+        if _trust_excluded(meta, exclude_trust):
+            continue
         full_source = meta.get("source_file", "") or ""
         candidates.append(
             {
@@ -270,6 +273,7 @@ def _bm25_only_via_sqlite(
                 "source_file": Path(full_source).name if full_source else "?",
                 "source_path": full_source,
                 **_result_date_fields(meta),
+                "provenance": drawer_provenance(meta),
                 # No vector distance available in BM25-only mode.
                 "similarity": None,
                 "distance": None,
@@ -310,6 +314,8 @@ def _bm25_only_via_sqlite(
         "fallback": "bm25_only_via_sqlite",
         "fallback_reason": "vector_search_disabled",
     }
+    if exclude_trust and len(candidate_ids) >= max_candidates:
+        result["trust_filter_pool_truncated"] = True
     return _flag_truncations(result, window_pool_truncated, candidates_truncated)
 
 
@@ -327,6 +333,7 @@ def _merge_bm25_union_candidates(
     before_dt=None,
     stats: dict = None,
     known_distances: dict = None,
+    exclude_trust: frozenset = frozenset(),
 ) -> None:
     """Append top-K backend lexical candidates into ``hits`` in place.
 
@@ -359,7 +366,7 @@ def _merge_bm25_union_candidates(
     try:
         lexical = drawers_col.lexical_search(
             query=query,
-            n_results=n_results * 3,
+            n_results=_candidate_pool_size(n_results, bool(exclude_trust)),
             where=where or None,
         )
     except UnsupportedCapabilityError:
@@ -392,6 +399,8 @@ def _merge_bm25_union_candidates(
             meta.get("filed_at"), since_dt, before_dt
         ):
             continue
+        if _trust_excluded(meta, exclude_trust):
+            continue
         full_source = meta.get("source_file", "") or ""
         if hit.id in known_distances:
             distance = known_distances[hit.id]
@@ -412,6 +421,7 @@ def _merge_bm25_union_candidates(
             "source_file": Path(full_source).name if full_source else "?",
             "source_path": full_source,
             **_result_date_fields(meta),
+            "provenance": drawer_provenance(meta),
             "similarity": (
                 None if distance is None else round(_distance_to_similarity(distance, metric), 3)
             ),

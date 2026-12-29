@@ -81,6 +81,9 @@ def _written_metadata(server, *, wing="wing_alpha", room="notes", **extra):
         "filed_at": "2026-10-02T12:00:00",
         "last_modified": "2026-10-02T12:00:00",
         "id_recipe": server.ID_RECIPE,
+        "trust": "agent",
+        "written_via": "api",
+        "written_by_client": "",
         "chunk_index": 0,
         **extra,
     }

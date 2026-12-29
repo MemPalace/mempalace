@@ -196,14 +196,14 @@ def _scaled_pool_limits(limits: tuple, scale: int) -> tuple:
 
 
 def _pool_left_results_short(
-    hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped=0
+    hits, n_results, candidates_fetched, pool_size, rows_dropped=0
 ) -> bool:
-    """Whether folded copies or skipped bookkeeping rows left the page short
-    while the pool came back full, so more candidates exist."""
+    """Whether folded copies or rows skipped as bookkeeping or by a trust
+    filter left the page short while the pool came back full, so more candidates exist."""
     return (
         len(hits) < n_results
         and candidates_fetched >= pool_size
-        and (bookkeeping_dropped > 0 or any(hit.get("also_in") for hit in hits))
+        and (rows_dropped > 0 or any(hit.get("also_in") for hit in hits))
     )
 
 
@@ -220,10 +220,14 @@ def _lexical_only_search(
     before_dt,
     date_window_active: bool,
     n_results: int,
+    exclude_trust: frozenset = frozenset(),
 ) -> dict:
     """Run FTS5/BM25 lexical search directly without loading the embedder or vector matrix."""
     where = build_where_filter(wing, room, source_file, col=drawers_col)
     pool_size = max(n_results * 3, n_results) if date_window_active else n_results
+    if exclude_trust:
+        # No vectors to load here, so read the widest pool at once.
+        pool_size = max(_MAX_FOLD_POOL, n_results)
     try:
         lex = drawers_col.lexical_search(
             query=query,
@@ -247,6 +251,8 @@ def _lexical_only_search(
             continue
         if date_window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
             continue
+        if _trust_excluded(meta, exclude_trust):
+            continue
         full_source = meta.get("source_file", "") or ""
         hits.append(
             {
@@ -258,6 +264,7 @@ def _lexical_only_search(
                 "source_file": Path(full_source).name if full_source else "?",
                 "source_path": full_source,
                 **_result_date_fields(meta),
+                "provenance": drawer_provenance(meta),
                 "bm25_score": round(float(getattr(hit, "score", 0.0) or 0.0), 3),
                 "similarity": None,
                 "match_type": "fts5",
@@ -277,6 +284,7 @@ def _lexical_only_search(
         candidates_fetched=len(raw_hits),
         pool_size=pool_size,
         date_window_active=date_window_active,
+        exclude_trust=exclude_trust,
     )
     envelope["strategy"] = "lexical"
     return envelope
@@ -299,6 +307,7 @@ def search_memories(
     _pool_scale: int = 1,
     include_media: bool = False,
     query_task: str = "search",
+    exclude_trust=None,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -361,11 +370,22 @@ def search_memories(
             ``MEMPAL_LANG`` or ``config.json["lang"]``. Palaces without an
             explicit language skip filtering entirely, preserving pre-PR
             byte-identical scoring.
+        exclude_trust: Optional list of trust levels (``agent``, ``mined``,
+            ``unknown``) to leave out. ``["agent"]`` drops only drawers the
+            server recorded as written by an agent; one filed before trust was
+            recorded is ``unknown`` and stays unless that is listed too.
+            Applied after retrieval over a wider candidate pool, like the date
+            window; ``trust_filter_pool_truncated`` flags a full pool. Every
+            hit carries its ``provenance`` with or without this filter.
     """
     # Validate the strategy eagerly so invalid values fail the same way
     # regardless of whether the call routes through the vector path or
     # the BM25-only fallback below.
     _validate_candidate_strategy(candidate_strategy)
+    try:
+        exclude_trust = parse_exclude_trust(exclude_trust)
+    except ValueError as e:
+        return _search_error_result(str(e))
 
     if include_media or query_task != "search":
         if candidate_strategy == "lexical":
@@ -391,6 +411,7 @@ def search_memories(
             before=before,
             max_distance=max_distance,
             collection_name=collection_name,
+            exclude_trust=exclude_trust,
         )
 
     # Resolve stop words once up-front so every BM25 site (the vector path's
@@ -410,6 +431,7 @@ def search_memories(
         collection_name=collection_name,
         source_file=source_file,
         stop_words=stop_words,
+        exclude_trust=exclude_trust,
     )
     if short_circuit is not None:
         return short_circuit
@@ -435,6 +457,7 @@ def search_memories(
             since_dt=since_dt,
             before_dt=before_dt,
             stop_words=stop_words,
+            exclude_trust=exclude_trust,
         )
         result["vector_disabled"] = True
         result["vector_disabled_reason"] = str(e)
@@ -456,6 +479,7 @@ def search_memories(
             before_dt=before_dt,
             date_window_active=date_window_active,
             n_results=n_results,
+            exclude_trust=exclude_trust,
         )
 
     metric = _metric_for_collection(drawers_col)
@@ -469,7 +493,9 @@ def search_memories(
     # produces low-signal closets (regex extraction matches few topics)
     # and closet-first routing hides drawers that direct search would find.
     pool_size, pre_enrichment_limit = _scaled_pool_limits(
-        _candidate_pool_limits(candidate_strategy, n_results, date_window_active),
+        _candidate_pool_limits(
+            candidate_strategy, n_results, date_window_active or bool(exclude_trust)
+        ),
         _pool_scale,
     )
     try:
@@ -514,6 +540,7 @@ def search_memories(
     # mode neither re-admits nor re-counts a drawer this loop already gated.
     measured: dict = {}
     bookkeeping_dropped = 0
+    trust_dropped = 0
     drawer_docs = _first_or_empty(drawer_results, "documents")
     stored_drawer_ids = _aligned_query_ids(drawer_results, len(drawer_docs))
     for stored_drawer_id, doc, meta, dist in zip(
@@ -528,6 +555,9 @@ def search_memories(
             measured[stored_drawer_id] = dist
         if is_bookkeeping(meta, stored_drawer_id):
             bookkeeping_dropped += 1
+            continue
+        if _trust_excluded(meta, exclude_trust):
+            trust_dropped += 1
             continue
         gate = _candidate_out_of_scope(dist, meta, max_distance, since_dt, before_dt, metric)
         if gate == "distance":
@@ -559,6 +589,7 @@ def search_memories(
             "source_file": Path(source).name if source else "?",
             "source_path": source,
             **_result_date_fields(meta),
+            "provenance": drawer_provenance(meta),
             # Similarity is the raw vector score. Closet boost ranks via
             # effective_distance but must not inflate the advertised score.
             "similarity": round(_distance_to_similarity(dist, metric), 3),
@@ -582,7 +613,7 @@ def search_memories(
     scored.sort(key=lambda h: h["_sort_key"])
     hits = scored[:pre_enrichment_limit]
 
-    hits = _enrich_closet_hits(hits, drawers_col)
+    hits = _enrich_closet_hits(hits, drawers_col, exclude_trust)
 
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K
@@ -606,6 +637,7 @@ def search_memories(
         before_dt=before_dt,
         stats=stats,
         known_distances=measured,
+        exclude_trust=exclude_trust,
     )
     if strategy_error:
         return strategy_error
@@ -624,9 +656,10 @@ def search_memories(
         date_window_active=date_window_active,
         stats=stats,
         distance_metric=metric,
+        exclude_trust=exclude_trust,
     )
     if _pool_left_results_short(
-        hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped
+        hits, n_results, candidates_fetched, pool_size, bookkeeping_dropped + trust_dropped
     ):
         if _pool_scale < _MAX_POOL_SCALE and pool_size < _MAX_FOLD_POOL:
             return search_memories(
@@ -643,6 +676,7 @@ def search_memories(
                 candidate_strategy=candidate_strategy,
                 collection_name=collection_name,
                 lang=lang,
+                exclude_trust=exclude_trust,
                 _pool_scale=_pool_scale * 4,
             )
         envelope["distinct_results_truncated"] = True

@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 from .metadata_types import is_bookkeeping
 from .palace import get_collection
+from .write_provenance import drawer_provenance
 
 _INDEX_NAME = "index.md"
 
@@ -143,6 +144,7 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
                     "source": meta.get("source_file", ""),
                     "filed_at": meta.get("filed_at", ""),
                     "added_by": meta.get("added_by", ""),
+                    "provenance": drawer_provenance(meta),
                 }
             )
 
@@ -188,6 +190,7 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
                             f"| Source | {source} |\n"
                             f"| Filed | {filed} |\n"
                             f"| Added by | {added_by} |\n"
+                            f"{_provenance_rows(drawer['provenance'])}"
                             f"\n"
                             f"---\n\n"
                         )
@@ -232,6 +235,17 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
     )
     print(f"  Output: {output_dir}")
     return stats
+
+
+def _provenance_rows(provenance: dict) -> str:
+    """Table rows for a drawer's provenance. The client name is untrusted text."""
+    rows = f"| Trust | {provenance['trust']} |\n"
+    if provenance["written_via"]:
+        rows += f"| Written via | {provenance['written_via']} |\n"
+    if provenance["client"]:
+        client = provenance["client"].replace("\\", "\\\\").replace("|", "\\|")
+        rows += f"| Client | {client} |\n"
+    return rows
 
 
 def _quote_content(text: str) -> str:

@@ -190,6 +190,16 @@ from ..version import __version__  # noqa: E402
 # this module, whose import installs MCP stdio protection (os.dup2(2, 1) and
 # sys.stdout = sys.stderr) that would misroute their output.
 from ..wal import _wal_log, _wal_result  # noqa: E402
+from ..write_provenance import (  # noqa: E402
+    CHANNEL_MCP,
+    TRUST_LEVELS,
+    current_client,
+    drawer_provenance,
+    request_client,
+    stdio_client,
+    write_stamp,
+    writing_via,
+)
 
 _FRAGMENT_DIR = Path(__file__).resolve().parent
 # Load order is a dependency sequence, not a catalog: later files use names

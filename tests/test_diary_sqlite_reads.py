@@ -160,7 +160,13 @@ def test_diary_sqlite_ties_missing_timestamps_and_document_preserve_legacy(
         "First tied entry",
         "Second tied entry",
     ]
-    assert actual["entries"][-1] == {"date": "", "timestamp": "", "topic": "", "content": None}
+    assert actual["entries"][-1] == {
+        "date": "",
+        "timestamp": "",
+        "topic": "",
+        "content": None,
+        "provenance": {"trust": "unknown", "written_via": None, "client": None},
+    }
 
 
 def test_diary_sqlite_custom_collection_does_not_include_default_collection(
@@ -229,6 +235,7 @@ def test_diary_sqlite_reads_fresh_writes_updates_and_deletes_without_sdk_reads(
                 "timestamp": written["timestamp"],
                 "topic": "fresh",
                 "content": "Original 日本語 entry",
+                "provenance": {"trust": "agent", "written_via": "api", "client": None},
             }
         ],
         "total": 1,

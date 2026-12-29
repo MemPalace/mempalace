@@ -603,7 +603,12 @@ def _forward_peer_refused_write(req_id, tool_name: str, tool_args: dict, refusal
 
     try:
         return forward_write(
-            _config.palace_path, req_id, tool_name, tool_args, data.get("holder_pid")
+            _config.palace_path,
+            req_id,
+            tool_name,
+            tool_args,
+            data.get("holder_pid"),
+            client_name=current_client(),
         )
     except NotForwarded as exc:
         data["daemon_forward"] = str(exc)

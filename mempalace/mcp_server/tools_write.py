@@ -542,6 +542,7 @@ def tool_add_drawer(
         "added_by": added_by,
         "filed_at": utc_now_iso(),
         "id_recipe": ID_RECIPE,
+        **write_stamp(),
     }
     if source_file:
         # A drawer filed here names a source file the same way a mined one
@@ -1697,8 +1698,11 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                 new_meta["room"] = room
 
         new_meta["last_modified"] = utc_now_iso()
-        if new_doc != old_doc and is_mined(old_meta):
-            new_meta[REWRITTEN_KEY] = new_meta["last_modified"]
+        if new_doc != old_doc:
+            # The text is this caller's now, whoever filed the drawer.
+            new_meta.update(write_stamp())
+            if is_mined(old_meta):
+                new_meta[REWRITTEN_KEY] = new_meta["last_modified"]
 
         chunk_size = max(1, int(getattr(_config, "chunk_size", 800) or 800))
         should_chunk = bool(record.get("chunked")) or len(new_doc) > chunk_size

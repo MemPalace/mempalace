@@ -113,6 +113,7 @@ def file_conversation_exchange(
     after stripping.
     """
     from .config import sanitize_name
+    from .write_provenance import miner_stamp
 
     text = (text or "").strip()
     if not text:
@@ -154,6 +155,8 @@ def file_conversation_exchange(
         # Same directory identity a mined drawer carries, so ``sync`` decides
         # a live exchange and a historical one by the same rule.
         **identity_metadata(source_file),
+        # Named here so ``extra_metadata`` cannot supply them.
+        **miner_stamp(),
     }
     if extra_metadata:
         for key, value in extra_metadata.items():
