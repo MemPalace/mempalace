@@ -280,6 +280,11 @@ The project config is the first of `mempalace.yaml`, `mempalace.yml`,
 several exist, the first is used and the others are named on stderr. `init`
 updates the one in use and writes `mempalace.yaml` only when there is none.
 
+A mine of a folder that has none uses the nearest one above it, up to the root
+of the git checkout. In no checkout, the search ends below your home directory;
+outside your home directory, it does not start. A folder that the
+`exclude_patterns` of that config leave out is mined as a project of its own.
+
 ### `entities.json`
 
 The entities you confirmed during `init`:

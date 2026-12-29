@@ -851,7 +851,8 @@ def tool_mine(
         ``"extract"``            — office documents (PDF/DOCX/RTF/…) via
                                    ``format_miner.mine_formats``; requires the
                                    optional ``mempalace[extract]`` dependency.
-    wing:    target wing (default: derived from the source directory name; a
+    wing:    target wing (default: derived from the source directory name, or in
+             ``projects`` mode the wing of the project's ``mempalace.yaml``; a
              conversation file already filed in another wing stays there).
     agent:   recorded on every drawer (default ``"mempalace"``).
     limit:   max files to process (0 = all).

@@ -14,6 +14,8 @@ mempalace mine ~/projects/myapp
 
 Each file becomes a drawer, tagged with a wing (project name) and room (topic). Rooms are auto-detected from your folder structure during `mempalace init`.
 
+A folder inside a project goes where a mine of the whole project puts it: `mempalace mine ~/projects/myapp/docs` uses the wing, rooms and `exclude_patterns` of `~/projects/myapp/mempalace.yaml`, unless `docs` has a config of its own or those patterns leave it out. See [Project Config](/guide/configuration#project-config).
+
 Options:
 ```bash
 # Override wing name

@@ -549,7 +549,8 @@ TOOLS = {
                 "wing": {
                     "type": "string",
                     "description": (
-                        "Target wing (default: source directory name; a conversation "
+                        "Target wing (default: source directory name, or in projects "
+                        "mode the wing of the project's mempalace.yaml; a conversation "
                         "file already filed in another wing stays there)."
                     ),
                 },
