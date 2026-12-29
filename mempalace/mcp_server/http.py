@@ -1881,6 +1881,7 @@ def _serve_http(host: str, port: int) -> None:
             from .. import server_registry
 
             httpd.listener_key = server_registry.new_listener_key()
+            server_registry.reap_stale_serverinfo(_registered_palace)
             server_registry.write_serverinfo(
                 _registered_palace,
                 host=host,
