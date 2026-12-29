@@ -1748,18 +1748,15 @@ def _linked_worktree_project(cwd_norm: str) -> Optional[str]:
     return None
 
 
-def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
-    """The session's working directory, from the first JSONL line that has one.
+def _recorded_cwd(transcript_path: str) -> Optional[str]:
+    """The working directory a transcript records, before any worktree lookup.
 
     Claude Code stores the absolute working directory on most message
     types (tool_use, tool_result, user/assistant turns), but not all
     (e.g. queue-operation lines lack it). Codex rollouts store it as
-    ``payload.cwd`` on their ``session_meta`` line. Scans up to 200 lines. Returns
-    the path with forward slashes and no trailing slash, with a linked git
-    worktree resolved to its main checkout (or, when the worktree folder is
-    gone, one under ``<project>/.claude/worktrees/`` or
-    ``<project>/.worktrees/`` collapsed to ``<project>``), or ``None`` if
-    the file is unreadable, empty, or records no cwd.
+    ``payload.cwd`` on their ``session_meta`` line. Scans up to 200 lines and
+    returns the first one with forward slashes and no trailing slash, or
+    ``None`` if the file is unreadable, empty, or records no cwd.
     """
     try:
         path = Path(transcript_path).expanduser()
@@ -1784,27 +1781,37 @@ def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
                 if not cwd or not isinstance(cwd, str):
                     continue
                 cwd_norm = cwd.replace("\\", "/").rstrip("/")
-                if not cwd_norm:
-                    continue
-                # A cwd inside a linked git worktree belongs to the main
-                # checkout's project, wherever the worktree lives (T3 Code,
-                # Herdr, Conductor, `git worktree add ../repo-branch`), not
-                # to the ephemeral worktree directory -- otherwise every
-                # worktree spawns its own wing.
-                main_project = _linked_worktree_project(cwd_norm)
-                if main_project:
-                    return main_project
-                # Once the worktree folder is gone, fall back to collapsing
-                # "<project>/.claude/worktrees/<wt>" and
-                # "<project>/.worktrees/<wt>" by name.
-                for _wt_marker in _WORKTREE_CWD_MARKERS:
-                    if _wt_marker in cwd_norm:
-                        cwd_norm = cwd_norm.split(_wt_marker, 1)[0]
-                        break
-                return cwd_norm
+                if cwd_norm:
+                    return cwd_norm
     except OSError:
         pass
     return None
+
+
+def _cwd_from_jsonl(transcript_path: str) -> Optional[str]:
+    """The project directory a session belongs to, from its recorded cwd.
+
+    The recorded cwd (:func:`_recorded_cwd`) with a linked git worktree
+    resolved to its main checkout (or, when the worktree folder is gone, one
+    under ``<project>/.claude/worktrees/`` or ``<project>/.worktrees/``
+    collapsed to ``<project>``), or ``None`` if the transcript records no cwd.
+    """
+    cwd_norm = _recorded_cwd(transcript_path)
+    if not cwd_norm:
+        return None
+    # A cwd inside a linked git worktree belongs to the main checkout's
+    # project, wherever the worktree lives (T3 Code, Herdr, Conductor,
+    # `git worktree add ../repo-branch`), not to the ephemeral worktree
+    # directory -- otherwise every worktree spawns its own wing.
+    main_project = _linked_worktree_project(cwd_norm)
+    if main_project:
+        return main_project
+    # Once the worktree folder is gone, fall back to collapsing
+    # "<project>/.claude/worktrees/<wt>" and "<project>/.worktrees/<wt>" by name.
+    for _wt_marker in _WORKTREE_CWD_MARKERS:
+        if _wt_marker in cwd_norm:
+            return cwd_norm.split(_wt_marker, 1)[0]
+    return cwd_norm
 
 
 def _wing_from_jsonl_cwd(transcript_path: str) -> Optional[str]:

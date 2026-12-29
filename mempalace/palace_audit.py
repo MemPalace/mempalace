@@ -197,8 +197,10 @@ def _read_wing_project_mix(config: MempalaceConfig) -> Optional[dict[str, dict]]
         if not wing:
             continue
         # Path-derived keys only: a Codex cwd needs the file, which an audit
-        # never opens. Keys are resolved to the wing they would split into,
-        # so two machines' paths (or a worktree) of one project count once.
+        # never opens. Keys are resolved by name to the wing they would split
+        # into, so two machines' paths (or a worktree inside the project) count
+        # once. `wings split` also reads the transcripts, so it can resolve a
+        # worktree kept elsewhere that counts as its own project here.
         key = project_key(str(source)) if ".claude" in str(source) else None
         drawers[str(wing)] += int(n)
         if key:
