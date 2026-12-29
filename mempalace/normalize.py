@@ -1270,10 +1270,20 @@ def _is_mempalace_read_tool(tool_name: str) -> bool:
 
     Transcripts carry names like ``mcp__mempalace__mempalace_search`` or
     ``mcp__plugin_mempalace_mempalace__mempalace_search``; the bare tool
-    name is the segment after the last ``__``. Write/maintenance tools
-    are not matched — only results that read palace content back out.
+    name is the segment after the last ``__``, and the server segment(s)
+    before it must identify MemPalace (``mempalace`` as a whole
+    underscore-delimited token, covering plugin aliases). A bare name
+    with no server segment is MemPalace's own name as recorded. Another
+    server's tool sharing the bare name (``mcp__other__mempalace_search``)
+    is not matched. Write/maintenance tools are not matched either.
     """
-    bare = tool_name.rsplit("__", 1)[-1]
+    segments = tool_name.split("__")
+    bare = segments[-1]
+    if len(segments) > 1:
+        server = segments[1:-1] if segments[0] == "mcp" else segments[:-1]
+        server_tokens = {token for part in server for token in part.split("_")}
+        if "mempalace" not in server_tokens:
+            return False
     capability = TOOL_CAPABILITIES.get(bare)
     return capability is not None and capability[0] == "read"
 
