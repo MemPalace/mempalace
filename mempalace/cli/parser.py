@@ -238,6 +238,12 @@ def main():
     p_mine.add_argument(
         "--dry-run", action="store_true", help="Show what would be filed without filing"
     )
+    p_mine.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        metavar="<parent>",
+        help="Override palace location; passes --palace <parent> to internal store ops.",
+    )
     add_cli_write_routing_flags(p_mine)
     p_mine.add_argument(
         "--extract",
@@ -308,12 +314,17 @@ def main():
         help="Preview only (default)",
     )
     p_sync.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        metavar="<parent>",
+        help="Override palace location; passes --palace <parent> to internal store ops.",
+    )
+    p_sync.add_argument(
         "--apply",
         dest="dry_run",
         action="store_false",
         help="Actually delete drawers (overrides --dry-run; requires --wing or a project root)",
     )
-
     # search
     add_cli_write_routing_flags(p_sync)
     p_search = sub.add_parser("search", help="Find anything, exact words")
@@ -350,6 +361,12 @@ def main():
         "--before",
         default=None,
         help="Only drawers filed strictly before this ISO date/datetime (exclusive)",
+    )
+    p_search.add_argument(
+        "--palace",
+        default=argparse.SUPPRESS,
+        metavar="<parent>",
+        help="Override palace location; passes --palace <parent> to internal store ops.",
     )
 
     # compress
