@@ -1679,3 +1679,36 @@ def test_repair_status_prints_flush_unreachable_as_its_own_line(tmp_path, capsys
     assert "flush:          unreachable at this collection size" in captured
     assert "2,500 / 2,500 drawers (100.0%)" in captured
     assert "mempalace repair --mode from-sqlite" not in captured
+
+
+def test_hnsw_segment_signature_tracks_segment_file_changes(tmp_path):
+    import sqlite3
+
+    from mempalace.backends.chroma import hnsw_segment_signature
+
+    db = tmp_path / "chroma.sqlite3"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT)")
+    con.execute(
+        "CREATE TABLE segments (id TEXT PRIMARY KEY, type TEXT, scope TEXT, collection TEXT)"
+    )
+    con.execute("INSERT INTO collections VALUES ('col1', 'mempalace_drawers')")
+    con.execute(
+        "INSERT INTO segments VALUES ('seg1', 'urn:chroma:segment/vector/hnsw-local-persisted', 'VECTOR', 'col1')"
+    )
+    con.commit()
+    con.close()
+
+    seg_dir = tmp_path / "seg1"
+    seg_dir.mkdir()
+    data_bin = seg_dir / "data_level0.bin"
+    data_bin.write_bytes(b"abc")
+
+    sig1 = hnsw_segment_signature(str(tmp_path), "mempalace_drawers")
+    assert sig1 is not None and sig1[0] == "seg1"
+
+    data_bin.write_bytes(b"abcdef")
+    sig2 = hnsw_segment_signature(str(tmp_path), "mempalace_drawers")
+    assert sig2 != sig1
+
+    assert hnsw_segment_signature(str(tmp_path), "nonexistent") is None

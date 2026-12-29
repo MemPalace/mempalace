@@ -13,6 +13,7 @@ def _print_search_results_bm25_only(
     since_dt=None,
     before_dt=None,
     max_distance=None,
+    notice: Optional[str] = None,
 ) -> None:
     """CLI fallback printer for when HNSW divergence fences off vector search.
 
@@ -47,9 +48,12 @@ def _print_search_results_bm25_only(
     hits = result.get("results", [])
 
     print(
-        "\n  NOTICE: vector search disabled — HNSW index is damaged or has diverged from SQLite.\n"
-        "          Showing BM25-only results. To restore vector search, run\n"
-        f"          `{REBUILD_FROM_SQLITE_COMMAND}`.\n"
+        notice
+        or (
+            "\n  NOTICE: vector search disabled — HNSW index is damaged or has diverged from SQLite.\n"
+            "          Showing BM25-only results. To restore vector search, run\n"
+            f"          `{REBUILD_FROM_SQLITE_COMMAND}`.\n"
+        )
     )
     if _has_distance_cutoff(max_distance):
         print("  NOTICE: --max-distance is ignored: BM25-only results have no vector distance.\n")
@@ -207,6 +211,31 @@ def _print_no_cli_results(query, max_distance, dropped) -> None:
         print(f'\n  No results found for: "{query}"')
 
 
+def _cli_chroma_fallback_notice(palace_path: str) -> Optional[str]:
+    """Return a BM25 fallback notice if Chroma HNSW is diverged or crashes/times out on probe."""
+    if _hnsw_capacity_diverged(palace_path):
+        return (
+            "\n  NOTICE: vector search disabled — HNSW index is damaged or has diverged from SQLite.\n"
+            "          Showing BM25-only results. To restore vector search, run\n"
+            f"          `{REBUILD_FROM_SQLITE_COMMAND}`.\n"
+        )
+    from ..config import get_configured_collection_name
+
+    probe_status = _chromadb_open_status(palace_path, get_configured_collection_name())
+    if probe_status == "ok":
+        return None
+    if probe_status == "timeout":
+        return (
+            "\n  NOTICE: vector index health probe timed out — falling back to BM25-only results.\n"
+            "          The index may be busy or slow to load; retry or check `mempalace status`.\n"
+        )
+    return (
+        "\n  NOTICE: vector search disabled — ChromaDB crashed while probing the HNSW index.\n"
+        "          Showing BM25-only results. To restore vector search, run\n"
+        f"          `{REBUILD_FROM_SQLITE_COMMAND}`.\n"
+    )
+
+
 def search(
     query: str,
     palace_path: str,
@@ -297,7 +326,10 @@ def search(
             # less-helpful backend validation path.
             backend_name = None
 
-        if backend_name == "chroma" and _hnsw_capacity_diverged(palace_path):
+        fallback_notice = (
+            _cli_chroma_fallback_notice(palace_path) if backend_name == "chroma" else None
+        )
+        if fallback_notice is not None:
             return _print_search_results_bm25_only(
                 query,
                 palace_path,
@@ -308,6 +340,7 @@ def search(
                 since_dt=since_dt,
                 before_dt=before_dt,
                 max_distance=max_distance,
+                notice=fallback_notice,
             )
 
         col = _open_collection_or_explain(palace_path, opener=get_collection, read_only=True)
