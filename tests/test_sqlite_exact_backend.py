@@ -2392,3 +2392,117 @@ def test_load_all_vectors_streaming_skips_odd_dims_and_rows_added_after_count(
 
         new = col._load_all_vectors(UndercountingCursor(), cid, 4)
     assert new[0] == old[0] and np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
+
+
+def test_incremental_vector_cache_updates_avoid_full_reload(tmp_path, monkeypatch):
+    from mempalace.backends.base import PalaceRef
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    backend = SQLiteExactBackend()
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    drawers = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    closets = backend.get_collection(palace=palace, collection_name="closets", create=True)
+    drawers.add(
+        ids=["d0", "d1"],
+        documents=["alpha", "beta"],
+        metadatas=[
+            {"wing": "w1", "room": "r1", "source_file": "a.md"},
+            {"wing": "w1", "room": "r2", "source_file": "b.md"},
+        ],
+        embeddings=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    )
+    closets.add(
+        ids=["c0"],
+        documents=["closet"],
+        metadatas=[{"wing": "w1", "room": "r1"}],
+        embeddings=[[1.0, 0.0, 0.0]],
+    )
+
+    loads = 0
+    orig_load = drawers._load_all_vectors
+
+    def counted_load(*args, **kwargs):
+        nonlocal loads
+        loads += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(drawers, "_load_all_vectors", counted_load)
+
+    res = drawers.query(query_embeddings=[[1.0, 0.0, 0.0]], n_results=1)
+    assert res["ids"] == [["d0"]]
+    assert loads == 1
+
+    # Cross-collection write does not evict drawers cache.
+    closets.upsert(
+        ids=["c1"],
+        documents=["closet 2"],
+        metadatas=[{"wing": "w2", "room": "r2"}],
+        embeddings=[[0.0, 1.0, 0.0]],
+    )
+    assert drawers.query(query_embeddings=[[1.0, 0.0, 0.0]], n_results=1)["ids"] == [["d0"]]
+    assert loads == 1
+
+    # Insert via add updates cache in place.
+    drawers.add(
+        ids=["d2"],
+        documents=["gamma"],
+        metadatas=[{"wing": "w2", "room": "r3", "source_file": "c.md"}],
+        embeddings=[[0.0, 0.0, 1.0]],
+    )
+    assert drawers.query(query_embeddings=[[0.0, 0.0, 1.0]], n_results=1)["ids"] == [["d2"]]
+    assert drawers.query(query_embeddings=[[0.0, 0.0, 1.0]], n_results=1, where={"wing": "w2"})["ids"] == [["d2"]]
+    assert loads == 1
+
+    # Overwrite via upsert updates vector and metadata in place.
+    drawers.upsert(
+        ids=["d2"],
+        documents=["gamma moved"],
+        metadatas=[{"wing": "w3", "room": "r3", "source_file": "c.md"}],
+        embeddings=[[0.9, 0.1, 0.0]],
+    )
+    assert drawers.query(query_embeddings=[[0.9, 0.1, 0.0]], n_results=1, where={"wing": "w3"})["ids"] == [["d2"]]
+    assert drawers.query(query_embeddings=[[0.9, 0.1, 0.0]], n_results=1, where={"wing": "w2"})["ids"] == [[]]
+    assert loads == 1
+
+    # Metadata-only update updates cached filter keys in place.
+    drawers.update(ids=["d2"], metadatas=[{"wing": "w4"}])
+    assert drawers.query(query_embeddings=[[0.9, 0.1, 0.0]], n_results=1, where={"wing": "w4"})["ids"] == [["d2"]]
+    assert drawers.query(query_embeddings=[[0.9, 0.1, 0.0]], n_results=1, where={"wing": "w3"})["ids"] == [[]]
+    assert loads == 1
+
+    # Embedding + metadata update updates cached vector and metadata in place.
+    drawers.update(
+        ids=["d2"],
+        documents=["gamma rotated"],
+        metadatas=[{"wing": "w5"}],
+        embeddings=[[0.0, 0.0, 1.0]],
+    )
+    assert drawers.query(query_embeddings=[[0.0, 0.0, 1.0]], n_results=1, where={"wing": "w5"})["ids"] == [["d2"]]
+    assert loads == 1
+
+    # Delete removes the row from the cache without reloading.
+    drawers.delete(ids=["d2"])
+    assert drawers.query(query_embeddings=[[0.0, 0.0, 1.0]], n_results=1, where={"wing": "w5"})["ids"] == [[]]
+    assert loads == 1
+
+    # Compare warm cached query against a fresh cold handle.
+    peer = SQLiteExactBackend()
+    peer_drawers = peer.get_collection(palace=palace, collection_name="drawers", create=False)
+    warm_res = drawers.query(query_embeddings=[[1.0, 0.0, 0.0]], n_results=5, include=["distances"])
+    cold_res = peer_drawers.query(query_embeddings=[[1.0, 0.0, 0.0]], n_results=5, include=["distances"])
+    assert warm_res["ids"] == cold_res["ids"]
+    assert warm_res["distances"] == cold_res["distances"]
+
+    # Peer commit via another handle still invalidates via PRAGMA data_version.
+    peer_drawers.add(
+        ids=["d_peer"],
+        documents=["peer"],
+        metadatas=[{"wing": "w9", "room": "r9"}],
+        embeddings=[[0.0, 0.0, 1.0]],
+    )
+    peer_res = drawers.query(query_embeddings=[[0.0, 0.0, 1.0]], n_results=1, where={"wing": "w9"})
+    assert peer_res["ids"] == [["d_peer"]]
+    assert loads == 2
+
+    peer.close_palace(str(tmp_path))
+    backend.close_palace(str(tmp_path))

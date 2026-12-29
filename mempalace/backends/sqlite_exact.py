@@ -550,7 +550,7 @@ class SQLiteExactCollection(BaseCollection):
                 yield
 
     @contextlib.contextmanager
-    def _cursor(self, *, write: bool = False):
+    def _cursor(self, *, write: bool = False, invalidate_cache: bool = True):
         self._refresh_read_handle()
         serialization = self._write_lock() if write else self._handle.lock
         with serialization:
@@ -567,11 +567,121 @@ class SQLiteExactCollection(BaseCollection):
                 if write and self._handle.conn.in_transaction:
                     _bump_write_generation(cur)
                 self._handle.conn.commit()
-                if write:
+                if write and invalidate_cache:
                     self._handle._vector_cache.clear()
                     self._handle._native_cache.clear()
+                elif write:
+                    self._handle._native_cache.pop(self._collection_name, None)
             finally:
                 cur.close()
+
+
+    @staticmethod
+    def _cached_meta_entry(meta: dict) -> dict:
+        cached_meta = {}
+        for key in ("wing", "room", "source_file"):
+            value = meta.get(key)
+            if value is not None:
+                cached_meta[key] = value
+        return cached_meta
+
+    def _current_cache_entry_locked(self, collection_id: int):
+        self._ensure_open()
+        data_version = int(self._handle.conn.execute("PRAGMA data_version").fetchone()[0])
+        if self._handle._vector_cache_data_version != data_version:
+            self._handle._vector_cache.clear()
+            self._handle._vector_cache_data_version = data_version
+            return None
+        return self._handle._vector_cache.get(collection_id)
+
+    def _cache_upsert_vectors(
+        self, collection_id: int, entries: list[tuple[str, np.ndarray, dict]]
+    ) -> None:
+        if not entries:
+            return
+        with self._handle.lock:
+            cached = self._current_cache_entry_locked(collection_id)
+            if cached is None:
+                return
+            ids, mat, norms, metas = cached
+            pos = {doc_id: i for i, doc_id in enumerate(ids)}
+            new_ids: list[str] = []
+            new_vecs: list[np.ndarray] = []
+            new_metas: list[dict] = []
+            dim = mat.shape[1] if mat.ndim == 2 and mat.shape[1] else int(entries[0][1].size)
+            for doc_id, arr, meta in entries:
+                if arr.size != dim:
+                    self._handle._vector_cache.pop(collection_id, None)
+                    return
+                cached_meta = self._cached_meta_entry(meta)
+                if doc_id in pos:
+                    idx = pos[doc_id]
+                    if idx < len(ids):
+                        mat[idx] = arr
+                        norms[idx] = float(np.linalg.norm(arr))
+                        metas[idx] = cached_meta
+                    else:
+                        new_idx = idx - len(ids)
+                        new_vecs[new_idx] = arr
+                        new_metas[new_idx] = cached_meta
+                else:
+                    pos[doc_id] = len(ids) + len(new_ids)
+                    new_ids.append(doc_id)
+                    new_vecs.append(arr)
+                    new_metas.append(cached_meta)
+            if new_ids:
+                add_mat = np.stack(new_vecs, axis=0).astype(np.float32, copy=False)
+                add_norms = np.linalg.norm(add_mat, axis=1).astype(np.float32, copy=False)
+                mat = add_mat if mat.shape[0] == 0 else np.vstack([mat, add_mat])
+                norms = add_norms if norms.shape[0] == 0 else np.concatenate([norms, add_norms])
+                ids = ids + new_ids
+                metas = metas + new_metas
+                self._handle._vector_cache[collection_id] = (ids, mat, norms, metas)
+
+    def _cache_update_metadata(
+        self, collection_id: int, updates: list[tuple[str, dict]]
+    ) -> None:
+        if not updates:
+            return
+        with self._handle.lock:
+            cached = self._current_cache_entry_locked(collection_id)
+            if cached is None:
+                return
+            ids, _mat, _norms, metas = cached
+            pos = {doc_id: i for i, doc_id in enumerate(ids)}
+            for doc_id, meta in updates:
+                idx = pos.get(doc_id)
+                if idx is not None:
+                    metas[idx] = self._cached_meta_entry(meta)
+
+    def _cache_delete_vectors(self, collection_id: int, deleted_ids: list[str]) -> None:
+        if not deleted_ids:
+            return
+        with self._handle.lock:
+            cached = self._current_cache_entry_locked(collection_id)
+            if cached is None:
+                return
+            drop = set(deleted_ids)
+            ids, mat, norms, metas = cached
+            keep = [i for i, doc_id in enumerate(ids) if doc_id not in drop]
+            if len(keep) == len(ids):
+                return
+            if not keep:
+                empty_dim = mat.shape[1] if mat.ndim == 2 else 0
+                self._handle._vector_cache[collection_id] = (
+                    [],
+                    np.zeros((0, empty_dim), dtype=np.float32),
+                    np.zeros((0,), dtype=np.float32),
+                    [],
+                )
+                return
+            idx = np.array(keep, dtype=np.intp)
+            self._handle._vector_cache[collection_id] = (
+                [ids[i] for i in keep],
+                mat[idx],
+                norms[idx],
+                [metas[i] for i in keep],
+            )
 
     def _collection_id(self, cur) -> int:
         row = cur.execute(
@@ -646,7 +756,7 @@ class SQLiteExactCollection(BaseCollection):
     def set_embedder_identity(self, identity) -> None:
         if not identity or not identity.model_name:
             return
-        with self._cursor(write=True) as cur:
+        with self._cursor(write=True, invalidate_cache=False) as cur:
             cur.execute(
                 "INSERT INTO meta(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -701,12 +811,15 @@ class SQLiteExactCollection(BaseCollection):
             documents, ids, metadatas or [{} for _ in ids]
         )
         now = _utcnow()
-        with self._cursor(write=True) as cur:
+        cache_entries: list[tuple[str, np.ndarray, dict]] = []
+        collection_id: Optional[int] = None
+        with self._cursor(write=True, invalidate_cache=False) as cur:
             collection_id = self._collection_id(cur)
             prepared = []
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
                 prepared.append((doc_id, doc, meta, arr.tobytes(), int(arr.size)))
+                cache_entries.append((doc_id, arr, meta))
             self._ensure_collection_dimension(cur, collection_id, [item[4] for item in prepared])
             fts_enabled = self._fts_available(cur)
             for doc_id, doc, meta, emb_blob, dim in prepared:
@@ -736,6 +849,8 @@ class SQLiteExactCollection(BaseCollection):
                     existed=False,
                     fts_enabled=fts_enabled,
                 )
+        if collection_id is not None:
+            self._cache_upsert_vectors(collection_id, cache_entries)
 
     def upsert(self, *, documents, ids, metadatas=None, embeddings=None):
         validate_write_batch(ids, documents=documents, metadatas=metadatas, embeddings=embeddings)
@@ -745,12 +860,15 @@ class SQLiteExactCollection(BaseCollection):
             documents, ids, metadatas or [{} for _ in ids]
         )
         now = _utcnow()
-        with self._cursor(write=True) as cur:
+        cache_entries: list[tuple[str, np.ndarray, dict]] = []
+        collection_id: Optional[int] = None
+        with self._cursor(write=True, invalidate_cache=False) as cur:
             collection_id = self._collection_id(cur)
             prepared = []
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
                 prepared.append((doc_id, doc, meta, arr.tobytes(), int(arr.size)))
+                cache_entries.append((doc_id, arr, meta))
             self._ensure_collection_dimension(cur, collection_id, [item[4] for item in prepared])
             fts_enabled = self._fts_available(cur)
             for doc_id, doc, meta, emb_blob, dim in prepared:
@@ -811,6 +929,8 @@ class SQLiteExactCollection(BaseCollection):
                         existed=True,
                         fts_enabled=fts_enabled,
                     )
+        if collection_id is not None:
+            self._cache_upsert_vectors(collection_id, cache_entries)
 
     def update(self, *, ids, documents=None, metadatas=None, embeddings=None):
         if documents is None and metadatas is None and embeddings is None:
@@ -824,13 +944,18 @@ class SQLiteExactCollection(BaseCollection):
             if value is not None and len(value) != n:
                 raise ValueError(f"{label} length {len(value)} does not match ids length {n}")
         documents, ids, metadatas = prepare_stored_write(documents, ids, metadatas)
-        with self._cursor(write=True) as cur:
+        collection_id: Optional[int] = None
+        meta_updates: list[tuple[str, dict]] = []
+        vec_updates: list[tuple[str, np.ndarray, dict]] = []
+        meta_only = False
+        with self._cursor(write=True, invalidate_cache=False) as cur:
             collection_id = self._collection_id(cur)
             if documents is None and embeddings is None:
                 # Metadata-only update (a wing or room move): merge the JSON
                 # and leave the document, its embedding and its FTS row alone.
                 # Rewriting the FTS row per drawer made a 240k-row wing split
                 # run at ~1k rows/min; this path is one UPDATE per row.
+                meta_only = True
                 now = _utcnow()
                 params = []
                 for idx, doc_id in enumerate(ids):
@@ -843,59 +968,68 @@ class SQLiteExactCollection(BaseCollection):
                     meta = _json_loads(row[0])
                     meta.update(metadatas[idx] or {})
                     params.append((_json_dumps(meta), now, collection_id, doc_id))
+                    meta_updates.append((doc_id, meta))
                 cur.executemany(
                     "UPDATE documents SET metadata_json = ?, updated_at = ? "
                     "WHERE collection_id = ? AND id = ?",
                     params,
                 )
-                return
-            updates = []
-            for idx, doc_id in enumerate(ids):
-                row = cur.execute(
-                    """
-                    SELECT rowid, document, metadata_json, embedding, dim
-                    FROM documents
-                    WHERE collection_id = ? AND id = ?
-                    """,
-                    (collection_id, doc_id),
-                ).fetchone()
-                if row is None:
-                    continue
-                doc_rowid = int(row[0])
-                doc = documents[idx] if documents is not None else row[1]
-                meta = _json_loads(row[2])
-                if metadatas is not None:
-                    meta.update(metadatas[idx] or {})
+            else:
+                updates = []
+                for idx, doc_id in enumerate(ids):
+                    row = cur.execute(
+                        """
+                        SELECT rowid, document, metadata_json, embedding, dim
+                        FROM documents
+                        WHERE collection_id = ? AND id = ?
+                        """,
+                        (collection_id, doc_id),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    doc_rowid = int(row[0])
+                    doc = documents[idx] if documents is not None else row[1]
+                    meta = _json_loads(row[2])
+                    if metadatas is not None:
+                        meta.update(metadatas[idx] or {})
+                    if embeddings is not None:
+                        arr = _as_vector_array(embeddings[idx])
+                        emb_blob = arr.tobytes()
+                        dim = int(arr.size)
+                        vec_updates.append((doc_id, arr, meta))
+                    else:
+                        emb_blob = row[3]
+                        dim = row[4]
+                        meta_updates.append((doc_id, meta))
+                    updates.append((doc_rowid, doc_id, doc, meta, emb_blob, dim))
                 if embeddings is not None:
-                    arr = _as_vector_array(embeddings[idx])
-                    emb_blob = arr.tobytes()
-                    dim = int(arr.size)
-                else:
-                    emb_blob = row[3]
-                    dim = row[4]
-                updates.append((doc_rowid, doc_id, doc, meta, emb_blob, dim))
-            if embeddings is not None:
-                self._ensure_collection_dimension(cur, collection_id, [item[5] for item in updates])
-            fts_enabled = self._fts_available(cur) if documents is not None else False
-            for doc_rowid, doc_id, doc, meta, emb_blob, dim in updates:
-                cur.execute(
-                    """
-                    UPDATE documents
-                    SET document = ?, metadata_json = ?, embedding = ?, dim = ?, updated_at = ?
-                    WHERE rowid = ?
-                    """,
-                    (doc, _json_dumps(meta), emb_blob, dim, _utcnow(), doc_rowid),
-                )
-                if documents is not None:
-                    self._replace_fts(
-                        cur,
-                        collection_id,
-                        doc_id,
-                        doc,
-                        doc_rowid=doc_rowid,
-                        existed=True,
-                        fts_enabled=fts_enabled,
+                    self._ensure_collection_dimension(cur, collection_id, [item[5] for item in updates])
+                fts_enabled = self._fts_available(cur) if documents is not None else False
+                for doc_rowid, doc_id, doc, meta, emb_blob, dim in updates:
+                    cur.execute(
+                        """
+                        UPDATE documents
+                        SET document = ?, metadata_json = ?, embedding = ?, dim = ?, updated_at = ?
+                        WHERE rowid = ?
+                        """,
+                        (doc, _json_dumps(meta), emb_blob, dim, _utcnow(), doc_rowid),
                     )
+                    if documents is not None:
+                        self._replace_fts(
+                            cur,
+                            collection_id,
+                            doc_id,
+                            doc,
+                            doc_rowid=doc_rowid,
+                            existed=True,
+                            fts_enabled=fts_enabled,
+                        )
+
+        if collection_id is not None:
+            if meta_only or embeddings is None:
+                self._cache_update_metadata(collection_id, meta_updates)
+            else:
+                self._cache_upsert_vectors(collection_id, vec_updates)
 
     def _rows(
         self,
@@ -1433,7 +1567,9 @@ class SQLiteExactCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
-        with self._cursor(write=True) as cur:
+        collection_id: Optional[int] = None
+        deleted_ids: list[str] = []
+        with self._cursor(write=True, invalidate_cache=False) as cur:
             collection_id = self._collection_id(cur)
             if ids is None:
                 rows = self._rows(cur, where=where)
@@ -1441,6 +1577,7 @@ class SQLiteExactCollection(BaseCollection):
             target_ids = list(ids or [])
             if not target_ids:
                 return
+            deleted_ids = target_ids
             fts_enabled = self._fts_available(cur)
             rowids: list[int] = []
             for start in range(0, len(target_ids), 900):
@@ -1463,6 +1600,8 @@ class SQLiteExactCollection(BaseCollection):
                         f"DELETE FROM docs_fts WHERE rowid IN ({placeholders})",
                         chunk,
                     )
+        if collection_id is not None and deleted_ids:
+            self._cache_delete_vectors(collection_id, deleted_ids)
 
     def count(self) -> int:
         with self._cursor() as cur:
