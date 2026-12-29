@@ -13,8 +13,9 @@ Two steps, like ``rooms``:
 * **plan** — group the wing's drawers by *project key* (the encoded project
   directory in a Claude Code transcript path, or the ``cwd`` recorded in a
   Codex rollout when the file is readable), resolve each key to a target
-  wing (an existing wing whose name the key ends with, else a name derived
-  from the key) and write ``<palace>/wings/split-<wing>.json`` for review.
+  wing (the project's own wing as the save hooks name it, so a session in a
+  linked git worktree goes to its main checkout; an existing wing whose name
+  the key ends with; else a derived name) and write ``<palace>/wings/split-<wing>.json`` for review.
 * **apply** — rewrite ``wing`` metadata for every drawer in the plan, in
   batches, under the palace lock. Content and room never change. Hallway
   records of the split wing are dropped because they are keyed by wing and
@@ -148,6 +149,65 @@ def resolve_target(key: str, existing_wings: Iterable[str]) -> tuple[str, str]:
     return name, "derived"
 
 
+def _encoded_dir(path: str) -> str:
+    """``path`` as Claude Code spells it in a ``.claude/projects`` folder name."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def _recorded_project(key: str, source_files: Iterable[str]) -> Optional[tuple[str, str]]:
+    """``(project directory, hook wing)`` the transcripts behind ``key`` agree on.
+
+    The key alone cannot tell a linked git worktree from a project, nor a
+    hyphen from a path separator. The transcripts record the real working
+    directory, and the save hooks already know which project that is, so ask
+    them. Only a directory the key spells counts: a subagent transcript may
+    record a subfolder instead. ``None`` when no transcript is readable, or
+    when they name different projects (two repositories can each have a
+    worktree called ``dev``, and a Codex key is only that last segment).
+    """
+    from .hooks_cli import _cwd_from_jsonl, _project_wing, _recorded_cwd
+
+    found: Optional[tuple[str, str]] = None
+    seen: set[str] = set()
+    for source_file in sorted(source_files):
+        cwd = _recorded_cwd(source_file)
+        if not cwd or cwd in seen:
+            continue
+        seen.add(cwd)
+        if key.lower() not in (_encoded_dir(cwd).lower(), cwd.rsplit("/", 1)[-1].lower()):
+            continue
+        project = (_cwd_from_jsonl(source_file) or cwd, _project_wing(source_file))
+        if found is not None and found != project:
+            return None
+        found = project
+    return found
+
+
+def resolve_project(
+    key: str, source_files: Iterable[str], existing_wings: Iterable[str]
+) -> tuple[str, str]:
+    """``(target_wing, how)`` for a project key and the transcripts filed under it.
+
+    Prefers the wing the save hooks file the project into, so a split and the
+    next session agree. If that wing does not exist yet, an existing wing the
+    project directory ends with still wins, as in :func:`resolve_target`.
+    Falls back to :func:`resolve_target` on the key when the transcripts are
+    gone or disagree.
+    """
+    existing = sorted(existing_wings)
+    recorded = _recorded_project(key, source_files)
+    if recorded is None:
+        return resolve_target(key, existing)
+    directory, hook_wing = recorded
+    if hook_wing in existing:
+        return hook_wing, "existing"
+    for wing in existing:
+        if normalize_wing_name(wing) == hook_wing:
+            return wing, "existing"
+    target, how = resolve_target(_encoded_dir(directory), existing)
+    return (target, how) if how == "existing" else (hook_wing, "derived")
+
+
 # ── plan ─────────────────────────────────────────────────────────────────────
 
 
@@ -175,10 +235,13 @@ def plan_split(col, wing: str, existing_wings: Iterable[str]) -> dict:
 
     Returns ``{"wing", "planned_at", "projects": {key: {"target", "how",
     "drawers"}}, "unresolved": n}``; drawers whose path carries no project
-    stay where they are and are only counted.
+    stay where they are and are only counted. Transcripts are read here only:
+    ``apply_split`` follows the saved targets, so a worktree removed between
+    the two steps does not change where its drawers go.
     """
     existing = [w for w in existing_wings if w != wing]
     counts: dict[str, int] = defaultdict(int)
+    sources: dict[str, set[str]] = defaultdict(set)
     unresolved = 0
     for _, meta in _iter_wing_rows(col, wing):
         key = project_key(meta.get("source_file"))
@@ -186,9 +249,10 @@ def plan_split(col, wing: str, existing_wings: Iterable[str]) -> dict:
             unresolved += 1
             continue
         counts[key] += 1
+        sources[key].add(meta["source_file"])
     projects = {}
     for key in sorted(counts, key=lambda k: -counts[k]):
-        target, how = resolve_target(key, existing)
+        target, how = resolve_project(key, sources[key], existing)
         projects[key] = {"target": target, "how": how, "drawers": counts[key]}
     return {
         "schema_version": SPLIT_SCHEMA_VERSION,

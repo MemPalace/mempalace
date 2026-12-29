@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **`mempalace wings split` files a git worktree's sessions under their
+  project.** Since 3.13.0 the save hooks resolve any linked worktree to its main
+  checkout, but `wings split` only knew the `.claude/worktrees` and
+  `.worktrees` layouts, so a worktree kept anywhere else still got a wing named
+  after its branch, and the wings left by older hooks could not be moved back.
+  The plan now reads the working directory each transcript records and names
+  the project the way the hooks do. A worktree that has been deleted, or a
+  transcript that is gone, is planned from the folder name as before.
+  (Refs [#2939](https://github.com/MemPalace/mempalace/issues/2939))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

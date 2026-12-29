@@ -2,6 +2,9 @@
 
 import json
 import os
+import re
+import shutil
+import subprocess
 from argparse import Namespace
 
 import pytest
@@ -396,3 +399,142 @@ def test_load_split_plan_rejects_a_plan_for_another_wing(tmp_path):
     with pytest.raises(ValueError, match="not 'other'"):
         load_split_plan(cfg, "other")
     assert load_split_plan(cfg, "convos")["wing"] == "convos"
+
+
+# --- #2939: linked git worktrees resolve to the project the save hooks use ---
+
+
+def _git(cwd, *args):
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+
+
+class Machine:
+    """Real git checkouts, and the transcripts agents leave when run in them."""
+
+    def __init__(self, root):
+        self.root = root
+        self.rows = []
+
+    def repo(self, name):
+        path = self.root / "aoe" / name
+        path.mkdir(parents=True)
+        _git(path, "init", "-q")
+        _git(path, "commit", "-q", "--allow-empty", "-m", "init")
+        return path
+
+    def worktree(self, repo, relative, branch):
+        path = self.root / "aoe" / relative
+        _git(repo, "worktree", "add", "-q", "-b", branch, str(path))
+        return path
+
+    def _file(self, path, record, wing):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        row_id = f"d{len(self.rows)}"
+        self.rows.append(
+            {"id": row_id, "meta": {"wing": wing, "room": "general", "source_file": str(path)}}
+        )
+        return row_id
+
+    def claude(self, start, wing, cwd=None, name="s"):
+        """A session started in ``start``; ``cwd`` is what the transcript records."""
+        key = re.sub(r"[^A-Za-z0-9]", "-", str(start))
+        path = self.root / ".claude" / "projects" / key / f"{name}{len(self.rows)}.jsonl"
+        self._file(path, {"type": "user", "cwd": str(cwd or start)}, wing)
+        return key
+
+    def codex(self, cwd, wing):
+        path = self.root / ".codex" / "sessions" / f"rollout-{len(self.rows)}.jsonl"
+        self._file(path, {"type": "session_meta", "payload": {"cwd": str(cwd)}}, wing)
+
+    def targets(self, wing, existing=()):
+        plan = plan_split(FakeCollection(self.rows), wing, existing)
+        return {key: (p["target"], p["how"]) for key, p in plan["projects"].items()}
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    return Machine(tmp_path)
+
+
+@pytest.mark.parametrize("existing", [(), ("nexus",)])
+def test_plan_split_moves_a_branch_wing_to_the_main_checkout(machine, existing):
+    """The reported layout: ``<repo>-worktrees/<branch>`` beside the clone."""
+    from mempalace.hooks_cli import _project_wing
+
+    wt = machine.worktree(machine.repo("nexus"), "nexus-worktrees/fix-calls", "fix-calls")
+    key = machine.claude(wt, "fix_calls")
+    how = "existing" if existing else "derived"
+    assert machine.targets("fix_calls", existing) == {key: ("nexus", how)}
+    assert _project_wing(machine.rows[0]["meta"]["source_file"]) == "nexus"
+
+
+@pytest.mark.parametrize("existing", [(), ("nexus",), ("api",), ("acme-api",)])
+def test_plan_split_keeps_a_checkout_and_its_worktree_together(machine, existing):
+    repo = machine.repo("acme-api")
+    main_key = machine.claude(repo, "convos")
+    wt_key = machine.claude(machine.worktree(repo, "wts/dev", "dev"), "convos")
+    targets = machine.targets("convos", existing)
+    assert targets[main_key] == targets[wt_key]
+    expected = {"api": "api", "acme-api": "acme-api"}.get("".join(existing), "acme_api")
+    assert targets[wt_key][0] == expected
+
+
+def test_plan_split_prefers_the_wing_the_hooks_use_over_a_longer_suffix(machine):
+    key = machine.claude(machine.repo("nexus"), "convos")
+    assert machine.targets("convos", ["aoe_nexus", "nexus"]) == {key: ("nexus", "existing")}
+
+
+def test_plan_split_ignores_a_subagent_that_ran_in_a_subfolder(machine):
+    wt = machine.worktree(machine.repo("nexus"), "wts/fix-calls", "fix-calls")
+    (wt / "frontend").mkdir()
+    key = machine.claude(wt, "convos", cwd=wt / "frontend", name="agent")
+    machine.claude(wt, "convos")
+    assert machine.targets("convos") == {key: ("nexus", "derived")}
+
+
+def test_plan_split_codex_worktree(machine):
+    machine.codex(machine.worktree(machine.repo("nexus"), "wts/dev", "dev"), "convos")
+    assert machine.targets("convos") == {"dev": ("nexus", "derived")}
+
+
+def test_plan_split_does_not_guess_between_two_repositories(machine):
+    """A Codex key is only the last segment, so one ``dev`` can be two projects."""
+    for repo in ("nexus", "teutons"):
+        machine.codex(machine.worktree(machine.repo(repo), f"wts/{repo}/dev", "dev"), "convos")
+    assert machine.targets("convos") == {"dev": ("dev", "derived")}
+
+
+def test_plan_split_without_the_transcript_uses_the_folder_name(machine):
+    wt = machine.worktree(machine.repo("nexus"), "wts/fix-calls", "fix-calls")
+    key = machine.claude(wt, "convos")
+    os.remove(machine.rows[0]["meta"]["source_file"])
+    assert machine.targets("convos") == {key: resolve_target(key, [])}
+
+
+def test_split_applies_the_plan_after_the_worktree_is_deleted(machine):
+    repo = machine.repo("nexus")
+    wt = machine.worktree(repo, "wts/fix-calls", "fix-calls")
+    machine.claude(wt, "fix_calls")
+    col = FakeCollection(machine.rows)
+    plan = plan_split(col, "fix_calls", ["nexus"])
+    _git(repo, "worktree", "remove", "--force", str(wt))
+    assert apply_split(col, plan)["per_target"] == {"nexus": 1}
+    assert col.rows["d0"]["meta"]["wing"] == "nexus"
