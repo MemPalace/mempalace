@@ -6,9 +6,10 @@ import pickle
 import shutil
 import struct
 import sys
-import tempfile
 from pathlib import Path
 from typing import Callable
+
+from ..fsio import make_new_temp_dir
 
 # chroma-hnswlib v1, little-endian 64-bit: version, level-0 offset, capacity,
 # count, stride, label offset, vector offset, level, entry, maxM, maxM0, M,
@@ -154,7 +155,7 @@ def publish_repair(
     files = list(segment.iterdir())
     if {f.name for f in files} != _FILES or any(f.is_symlink() or not f.is_file() for f in files):
         return None
-    backup = Path(tempfile.mkdtemp(prefix=f".{segment.name}.collision-", dir=segment.parent))
+    backup = Path(make_new_temp_dir(segment.parent, f".{segment.name}.collision-"))
     staged = backup.stat()
     try:
         for source in files:
