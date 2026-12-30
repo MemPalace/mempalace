@@ -27,14 +27,14 @@ mempalace init <dir>                 # <dir> is required
 mempalace init <dir> --yes           # non-interactive mode
 mempalace init ~/projects/myapp      # example
 mempalace init .                     # initialize from the current directory
-mempalace init . --empty             # empty palace, nothing scanned or written to the project
+mempalace init . --empty             # empty palace; no project scan, no mempalace.yaml/entities.json/.gitignore
 ```
 
 | Option  | Description                                                                  |
 |---------|------------------------------------------------------------------------------|
 | `<dir>` | **Required.** Project directory to scan. Pass `.` for the current directory. |
 | `--yes` | Auto-accept all detected entities                                            |
-| `--empty` | Create an empty palace without scanning `<dir>`: no entity or room detection, no project files written to `<dir>`, no mine prompt. Cannot be combined with `--auto-mine` |
+| `--empty` | Create an empty palace without scanning `<dir>`: no entity or room detection, no `mempalace.yaml`, `entities.json` or `.gitignore` entry written to `<dir>`, no mine prompt. Cannot be combined with `--auto-mine` |
 | `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
 
 What it does:
@@ -55,8 +55,10 @@ palace; search needs the embedding model, which is downloaded on first use. If
 the palace refuses the requested backend or embedding model, init exits with an
 error and leaves `config.json` unchanged. Use it when agents write memories
 through MCP (drawers, diary, knowledge graph) and the project files should not
-be mined. An existing palace is opened, never cleared. You can still run
-`mempalace mine <dir>` later.
+be mined. An existing palace keeps its drawers; it is opened, never cleared.
+The backend may tighten the palace directory's permissions (to `0700`), so
+pointing `--palace` at `<dir>` itself can change the project root's
+permissions. You can still run `mempalace mine <dir>` later.
 
 Running `mempalace init` with no argument will exit with
 `error: the following arguments are required: dir`.
