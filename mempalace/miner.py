@@ -2795,8 +2795,9 @@ def _compute_entity_tunnels_for_wing(wing: str, config=None) -> int:
     eligible entity exists in this wing yet (or no hallway records do).
     Returns ``0`` without touching the hallway store when the
     ``entity_tunnels`` config knob is off — the gate lives here, in the
-    automatic miner path, and NOT in ``palace_graph.entity_tunnels_for_wing``,
-    so explicit ``mempalace tunnels propose --yes`` keeps working.
+    automatic miner path, and NOT in ``palace_graph.entity_tunnels_for_wing``
+    or ``tunnels_tool.apply_proposal``, so explicit
+    ``mempalace tunnels propose --yes`` keeps working.
     """
     from .config import MempalaceConfig
     from .hallways import entity_strength_records

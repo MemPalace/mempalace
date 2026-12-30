@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Entity tunnels can now be switched off: set `entity_tunnels: false` in
+  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
+  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
+  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
+  (#2950)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
@@ -169,12 +177,6 @@ changes.
   ([#3241](https://github.com/MemPalace/mempalace/pull/3241), [#3256](https://github.com/MemPalace/mempalace/pull/3256))
 
 ### Added
-
-- Entity tunnels can now be switched off: set `entity_tunnels: false` in
-  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
-  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
-  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
-  (#2950)
 
 - **MCP tools state `openWorldHint: false`, and additive writers state `destructiveHint: false`.**
   - **Defaults:** MCP defaults both hints to `true`, so every tool used to look

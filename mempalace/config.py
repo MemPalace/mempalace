@@ -1574,8 +1574,8 @@ class MempalaceConfig:
         Default is ``True`` — any entity with hallways in this wing AND
         another wing produces a ``kind="entity"`` tunnel at mine time. Set
         ``false`` to stop deriving new entity tunnels; existing tunnels are
-        left untouched (remove them explicitly with
-        ``mempalace tunnels prune --yes``), and explicit
+        left untouched (``mempalace tunnels prune --yes`` removes only the
+        generic, dangling and duplicate ones), and explicit
         ``mempalace tunnels propose --yes`` keeps working. Reads
         ``MEMPALACE_ENTITY_TUNNELS`` env first, then the ``entity_tunnels``
         config-file value, then ``True``. An unrecognised value falls

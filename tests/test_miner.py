@@ -395,7 +395,8 @@ class TestMinerEntityTunnelsToggle:
     def test_disabled_leaves_existing_tunnels_untouched(self, tmp_path, monkeypatch):
         """Disabling stops NEW tunnels only: previously derived tunnels stay
         readable, and a recompute while disabled adds nothing. No implicit
-        prune — removal stays an explicit ``tunnels prune --yes``."""
+        prune — and ``tunnels prune --yes`` would only remove generic,
+        dangling or duplicate tunnels anyway."""
         import mempalace.palace_graph as palace_graph
         from mempalace.miner import _compute_entity_tunnels_for_wing
 
@@ -413,9 +414,11 @@ class TestMinerEntityTunnelsToggle:
 
     def test_explicit_entity_tunnels_for_wing_ignores_miner_toggle(self, tmp_path, monkeypatch):
         """The gate is miner-only: explicit ``palace_graph.
-        entity_tunnels_for_wing`` (the ``tunnels propose --yes`` path) still
-        derives tunnels when the miner knob is off."""
+        entity_tunnels_for_wing`` still derives tunnels when the miner knob
+        is off, and so does ``tunnels_tool.apply_proposal`` — the actual
+        ``tunnels propose --yes`` path, which never reads the setting."""
         import mempalace.palace_graph as palace_graph
+        from mempalace.tunnels_tool import apply_proposal
 
         self._use_tmp_tunnel_file(monkeypatch, tmp_path)
         cfg = self._config(tmp_path, monkeypatch, False)
@@ -427,6 +430,16 @@ class TestMinerEntityTunnelsToggle:
 
         created = palace_graph.entity_tunnels_for_wing("wing_a", records, config=cfg)
         assert len(created) == 3
+
+        plan = {
+            "tunnels": [
+                {"entity": "Zed", "wing_a": "wing_a", "wing_b": "wing_b"},
+            ]
+        }
+        assert apply_proposal(plan, config=cfg) == 1
+        assert any(
+            t["source"]["room"] == "entity:Zed" for t in palace_graph.list_tunnels()
+        )
 
 
 def test_load_config_uses_defaults_when_yaml_missing():
