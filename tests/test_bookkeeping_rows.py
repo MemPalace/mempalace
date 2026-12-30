@@ -168,6 +168,38 @@ def test_search_fills_its_page_past_bookkeeping_rows(crowded, capsys):
     assert "[registry]" not in printed
 
 
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+def test_lexical_search_finds_drawers_behind_registry_matches(palace_path, monkeypatch, backend):
+    from mempalace.palace import get_collection
+    from mempalace.searcher import search_memories
+
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", backend)
+    col = get_collection(palace_path, create=True)
+    col.add(
+        ids=[f"_reg_{i:024x}" for i in range(8)] + ["real-memory", "other-wing"],
+        documents=["[registry] /chats/migration-migration-migration.txt"] * 8
+        + ["The migration finished after a retry.", "Migration migration migration."],
+        metadatas=[{"wing": _CONVOS, "ingest_mode": "registry"}] * 8
+        + [{"wing": _CONVOS}, {"wing": "other"}],
+    )
+
+    result = search_memories(
+        "migration", palace_path, wing=_CONVOS, n_results=1, candidate_strategy="lexical"
+    )
+
+    assert [(hit["drawer_id"], hit["text"]) for hit in result["results"]] == [
+        ("real-memory", "The migration finished after a retry.")
+    ]
+    assert not result.get("distinct_results_truncated")
+
+    with patch("mempalace.searcher._MAX_FOLD_POOL", 4):
+        limited = search_memories(
+            "migration", palace_path, wing=_CONVOS, n_results=1, candidate_strategy="lexical"
+        )
+    assert limited["results"] == []
+    assert limited["distinct_results_truncated"] is True
+
+
 @pytest.mark.parametrize("fast_path", [True, False])
 def test_overview_tools_leave_the_registry_out(palace, monkeypatch, fast_path):
     from mempalace import mcp_server

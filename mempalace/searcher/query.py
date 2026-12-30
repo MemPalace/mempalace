@@ -224,12 +224,34 @@ def _lexical_only_search(
     """Run FTS5/BM25 lexical search directly without loading the embedder or vector matrix."""
     where = build_where_filter(wing, room, source_file, col=drawers_col)
     pool_size = max(n_results * 3, n_results) if date_window_active else n_results
+
+    def fetch(limit):
+        lex = drawers_col.lexical_search(query=query, n_results=limit, where=where or None)
+        raw = getattr(lex, "hits", []) or []
+        candidates = []
+        bookkeeping = 0
+        for hit in raw:
+            meta = getattr(hit, "metadata", None)
+            meta = meta if isinstance(meta, dict) else {}
+            if is_bookkeeping(meta, getattr(hit, "id", "")):
+                bookkeeping += 1
+            elif not date_window_active or filed_at_in_window(
+                meta.get("filed_at"), since_dt, before_dt
+            ):
+                candidates.append((hit, meta))
+        return len(raw), bookkeeping, candidates
+
     try:
-        lex = drawers_col.lexical_search(
-            query=query,
-            n_results=pool_size,
-            where=where or None,
-        )
+        fetched, bookkeeping, candidates = fetch(pool_size)
+        # Registry matches can fill the lexical page before a real drawer is read.
+        if (
+            bookkeeping
+            and len(candidates) < n_results
+            and fetched >= pool_size
+            and pool_size < _MAX_FOLD_POOL
+        ):
+            pool_size = _MAX_FOLD_POOL
+            fetched, bookkeeping, candidates = fetch(pool_size)
     except UnsupportedCapabilityError:
         return _search_error_result(
             "candidate_strategy='lexical' requires a backend with lexical_search support",
@@ -238,19 +260,12 @@ def _lexical_only_search(
                 "Use candidate_strategy='vector' or select a backend that supports lexical search."
             ),
         )
-    raw_hits = getattr(lex, "hits", []) or []
     hits = []
-    for hit in raw_hits:
-        meta = hit.metadata if isinstance(getattr(hit, "metadata", None), dict) else {}
-        doc_id = getattr(hit, "id", "")
-        if is_bookkeeping(meta, doc_id):
-            continue
-        if date_window_active and not filed_at_in_window(meta.get("filed_at"), since_dt, before_dt):
-            continue
+    for hit, meta in candidates:
         full_source = meta.get("source_file", "") or ""
         hits.append(
             {
-                "drawer_id": _result_drawer_id(meta, doc_id),
+                "drawer_id": _result_drawer_id(meta, getattr(hit, "id", "")),
                 "text": getattr(hit, "document", "") or "",
                 "wing": meta.get("wing", "unknown"),
                 "room": meta.get("room", "general"),
@@ -274,11 +289,13 @@ def _lexical_only_search(
         since=since,
         before=before,
         hits=hits,
-        candidates_fetched=len(raw_hits),
+        candidates_fetched=fetched,
         pool_size=pool_size,
         date_window_active=date_window_active,
     )
     envelope["strategy"] = "lexical"
+    if _pool_left_results_short(hits, n_results, fetched, pool_size, bookkeeping):
+        envelope["distinct_results_truncated"] = True
     return envelope
 
 
