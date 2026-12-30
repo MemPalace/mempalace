@@ -304,6 +304,7 @@ DEFAULT_BACKEND = "chroma"
 DEFAULT_EMBEDDINGGEMMA2_REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b"
 logger = logging.getLogger(__name__)
 _EMBEDDINGGEMMA2_DIMENSIONS = frozenset({768, 512, 256, 128})
+DEFAULT_DASHSCOPE_TPM = 200000
 # Upper bound for embeddinggemma2_batch_size: larger values are almost
 # certainly a typo and would allocate far beyond any GPU's memory.
 _EMBEDDINGGEMMA2_MAX_BATCH_SIZE = 1024
@@ -1194,10 +1195,12 @@ class MempalaceConfig:
 
         Values: ``"minilm"`` (ChromaDB's all-MiniLM-L6-v2 — English-only),
         ``"embeddinggemma"`` (multilingual, 100+ languages),
-        ``"embeddinggemma2"`` (Google EmbeddingGemma 2), or
+        ``"embeddinggemma2"`` (Google EmbeddingGemma 2),
         ``"openai-compat"`` (embeddings served by an OpenAI-compatible
         ``/v1/embeddings`` endpoint — see ``embedding_api_url`` /
-        ``embedding_api_model`` / ``embedding_api_key``). Read from env
+        ``embedding_api_model`` / ``embedding_api_key``), or
+        ``"dashscope-multimodal"`` (Alibaba Cloud DashScope native multimodal
+        endpoint, reusing the same ``embedding_api_*`` settings). Read from env
         ``MEMPALACE_EMBEDDING_MODEL`` first, then ``embedding_model`` in
         ``config.json``, then ``"minilm"``, the model every older palace
         was built with.
@@ -1451,7 +1454,8 @@ class MempalaceConfig:
         """Persist the embedding-model choice to ``config.json``.
 
         ``mempalace init --embedding-model`` calls this. Accepts ``"minilm"``,
-        ``"embeddinggemma"``, ``"embeddinggemma2"``, or ``"openai-compat"``;
+        ``"embeddinggemma"``, ``"embeddinggemma2"``, ``"openai-compat"``, or
+        ``"dashscope-multimodal"``;
         other values are normalized to lowercase and persisted
         (:attr:`embedding_model` then reads unrecognized values as minilm,
         with a warning, and refuses near misses of supported names).
@@ -1511,18 +1515,21 @@ class MempalaceConfig:
 
     @property
     def embedding_api_url(self):
-        """Base URL of the OpenAI-compatible ``/v1/embeddings`` endpoint.
+        """Base URL of the embeddings endpoint.
 
-        Used only when ``embedding_model == "openai-compat"``. Resolved from
-        env ``MEMPALACE_EMBEDDING_API_URL`` first, then ``embedding_api_url``
-        in ``config.json``; ``None`` when unset. Accepts a bare host, a
-        ``…/v1`` base, or a full endpoint URL.
+        Used when ``embedding_model`` is ``"openai-compat"`` (OpenAI-compatible
+        ``/v1/embeddings`` endpoint) or ``"dashscope-multimodal"`` (Alibaba
+        Cloud DashScope native multimodal endpoint). Resolved from env
+        ``MEMPALACE_EMBEDDING_API_URL`` first, then ``embedding_api_url`` in
+        ``config.json``; ``None`` when unset. Accepts a bare host, a ``…/v1``
+        base, or a full endpoint URL (DashScope accepts a bare host, an
+        ``/api/v1`` base, or the full endpoint URL).
         """
         return self._resolve_str_setting("MEMPALACE_EMBEDDING_API_URL", "embedding_api_url")
 
     @property
     def embedding_api_model(self):
-        """Server-side model id for the ``openai-compat`` embeddings endpoint.
+        """Server-side model id for the OpenAI-compatible or DashScope endpoint.
 
         Resolved from env ``MEMPALACE_EMBEDDING_API_MODEL`` first, then
         ``embedding_api_model`` in ``config.json``; ``None`` when unset.
@@ -1531,7 +1538,7 @@ class MempalaceConfig:
 
     @property
     def embedding_api_key(self):
-        """Optional bearer token / API key for the embeddings endpoint.
+        """Optional bearer token / API key for the OpenAI-compatible or DashScope endpoint.
 
         Resolved from env ``MEMPALACE_EMBEDDING_API_KEY`` (or the file
         ``MEMPALACE_EMBEDDING_API_KEY_FILE`` names) first, then
@@ -1545,6 +1552,46 @@ class MempalaceConfig:
         if isinstance(cfg_val, str) and cfg_val.strip():
             return cfg_val.strip()
         return None
+
+    def _positive_int_setting(self, env_name: str, config_key: str) -> "int | None":
+        """Resolve env > ``config.json`` > None as a positive integer."""
+        raw = os.environ.get(env_name)
+        source = env_name
+        if raw is None or not str(raw).strip():
+            source = config_key
+            raw = self._file_config.get(config_key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return None
+        if isinstance(raw, (bool, float)):
+            raise ValueError(f"{source} must be a positive integer, got {raw!r}")
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{source} must be a positive integer, got {raw!r}") from exc
+        if value <= 0:
+            raise ValueError(f"{source} must be a positive integer, got {raw!r}")
+        return value
+
+    @property
+    def dashscope_dimension(self) -> "int | None":
+        """Configured embedding width for ``dashscope-multimodal``, or ``None``.
+
+        Resolved from env ``MEMPALACE_DASHSCOPE_DIMENSION`` first, then
+        ``dashscope_dimension`` in ``config.json``; unset returns ``None`` so
+        the selected model's default applies. The model's valid dimensions are
+        checked in :mod:`mempalace.embedding`.
+        """
+        return self._positive_int_setting("MEMPALACE_DASHSCOPE_DIMENSION", "dashscope_dimension")
+
+    @property
+    def dashscope_tpm(self) -> int:
+        """Tokens-per-minute window for ``dashscope-multimodal`` (default 200000).
+
+        Resolved from env ``MEMPALACE_DASHSCOPE_TPM`` first, then
+        ``dashscope_tpm`` in ``config.json``; invalid values raise ``ValueError``.
+        """
+        value = self._positive_int_setting("MEMPALACE_DASHSCOPE_TPM", "dashscope_tpm")
+        return DEFAULT_DASHSCOPE_TPM if value is None else value
 
     @property
     def topic_tunnel_min_count(self):

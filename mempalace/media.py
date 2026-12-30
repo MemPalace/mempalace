@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _MEDIA_MODALITY = {"image": "vision", "audio": "audio", "video": "vision"}
 _SUPPORTED_MEDIA_TYPES = frozenset(_MEDIA_MODALITY)
 _SUPPORTED_EMBEDDING_DIMENSIONS = frozenset({768, 512, 256, 128})
+_MEDIA_PROVIDERS = frozenset({"embeddinggemma2", "dashscope-multimodal"})
 
 
 class MediaAssetError(RuntimeError):
@@ -184,19 +185,26 @@ def _validate_provider(media_type: str):
     from .embedding import get_embedding_function
 
     cfg = MempalaceConfig()
-    if cfg.embedding_model != "embeddinggemma2":
+    provider = cfg.embedding_model
+    if provider not in _MEDIA_PROVIDERS:
         raise MediaAssetSetupError(
-            "native media indexing requires embedding_model='embeddinggemma2'; "
-            f"the configured provider is {cfg.embedding_model!r}"
+            "native media indexing requires embedding_model='embeddinggemma2' or "
+            f"'dashscope-multimodal'; the configured provider is {provider!r}"
         )
+    if provider == "dashscope-multimodal" and media_type != "image":
+        raise MediaAssetError(
+            "DashScope multimodal embeddings support local image assets only "
+            "(JPEG and PNG up to 3 MB); local audio and video are not supported"
+        )
+    provider_label = "EmbeddingGemma 2" if provider == "embeddinggemma2" else "DashScope multimodal"
     try:
-        embedder = get_embedding_function(model="embeddinggemma2")
+        embedder = get_embedding_function(model=provider)
     except Exception as exc:
         raise MediaAssetSetupError(
-            f"could not initialize the EmbeddingGemma 2 provider: {exc}"
+            f"could not initialize the {provider_label} provider: {exc}"
         ) from exc
     dimension = getattr(embedder, "dimension", None)
-    if dimension not in _SUPPORTED_EMBEDDING_DIMENSIONS:
+    if provider == "embeddinggemma2" and dimension not in _SUPPORTED_EMBEDDING_DIMENSIONS:
         raise MediaAssetSetupError(
             "media assets require EmbeddingGemma 2 dimension 768, 512, 256, or 128; "
             f"configured dimension is {dimension!r}"
@@ -205,12 +213,12 @@ def _validate_provider(media_type: str):
     needed = _MEDIA_MODALITY[media_type]
     if needed not in modalities and "all" not in modalities:
         raise MediaAssetSetupError(
-            f"EmbeddingGemma 2 is configured for {getattr(embedder, 'modalities', None)!r}; "
+            f"{provider_label} is configured for {getattr(embedder, 'modalities', None)!r}; "
             f"enable the {needed} encoder to index {media_type} assets"
         )
     if not callable(getattr(embedder, "embed_media", None)):
         raise MediaAssetSetupError(
-            "the configured EmbeddingGemma 2 provider does not expose native media embedding"
+            f"the configured {provider_label} provider does not expose native media embedding"
         )
     return embedder
 

@@ -78,6 +78,7 @@ _NOT_SEARCH_SETTINGS = {
     # Embedding batch size changes throughput, not the vectors.
     "MEMPALACE_EMBEDDINGGEMMA_BATCH_SIZE",
     "MEMPALACE_EMBEDDINGGEMMA2_BATCH_SIZE",
+    "MEMPALACE_DASHSCOPE_TPM",
 }
 
 _SETTING_SOURCES = (
@@ -181,15 +182,22 @@ def test_an_invalid_embeddinggemma2_setting_keeps_the_fingerprint_total(tmp_path
     assert first != _fingerprint(tmp_path, dict(payload, embeddinggemma2_dimension=512))
 
 
+def _scope_model(scope):
+    if scope is None or scope[0] != "embedding":
+        return "minilm"
+    value = scope[1]
+    if isinstance(value, str):
+        return "minilm" if value.startswith("!") else value
+    if all(item.startswith("!") for item in value):
+        return "minilm"
+    return value[0]
+
+
 @pytest.mark.parametrize("attr, scope", [(row[0], row[2]) for row in SEARCH_SETTINGS])
 def test_every_row_in_scope_feeds_the_fingerprint(monkeypatch, tmp_path, attr, scope):
-    backend, model = "chroma", "minilm"
-    if scope is not None:
-        kind, value = scope
-        if kind == "backend":
-            backend = value
-        elif not value.startswith("!"):
-            model = value
+    backend, model = "chroma", _scope_model(scope)
+    if scope is not None and scope[0] == "backend":
+        backend = scope[1]
     monkeypatch.setattr("mempalace.palace.resolve_backend_name", lambda _path: backend)
     monkeypatch.setattr(MempalaceConfig, "embedding_model", property(lambda self: model))
     assert search_setting_in_scope(scope, backend, model)
@@ -198,6 +206,49 @@ def test_every_row_in_scope_feeds_the_fingerprint(monkeypatch, tmp_path, attr, s
     first = MempalaceConfig(palace_path=str(tmp_path)).search_config_fingerprint
     monkeypatch.setattr(MempalaceConfig, attr, property(lambda self: "two"))
     assert MempalaceConfig(palace_path=str(tmp_path)).search_config_fingerprint != first
+
+
+def test_dashscope_and_http_embedding_scopes():
+    rows = {row[0]: row[2] for row in SEARCH_SETTINGS}
+    for attr in ("embedding_api_key", "embedding_api_model", "embedding_api_url"):
+        for model in ("openai-compat", "dashscope-multimodal"):
+            assert search_setting_in_scope(rows[attr], "chroma", model)
+        assert not search_setting_in_scope(rows[attr], "chroma", "minilm")
+    scope = rows["dashscope_dimension"]
+    assert search_setting_in_scope(scope, "chroma", "dashscope-multimodal")
+    assert not search_setting_in_scope(scope, "chroma", "openai-compat")
+    assert not search_setting_in_scope(scope, "chroma", "minilm")
+    for attr in ("embedding_device", "embedding_threads"):
+        for model in ("openai-compat", "dashscope-multimodal"):
+            assert not search_setting_in_scope(rows[attr], "chroma", model)
+        for model in ("minilm", "embeddinggemma", "embeddinggemma2"):
+            assert search_setting_in_scope(rows[attr], "chroma", model)
+    assert len(rows) == len(SEARCH_SETTINGS)
+
+
+def test_dashscope_settings_change_fingerprint_only_for_dashscope(tmp_path):
+    base = {
+        "embedding_model": "dashscope-multimodal",
+        "embedding_api_url": "https://dashscope.example",
+        "embedding_api_model": "tongyi-embedding-vision-plus",
+        "dashscope_dimension": 512,
+    }
+    original = _fingerprint(tmp_path, base)
+    assert original != _fingerprint(tmp_path, dict(base, dashscope_dimension=1024))
+    assert original != _fingerprint(tmp_path, dict(base, embedding_api_url="https://other.example"))
+    assert original != _fingerprint(
+        tmp_path, dict(base, embedding_api_model="tongyi-embedding-vision-flash")
+    )
+    assert original != _fingerprint(tmp_path, dict(base, embedding_api_key="sk-new"))
+    assert original == _fingerprint(tmp_path, dict(base, dashscope_tpm=50000))
+    assert original == _fingerprint(tmp_path, dict(base, embedding_device="cpu"))
+    minilm = {"embedding_model": "minilm"}
+    assert _fingerprint(tmp_path, minilm) == _fingerprint(
+        tmp_path, dict(minilm, dashscope_dimension=512, embedding_api_url="https://x")
+    )
+    assert _fingerprint(tmp_path, minilm) != _fingerprint(
+        tmp_path, dict(minilm, embedding_device="cpu")
+    )
 
 
 def test_search_settings_overridden_by_env_or_explicit_backend(monkeypatch):

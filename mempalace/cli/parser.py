@@ -103,11 +103,19 @@ def main():
     p_init.add_argument(
         "--embedding-model",
         default=None,
-        choices=["embeddinggemma", "embeddinggemma2", "minilm", "openai-compat"],
+        choices=[
+            "embeddinggemma",
+            "embeddinggemma2",
+            "minilm",
+            "openai-compat",
+            "dashscope-multimodal",
+        ],
         help=(
             "Embedding model to record in config.json for this palace. "
             "embeddinggemma is multilingual (~300 MB download); minilm is "
-            "English-only (~30 MB). Left unset, the configured or default model applies."
+            "English-only (~30 MB); dashscope-multimodal uses the configured "
+            "DashScope embedding_api_* endpoint. Left unset, the configured or "
+            "default model applies."
         ),
     )
     p_init.add_argument(
@@ -357,7 +365,10 @@ def main():
     p_search.add_argument(
         "--include-media",
         action="store_true",
-        help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",
+        help=(
+            "Include local media assets using shared cosine ranking. "
+            "Requires embeddinggemma2 or dashscope-multimodal (images only)."
+        ),
     )
     p_search.add_argument(
         "--query-task",

@@ -825,6 +825,20 @@ class TestNodeProfile:
             "embedder": "openai-compat",
         }
 
+    def test_profile_reports_dashscope_without_advertising_the_endpoint(self, server, monkeypatch):
+        _port, mcp = server
+        monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "dashscope-multimodal")
+        monkeypatch.setenv("MEMPALACE_EMBEDDING_API_URL", "http://user:secret@localhost:1234")
+        monkeypatch.setenv("MEMPALACE_EMBEDDING_API_MODEL", "tongyi-embedding-vision-plus")
+        monkeypatch.setenv("MEMPALACE_DASHSCOPE_DIMENSION", "512")
+        profile = mcp._node_profile()
+        assert profile["accelerator"] == {
+            "provider": "dashscope-multimodal",
+            "embedder": "dashscope-multimodal:tongyi-embedding-vision-plus:512",
+        }
+        assert "secret" not in json.dumps(profile)
+        assert "localhost:1234" not in json.dumps(profile)
+
     def test_merge_known_profiles_is_lww_by_advertised_at(self):
         from mempalace import mcp_server as mcp
 

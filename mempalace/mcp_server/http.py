@@ -1160,7 +1160,10 @@ def _node_profile() -> dict:
         model = getattr(_config, "embedding_model", None)
         # A mesh profile advertises compute capabilities, not endpoint URLs
         # that may contain credentials or private hostnames.
-        effective = "openai-compat" if model == "openai-compat" else describe_device(device, model)
+        if model in {"openai-compat", "dashscope-multimodal"}:
+            effective = model
+        else:
+            effective = describe_device(device, model)
         accelerator = {
             "provider": _ACCELERATOR_NAMES.get(effective, effective),
             "embedder": current_model_name(),

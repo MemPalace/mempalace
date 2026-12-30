@@ -46,8 +46,14 @@ def search_with_media(
     )
 
     try:
-        if MempalaceConfig().embedding_model != "embeddinggemma2":
-            raise ValueError("Media and code task search require embedding_model='embeddinggemma2'")
+        configured_model = MempalaceConfig().embedding_model
+        if configured_model not in {"embeddinggemma2", "dashscope-multimodal"}:
+            raise ValueError(
+                "Media and code task search require embedding_model='embeddinggemma2' "
+                "or 'dashscope-multimodal'"
+            )
+        if query_task == "code" and configured_model != "embeddinggemma2":
+            raise ValueError("Code task search requires embedding_model='embeddinggemma2'")
         if query_task not in {"search", "code"}:
             raise ValueError("query_task must be 'search' or 'code'")
         if not isinstance(include_media, bool):
@@ -178,5 +184,8 @@ def search_with_media(
             return {**refused, "results": []}
         return {
             "error": str(exc),
-            "hint": "Use the isolated embeddinggemma2 palace and compatible indexes.",
+            "hint": (
+                "Use a palace built with a compatible embedding model and indexes "
+                "(EmbeddingGemma 2 for code task search)."
+            ),
         }

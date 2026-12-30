@@ -32,7 +32,9 @@ HUB_TOOL_TIMEOUT_S = 120.0
 # a search local while any of these env vars is set, and the hub's registered
 # search fingerprint hashes the resolved values in scope, so a setting added
 # here reaches both checks. Scope is None (always), ("backend", name), or
-# ("embedding", model); a model prefixed with "!" means every other model.
+# ("embedding", model); a model prefixed with "!" means every other model. A
+# scope value may also be a tuple of model names, all positive ("one of
+# these") or all prefixed with "!" ("none of these").
 SEARCH_SETTINGS = (
     ("collection_name", (), None),
     ("lang_explicit", ("MEMPALACE_LANG", "MEMPAL_LANG"), None),
@@ -42,10 +44,23 @@ SEARCH_SETTINGS = (
     (
         "embedding_api_key",
         ("MEMPALACE_EMBEDDING_API_KEY", "MEMPALACE_EMBEDDING_API_KEY_FILE"),
-        ("embedding", "openai-compat"),
+        ("embedding", ("openai-compat", "dashscope-multimodal")),
     ),
-    ("embedding_api_model", ("MEMPALACE_EMBEDDING_API_MODEL",), ("embedding", "openai-compat")),
-    ("embedding_api_url", ("MEMPALACE_EMBEDDING_API_URL",), ("embedding", "openai-compat")),
+    (
+        "embedding_api_model",
+        ("MEMPALACE_EMBEDDING_API_MODEL",),
+        ("embedding", ("openai-compat", "dashscope-multimodal")),
+    ),
+    (
+        "embedding_api_url",
+        ("MEMPALACE_EMBEDDING_API_URL",),
+        ("embedding", ("openai-compat", "dashscope-multimodal")),
+    ),
+    (
+        "dashscope_dimension",
+        ("MEMPALACE_DASHSCOPE_DIMENSION",),
+        ("embedding", "dashscope-multimodal"),
+    ),
     (
         "embeddinggemma2_dimension",
         ("MEMPALACE_EMBEDDINGGEMMA2_DIMENSION",),
@@ -61,8 +76,16 @@ SEARCH_SETTINGS = (
         ("MEMPALACE_EMBEDDINGGEMMA2_REVISION",),
         ("embedding", "embeddinggemma2"),
     ),
-    ("embedding_device", ("MEMPALACE_EMBEDDING_DEVICE",), ("embedding", "!openai-compat")),
-    ("embedding_threads", ("MEMPALACE_EMBEDDING_THREADS",), ("embedding", "!openai-compat")),
+    (
+        "embedding_device",
+        ("MEMPALACE_EMBEDDING_DEVICE",),
+        ("embedding", ("!openai-compat", "!dashscope-multimodal")),
+    ),
+    (
+        "embedding_threads",
+        ("MEMPALACE_EMBEDDING_THREADS",),
+        ("embedding", ("!openai-compat", "!dashscope-multimodal")),
+    ),
     (
         "qdrant_api_key",
         ("MEMPALACE_QDRANT_API_KEY", "MEMPALACE_QDRANT_API_KEY_FILE"),
@@ -140,9 +163,11 @@ def search_setting_in_scope(scope, backend: str, embedding_model: str) -> bool:
         return True
     kind, value = scope
     current = backend if kind == "backend" else embedding_model
-    if value.startswith("!"):
-        return current != value[1:]
-    return current == value
+    if isinstance(value, str):
+        value = (value,)
+    if all(item.startswith("!") for item in value):
+        return current not in {item[1:] for item in value}
+    return current in value
 
 
 def forwarding_disabled() -> bool:
