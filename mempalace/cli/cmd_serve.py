@@ -273,42 +273,39 @@ def cmd_compress(args):
     where = build_where_filter(args.wing, col=col) or None
     # Query drawers in batches to avoid SQLite variable limit (~999)
     _BATCH = 500
-    docs, metas, ids = [], [], []
+    # List the ids first, then read, compress and store one batch at a time, so
+    # no more than a batch of text is in memory. Paging by offset is over before
+    # the slow work starts, so rows deleted meanwhile cannot shift it.
+    ids = []
     offset = 0
     while True:
         try:
-            kwargs = {
-                "include": ["documents", "metadatas"],
-                "limit": _BATCH,
-                "offset": offset,
-            }
+            kwargs = {"include": ["metadatas"], "limit": _BATCH, "offset": offset}
             if where:
                 kwargs["where"] = where
             batch = col.get(**kwargs)
         except Exception as e:
-            if not docs:
-                print(f"\n  Error reading drawers: {e}")
-                sys.exit(1)
+            print(f"\n  Error reading drawers: {e}")
+            sys.exit(1)
+        batch_ids = batch.get("ids", [])
+        if not batch_ids:
             break
-        batch_docs = batch.get("documents", [])
-        if not batch_docs:
-            break
-        for doc, meta, doc_id in zip(batch_docs, batch.get("metadatas", []), batch.get("ids", [])):
-            if not is_bookkeeping(meta, doc_id):
-                docs.append(doc)
-                metas.append(meta)
-                ids.append(doc_id)
-        offset += len(batch_docs)
-        if len(batch_docs) < _BATCH:
+        ids.extend(
+            doc_id
+            for meta, doc_id in zip(batch.get("metadatas", []), batch_ids)
+            if not is_bookkeeping(meta, doc_id)
+        )
+        offset += len(batch_ids)
+        if len(batch_ids) < _BATCH:
             break
 
-    if not docs:
+    if not ids:
         wing_label = f" in wing '{args.wing}'" if args.wing else ""
         print(f"\n  No drawers found{wing_label}.")
         return
 
     print(
-        f"\n  Compressing {len(docs)} drawers"
+        f"\n  Compressing {len(ids)} drawers"
         + (f" in wing '{args.wing}'" if args.wing else "")
         + "..."
     )
@@ -316,57 +313,79 @@ def cmd_compress(args):
 
     total_original = 0
     total_compressed = 0
-    compressed_entries = []
+    stored = 0
+    comp_col = None
 
-    for doc, meta, doc_id in zip(docs, metas, ids):
-        compressed = dialect.compress(doc, metadata=meta)
-        stats = dialect.compression_stats(doc, compressed)
+    def exit_with(message):
+        print(message)
+        if stored:
+            print(f"  {stored} compressed drawers were stored before the error.")
+        sys.exit(1)
 
-        total_original += stats["original_chars"]
-        total_compressed += stats["summary_chars"]
-
-        compressed_entries.append((doc_id, compressed, meta, stats))
-
-        if args.dry_run:
-            wing_name = meta.get("wing", "?")
-            room_name = meta.get("room", "?")
-            source = Path(meta.get("source_file", "?")).name
-            print(f"  [{wing_name}/{room_name}] {source}")
-            print(
-                f"    {stats['original_tokens_est']}t -> {stats['summary_tokens_est']}t ({stats['size_ratio']:.1f}x)"
-            )
-            print(f"    {compressed}")
-            print()
-
-    # Store compressed versions (unless dry-run)
-    if not args.dry_run:
+    for start in range(0, len(ids), _BATCH):
+        batch_ids = ids[start : start + _BATCH]
         try:
-            moved = move_aaak_out_of_closets(palace_path)
-            if moved:
-                print(f"  Moved {moved} older AAAK rows out of the closets collection.")
-            comp_col = get_aaak_collection(palace_path, create=True)
-            for start in range(0, len(compressed_entries), _BATCH):
-                batch = compressed_entries[start : start + _BATCH]
-                comp_col.upsert(
-                    ids=[doc_id for doc_id, _, _, _ in batch],
-                    documents=[compressed for _, compressed, _, _ in batch],
-                    metadatas=[
-                        {
-                            **meta,
-                            "kind": "aaak",
-                            "compression_ratio": round(stats["size_ratio"], 1),
-                            "original_tokens": stats["original_tokens_est"],
-                        }
-                        for _, _, meta, stats in batch
-                    ],
+            batch = col.get(ids=batch_ids, include=["documents", "metadatas"])
+        except Exception as e:
+            exit_with(f"\n  Error reading drawers: {e}")
+        rows = dict(
+            zip(
+                batch.get("ids", []),
+                zip(batch.get("documents", []), batch.get("metadatas", [])),
+            )
+        )
+        compressed_entries = []
+        for doc_id in batch_ids:
+            if doc_id not in rows:  # deleted since the ids were listed
+                continue
+            doc, meta = rows[doc_id]
+            compressed = dialect.compress(doc, metadata=meta)
+            stats = dialect.compression_stats(doc, compressed)
+
+            total_original += stats["original_chars"]
+            total_compressed += stats["summary_chars"]
+
+            compressed_entries.append((doc_id, compressed, meta, stats))
+
+            if args.dry_run:
+                wing_name = meta.get("wing", "?")
+                room_name = meta.get("room", "?")
+                source = Path(meta.get("source_file", "?")).name
+                print(f"  [{wing_name}/{room_name}] {source}")
+                print(
+                    f"    {stats['original_tokens_est']}t -> {stats['summary_tokens_est']}t ({stats['size_ratio']:.1f}x)"
                 )
-            print(
-                f"  Stored {len(compressed_entries)} compressed drawers in "
-                f"'{AAAK_COLLECTION_NAME}' collection."
+                print(f"    {compressed}")
+                print()
+
+        # Store compressed versions (unless dry-run)
+        if args.dry_run or not compressed_entries:
+            continue
+        try:
+            if comp_col is None:
+                moved = move_aaak_out_of_closets(palace_path)
+                if moved:
+                    print(f"  Moved {moved} older AAAK rows out of the closets collection.")
+                comp_col = get_aaak_collection(palace_path, create=True)
+            comp_col.upsert(
+                ids=[doc_id for doc_id, _, _, _ in compressed_entries],
+                documents=[compressed for _, compressed, _, _ in compressed_entries],
+                metadatas=[
+                    {
+                        **meta,
+                        "kind": "aaak",
+                        "compression_ratio": round(stats["size_ratio"], 1),
+                        "original_tokens": stats["original_tokens_est"],
+                    }
+                    for _, _, meta, stats in compressed_entries
+                ],
             )
         except Exception as e:
-            print(f"  Error storing compressed drawers: {e}")
-            sys.exit(1)
+            exit_with(f"  Error storing compressed drawers: {e}")
+        stored += len(compressed_entries)
+
+    if not args.dry_run:
+        print(f"  Stored {stored} compressed drawers in '{AAAK_COLLECTION_NAME}' collection.")
 
     # Summary
     ratio = total_original / max(total_compressed, 1)
