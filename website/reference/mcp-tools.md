@@ -147,12 +147,26 @@ Save a whole session in one call. Semantic-dedups each item, files the non-dupli
 |-----------|------|----------|-------------|
 | `items` | array | **Yes** | Verbatim items to file. Each is `{ wing, room, content }` |
 | `diary` | object | No | Diary entry written after filing: `{ agent_name, entry, topic?, wing? }` (`entry` is AAAK-format) |
-| `dedup_threshold` | number | No | Similarity threshold 0–1 for the per-item dedup check (default 0.9) |
+| `semantic_dedup` | boolean | No | Skip semantically similar items across the palace (default `true`). Set `false` to preserve distinct revisions. |
+| `dedup_threshold` | number | No | Similarity threshold 0–1 when `semantic_dedup` is `true` (default 0.9) |
 | `added_by` | string | No | Who is filing these drawers. An explicit value takes precedence; otherwise the diary `agent_name`, else `checkpoint` |
 | `created_by` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 | `from_agent` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 
 **Returns:** `{ added: [...], duplicates: [...], errors: [...], diary? }`
+
+For example, changing a retention period from 14 to 30 days can leave two
+notes close enough to pass the similarity check. Set `semantic_dedup` to
+`false` to file both versions. This skips the similarity check for the
+whole batch. A numeric `dedup_threshold` is still validated but has no
+effect in this mode. A threshold of 1.0 cannot ensure different text is
+preserved because different texts can produce the same vector.
+
+The writer still recognizes a retry with the same content ID in the same
+wing and room. Successful retries appear in `added` with
+`reason: "already_exists"`. Count entries without that reason to count new
+writes. The flag leaves diary handling unchanged. The structured light
+client accepts the same option with `palace_exec(action="checkpoint")`.
 
 ---
 

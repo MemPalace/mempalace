@@ -584,6 +584,17 @@ LIGHT_TOOLS = {
                     "description": "Drawer ID for update/delete (optional)",
                 },
                 "items": {"type": "array", "description": "Batch items for checkpoint (optional)"},
+                "semantic_dedup": {
+                    "type": "boolean",
+                    "description": (
+                        "For checkpoint, skip semantically similar items by default. Set false "
+                        "to keep distinct revisions while preserving writer-level retries."
+                    ),
+                },
+                "dedup_threshold": {
+                    "type": "number",
+                    "description": "Similarity threshold for checkpoint when semantic_dedup is true (default 0.9)",
+                },
                 "diary": {
                     "type": "object",
                     "description": "Diary entry object for checkpoint (optional)",
