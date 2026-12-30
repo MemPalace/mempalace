@@ -916,6 +916,39 @@ def validate_tool_arguments(tool_name: str, arguments: dict) -> dict:
     return checked
 
 
+def _acl_checked_args(req_id, scope, tool_name: str, tool_args: dict):
+    """``(tool_args, None)`` to run, or ``(None, call_tool's return)`` refusing a locked caller."""
+    if scope.bypass:
+        return tool_args, None
+    tool_args = _acl.scoped_args(scope, tool_name, tool_args)
+    if tool_args is None:
+        return None, (_json_rpc_error(req_id, -32602, "Invalid params: wing not available"), None)
+    if problem := _acl.input_problem(tool_name, tool_args):
+        return None, (None, {"success": False, "error": problem})
+    return tool_args, None
+
+
+def _tool_failure(req_id, tool_name: str, exc: Exception, include_message: bool, scope):
+    """``call_tool``'s return for a failed handler: one generic error for a locked caller."""
+    if not scope.bypass:
+        return None, dict(_acl.GENERIC_ERROR)
+    return _internal_tool_error(req_id, tool_name, exc, include_message=include_message), None
+
+
+_LOCKED_REFUSAL_MESSAGE = "Tool unavailable: the palace refused this call"
+
+
+def _preflight_answer(req_id, scope, refusal: dict):
+    """``call_tool``'s return for a preflight refusal.
+
+    A locked caller gets the refusal's code and one fixed message: its text and
+    ``data`` name the palace path, lock holder and diagnostics.
+    """
+    if scope.bypass:
+        return refusal, None
+    return _json_rpc_error(req_id, refusal["error"]["code"], _LOCKED_REFUSAL_MESSAGE), None
+
+
 def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
     """Validate, gate, and run one tools/call.
 
@@ -944,7 +977,7 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
         ), None
     tool_name = params.get("name")
     tool_args = params.get("arguments") or {}
-    if tool_name not in TOOLS:
+    if tool_name not in TOOLS or _acl.denies_tool(tool_name):
         return _json_rpc_error(req_id, -32601, f"Unknown tool: {tool_name}"), None
     # Whitelist arguments to declared schema properties only.
     # Prevents callers from spoofing internal params like added_by/source_file.
@@ -983,16 +1016,21 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
     except ToolArgumentError as e:
         return _json_rpc_error(req_id, -32602, f"Invalid params for tool {tool_name}: {e}"), None
     tool_args.pop("wait_for_previous", None)
+    acl_scope = _acl.current_scope()
+    tool_args, acl_refusal = _acl_checked_args(req_id, acl_scope, tool_name, tool_args)
+    if acl_refusal is not None:
+        return acl_refusal
     # A lease this call takes is released when it ends; one already held
     # (writable HTTP, an embedding host) is left alone.
     lease_held_before = _MCP_WRITER_LOCK_CM is not None
     preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
     if preflight_error is not None:
-        if forward_refused_writes:
+        # The daemon runs a forwarded call unscoped: a locked caller gets the refusal.
+        if forward_refused_writes and acl_scope.bypass:
             forwarded = _forward_peer_refused_write(req_id, tool_name, tool_args, preflight_error)
             if forwarded is not None:
                 return forwarded
-        return preflight_error, None
+        return _preflight_answer(req_id, acl_scope, preflight_error)
 
     # 'content' is an accepted alias for diary_write's 'entry' (callers often
     # reuse add_drawer's 'content' name). Map it in here, before dispatch, so a
@@ -1021,9 +1059,10 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
             tool_args.pop(alias, None)
     try:
         with _write_stall_watch(tool_name):
-            return None, _decorate_mcp_tool_result(
-                tool_name, TOOLS[tool_name]["handler"](**tool_args)
-            )
+            result = TOOLS[tool_name]["handler"](**tool_args)
+            if not acl_scope.bypass:
+                result = _acl.scrub_result(result)
+            return None, _decorate_mcp_tool_result(tool_name, result)
     except TypeError as e:
         # Qualname match prevents leaking internal helper/param names raised
         # inside the handler body — see test_handler_internal_signature_shape_stays_generic.
@@ -1046,10 +1085,10 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
                 return _json_rpc_error(
                     req_id, -32602, f"Missing required {word} {quoted} for tool {tool_name}"
                 ), None
-        return _internal_tool_error(req_id, tool_name, e, include_message=internal), None
+        return _tool_failure(req_id, tool_name, e, internal, acl_scope)
     except Exception as exc:
         expose = internal or isinstance(exc, ValueError)
-        return _internal_tool_error(req_id, tool_name, exc, include_message=expose), None
+        return _tool_failure(req_id, tool_name, exc, expose, acl_scope)
     finally:
         _end_call_writer_lease(lease_held_before)
 
@@ -1100,6 +1139,7 @@ def handle_request(request):
                     _tool_catalog_entry(n, t)
                     for n, t in TOOLS.items()
                     if not (_READ_ONLY and n in _READ_ONLY_REFUSED_TOOLS)
+                    and not _acl.denies_tool(n)
                 ]
             },
         }
@@ -1392,7 +1432,9 @@ def _start_write_stall_watchdog() -> None:
                 )
                 os._exit(_WRITE_STALL_EXIT_CODE)
 
-    t = threading.Thread(target=_watchdog, name="mcp-write-stall-watchdog", daemon=True)
+    t = threading.Thread(
+        target=_run_internal(_watchdog), name="mcp-write-stall-watchdog", daemon=True
+    )
     t.start()
 
 
@@ -1454,7 +1496,7 @@ def _start_idle_exit_watchdog() -> None:
                 )
                 _exit_running_registered_cleanup()
 
-    t = threading.Thread(target=_watchdog, name="mcp-idle-watchdog", daemon=True)
+    t = threading.Thread(target=_run_internal(_watchdog), name="mcp-idle-watchdog", daemon=True)
     t.start()
 
 
