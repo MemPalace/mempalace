@@ -83,6 +83,16 @@ def main():
         help="Auto-accept all detected entities (non-interactive)",
     )
     p_init.add_argument(
+        "--empty",
+        action="store_true",
+        help=(
+            "Create an empty palace without scanning the project: no entity or room "
+            "detection, no files written to the project directory, no mine prompt. "
+            "The palace is ready for MCP writes and `mempalace status` right away. "
+            "Cannot be combined with --auto-mine."
+        ),
+    )
+    p_init.add_argument(
         "--auto-mine",
         action="store_true",
         help=(
