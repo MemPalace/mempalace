@@ -112,8 +112,9 @@ server token, so a session that goes through a hub is admin and cannot carry a l
 token. Setting `MEMPALACE_MCP_GRANTS_FILE` for a stdio server has no effect. The HTTP
 server's `/mcp/light` endpoint resolves wing names before the access check runs, so it is
 admin only while a grants file is loaded. A write refused because the palace daemon holds
-the writer lease is forwarded to the daemon only for an admin caller; a locked token gets
-the refusal.
+the writer lease is forwarded to the daemon only for an admin caller. A locked token gets
+every refusal that comes before the tool runs (writer lease, SQLite integrity, diverged
+index, read-only) as its error code with one fixed message and no details.
 
 The server token is stored in a file under `~/.mempalace/server/<key>/`, and hub clients
 read it from there. Any local process that can read that file is admin. Locked keys only

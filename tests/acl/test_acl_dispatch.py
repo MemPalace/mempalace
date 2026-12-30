@@ -68,45 +68,104 @@ def test_wing_membership_is_exact_not_by_prefix(serve_with, wing):
         assert "result" in json.loads(_call(port, G1, tool_name, {**rest, "wing": "alpha"})[1])
 
 
+# a refusal before the handler runs ------------------------------------------------------------
+LOCKED = acl.Scope("locked", "g1", read=frozenset({"alpha"}), write=frozenset({"alpha"}))
+ADD = {"name": "mempalace_add_drawer", "arguments": {"wing": "alpha", "room": "r", "content": "c"}}
+GENERIC = "Tool unavailable: the palace refused this call"
+PALACE = "/srv/secret-palace"
+
+
+def _refusal(code, message, **data):
+    return {"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message, "data": data}}
+
+
+PEER = _refusal(
+    -32001,
+    "Peer MCP writer active; this server is read-only for mutating tools",
+    tool="mempalace_add_drawer",
+    palace=PALACE,
+    reason="held by pid 4242: python -m mempalace daemon --palace " + PALACE,
+    failure_kind="peer_contention",
+    holder_pid=4242,
+    holder="daemon",
+)
+REFUSALS = {
+    "_mcp_peer_writer_refusal": PEER,
+    "_mcp_sqlite_integrity_refusal": _refusal(
+        -32002,
+        "Palace SQLite integrity check failed; refusing tool call until the palace is repaired",
+        palace=PALACE,
+        sqlite_path=PALACE + "/chroma.sqlite3",
+        errors=["*** in database main ***"],
+    ),
+    "_mcp_diverged_index_refusal": _refusal(
+        -32004,
+        "Palace vector index is diverged; refusing the write until it is rebuilt",
+        palace=PALACE,
+        vector_disabled_reason="segment " + PALACE + "/abc holds 803 of 820",
+    ),
+}
+GATES = (
+    "_mcp_read_only_refusal",
+    "_mcp_sqlite_integrity_refusal",
+    "_mcp_stale_library_refusal",
+    "_mcp_diverged_index_refusal",
+    "_mcp_peer_writer_refusal",
+)
+
+
+def _refuse_with(monkeypatch, gate):
+    import mempalace.mcp_server as mcp
+
+    for name in GATES:
+        refusal = REFUSALS.get(name) if name == gate else None
+        monkeypatch.setattr(mcp, name, lambda req_id, tool_name, r=refusal: r)
+    return mcp
+
+
+@pytest.mark.parametrize("gate", sorted(REFUSALS))
+def test_a_locked_key_gets_one_generic_refusal_and_admin_the_real_one(monkeypatch, gate):
+    """Refusal text and data name the palace path, the lock holder and diagnostics."""
+    mcp = _refuse_with(monkeypatch, gate)
+    acl.enable()
+    with acl.request_scope(LOCKED):
+        locked, result = mcp.call_tool(1, ADD)
+    with acl.request_scope(acl.ADMIN):
+        admin = mcp.call_tool(1, ADD)
+
+    code = REFUSALS[gate]["error"]["code"]
+    assert result is None
+    assert json.dumps(locked) == json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": GENERIC}}
+    )
+    for secret in (PALACE, "4242", "daemon", "python -m", "data"):
+        assert secret not in json.dumps(locked)
+    assert admin == (REFUSALS[gate], None)
+
+
 # a write the daemon's lease refused ----------------------------------------------------------
 @pytest.mark.parametrize("scope_kind", ["locked", "admin"])
 def test_only_an_unscoped_caller_forwards_a_refused_write_to_the_daemon(monkeypatch, scope_kind):
     """The daemon runs a forwarded call with no scope: no wing check on its result, no
-    generic error. A locked caller keeps the refusal it had before forwarding existed."""
-    import mempalace.mcp_server as mcp
+    generic error. A locked caller gets the generic refusal instead."""
     from mempalace import daemon_forward
 
-    refusal = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "error": {
-            "code": -32001,
-            "message": "Peer MCP writer active",
-            "data": {"failure_kind": "peer_contention", "holder": "daemon", "holder_pid": 4242},
-        },
-    }
+    mcp = _refuse_with(monkeypatch, "_mcp_peer_writer_refusal")
     forwarded = []
-    monkeypatch.setattr(mcp, "_mcp_tool_preflight_refusal", lambda req_id, tool_name: refusal)
     monkeypatch.setattr(
         daemon_forward,
         "forward_write",
         lambda *a, **kw: forwarded.append(a) or (None, {"success": True}),
     )
-    scope = (
-        acl.Scope("locked", "g1", read=frozenset({"alpha"}), write=frozenset({"alpha"}))
-        if scope_kind == "locked"
-        else acl.ADMIN
-    )
-    params = {
-        "name": "mempalace_add_drawer",
-        "arguments": {"wing": "alpha", "room": "r", "content": "c"},
-    }
     acl.enable()
-    with acl.request_scope(scope):
-        got = mcp.call_tool(1, params, forward_refused_writes=True)
+    with acl.request_scope(LOCKED if scope_kind == "locked" else acl.ADMIN):
+        got = mcp.call_tool(1, ADD, forward_refused_writes=True)
 
     if scope_kind == "locked":
-        assert got == (refusal, None)
+        assert got == (
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": GENERIC}},
+            None,
+        )
         assert forwarded == []
     else:
         assert got == (None, {"success": True})

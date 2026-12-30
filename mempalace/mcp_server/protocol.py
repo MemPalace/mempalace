@@ -935,6 +935,20 @@ def _tool_failure(req_id, tool_name: str, exc: Exception, include_message: bool,
     return _internal_tool_error(req_id, tool_name, exc, include_message=include_message), None
 
 
+_LOCKED_REFUSAL_MESSAGE = "Tool unavailable: the palace refused this call"
+
+
+def _preflight_answer(req_id, scope, refusal: dict):
+    """``call_tool``'s return for a preflight refusal.
+
+    A locked caller gets the refusal's code and one fixed message: its text and
+    ``data`` name the palace path, lock holder and diagnostics.
+    """
+    if scope.bypass:
+        return refusal, None
+    return _json_rpc_error(req_id, refusal["error"]["code"], _LOCKED_REFUSAL_MESSAGE), None
+
+
 def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
     """Validate, gate, and run one tools/call.
 
@@ -1011,12 +1025,12 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
     lease_held_before = _MCP_WRITER_LOCK_CM is not None
     preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
     if preflight_error is not None:
-        # The daemon runs a forwarded call unscoped: a locked caller keeps the refusal.
+        # The daemon runs a forwarded call unscoped: a locked caller gets the refusal.
         if forward_refused_writes and acl_scope.bypass:
             forwarded = _forward_peer_refused_write(req_id, tool_name, tool_args, preflight_error)
             if forwarded is not None:
                 return forwarded
-        return preflight_error, None
+        return _preflight_answer(req_id, acl_scope, preflight_error)
 
     # 'content' is an accepted alias for diary_write's 'entry' (callers often
     # reuse add_drawer's 'content' name). Map it in here, before dispatch, so a
