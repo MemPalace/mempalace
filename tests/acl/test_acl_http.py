@@ -209,12 +209,10 @@ def test_server_refuses_unenforced_settings(monkeypatch, tmp_path, keys, top):
 
 def test_server_refuses_tokenless_and_empty_token(monkeypatch, tmp_path, tokenless_http_hub):
     monkeypatch.setenv("MEMPALACE_MCP_GRANTS_FILE", write_grants(tmp_path, KEYS))
-    # loopback, no token: local_only_tokenless
-    monkeypatch.delenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN")
+    # loopback, opted out of the stored token (--no-token): local_only_tokenless
     with pytest.raises(GrantsError, match="local_only_tokenless"):
         mcp._build_http_server("127.0.0.1", 0)
     # explicitly tokenless (--allow-insecure behind a proxy): empty token
-    monkeypatch.setenv("MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN", "1")
     with pytest.raises(GrantsError, match="token"):
         mcp._build_http_server("0.0.0.0", 0)
 
@@ -234,10 +232,14 @@ def _serve_cli(tmp_path, *extra, env_extra=None):
 
 def test_cli_refuses_tokenless_grants(tmp_path):
     grants = write_grants(tmp_path, KEYS)
-    done = _serve_cli(tmp_path, "--grants-file", grants)
+    done = _serve_cli(tmp_path, "--no-token", "--grants-file", grants)
     assert done.returncode == 2 and "local_only_tokenless" in done.stderr
     done = _serve_cli(
-        tmp_path, "--grants-file", grants, env_extra={"MEMPALACE_MCP_GRANTS_FILE": ""}
+        tmp_path,
+        "--no-token",
+        "--grants-file",
+        grants,
+        env_extra={"MEMPALACE_MCP_GRANTS_FILE": ""},
     )
     assert done.returncode == 2
 
@@ -744,7 +746,6 @@ def test_a_bare_grants_file_flag_is_a_usage_error_and_never_starts(tmp_path):
 @pytest.mark.parametrize(
     "args",
     [
-        ["--host", "127.0.0.1"],
         ["--host", "127.0.0.1", "--allow-insecure"],
         ["--host", "127.0.0.1", "--no-token"],
         ["--host", "0.0.0.0", "--allow-insecure"],
@@ -817,6 +818,7 @@ def test_a_refused_start_never_prints_an_auto_generated_token(tmp_path):
 
 
 def test_a_tokenless_refusal_has_no_token_to_print(tmp_path):
-    done = _run_cli(tmp_path, ["--port", "0", "--grants-file", write_grants(tmp_path, ONE_KEY)])
+    grants = write_grants(tmp_path, ONE_KEY)
+    done = _run_cli(tmp_path, ["--port", "0", "--no-token", "--grants-file", grants])
     assert done.returncode == 2 and "local_only_tokenless" in done.stderr
     _assert_no_token(done, SECRET, G1)

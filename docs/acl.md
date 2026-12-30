@@ -18,8 +18,8 @@ user running the server, and have mode 0600 (any group or other bit refuses to s
 The server also refuses to start with a grants file when:
 
 - the server token is empty, or the server would run in `local_only_tokenless` mode
-  (`--allow-insecure` included). The legacy token stays an all-wings admin identity, so
-  it has to exist;
+  (`--no-token` or `--allow-insecure`). The legacy token stays an all-wings admin
+  identity, so it has to exist;
 - the file sets a reserved key (below);
 - the file is empty, unreadable, malformed, or has an unknown key, a duplicate token
   hash or key name, two spellings of one wing, or a hash equal to the server token.
@@ -111,7 +111,9 @@ hub clients are owner-trusted and run as admin.** A hub client authenticates wit
 server token, so a session that goes through a hub is admin and cannot carry a locked
 token. Setting `MEMPALACE_MCP_GRANTS_FILE` for a stdio server has no effect. The HTTP
 server's `/mcp/light` endpoint resolves wing names before the access check runs, so it is
-admin only while a grants file is loaded.
+admin only while a grants file is loaded. A write refused because the palace daemon holds
+the writer lease is forwarded to the daemon only for an admin caller; a locked token gets
+the refusal.
 
 The server token is stored in a file under `~/.mempalace/server/<key>/`, and hub clients
 read it from there. Any local process that can read that file is admin. Locked keys only

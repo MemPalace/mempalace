@@ -916,6 +916,25 @@ def validate_tool_arguments(tool_name: str, arguments: dict) -> dict:
     return checked
 
 
+def _acl_checked_args(req_id, scope, tool_name: str, tool_args: dict):
+    """``(tool_args, None)`` to run, or ``(None, call_tool's return)`` refusing a locked caller."""
+    if scope.bypass:
+        return tool_args, None
+    tool_args = _acl.scoped_args(scope, tool_name, tool_args)
+    if tool_args is None:
+        return None, (_json_rpc_error(req_id, -32602, "Invalid params: wing not available"), None)
+    if problem := _acl.input_problem(tool_name, tool_args):
+        return None, (None, {"success": False, "error": problem})
+    return tool_args, None
+
+
+def _tool_failure(req_id, tool_name: str, exc: Exception, include_message: bool, scope):
+    """``call_tool``'s return for a failed handler: one generic error for a locked caller."""
+    if not scope.bypass:
+        return None, dict(_acl.GENERIC_ERROR)
+    return _internal_tool_error(req_id, tool_name, exc, include_message=include_message), None
+
+
 def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writes: bool = False):
     """Validate, gate, and run one tools/call.
 
@@ -984,18 +1003,16 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
         return _json_rpc_error(req_id, -32602, f"Invalid params for tool {tool_name}: {e}"), None
     tool_args.pop("wait_for_previous", None)
     acl_scope = _acl.current_scope()
-    if not acl_scope.bypass:
-        tool_args = _acl.scoped_args(acl_scope, tool_name, tool_args)
-        if tool_args is None:
-            return _json_rpc_error(req_id, -32602, "Invalid params: wing not available"), None
-        if problem := _acl.input_problem(tool_name, tool_args):
-            return None, {"success": False, "error": problem}
+    tool_args, acl_refusal = _acl_checked_args(req_id, acl_scope, tool_name, tool_args)
+    if acl_refusal is not None:
+        return acl_refusal
     # A lease this call takes is released when it ends; one already held
     # (writable HTTP, an embedding host) is left alone.
     lease_held_before = _MCP_WRITER_LOCK_CM is not None
     preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
     if preflight_error is not None:
-        if forward_refused_writes:
+        # The daemon runs a forwarded call unscoped: a locked caller keeps the refusal.
+        if forward_refused_writes and acl_scope.bypass:
             forwarded = _forward_peer_refused_write(req_id, tool_name, tool_args, preflight_error)
             if forwarded is not None:
                 return forwarded
@@ -1054,14 +1071,10 @@ def call_tool(req_id, params: dict, internal: bool = False, forward_refused_writ
                 return _json_rpc_error(
                     req_id, -32602, f"Missing required {word} {quoted} for tool {tool_name}"
                 ), None
-        if not acl_scope.bypass:
-            return None, dict(_acl.GENERIC_ERROR)
-        return _internal_tool_error(req_id, tool_name, e, include_message=internal), None
+        return _tool_failure(req_id, tool_name, e, internal, acl_scope)
     except Exception as exc:
-        if not acl_scope.bypass:
-            return None, dict(_acl.GENERIC_ERROR)
         expose = internal or isinstance(exc, ValueError)
-        return _internal_tool_error(req_id, tool_name, exc, include_message=expose), None
+        return _tool_failure(req_id, tool_name, exc, expose, acl_scope)
     finally:
         _end_call_writer_lease(lease_held_before)
 

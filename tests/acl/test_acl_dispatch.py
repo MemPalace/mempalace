@@ -66,3 +66,48 @@ def test_wing_membership_is_exact_not_by_prefix(serve_with, wing):
         assert got == ghost  # forbidden and nonexistent are byte-equal
         assert json.loads(got[1])["error"]["message"] == "Invalid params: wing not available"
         assert "result" in json.loads(_call(port, G1, tool_name, {**rest, "wing": "alpha"})[1])
+
+
+# a write the daemon's lease refused ----------------------------------------------------------
+@pytest.mark.parametrize("scope_kind", ["locked", "admin"])
+def test_only_an_unscoped_caller_forwards_a_refused_write_to_the_daemon(monkeypatch, scope_kind):
+    """The daemon runs a forwarded call with no scope: no wing check on its result, no
+    generic error. A locked caller keeps the refusal it had before forwarding existed."""
+    import mempalace.mcp_server as mcp
+    from mempalace import daemon_forward
+
+    refusal = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": -32001,
+            "message": "Peer MCP writer active",
+            "data": {"failure_kind": "peer_contention", "holder": "daemon", "holder_pid": 4242},
+        },
+    }
+    forwarded = []
+    monkeypatch.setattr(mcp, "_mcp_tool_preflight_refusal", lambda req_id, tool_name: refusal)
+    monkeypatch.setattr(
+        daemon_forward,
+        "forward_write",
+        lambda *a, **kw: forwarded.append(a) or (None, {"success": True}),
+    )
+    scope = (
+        acl.Scope("locked", "g1", read=frozenset({"alpha"}), write=frozenset({"alpha"}))
+        if scope_kind == "locked"
+        else acl.ADMIN
+    )
+    params = {
+        "name": "mempalace_add_drawer",
+        "arguments": {"wing": "alpha", "room": "r", "content": "c"},
+    }
+    acl.enable()
+    with acl.request_scope(scope):
+        got = mcp.call_tool(1, params, forward_refused_writes=True)
+
+    if scope_kind == "locked":
+        assert got == (refusal, None)
+        assert forwarded == []
+    else:
+        assert got == (None, {"success": True})
+        assert len(forwarded) == 1
