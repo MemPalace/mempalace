@@ -1274,7 +1274,9 @@ def test_hallway_cpu_phase_yields_readers_after_snapshot(monkeypatch):
         reached.append(True)
         raise ReachedReadHandoff
 
-    monkeypatch.setattr(hallways_mod, "_wing_metadata_from_sqlite", lambda _col, _wing: [{}] * 300)
+    monkeypatch.setattr(
+        hallways_mod, "_wing_metadata_from_sqlite", lambda _col, _wing, _cap=None: [{}] * 300
+    )
     with mine_yield_hook(lambda: False, readers_fn=readers_only):
         with pytest.raises(ReachedReadHandoff):
             hallways_mod.compute_hallways_for_wing("wing_project", col=object(), min_count=1)

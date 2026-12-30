@@ -146,6 +146,11 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
     hub = HubClient.discover(palace_path, include_self=True)
     if hub is None or "search_cli_compatible" not in hub.capabilities:
         return False
+    max_distance = getattr(args, "max_distance", None)
+    # A hub older than ``search --max-distance`` refuses the cutoff in its
+    # cli-compatible mode; search directly rather than drop it.
+    if max_distance is not None and "search_cli_max_distance" not in hub.capabilities:
+        return False
     # A compatible, configuration-matching hub already owns the palace index.
     # A transient health failure must not cold-load a second copy.
     if not search_fingerprint_matches(hub.info, palace_path):
@@ -162,6 +167,8 @@ def _forward_search_to_hub(args, palace_path: str) -> bool:
         value = getattr(args, name, None)
         if value:
             arguments[name] = value
+    if max_distance is not None:
+        arguments["max_distance"] = max_distance
 
     try:
         payload = hub.call_tool("mempalace_search", arguments, timeout=_HUB_SEARCH_TIMEOUT_S)
@@ -282,6 +289,19 @@ def _forward_mine_to_hub(args, palace_path: str, *, include_ignored=None) -> boo
         arguments["include_ignored"] = include_ignored
     if include_subagents:
         arguments["include_subagents"] = True
+    if mode == "convos" and args.wing and getattr(args, "keep_wing", False):
+        # Not refused on an older hub like the overrides above: the save hooks
+        # always pass it, and a second copy in --wing beats a session not saved.
+        if "mine_keep_wing" in hub.capabilities:
+            arguments["keep_wing"] = True
+        else:
+            print(
+                f"mempalace: palace hub {hub.base_url} (pid {hub.pid}) does not support "
+                f"--keep-wing; a session already filed in another wing may get a second "
+                f"copy in {args.wing!r}. Upgrade MemPalace in the hub's environment and "
+                "restart the hub.",
+                file=sys.stderr,
+            )
 
     print(f"mempalace: forwarding mine to palace hub {hub.base_url} (pid {hub.pid})")
     try:

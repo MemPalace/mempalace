@@ -371,10 +371,13 @@ def _merge_bm25_union_candidates(
 
     metric = _metric_for_collection(drawers_col)
     unmeasured = [hit for hit in lexical.hits if hit.id not in known_distances]
+    # Vector distances for lexical hits are always resolved when stored
+    # embeddings exist: without them a BM25-recovered drawer re-enters with
+    # distance=None and is scored on BM25 alone, making union results depend
+    # on n_results. The max_distance gate below still controls admission;
+    # this only fills in the score signal.
     lexical_distances = (
-        _lexical_hit_vector_distances(drawers_col, query, unmeasured, metric)
-        if _has_distance_cutoff(max_distance) and unmeasured
-        else {}
+        _lexical_hit_vector_distances(drawers_col, query, unmeasured, metric) if unmeasured else {}
     )
 
     bm25_extra = []

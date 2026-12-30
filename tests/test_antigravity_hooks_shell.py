@@ -938,6 +938,11 @@ def test_wake_hook_emits_empty_when_mempalace_missing(tmp_path: Path) -> None:
         state_dir=state,
         home=home,
         extra_env={"PATH": minimal_path, "MEMPAL_PYTHON": ""},
+        # The hook starts the system python3 three or four times. On macOS
+        # that is the /usr/bin/python3 developer-tools shim, which takes
+        # seconds of wall-clock time to start even on an idle machine, so
+        # the default 10 s limit times out on a busy CI runner.
+        timeout=60.0,
     )
     assert result.returncode == 0, (
         f"wake hook crashed when mempalace is missing:\n"

@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import paths
 from .config import MempalaceConfig
-from .fsio import decode_source, encoding_metadata
+from .fsio import atomic_write_json, decode_source, encoding_metadata
 from .miner import _extract_entities_for_metadata
 from .palace import (
     StaleDrawerPurgeFailed,
@@ -119,7 +119,7 @@ def ingest_diaries(
         state: dict = {}
     else:
         try:
-            state = json.loads(state_file.read_text())
+            state = json.loads(state_file.read_text(encoding="utf-8"))
         except Exception:
             state = {}
 
@@ -219,7 +219,7 @@ def ingest_diaries(
             # path stay. A failed prune or journal append leaves the state
             # untouched, so the next ingest rebuilds the file again.
             try:
-                write_file_drawers(
+                filed = write_file_drawers(
                     drawers_col,
                     source_file,
                     drawers,
@@ -232,6 +232,12 @@ def ingest_diaries(
                 logger.warning("%s", exc)
                 continue
 
+            # The ids the drawers were filed under, which are not the computed
+            # ones around a drawer someone moved.
+            filed_ids = {
+                (meta["entry_index"], meta["entry_chunk_index"]): filed_id
+                for filed_id, (_, _, meta) in zip(filed.ids, drawers)
+            }
             new_entries = entries if full_rebuild else entries[prev_entry_count:]
             if new_entries:
                 all_lines = []
@@ -241,7 +247,7 @@ def ingest_diaries(
                     # Closet references the canonical (entry_chunk_idx=0)
                     # drawer for the entry. Search enrichment finds sibling
                     # chunks via the (source_file, chunk_index) pair.
-                    entry_drawer_id = _diary_drawer_id_entry(wing, date_str, entry_idx, 0)
+                    entry_drawer_id = filed_ids[entry_idx, 0]
                     entry_lines = build_closet_lines(
                         source_file, [entry_drawer_id], entry_text, wing, "daily"
                     )
@@ -273,7 +279,10 @@ def ingest_diaries(
             }
         days_updated += 1
 
-    state_file.write_text(json.dumps(state, indent=2))
+    # Published atomically, so a crash mid-write cannot leave a truncated
+    # state file (which the reader would treat as empty and re-ingest every
+    # diary).
+    atomic_write_json(state_file, state)
     if days_updated:
         print(f"Diary: {days_updated} days updated, {closets_created} new closets")
 

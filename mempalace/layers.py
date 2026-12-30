@@ -25,6 +25,7 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 from . import paths
 from .config import MAX_NAME_LENGTH, MempalaceConfig
@@ -88,11 +89,19 @@ def _read_open_failure(exc: Exception) -> str:
     """Explain a failed read-open honestly instead of blaming a missing palace.
 
     A genuinely absent palace keeps the historical wording — callers and tests
-    match on it. Only a lock conflict, which the old wording misreported as a
-    missing palace (inviting a pointless re-mine), gets its own message.
+    match on it. A lock conflict and a refused vector index, which the old
+    wording misreported as a missing palace (inviting a pointless re-mine), get
+    their own messages.
     """
+    from .backends.chroma import REBUILD_FROM_SQLITE_COMMAND, HNSWReplayIncompleteError
     from .palace import MineAlreadyRunning
 
+    if isinstance(exc, HNSWReplayIncompleteError):
+        return (
+            "## Palace vector index is damaged — the drawers are intact in SQLite.\n"
+            f"{exc}\n"
+            f"To rebuild it in place, keeping the original palace: {REBUILD_FROM_SQLITE_COMMAND}"
+        )
     if isinstance(exc, MineAlreadyRunning):
         return (
             "## Palace is busy — another MemPalace process holds the write lock.\n"
@@ -105,6 +114,7 @@ def _read_open_failure(exc: Exception) -> str:
 
 # Wall-clock budget for the whole recent-memories fetch, retries and read
 # time included. Wake-up runs inside hooks with a 500 ms limit.
+_HOOK_BUDGET = 0.5
 _RECENT_READ_BUDGET = 0.3
 _READ_ATTEMPTS = 3
 _READ_RETRY_DELAY = 0.05
@@ -129,7 +139,7 @@ _inflight_reader: "threading.Thread | None" = None
 _inflight_guard = threading.Lock()
 
 
-def _read_before(deadline, read):
+def _read_before(deadline, read, previous_error=None):
     """``read()``, but stop waiting for it at ``deadline`` (``None``: inline).
 
     A read blocked in SQLite's busy timeout cannot be interrupted, so a
@@ -141,6 +151,9 @@ def _read_before(deadline, read):
         return read()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
+        # Backoff or scheduling used up the retry window. No read is stuck.
+        if previous_error is not None:
+            raise previous_error
         raise TimeoutError("the palace read did not finish within the wake-up budget")
     box = {}
 
@@ -156,7 +169,7 @@ def _read_before(deadline, read):
         worker = threading.Thread(target=run, name="mempalace-recent-read", daemon=True)
         _inflight_reader = worker
         worker.start()
-    worker.join(remaining)
+    worker.join(max(0, deadline - time.monotonic()))
     if worker.is_alive():
         raise TimeoutError("the palace read did not finish within the wake-up budget")
     if "error" in box:
@@ -170,16 +183,19 @@ def _read_with_retry(read, deadline, no_retry: tuple):
     Errors in ``no_retry`` (a missing capability or palace) and a timed-out
     read are not retried; they will not change on a second try.
     """
+    previous_error = None
     for attempt in range(_READ_ATTEMPTS):
         try:
-            return _read_before(deadline, read)
+            return _read_before(deadline, read, previous_error)
         except (TimeoutError,) + no_retry:
             raise
-        except Exception:
-            remaining = _READ_RETRY_DELAY if deadline is None else deadline - time.monotonic()
-            if attempt == _READ_ATTEMPTS - 1 or remaining <= 0:
+        except Exception as exc:
+            if attempt == _READ_ATTEMPTS - 1:
                 raise
-            time.sleep(min(_READ_RETRY_DELAY, remaining))
+            if deadline is not None and time.monotonic() + _READ_RETRY_DELAY >= deadline:
+                raise
+            previous_error = exc
+            time.sleep(_READ_RETRY_DELAY)
 
 
 def fetch_recent_window(
@@ -296,6 +312,34 @@ def _query_drawer_rows(col, kwargs: dict, n: int) -> list:
         if len(kept) >= n or len(rows) < pool or pool >= _MAX_QUERY_POOL:
             return kept[:n]
         pool = min(pool * 4, _MAX_QUERY_POOL)
+
+
+def _keyword_hits(
+    exc: Exception, palace_path: str, query: str, wing: str, room: str, n_results: int
+) -> Optional[list]:
+    """Keyword hits to return when the vector index failed with ``exc``.
+
+    ``None`` when keywords cannot answer either, or when the failure is about
+    the embedding model, whose message names the fix.
+    """
+    from .embedding import _model_error_class
+    from .searcher import search_memories
+
+    if _model_error_class(exc) is not None:
+        return None
+    result = search_memories(
+        query, palace_path, wing=wing, room=room, n_results=n_results, vector_disabled=True
+    )
+    return None if result.get("error") else result["results"]
+
+
+def _keyword_notice() -> str:
+    from .backends.chroma import REBUILD_FROM_SQLITE_COMMAND
+
+    return (
+        "Keyword matches only: the vector index could not answer. Check it with "
+        f"`mempalace repair-status`; rebuild it with `{REBUILD_FROM_SQLITE_COMMAND}`."
+    )
 
 
 def recent_read_failure(exc: Exception) -> str:
@@ -438,9 +482,13 @@ class Layer1:
         self.palace_path = palace_path or cfg.palace_path
         self.wing = wing
 
-    def _fetch_candidates(self, col) -> tuple[list, list]:
+    def _fetch_candidates(self, col, *, budget=None) -> tuple[list, list]:
         """The L1 candidate window: the MAX_SCAN most recently filed drawers."""
-        return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN)
+        # The budget is read at call time, as _fetch_top does; a default
+        # bound here or in fetch_recent_window would be fixed at import.
+        if budget is None:
+            budget = _RECENT_READ_BUDGET
+        return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN, budget=budget)
 
     def _fetch_top(self, reader) -> list:
         """``(metadata, document)`` of the drawers L1 shows, best first.
@@ -481,10 +529,13 @@ class Layer1:
         """Pull top drawers from the palace and format as compact L1 text."""
         # Both opens run on this thread, outside the read budget, so a broken
         # install (an ImportError while loading the backend) fails wake-up
-        # here whatever the timing.
+        # here whatever the timing. The hook budget counts read time only: a
+        # cold open can take longer than the whole budget on its own.
         top = None
+        fallback_budget = _RECENT_READ_BUDGET
         reader = _open_recent_reader(self.palace_path)
         if reader is not None:
+            read_started = time.monotonic()
             try:
                 top = self._fetch_top(reader)
             except ImportError:
@@ -492,8 +543,14 @@ class Layer1:
             except TimeoutError as exc:
                 # The budget is spent; a second read would only overrun it.
                 return f"## L1 — {recent_read_failure(exc)}"
-            except Exception:
-                pass  # the reader could not answer: open the collection
+            except Exception as exc:
+                # A failed reader and the collection must not each spend the
+                # read budget: the collection gets what the hook has left.
+                fallback_budget = min(
+                    _RECENT_READ_BUDGET, _HOOK_BUDGET - (time.monotonic() - read_started)
+                )
+                if fallback_budget <= 0:
+                    return f"## L1 — {recent_read_failure(exc)}"
 
         if top is None:
             try:
@@ -505,7 +562,7 @@ class Layer1:
                 return message if message.startswith("## ") else f"## L1 — {message}"
 
             try:
-                docs, metas = self._fetch_candidates(col)
+                docs, metas = self._fetch_candidates(col, budget=fallback_budget)
             except ImportError:
                 raise  # a broken install, not a palace read: fail like develop did
             except Exception as exc:
@@ -635,11 +692,16 @@ class Layer3:
         self.palace_path = palace_path or cfg.palace_path
 
     def search(self, query: str, wing: str = None, room: str = None, n_results: int = 5) -> str:
-        """Semantic search, returns compact result text."""
+        """Semantic search, returns compact result text.
+
+        Falls back to keyword matches, and says so, when the vector index cannot
+        be opened or fails the query.
+        """
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
-            return _read_open_failure(exc)
+            hits = self._refused_open_hits(exc, query, wing, room, n_results)
+            return _read_open_failure(exc) if hits is None else self._keyword_text(query, hits)
 
         where = build_where_filter(wing, room, col=col)
 
@@ -650,7 +712,8 @@ class Layer3:
         try:
             rows = _query_drawer_rows(col, kwargs, n_results)
         except Exception as e:
-            return f"Search error: {e}"
+            hits = _keyword_hits(e, self.palace_path, query, wing, room, n_results)
+            return f"Search error: {e}" if hits is None else self._keyword_text(query, hits)
 
         if not rows:
             return "No results found."
@@ -679,13 +742,62 @@ class Layer3:
 
         return "\n".join(lines)
 
+    def _refused_open_hits(self, exc, query, wing, room, n_results) -> Optional[list]:
+        """Keyword hits when the open failed on a damaged index alone, else ``None``."""
+        from .backends.chroma import HNSWReplayIncompleteError
+
+        if not isinstance(exc, HNSWReplayIncompleteError):
+            return None
+        return _keyword_hits(exc, self.palace_path, query, wing, room, n_results)
+
+    @staticmethod
+    def _keyword_text(query: str, hits: list) -> str:
+        lines = [f'## L3 — SEARCH RESULTS for "{query}"', f"  {_keyword_notice()}"]
+        if not hits:
+            lines.append("  No results found.")
+        for i, hit in enumerate(hits, 1):
+            snippet = hit["text"].strip().replace("\n", " ")
+            if len(snippet) > 300:
+                snippet = snippet[:297] + "..."
+            lines.append(f"  [{i}] {hit['wing']}/{hit['room']} (keyword match)")
+            lines.append(f"      {snippet}")
+            if hit["source_path"]:
+                lines.append(f"      src: {hit['source_file']}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _keyword_raw(hits: list) -> list:
+        print(_keyword_notice(), file=sys.stderr)
+        return [
+            {
+                "text": hit["text"],
+                "wing": hit["wing"],
+                "room": hit["room"],
+                "source_file": hit["source_file"],
+                "similarity": None,
+                "metadata": {
+                    "wing": hit["wing"],
+                    "room": hit["room"],
+                    "source_file": hit["source_path"],
+                },
+            }
+            for hit in hits
+        ]
+
     def search_raw(
         self, query: str, wing: str = None, room: str = None, n_results: int = 5
     ) -> list:
-        """Return raw dicts instead of formatted text."""
+        """Return raw dicts instead of formatted text.
+
+        Keyword fallback hits (see :meth:`search`) have ``similarity`` ``None`` and
+        only wing, room and source_file in ``metadata``; stderr says why.
+        """
         try:
             col = _open_for_read(self.palace_path)
         except Exception as exc:
+            hits = self._refused_open_hits(exc, query, wing, room, n_results)
+            if hits is not None:
+                return self._keyword_raw(hits)
             # The contract here is a list, so the reason goes to stderr rather
             # than into a return value a caller would parse as a result row.
             print(_read_open_failure(exc), file=sys.stderr)
@@ -699,7 +811,11 @@ class Layer3:
 
         try:
             rows = _query_drawer_rows(col, kwargs, n_results)
-        except Exception:
+        except Exception as exc:
+            hits = _keyword_hits(exc, self.palace_path, query, wing, room, n_results)
+            if hits is not None:
+                return self._keyword_raw(hits)
+            print(f"Search error: {exc}", file=sys.stderr)
             return []
 
         metric = _metric_for_collection(col)

@@ -83,7 +83,7 @@ def _dispatch_stdio_request(request: dict):
     """
     import urllib.error
 
-    from ..hub_client import FORWARD_ERRORS, proxy_error_response
+    from ..hub_client import FORWARD_ERRORS, proxy_error_response, sent_nothing
 
     hub = _hub_proxy_target()
     if hub is None:
@@ -94,7 +94,7 @@ def _dispatch_stdio_request(request: dict):
         return _annotate_forwarded_update_status(request, hub.post(request))
     except FORWARD_ERRORS as exc:
         reached_hub = isinstance(exc, urllib.error.HTTPError)
-        if not reached_hub and not _request_is_mutating(request):
+        if sent_nothing(exc) or (not reached_hub and not _request_is_mutating(request)):
             logger.warning(
                 "Hub at %s unreachable (%s); handling request locally", hub.base_url, exc
             )

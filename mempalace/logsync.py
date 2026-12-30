@@ -32,6 +32,7 @@ from .transport import (
     get_transport,
     http_request,
     load_peers,
+    peer_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ def sync_all(ls, palace_path: str, transport=None) -> list[dict]:
     for peer in transport.peers():
         name = peer.get("name") or peer.get("url") or "?"
         try:
-            stats = sync_with_peer(ls, peer["url"], peer.get("token", ""))
+            stats = sync_with_peer(ls, peer["url"], peer_token(peer))
             stats["peer_name"] = name
             results.append(stats)
         except Exception as exc:

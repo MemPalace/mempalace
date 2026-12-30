@@ -721,13 +721,15 @@ class KnowledgeGraph:
                 (obj_id, obj),
             )
 
-            # Check for existing identical triple
-            existing = conn.execute(
-                "SELECT id, valid_from, confidence, source_closet, source_file, "
-                "source_drawer_id, adapter_name "
-                "FROM triples WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (sub_id, pred, obj_id),
-            ).fetchone()
+            # A historical import must not backfill or reuse the current fact.
+            existing = None
+            if valid_to is None:
+                existing = conn.execute(
+                    "SELECT id, valid_from, confidence, source_closet, source_file, "
+                    "source_drawer_id, adapter_name "
+                    "FROM triples WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                    (sub_id, pred, obj_id),
+                ).fetchone()
             if existing:
                 # Idempotent write preserving the original id, but with
                 # NULL-field backfill so a later adapter can add provenance
@@ -1108,6 +1110,7 @@ class KnowledgeGraph:
                             "valid_to": row["valid_to"],
                             "confidence": row["confidence"],
                             "source_closet": row["source_closet"],
+                            "source_file": row["source_file"],
                             "current": row["valid_to"] is None,
                         }
                     )
@@ -1130,6 +1133,7 @@ class KnowledgeGraph:
                             "valid_to": row["valid_to"],
                             "confidence": row["confidence"],
                             "source_closet": row["source_closet"],
+                            "source_file": row["source_file"],
                             "current": row["valid_to"] is None,
                         }
                     )

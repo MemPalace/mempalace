@@ -1,7 +1,10 @@
 {
   "mcpServers": {
     "mempalace": {
-      "url": "http://localhost:8765/mcp"
+      "url": "http://localhost:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer <token from ~/.mempalace/server/<key>/token>"
+      }
     }
   },
   "hooks": {

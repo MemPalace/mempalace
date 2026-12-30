@@ -251,6 +251,58 @@ def test_windows_open_retries_a_lock_file_whose_delete_is_pending(tmp_path, monk
 
 
 @windows_only
+def test_windows_open_retries_while_a_delete_makes_access_fail(tmp_path, monkeypatch):
+    # While another process deletes the lock file, the name can still exist
+    # and os.access can fail on it for a moment. That is not a read-only file:
+    # the open must keep retrying instead of raising.
+    lock_path = tmp_path / "deleting.lock"
+    lock_path.write_bytes(b"")
+    real_open = os.open
+    refusals = {"left": 3}
+
+    def open_during_delete(path, flags, mode=0o777):
+        if path == str(lock_path) and refusals["left"]:
+            refusals["left"] -= 1
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", open_during_delete)
+    monkeypatch.setattr(os, "access", lambda path, mode, **kw: False)
+    lf = _open_mine_lock_file(str(lock_path), create=True)
+    try:
+        assert refusals["left"] == 0
+    finally:
+        lf.close()
+
+
+@windows_only
+def test_windows_open_retries_while_the_lock_file_cannot_be_statted(tmp_path, monkeypatch):
+    lock_path = str(tmp_path / "vanishing.lock")
+    real_open = os.open
+    real_stat = os.stat
+    refusals = {"left": 2}
+
+    def refused(path, flags, mode=0o777):
+        if path == lock_path and refusals["left"]:
+            refusals["left"] -= 1
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, flags, mode)
+
+    def stat_mid_delete(path, *args, **kwargs):
+        if os.fspath(path) == lock_path and refusals["left"]:
+            raise PermissionError(13, "Access is denied", path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", refused)
+    monkeypatch.setattr(os, "stat", stat_mid_delete)
+    lf = _open_mine_lock_file(lock_path, create=True)
+    try:
+        assert refusals["left"] == 0
+    finally:
+        lf.close()
+
+
+@windows_only
 def test_windows_open_gives_up_on_a_lasting_permission_error(tmp_path, monkeypatch):
     lock_path = str(tmp_path / "denied.lock")
 

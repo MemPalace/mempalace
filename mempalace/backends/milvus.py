@@ -23,6 +23,7 @@ from ..config import (
     DEFAULT_MILVUS_CONSISTENCY_LEVEL,
     normalize_milvus_consistency_level,
 )
+from ..secret_env import read_secret_env
 from ..stored_text import decode_record, encode_filter, prepare_stored_write
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -244,7 +245,7 @@ class _MilvusConfig:
         )
         token = (
             options.get("token")
-            or os.environ.get("MEMPALACE_MILVUS_TOKEN")
+            or read_secret_env("MEMPALACE_MILVUS_TOKEN")
             or getattr(cfg, "milvus_token", None)
         )
         db_name = (

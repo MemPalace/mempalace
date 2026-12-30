@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mempalace",
   "displayName": "MemPalace",
-  "version": "3.12.0",
+  "version": "3.13.0",
   "description": "Local-first verbatim AI memory palace: visual Aux Pane explorer, hybrid recall, temporal knowledge graph, auto-save hooks, and agent coordination.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

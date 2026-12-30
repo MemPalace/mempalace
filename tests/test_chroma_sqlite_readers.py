@@ -863,3 +863,107 @@ def test_form_probe_gives_up_on_too_many_distinct_timestamps(palace):
         assert chroma_sqlite._forms_from(conn, "filed_at", "") == {False}
         assert chroma_sqlite._forms_from(conn, "filed_at", "2027") == set()
         assert chroma_sqlite._forms_from(conn, "filed_at", "", most=3) is None
+
+
+_CLOSETS = "mempalace_closets"
+
+
+@pytest.fixture
+def palace_with_closets(palace):
+    """The drawer palace plus a small closet collection sharing its full-text table."""
+    palace_path, _ = palace
+    closets = chroma.ChromaBackend().get_collection(
+        palace=PalaceRef(id=palace_path, local_path=palace_path),
+        collection_name=_CLOSETS,
+        create=True,
+    )
+    docs = [
+        "vector notes|alpha|→drawer_a",
+        "Vectors and tails|beta|→drawer_c",
+        "diary pages|observer|→diary_1",
+        "chunked code vector index|gamma|→chunk_1",
+    ]
+    closets.add(
+        ids=[f"closet_{i}" for i in range(len(docs))],
+        documents=docs,
+        metadatas=[{"wing": "my_app" if i % 2 == 0 else "other"} for i in range(len(docs))],
+        embeddings=[[float(i + 1), 1.0, 0.5] for i in range(len(docs))],
+    )
+    return palace_path, closets
+
+
+def _lexical_ids(palace_path, query, **kwargs):
+    kwargs.setdefault("where", None)
+    kwargs.setdefault("limit", 50)
+    return [
+        row[0] for row in chroma_sqlite.sqlite_lexical_rows(palace_path, _CLOSETS, query, **kwargs)
+    ]
+
+
+def test_small_collection_lookup_never_ranks_the_shared_fulltext_table(
+    palace_with_closets, monkeypatch
+):
+    """Drawers and closets share one full-text table, and a MATCH ranks every
+    hit in it before the collection join drops the drawers. A closet lookup
+    reads the closets instead (#3130)."""
+    palace_path, _ = palace_with_closets
+    statements = []
+    opener = chroma_sqlite.open_palace_reader
+
+    def traced(db_path):
+        conn = opener(db_path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(chroma_sqlite, "open_palace_reader", traced)
+    ids = _lexical_ids(palace_path, "vector")
+    monkeypatch.undo()
+
+    assert sorted(ids) == ["closet_0", "closet_1", "closet_3"]
+    assert statements
+    assert not [s for s in statements if "MATCH" in s.upper()], statements
+
+
+@pytest.mark.parametrize("query", ["vector", "VECTOR diary", "tails", "nothing-here", "of"])
+@pytest.mark.parametrize("where", [None, {"wing": "my_app"}])
+def test_small_collection_lookup_matches_what_the_fulltext_index_matches(
+    palace_with_closets, monkeypatch, query, where
+):
+    palace_path, _ = palace_with_closets
+    direct = _lexical_ids(palace_path, query, where=where)
+    monkeypatch.setattr(chroma_sqlite, "_LEXICAL_DIRECT_MAX", 0)
+    assert sorted(direct) == sorted(_lexical_ids(palace_path, query, where=where))
+
+
+def test_small_collection_limit_keeps_rows_matching_the_rarer_term(palace_with_closets):
+    """Under a limit, a row holding the rare term outranks rows that only
+    share the common one, so the BM25 re-rank still sees it."""
+    palace_path, _ = palace_with_closets
+    # ``vector`` is in three closets, ``diary`` in one.
+    assert _lexical_ids(palace_path, "vector diary", limit=1) == ["closet_2"]
+    # Equal scores keep the newest first.
+    assert _lexical_ids(palace_path, "vector", limit=2) == ["closet_3", "closet_1"]
+
+
+def test_large_collection_still_uses_the_fulltext_index(palace_with_closets, monkeypatch):
+    palace_path, _ = palace_with_closets
+    monkeypatch.setattr(chroma_sqlite, "_LEXICAL_DIRECT_MAX", 3)
+    statements = []
+    opener = chroma_sqlite.open_palace_reader
+
+    def traced(db_path):
+        conn = opener(db_path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(chroma_sqlite, "open_palace_reader", traced)
+    ids = _lexical_ids(palace_path, "vector")
+    assert sorted(ids) == ["closet_0", "closet_1", "closet_3"]
+    assert [s for s in statements if "MATCH" in s.upper()]
+
+
+def test_closet_lexical_search_scores_only_closets(palace_with_closets):
+    _, closets = palace_with_closets
+    hits = closets.lexical_search(query="vector index", n_results=10).hits
+    assert hits[0].id == "closet_3"
+    assert {hit.id for hit in hits} <= {"closet_0", "closet_1", "closet_3"}

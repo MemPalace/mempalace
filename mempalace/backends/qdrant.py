@@ -63,6 +63,12 @@ _PAYLOAD_METADATA = "metadata"
 _KEYWORD_PAYLOAD_FIELDS = ("wing", "room", "source_file")
 # IDs per has_id request when fetching vectors for locally matched points.
 _VECTOR_ID_BATCH = 1024
+# Values per match.any condition when iter_metadata scopes a scan to a set
+# of values (the mined-file prefetch passes every file being mined). The
+# filter is resent with every scroll page, so an unbounded list would make
+# each request as large as the whole set and hit Qdrant's request-size
+# limit; the set is scanned in batches of this many values instead.
+_MATCH_ANY_BATCH = 1024
 _POINT_NAMESPACE = uuid.UUID("c06c3fc7-5c14-4dc4-84c2-24a5f72d8dc1")
 # Page size for Qdrant's /points/scroll cursor. 4096 (up from the original
 # 256) cuts REST round-trips ~16x for any full-collection walk.
@@ -1017,11 +1023,43 @@ class QdrantCollection(BaseCollection):
         - ``require_key`` limits the scan to drawers holding a string value
           under that key.
         - ``equals`` limits the scan to drawers whose string value under each
-          key equals the given one (pushed into Qdrant's scroll filter).
+          key equals the given one (pushed into Qdrant's scroll filter). A
+          collection value (list/tuple/set) matches any value in the set and
+          is pushed down as Qdrant's ``match.any``.
         """
         key_tuple = tuple(keys) if keys is not None else None
         equals_dict = dict(equals) if equals else None
-        q_filter = _qdrant_filter(equals_dict) if equals_dict else None
+        # A collection value (list/tuple/set) means "value is in this set" and
+        # is pushed down as Qdrant's match.any ($in) instead of filtering a
+        # full collection scan client-side. The set is split into batches of
+        # _MATCH_ANY_BATCH values, one scroll per batch, so no request carries
+        # more than that many values. A drawer holds one value per key, so the
+        # batches select disjoint drawers and nothing is yielded twice.
+        q_filters: list[Optional[dict]] = [None]
+        if equals_dict:
+            scalars: dict = {}
+            batched: list[tuple[str, list[list]]] = []
+            for k, v in equals_dict.items():
+                if isinstance(v, (list, tuple, set, frozenset)):
+                    values = sorted({x for x in v if isinstance(x, str)})
+                    batched.append(
+                        (
+                            k,
+                            [
+                                values[i : i + _MATCH_ANY_BATCH]
+                                for i in range(0, len(values), _MATCH_ANY_BATCH)
+                            ],
+                        )
+                    )
+                else:
+                    scalars[k] = v
+            wheres: list[dict] = [dict(scalars)]
+            for k, chunks in batched:
+                # An empty set matches nothing: no batch, no scroll.
+                wheres = [{**w, k: {"$in": chunk}} for w in wheres for chunk in chunks]
+            # Through _qdrant_filter so validate_where and the stored-form
+            # encoding apply exactly as they do for get()/delete().
+            q_filters = [_qdrant_filter(w) for w in wheres]
 
         def rows():
             self._ensure_open()
@@ -1029,6 +1067,10 @@ class QdrantCollection(BaseCollection):
                 if self._marker_exists():
                     raise CollectionNotInitializedError(self._collection_name)
                 return
+            for q_filter in q_filters:
+                yield from scan(q_filter)
+
+        def scan(q_filter):
             offset = None
             while True:
                 points, offset = self._client.scroll_points(
@@ -1045,7 +1087,11 @@ class QdrantCollection(BaseCollection):
                     if require_key is not None and not isinstance(meta.get(require_key), str):
                         continue
                     if equals_dict and not all(
-                        isinstance(meta.get(k), str) and meta.get(k) == v
+                        (
+                            isinstance(meta.get(k), str) and meta.get(k) in v
+                            if isinstance(v, (list, tuple, set, frozenset))
+                            else isinstance(meta.get(k), str) and meta.get(k) == v
+                        )
                         for k, v in equals_dict.items()
                     ):
                         continue

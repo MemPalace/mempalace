@@ -161,6 +161,10 @@ def _edit_distance(a: str, b: str) -> int:
 # Split on word boundaries but keep punctuation attached to tokens
 _TOKEN_RE = re.compile(r"(\S+)")
 
+# Quotes and brackets that open a word. Set aside before the checks below, so
+# '(Niamh' is read as the capitalized name it is.
+_OPENING_PUNCT = "'\"(<\u2018\u201c\u00ab"
+
 
 def spellcheck_user_text(text: str, known_names: Optional[set] = None) -> str:
     """
@@ -186,9 +190,11 @@ def spellcheck_user_text(text: str, known_names: Optional[set] = None) -> str:
 
     def _fix(match):
         token = match.group(0)
-        # Strip trailing punctuation for checking, reattach after
-        stripped = token.rstrip(".,!?;:'\")")
-        punct = token[len(stripped) :]
+        # Strip surrounding punctuation for checking, reattach after
+        body = token.lstrip(_OPENING_PUNCT)
+        prefix = token[: len(token) - len(body)]
+        stripped = body.rstrip(".,!?;:'\")>\u2019\u201d\u00bb")
+        punct = body[len(stripped) :]
 
         if not stripped or _should_skip(stripped, known_names):
             return token
@@ -211,6 +217,6 @@ def spellcheck_user_text(text: str, known_names: Optional[set] = None) -> str:
             if dist > max_edits:
                 return token
 
-        return corrected + punct
+        return prefix + corrected + punct
 
     return _TOKEN_RE.sub(_fix, text)

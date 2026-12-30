@@ -61,11 +61,18 @@ def _open_mine_lock_file(lock_path: str, *, create: bool):
 
 
 def _permission_error_is_lasting(lock_path: str) -> bool:
-    # A directory or a read-only file at the lock path will not settle; only a
-    # pending delete (the name may already be gone) is worth waiting out.
-    if os.path.isdir(lock_path):
+    # A directory or a read-only file at the lock path will not settle; a file
+    # another process is opening or deleting will, so it is worth waiting out.
+    # Judge from one stat: while a delete is under way, exists() can still see
+    # the name while access() fails, which read as "read-only" and gave up on
+    # an error that cleared a few milliseconds later.
+    try:
+        st = os.stat(lock_path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(st.st_mode):
         return True
-    return os.path.exists(lock_path) and not os.access(lock_path, os.W_OK)
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
 
 
 def _lock_mine_lock_file(lock_file, *, blocking: bool) -> bool:

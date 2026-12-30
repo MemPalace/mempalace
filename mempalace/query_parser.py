@@ -434,8 +434,12 @@ def parse_query_input(input_data: Any) -> Tuple[str, Dict[str, Any]]:  # noqa: C
     # 1. Structured JSON / Dict input
     if isinstance(input_data, dict):
         params = dict(input_data)
-        # Check if there is an embedded command/dsl string in query, command, or input
-        for k in ("query", "command", "input", "dsl", "pql"):
+        selector = str(params.get("target") or params.get("action")).lower()
+        command_keys = ("command", "input", "dsl", "pql")
+        # In a structured search, query is text even if it starts with a PQL keyword.
+        if selector not in ("search", "find"):
+            command_keys = ("query", *command_keys)
+        for k in command_keys:
             if k in params and isinstance(params[k], str):
                 v_strip = params[k].strip()
                 first_w = v_strip.split(None, 1)[0].upper() if v_strip else ""

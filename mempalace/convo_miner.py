@@ -11,9 +11,11 @@ Same palace as project mining. Different ingest strategy.
 import json
 import logging
 import os
+import re
 import stat
 import sys
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +31,7 @@ from .ids import (
 )
 from .normalize import (
     UnparsedCodexTranscriptError,
+    ink_length,
     normalize_conversations_with_mtime,
     recording_transforms,
 )
@@ -234,6 +237,35 @@ def _register_file(
     extended) is correctly detected as changed on the next mine instead of
     being skipped forever by this sentinel.
     """
+    write_file_drawers(
+        collection,
+        source_file,
+        [_registry_row(source_file, wing, agent, extract_mode, source_mtime, source_metadata)],
+        extract_mode=extract_mode,
+        prune=False,
+        owner="convo",
+    )
+
+
+def _registry_row(
+    source_file: str,
+    wing: str,
+    agent: str,
+    extract_mode: str,
+    source_mtime: Optional[float] = None,
+    source_metadata: Optional[dict] = None,
+    file_stamps: Optional[dict] = None,
+) -> tuple:
+    """The file's registry row: ``(drawer_id, document, metadata)``.
+
+    It holds no text, only the source state a mine finished filing. A file
+    with no chunks has nothing else; for one with drawers it is the
+    completion marker ``write_file_drawers`` writes last, so drawers an
+    appended transcript already had need not be rewritten to carry the new
+    source state. ``file_stamps`` are the facts about the whole file its
+    drawers carry too (how it decoded, what its parse did, where it was read
+    from), so the row describes the file as it was last filed.
+    """
     sentinel_id = make_convo_sentinel_id(source_file, extract_mode)
     meta = {
         "wing": wing,
@@ -252,14 +284,8 @@ def _register_file(
     if source_mtime is not None:
         meta["source_mtime"] = source_mtime
     meta.update(source_metadata or {})
-    write_file_drawers(
-        collection,
-        source_file,
-        [(sentinel_id, f"[registry] {source_file}", meta)],
-        extract_mode=extract_mode,
-        prune=False,
-        owner="convo",
-    )
+    meta.update(file_stamps or {})
+    return (sentinel_id, f"[registry] {source_file}", meta)
 
 
 # =============================================================================
@@ -298,8 +324,15 @@ def chunk_exchanges(
     quote_lines = sum(1 for line in lines if line.strip().startswith(">"))
 
     if quote_lines >= 3:
-        return _chunk_by_exchange(lines, chunk_size, min_chunk_size)
-    return _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+        chunks = _chunk_by_exchange(lines, chunk_size, min_chunk_size)
+    else:
+        chunks = _chunk_by_paragraph(content, chunk_size, min_chunk_size)
+
+    # Splitting a long run of whitespace can leave a slice with no text in it.
+    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
+    for index, chunk in enumerate(chunks):
+        chunk["chunk_index"] = index
+    return chunks
 
 
 def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> list:
@@ -326,25 +359,20 @@ def _chunk_by_exchange(lines: list, chunk_size: int, min_chunk_size: int) -> lis
     gap = "\n" * (len(raw_preamble) - len(raw_preamble.rstrip("\n")) + 1)
 
     while i < len(lines):
-        user_turn = lines[i].strip()
+        # Lines are kept as-is: blank lines and indentation carry meaning
+        # (paragraph breaks, list/code structure) and must survive verbatim.
+        unit = [lines[i]]
         i += 1
-
-        ai_lines = []
         while i < len(lines) and not lines[i].strip().startswith(">"):
-            # Preserve the line as-is — blank lines and indentation carry meaning
-            # (paragraph breaks, list/code structure) and must survive verbatim.
-            ai_lines.append(lines[i])
+            unit.append(lines[i])
             i += 1
 
-        # Join on newline (not space) so line structure, blank lines, and
-        # indentation reach the drawer unchanged. Trim only trailing blank
-        # lines produced by the loop stopping at the next `>` turn.
-        raw_response = "\n".join(ai_lines)
-        ai_response = raw_response.rstrip("\n")
-        content = f"{user_turn}\n{ai_response}" if ai_response else user_turn
-
+        # Trim only the blank lines produced by the loop stopping at the next
+        # `>` turn; they become the separator to the next unit.
+        raw_unit = "\n".join(unit)
+        content = raw_unit.rstrip("\n")
         _emit_bounded(chunks, content, chunk_size, min_chunk_size, joiner=gap)
-        gap = "\n" * (len(raw_response) - len(ai_response) + 1)
+        gap = "\n" * (len(raw_unit) - len(content) + 1)
 
     return chunks
 
@@ -398,20 +426,35 @@ def _split_bounded(content: str, chunk_size: int) -> list:
 
 
 def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> list:
-    """Fallback: chunk by paragraph breaks."""
+    """Fallback: chunk by paragraph breaks.
+
+    Drawers are slices of ``content``: indentation and blank lines inside one
+    stay as written, and only blank lines between two drawers are left out.
+    """
     chunks = []
-    paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
+    body = content.strip("\n")
+    # Units at even positions, the newlines that separate them at odd ones.
+    parts = re.split(r"(\n{2,})", body)
 
     # If no paragraph breaks and long content, chunk by line groups
-    if len(paragraphs) <= 1 and content.count("\n") > _LINE_FALLBACK_MIN_NEWLINES:
-        lines = content.split("\n")
+    if (
+        sum(1 for part in parts if part.strip()) <= 1
+        and body.count("\n") > _LINE_FALLBACK_MIN_NEWLINES
+    ):
+        lines = body.split("\n")
+        parts = []
         for i in range(0, len(lines), _LINE_GROUP_SIZE):
-            group = "\n".join(lines[i : i + _LINE_GROUP_SIZE]).strip()
-            _emit_bounded(chunks, group, chunk_size, min_chunk_size)
-        return chunks
+            parts += ["\n".join(lines[i : i + _LINE_GROUP_SIZE]), "\n"]
 
-    for para in paragraphs:
-        _emit_bounded(chunks, para, chunk_size, min_chunk_size, joiner="\n\n")
+    # What stood between the last drawer and the next unit, so that a unit
+    # small enough to join that drawer is joined as it was written.
+    gap = ""
+    for part in parts:
+        if part.strip():
+            _emit_bounded(chunks, part, chunk_size, min_chunk_size, joiner=gap)
+            gap = ""
+        else:
+            gap += part
 
     return chunks
 
@@ -421,6 +464,74 @@ def _chunk_by_paragraph(content: str, chunk_size: int, min_chunk_size: int) -> l
 # =============================================================================
 
 TOPIC_KEYWORDS = {
+    "architecture": [
+        "architecture",
+        "design",
+        "pattern",
+        "structure",
+        "schema",
+        "interface",
+        "module",
+        "component",
+        "service",
+        "layer",
+    ],
+    "planning": [
+        "plan",
+        "planning",
+        "roadmap",
+        "milestone",
+        "deadline",
+        "priority",
+        "sprint",
+        "backlog",
+        "scope",
+        "requirement",
+        "requirements",
+        "spec",
+    ],
+    "decisions": [
+        "decide",
+        "decided",
+        "decision",
+        "chose",
+        "picked",
+        "switched",
+        "migrated",
+        "replaced",
+        "trade-off",
+        "tradeoff",
+        "alternative",
+        "alternatives",
+        "option",
+        "options",
+        "approach",
+    ],
+    "problems": [
+        "problem",
+        "problems",
+        "issue",
+        "broken",
+        "failed",
+        "failure",
+        "crash",
+        "crashed",
+        "stuck",
+        "workaround",
+        "fix",
+        "solved",
+        "resolved",
+    ],
+    "documentation": [
+        "documentation",
+        "docs",
+        "readme",
+        "tutorial",
+        "guide",
+        "changelog",
+        "docstring",
+        "walkthrough",
+    ],
     "technical": [
         "code",
         "python",
@@ -436,67 +547,106 @@ TOPIC_KEYWORDS = {
         "debug",
         "refactor",
     ],
-    "architecture": [
-        "architecture",
-        "design",
-        "pattern",
-        "structure",
-        "schema",
-        "interface",
-        "module",
-        "component",
-        "service",
-        "layer",
-    ],
-    "planning": [
-        "plan",
-        "roadmap",
-        "milestone",
-        "deadline",
-        "priority",
-        "sprint",
-        "backlog",
-        "scope",
-        "requirement",
-        "spec",
-    ],
-    "decisions": [
-        "decided",
-        "chose",
-        "picked",
-        "switched",
-        "migrated",
-        "replaced",
-        "trade-off",
-        "alternative",
-        "option",
-        "approach",
-    ],
-    "problems": [
-        "problem",
-        "issue",
-        "broken",
-        "failed",
-        "crash",
-        "stuck",
-        "workaround",
-        "fix",
-        "solved",
-        "resolved",
-    ],
 }
+
+# Ubiquitous coding-session tokens appear as background vocabulary in almost
+# every engineering exchange. Down-weight them so specific topic rooms win
+# unless an exchange is genuinely generic implementation work, and require at
+# least two weak hits (or one strong hit) before assigning ``technical``.
+_WEAK_TECHNICAL_KEYWORDS = frozenset({"code", "test", "api", "deploy", "git"})
+_WEAK_TECHNICAL_WEIGHT = 0.25
+_TECHNICAL_MIN_SCORE = 0.5
+_SPECIFIC_ROOM_THRESHOLD = 2
+_ROOM_SAMPLE_CHARS = 6000
+
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_LS_LONG_LINE_RE = re.compile(r"(?m)^\s*[cbdlps-][rwxstST-]{9}[+@.]?\s+\d+\s+")
+_DEPLOY_PROGRESS_RE = re.compile(
+    r"(?im)(?:^\s*(?:deploy\s+id\b|deploying\s+\w+|deployment\s+status\b)"
+    r"|[█▓▒░=#>-]{5,}\s*\d{1,3}%)"
+)
+
+
+def _is_terminal_noise(sample: str) -> bool:
+    """Return True when a chunk is dominated by raw terminal or deploy log output."""
+    lines = [line for line in sample.splitlines() if line.strip()]
+    if not lines:
+        return False
+    ansi_lines = 0
+    ls_lines = 0
+    deploy_lines = 0
+    noise_lines = 0
+    for line in lines:
+        has_ansi = bool(_ANSI_CSI_RE.search(line))
+        has_ls = bool(_LS_LONG_LINE_RE.search(line))
+        has_deploy = bool(_DEPLOY_PROGRESS_RE.search(line))
+        if has_ansi:
+            ansi_lines += 1
+        if has_ls:
+            ls_lines += 1
+        if has_deploy:
+            deploy_lines += 1
+        if has_ansi or has_ls or has_deploy:
+            noise_lines += 1
+    if noise_lines < 2:
+        return False
+    if noise_lines / len(lines) >= 0.4:
+        return True
+    return max(ansi_lines, ls_lines, deploy_lines) >= 4
+
+
+def _keyword_matches(kw: str, tokens: set[str], sample_lower: str) -> bool:
+    """Match a keyword on word boundaries rather than raw substrings."""
+    if " " not in kw:
+        return kw in tokens
+    return bool(re.search(rf"\b{re.escape(kw)}\b", sample_lower))
 
 
 def detect_convo_room(content: str) -> str:
-    """Score conversation content against topic keywords."""
-    content_lower = content[:3000].lower()
-    scores = {}
+    """Classify a conversation chunk into a topic room.
+
+    Routes raw terminal/deploy log dumps to ``logs``, prefers specific rooms
+    (``architecture``, ``planning``, ``decisions``, ``problems``,
+    ``documentation``) over down-weighted generic coding tokens, and falls back
+    to ``technical`` or ``general`` when no specific room dominates.
+    """
+    if not content:
+        return "general"
+    sample = content[:_ROOM_SAMPLE_CHARS]
+    if _is_terminal_noise(sample):
+        return "logs"
+
+    sample_lower = sample.lower()
+    raw_tokens = _WORD_TOKEN_RE.findall(sample_lower)
+    tokens = set(raw_tokens)
+    for tok in raw_tokens:
+        if "-" in tok:
+            tokens.update(tok.split("-"))
+
+    specific_scores: dict[str, int] = {}
     for room, keywords in TOPIC_KEYWORDS.items():
-        score = sum(1 for kw in keywords if kw in content_lower)
+        if room == "technical":
+            continue
+        score = sum(1 for kw in keywords if _keyword_matches(kw, tokens, sample_lower))
         if score > 0:
-            scores[room] = score
-    if scores:
-        return max(scores, key=scores.get)
+            specific_scores[room] = score
+
+    tech_keywords = TOPIC_KEYWORDS.get("technical", ())
+    tech_score = sum(
+        _WEAK_TECHNICAL_WEIGHT if kw in _WEAK_TECHNICAL_KEYWORDS else 1.0
+        for kw in tech_keywords
+        if _keyword_matches(kw, tokens, sample_lower)
+    )
+
+    if specific_scores:
+        best_room = max(specific_scores, key=specific_scores.get)
+        best_specific = specific_scores[best_room]
+        if best_specific >= _SPECIFIC_ROOM_THRESHOLD or best_specific >= tech_score:
+            return best_room
+
+    if tech_score >= _TECHNICAL_MIN_SCORE:
+        return "technical"
     return "general"
 
 
@@ -543,6 +693,13 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
         ]
         for filename in filenames:
             if filename.endswith(".meta.json"):
+                continue
+            # Claude Code session artifacts, not conversations (workflow state, classifier dumps)
+            if filename == "auto-mode-classifier-error.txt" or (
+                filename.startswith("wf_")
+                and filename.endswith(".json")
+                and os.path.basename(root) == "workflows"
+            ):
                 continue
             filepath = Path(root) / filename
             if filepath.suffix.lower() in CONVO_EXTENSIONS:
@@ -605,8 +762,43 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
 # =============================================================================
 
 
+def _date_chunks(chunks: list, exchange_times: list) -> None:
+    """Give each chunk of a transcript the time of the exchange it begins in.
+
+    ``exchange_times`` is :attr:`NormalizeRun.exchange_times`. Every chunk of
+    an exchange gets that exchange's time, and a chunk that also holds a short
+    next exchange keeps the time of the first. None means the exchange has no
+    valid timestamp. Chunks are left as they are when the list is empty.
+    """
+    if not exchange_times:
+        return
+    starts = [start for start, _ in exchange_times]
+    position = 0
+    for chunk in chunks:
+        chunk["authored_at"] = exchange_times[bisect_right(starts, position) - 1][1]
+        position += ink_length(chunk["content"])
+
+
+def _source_timestamps(path: Path):
+    """The valid line timestamps of a JSONL transcript, as written, in file order."""
+    with path.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ts = json.loads(line).get("timestamp")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if parse_timestamp(ts) is not None:
+                yield ts
+
+
 def _extract_authored_at(filepath):
-    """Most-recent message timestamp in a transcript, used as the drawer's authored date.
+    """Most-recent message timestamp in a transcript: the date of the whole file.
+
+    It dates the file's registry row, and the drawers :func:`_date_chunks`
+    could not date by exchange.
 
     Both Claude Code and Codex JSONL transcripts carry a top-level ISO-8601
     ``timestamp`` on each line. We take the max so ``authored_at`` reflects when the
@@ -618,25 +810,62 @@ def _extract_authored_at(filepath):
     path = Path(filepath)
     if path.suffix != ".jsonl":
         return None
-    latest = None
-    latest_instant = None
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ts = json.loads(line).get("timestamp")
-                except (ValueError, TypeError, AttributeError):
-                    continue
-                instant = parse_timestamp(ts)
-                if instant is not None and (latest_instant is None or instant > latest_instant):
-                    latest = ts
-                    latest_instant = instant
+        return max(_source_timestamps(path), key=parse_timestamp, default=None)
     except OSError:
         return None
-    return latest
+
+
+def _drawer_ids(collection, source_file: str, wing: str, extract_mode: str, chunks: list) -> list:
+    """The drawer id for each ``(room, chunk_index)`` of a file filed in ``wing``.
+
+    An id spells the wing the drawer was first filed in, and ``wings split``
+    moves a drawer by changing its metadata alone. A drawer ``wing`` already
+    holds for the same room and position therefore keeps its stored id:
+    recomputing it would embed and file every moved drawer again.
+    """
+    kept: dict = {}
+    offset = 0
+    try:
+        while True:
+            batch = collection.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["metadatas"],
+            )
+            ids = batch.get("ids") or []
+            for drawer_id, meta in zip(ids, batch.get("metadatas") or []):
+                meta = meta or {}
+                if (
+                    meta.get("wing") == wing
+                    and meta.get("ingest_mode") == "convos"
+                    and meta.get("extract_mode") == extract_mode
+                    and meta.get("id_recipe") == ID_RECIPE
+                ):
+                    key = (meta.get("room"), meta.get("chunk_index"))
+                    kept.setdefault(key, set()).add(drawer_id)
+            if not ids:
+                break
+            offset += len(ids)
+    except MINE_ABORTS:
+        raise
+    except Exception:
+        # Keeping ids is only a saving; the re-file prunes what it replaces.
+        logger.warning(
+            "could not read the drawer ids of %r; filing it under new ones",
+            source_file,
+            exc_info=True,
+        )
+        kept.clear()
+    result = []
+    for room, chunk_index in chunks:
+        drawer_id = make_convo_drawer_id(wing, room, source_file, extract_mode, chunk_index)
+        stored = kept.get((room, chunk_index))
+        if stored and drawer_id not in stored:
+            drawer_id = min(stored)
+        result.append(drawer_id)
+    return result
 
 
 def _file_chunks_locked(
@@ -693,10 +922,27 @@ def _file_chunks_locked(
         # ingest timestamp. Prefer the mtime captured with the read: a fresh
         # stat here can observe an append that this pass did not ingest.
         filed_at = utc_now_iso()
+        # Facts about the whole file, on each drawer and on its registry row.
+        file_stamps = {"authored_at": authored_at if authored_at is not None else filed_at}
+        if transforms:
+            # Every drawer of a file whose parse changed its text: the
+            # RFC 002 transformations it applied.
+            file_stamps["transforms"] = transforms
+        file_stamps.update(encoding_metadata(source_encoding))
+        if source_dir_ino:
+            # Which directory this transcript was read from, so ``sync``
+            # can tell a neighbour in the same directory from one on a
+            # volume mounted there since.
+            file_stamps["source_dir_ino"] = source_dir_ino
         drawers = []
         for chunk in chunks:
-            chunk_room = chunk.get("memory_type", room) if extract_mode == "general" else room
             if extract_mode == "general":
+                chunk_room = chunk.get("memory_type", room) or "general"
+                room_counts_delta[chunk_room] += 1
+            elif room is not None:
+                chunk_room = room
+            else:
+                chunk_room = chunk.get("room") or detect_convo_room(chunk["content"])
                 room_counts_delta[chunk_room] += 1
             meta = {
                 "wing": wing,
@@ -707,7 +953,6 @@ def _file_chunks_locked(
                 "added_by": agent,
                 "filed_at": filed_at,
                 "entities": entities_metadata(chunk["content"]),
-                "authored_at": authored_at if authored_at is not None else filed_at,
                 "ingest_mode": "convos",
                 "extract_mode": extract_mode,
                 "normalize_version": NORMALIZE_VERSION,
@@ -719,20 +964,18 @@ def _file_chunks_locked(
             if source_mtime is not None:
                 meta["source_mtime"] = source_mtime
             meta.update(source_metadata or {})
-            if transforms:
-                # Every drawer of a file whose parse changed its text: the
-                # RFC 002 transformations it applied.
-                meta["transforms"] = transforms
-            meta.update(encoding_metadata(source_encoding))
-            if source_dir_ino:
-                # Which directory this transcript was read from, so ``sync``
-                # can tell a neighbour in the same directory from one on a
-                # volume mounted there since.
-                meta["source_dir_ino"] = source_dir_ino
-            drawer_id = make_convo_drawer_id(
-                wing, chunk_room, source_file, extract_mode, chunk["chunk_index"]
-            )
-            drawers.append((drawer_id, chunk["content"], meta))
+            meta.update(file_stamps)
+            if "authored_at" in chunk:
+                meta["authored_at"] = chunk["authored_at"] or filed_at
+            drawers.append((chunk["content"], meta))
+        drawer_ids = _drawer_ids(
+            collection,
+            source_file,
+            wing,
+            extract_mode,
+            [(meta["room"], meta["chunk_index"]) for _, meta in drawers],
+        )
+        drawers = [(drawer_id, *drawer) for drawer_id, drawer in zip(drawer_ids, drawers)]
         drawers_added = write_file_drawers(
             collection,
             source_file,
@@ -742,6 +985,9 @@ def _file_chunks_locked(
             owner="convo",
             palace_path=palace_path,
             prune_wing=wing,
+            completion=_registry_row(
+                source_file, wing, agent, extract_mode, source_mtime, source_metadata, file_stamps
+            ),
         )
     return drawers_added, room_counts_delta, False
 
@@ -790,8 +1036,39 @@ def _is_unchanged_since_last_mine(source_file: str, mined_fingerprints: dict) ->
         return False
 
 
+def _target_wing(
+    collection,
+    source_file: str,
+    wing: str,
+    extract_mode: str,
+    filed_wings: Optional[dict],
+    reread: bool,
+) -> str:
+    """The wing to file one transcript into: the one it is already filed in, else ``wing``.
+
+    ``filed_wings`` is what :func:`prefetch_mined_set` found before the first
+    file, or None when the caller asked for ``wing`` itself. ``reread`` says
+    other requests ran since then, and one of them may have filed this file.
+    """
+    if filed_wings is None:
+        return wing
+    if reread:
+        filed_wings.pop(source_file, None)
+        prefetch_mined_set(
+            collection,
+            extract_mode=extract_mode,
+            source_files=[source_file],
+            source_fingerprints=True,
+            filed_wings=filed_wings,
+        )
+    return filed_wings.get(source_file, wing)
+
+
 def _resolve_wing(convo_path: Path, wing: Optional[str]) -> str:
-    """Determine the destination wing for ``mine_convos``.
+    """Determine the default destination wing for ``mine_convos``.
+
+    Without an explicit ``wing`` (or with ``keep_wing``) a transcript already
+    filed in another wing stays there; see :func:`_target_wing`.
 
     Precedence (first match wins):
 
@@ -824,9 +1101,19 @@ def mine_convos(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     """Mine a directory of conversation files into the palace.
 
+    wing:
+        None — a transcript already filed in some wing (by a save hook, an
+               earlier mine or ``wings split``) is skipped or updated there;
+               only new ones go to the default wing (see :func:`_resolve_wing`).
+        name — file every transcript into that wing, as a second copy when
+               another wing already holds it. That wing's copy is not touched.
+    keep_wing:
+        True — ``wing`` only places transcripts not filed yet, like the default
+               wing. For callers that derive a wing instead of being given one.
     extract_mode:
         "exchange" — default exchange-pair chunking (Q+A = one unit)
         "general"  — general extractor: decisions, preferences, milestones, problems, emotions
@@ -863,6 +1150,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
 
         with mine_palace_lock(palace_path):
@@ -875,6 +1163,7 @@ def mine_convos(
                 dry_run=dry_run,
                 extract_mode=extract_mode,
                 include_subagents=include_subagents,
+                keep_wing=keep_wing,
             )
     finally:
         _cleanup_mine_pid_file()
@@ -888,10 +1177,19 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
     """
     if drawers_filed <= 0:
         return
-    try:
-        from .hallways import compute_hallways_for_wing
+    from .config import MempalaceConfig
+    from .hallways import WingTooLargeForHallways, compute_hallways_for_wing
 
-        compute_hallways_for_wing(wing, col=collection, config=config)
+    try:
+        compute_hallways_for_wing(
+            wing,
+            col=collection,
+            config=config,
+            max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+        )
+    except WingTooLargeForHallways as exc:
+        # One line per mine: the wing, the cap setting and the rebuild command.
+        print(f"  {exc}")
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
@@ -955,19 +1253,21 @@ def _print_room_counts(room_counts) -> None:
     if room_counts:
         print("\n  By room:")
         for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
-            print(f"    {room:20} {count} files")
+            print(f"    {room:20} {count} drawers")
 
 
-def _yield_and_reopen(palace_path: str, collection, dry_run: bool):
+def _yield_and_reopen(palace_path: str, collection, dry_run: bool) -> tuple:
     """Pass a file boundary, reopening the collection if requests ran in it.
+
+    Returns ``(collection, reopened)``.
 
     A request in the hub's handoff may close the backend under this handle (a
     search resets the Chroma caches after a transient index error). Reopening
     returns the cached collection when nothing closed it.
     """
     if not mine_yield_point() or dry_run:
-        return collection
-    return _open_convo_collection(palace_path, dry_run=False)
+        return collection, False
+    return _open_convo_collection(palace_path, dry_run=False), True
 
 
 def _open_convo_collection(
@@ -1000,6 +1300,7 @@ def _mine_convos_impl(
     dry_run: bool = False,
     extract_mode: str = "exchange",
     include_subagents: bool = False,
+    keep_wing: bool = False,
 ):
     from .config import MempalaceConfig
 
@@ -1019,6 +1320,8 @@ def _mine_convos_impl(
     cfg_min_chunk_size = explicit_min if explicit_min is not None else MIN_CHUNK_SIZE
 
     convo_path = Path(convo_dir).expanduser().resolve()
+    # Filled by the prefetch below with the wing each transcript is filed in.
+    filed_wings: Optional[dict] = {} if keep_wing or not wing else None
     wing = _resolve_wing(convo_path, wing)
 
     files = scan_convos(convo_dir, include_subagents=include_subagents)
@@ -1026,7 +1329,8 @@ def _mine_convos_impl(
     print(f"\n{'=' * 55}")
     print("  MemPalace Mine -- Conversations")
     print(f"{'=' * 55}")
-    print(f"  Wing:    {wing}")
+    kept_note = "" if filed_wings is None else " (transcripts already filed keep their wing)"
+    print(f"  Wing:    {wing}{kept_note}")
     print(f"  Source:  {convo_path}")
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
@@ -1054,7 +1358,7 @@ def _mine_convos_impl(
             extract_mode=extract_mode,
             source_files=candidate_source_files,
             source_fingerprints=True,
-            wing=wing,
+            **({"wing": wing} if filed_wings is None else {"filed_wings": filed_wings}),
         )
         if collection is not None
         else {}
@@ -1066,9 +1370,12 @@ def _mine_convos_impl(
     files_failed: list = []
     files_processed = 0
     room_counts = defaultdict(int)
+    wing_drawers: Counter = Counter()
+    requests_ran = False
 
     for i, filepath in enumerate(files, 1):
-        collection = _yield_and_reopen(palace_path, collection, dry_run)
+        collection, reopened = _yield_and_reopen(palace_path, collection, dry_run)
+        requests_ran = requests_ran or reopened
         files_processed = i
         source_file = str(filepath)
 
@@ -1095,13 +1402,17 @@ def _mine_convos_impl(
                 logger.warning("Skipping %s: %s; source remains eligible for retry", filepath, exc)
                 continue
 
+            file_wing = _target_wing(
+                collection, source_file, wing, extract_mode, filed_wings, requests_ran
+            )
+            wing_note = f" -> {file_wing}" if file_wing != wing else ""
             source_metadata: dict = {}
             with recording_transforms(spellcheck=spellcheck) as normalize_run:
                 normalized = _normalize_convo_conversations(
                     filepath,
                     source_file,
                     collection,
-                    wing,
+                    file_wing,
                     agent,
                     extract_mode,
                     dry_run,
@@ -1128,13 +1439,14 @@ def _mine_convos_impl(
                     chunk_size=cfg_chunk_size,
                     min_chunk_size=cfg_min_chunk_size,
                 )
+                _date_chunks(chunks, normalize_run.exchange_times)
 
             if not chunks:
                 if not dry_run:
                     _register_file(
                         collection,
                         source_file,
-                        wing,
+                        file_wing,
                         agent,
                         extract_mode,
                         source_mtime=source_mtime,
@@ -1142,32 +1454,28 @@ def _mine_convos_impl(
                     )
                 continue
 
-            # Detect room from content (general mode uses memory_type instead)
+            # Classify each chunk into its own room rather than scoring only the
+            # file's opening characters and collapsing the whole transcript.
+            room = None
             if extract_mode != "general":
-                room = detect_convo_room(content)
-            else:
-                room = None  # set per-chunk below
+                for chunk in chunks:
+                    chunk.setdefault("room", detect_convo_room(chunk["content"]))
 
             if dry_run:
-                if extract_mode == "general":
-                    from collections import Counter
-
-                    type_counts = Counter(c.get("memory_type", "general") for c in chunks)
-                    types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
-                    print(f"    [DRY RUN] {filepath.name} -> {len(chunks)} memories ({types_str})")
-                    for t, n in type_counts.items():
-                        room_counts[t] += n
-                else:
-                    print(f"    [DRY RUN] {filepath.name} -> room:{room} ({len(chunks)} drawers)")
-                    room_counts[room] += 1
+                room_key = "memory_type" if extract_mode == "general" else "room"
+                label = "memories" if extract_mode == "general" else "drawers"
+                type_counts = Counter(c.get(room_key, "general") for c in chunks)
+                types_str = ", ".join(f"{t}:{n}" for t, n in type_counts.most_common())
+                print(
+                    f"    [DRY RUN] {filepath.name} -> {len(chunks)} {label} ({types_str}){wing_note}"
+                )
+                for t, n in type_counts.items():
+                    room_counts[t] += n
                 total_drawers += len(chunks)
                 files_mined += 1
                 if limit > 0 and files_mined >= limit:
                     break
                 continue
-
-            if extract_mode != "general":
-                room_counts[room] += 1
 
             # Lock + file fresh chunks + drop stale ones. Lock serializes
             # concurrent agents; the prune removes pre-v2 drawers so the schema
@@ -1176,7 +1484,7 @@ def _mine_convos_impl(
                 collection,
                 source_file,
                 chunks,
-                wing,
+                file_wing,
                 room,
                 agent,
                 extract_mode,
@@ -1196,8 +1504,9 @@ def _mine_convos_impl(
                 room_counts[r] += n
 
             total_drawers += drawers_added
+            wing_drawers[file_wing] += drawers_added
             files_mined += 1
-            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}")
+            print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers_added}{wing_note}")
             if limit > 0 and files_mined >= limit:
                 break
         except MINE_ABORTS:
@@ -1211,7 +1520,8 @@ def _mine_convos_impl(
         # Compute hallways before the FTS5 validation: the latter opens a direct sqlite
         # connection to the Chroma DB, which can invalidate the live collection handle on
         # some Chroma builds and make the hallway fetch fail.
-        _compute_hallways_for_wing_safe(wing, collection, total_drawers, config=palace_config)
+        for filed_wing, filed in wing_drawers.items():
+            _compute_hallways_for_wing_safe(filed_wing, collection, filed, config=palace_config)
         _validate_palace_fts5_after_mine(palace_path, writes_since=writes_at_start)
 
     print(f"\n{'=' * 55}")

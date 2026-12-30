@@ -520,6 +520,36 @@ def _legacy_tunnel_file() -> str:
     return str(paths.state_path("tunnels.json"))
 
 
+def _valid_tunnel_endpoint(endpoint) -> bool:
+    return isinstance(endpoint, dict) and all(
+        isinstance(endpoint.get(key), str) and bool(endpoint[key].strip())
+        for key in ("wing", "room")
+    )
+
+
+def _is_tunnel_record(record) -> bool:
+    """Whether ``record`` has the minimum shape every tunnel reader relies on."""
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("id"), str)
+        and bool(record["id"].strip())
+        and _valid_tunnel_endpoint(record.get("source"))
+        and _valid_tunnel_endpoint(record.get("target"))
+    )
+
+
+def _validated_tunnel_records(data, path) -> list[dict]:
+    """Keep the minimum traversable legacy shape without logging contents."""
+    if not isinstance(data, list):
+        logger.warning("Mempalace tunnels file '%s': expected a JSON list.", path)
+        return []
+    kept = [record for record in data if _is_tunnel_record(record)]
+    skipped = len(data) - len(kept)
+    if skipped:
+        logger.warning("Mempalace tunnels file '%s': ignored %d invalid record(s).", path, skipped)
+    return kept
+
+
 def _load_tunnels(config=None, *, for_write=False):
     """Load explicit tunnels from disk.
 
@@ -529,6 +559,10 @@ def _load_tunnels(config=None, *, for_write=False):
     missing. A file that does not parse is moved aside and
     :class:`CorruptStateError` is raised, so the following save cannot
     publish a one-entry document over it.
+
+    A read leaves out rows without a usable id and endpoints. A write gets
+    every row, those included, so that saving the list puts them back
+    unchanged; test a row with :func:`_is_tunnel_record` before using it.
 
     Backwards-compatibility: prior to 3.3.6 the tunnel file was hardcoded at
     ``~/.mempalace/tunnels.json`` regardless of the configured palace_path.
@@ -544,10 +578,12 @@ def _load_tunnels(config=None, *, for_write=False):
     """
     current_tunnel_file = _get_tunnel_file(config)
     if for_write:
-        return list(_read_json_for_update(current_tunnel_file, expect=list) or [])
+        data = _read_json_for_update(current_tunnel_file, expect=list) or []
+        _validated_tunnel_records(data, current_tunnel_file)  # for its warning
+        return data
     if os.path.exists(current_tunnel_file):
         try:
-            with open(current_tunnel_file, "r", encoding="utf-8") as f:
+            with open(current_tunnel_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
         except Exception:
             logger.warning(
@@ -555,7 +591,7 @@ def _load_tunnels(config=None, *, for_write=False):
                 current_tunnel_file,
             )
             return []
-        return data if isinstance(data, list) else []
+        return _validated_tunnel_records(data, current_tunnel_file)
 
     legacy = _legacy_tunnel_file()
     if legacy != current_tunnel_file and os.path.exists(legacy):
@@ -666,8 +702,8 @@ class _TunnelBatchState:
             # the per-call path's linear scan.
             self.index = {}
             for t in self.tunnels:
-                if isinstance(t, dict):
-                    self.index.setdefault(t.get("id"), t)
+                if _is_tunnel_record(t):
+                    self.index.setdefault(t["id"], t)
         return self.tunnels
 
 
@@ -854,20 +890,20 @@ def create_tunnel(
     # writer silently drops the earlier writer's tunnel.
     with mine_lock(tunnel_file):
         tunnels = _load_tunnels(config, for_write=True)
-        existing = next((t for t in tunnels if t.get("id") == tunnel_id), None)
+        existing = next((t for t in tunnels if _is_tunnel_record(t) and t["id"] == tunnel_id), None)
         stored = _upsert_tunnel(tunnels, existing, tunnel)
         _save_tunnels(tunnels, config)
     return stored
 
 
-def list_tunnels(wing: str = None):
+def list_tunnels(wing: str = None, config=None):
     """List all explicit tunnels, optionally filtered by wing.
 
     Returns tunnels where ``wing`` appears as either source or target
     (tunnels are symmetric, so either endpoint is a valid filter match).
     """
     norm_wing = _normalize_wing(wing)
-    tunnels = _load_tunnels()
+    tunnels = _load_tunnels(config)
     if norm_wing:
         # Normalize stored wings too: older tunnels.json records hold the
         # underscore form (from the prior write-path normalization), while
@@ -884,12 +920,18 @@ def list_tunnels(wing: str = None):
     return tunnels
 
 
-def delete_tunnel(tunnel_id: str):
-    """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``."""
-    with mine_lock(_get_tunnel_file()):
-        tunnels = _load_tunnels(for_write=True)
-        tunnels = [t for t in tunnels if t.get("id") != tunnel_id]
-        _save_tunnels(tunnels)
+def delete_tunnel(tunnel_id: str, config=None):
+    """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``.
+
+    A row with this id goes even if its endpoints are unusable. Every other
+    row stays, including rows the readers ignore.
+    """
+    config = config or MempalaceConfig()
+    with mine_lock(_get_tunnel_file(config)):
+        tunnels = _load_tunnels(config, for_write=True)
+        remaining = [t for t in tunnels if not (isinstance(t, dict) and t.get("id") == tunnel_id)]
+        if len(remaining) != len(tunnels):
+            _save_tunnels(remaining, config)
     return {"deleted": tunnel_id}
 
 
@@ -916,7 +958,17 @@ def rekey_tunnel_wings(rename_map: dict, config=None) -> int:
     if not renames:
         return 0
     with mine_lock(_get_tunnel_file(config)):
-        tunnels = _load_tunnels(config, for_write=True)
+        # Migration transforms storage, not the filtered traversal view. Keep
+        # opaque non-dict values in place; they are not tunnel candidates.
+        # Reject ambiguous dictionaries before changing any record, rather
+        # than silently dropping them or guessing their endpoint identity.
+        tunnels = list(_read_json_for_update(_get_tunnel_file(config), expect=list) or [])
+        for index, tunnel in enumerate(tunnels):
+            if isinstance(tunnel, dict) and not _is_tunnel_record(tunnel):
+                raise OSError(
+                    f"Ambiguous tunnel record at index {index} of {_get_tunnel_file(config)}; "
+                    "refusing wing migration without changes"
+                )
         groups = defaultdict(list)
         changed = 0
         removed = set()
@@ -971,10 +1023,16 @@ def record_tunnel_traversal(tunnel_ids, config=None) -> int:
     touched = 0
     try:
         with mine_lock(_get_tunnel_file(config)):
-            # A read path: a corrupt file reads as empty and is left in place.
-            tunnels = _load_tunnels(config)
+            # Traversal is best-effort and must never quarantine or rewrite
+            # unreadable state. A missing requested ID is a no-op, and rows the
+            # readers ignore are written back unchanged.
+            tunnel_file = _get_tunnel_file(config)
+            with open(tunnel_file, "r", encoding="utf-8-sig") as source:
+                tunnels = json.load(source)
+            if not isinstance(tunnels, list):
+                return 0
             for t in tunnels:
-                if isinstance(t, dict) and t.get("id") in wanted:
+                if _is_tunnel_record(t) and t["id"] in wanted:
                     initialize_dynamics_fields(t)
                     potentiate(t)
                     touched += 1
@@ -1270,6 +1328,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
         _spelling_clusters,
         canonical_spelling,
         entity_spelling_key,
+        hallway_count,
         is_generic_entity,
     )
 
@@ -1298,7 +1357,7 @@ def entity_tunnel_candidates(hallways: list, min_count: int = ENTITY_TUNNEL_MIN_
             continue
         wing_norm = normalize_wing_name(h_wing.strip())
         # A record without a count is hand-made or legacy; it passes the bar.
-        count = int(h["co_occurrence_count"]) if "co_occurrence_count" in h else min_count
+        count = hallway_count(h, default=min_count)
         for ent_key in ("entity_a", "entity_b"):
             ent = h.get(ent_key)
             if not usable(ent):

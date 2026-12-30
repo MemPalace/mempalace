@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._hub_fakes import LISTENER_KEY, answer_healthz
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIDECAR_DIR = REPO_ROOT / "plugins" / "mempalace" / "sidecars" / "palace"
 BRIDGE_PATH = SIDECAR_DIR / "bridge.py"
@@ -423,17 +425,15 @@ def test_bridge_subprocess_hub_proxy_end_to_end(tmp_path) -> None:
     tool_calls = []
 
     class _HubHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format, *args):
             return
 
         def do_GET(self):
-            if self.path == "/healthz":
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"ok")
+            if answer_healthz(self):
                 return
-            self.send_response(404)
-            self.end_headers()
+            self.send_error(404)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -503,6 +503,7 @@ def test_bridge_subprocess_hub_proxy_end_to_end(tmp_path) -> None:
             read_only=False,
             capabilities=["search_lexical"],
             search_config_fingerprint=fp,
+            listener_key=LISTENER_KEY,
         )
 
         requests = (
@@ -794,3 +795,15 @@ def test_lexical_strategy_rejects_media_or_code_task(tmp_path) -> None:
     )
     assert "error" in err
     assert "lexical" in err["error"]
+
+
+def test_sidecar_ui_has_no_hardcoded_host_identity() -> None:
+    for name in ("app.js", "index.html"):
+        text = (SIDECAR_DIR / name).read_text(encoding="utf-8")
+        assert "windows:antigravity" not in text, name
+
+
+def test_inbox_preset_derives_host_from_platform() -> None:
+    text = (SIDECAR_DIR / "app.js").read_text(encoding="utf-8")
+    assert "function defaultAgentHost()" in text
+    assert "`${defaultAgentHost()}:antigravity:${ws}`" in text

@@ -96,7 +96,7 @@ If the server doesn't appear, confirm `mempalace-mcp` is on the user `$PATH`:
 command -v mempalace-mcp
 ```
 
-If it isn't, run `/init` (or `mempalace install` from a terminal) — `mempalace-mcp` is installed alongside the `mempalace` package.
+If it isn't, run `/mempalace-init` (or `uv tool install mempalace` / `pip install mempalace` from a terminal) — `mempalace-mcp` is installed alongside the `mempalace` package.
 
 ## Hooks (optional)
 

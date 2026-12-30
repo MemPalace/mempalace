@@ -235,6 +235,7 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 dry_run=dry_run,
                 extract_mode=payload.get("extract") or "exchange",
                 include_subagents=bool(payload.get("include_subagents")),
+                keep_wing=bool(payload.get("keep_wing")),
             )
         elif mode == "extract":
             from .format_miner import mine_formats
@@ -535,7 +536,17 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
             else {}
         ),
     )
-    result.setdefault("exit_code", 0 if result.get("success") else 1)
+    if not isinstance(result, dict):
+        return {"success": False, "error": "Malformed diary write result", "exit_code": 1}
+    result = dict(result)
+    success = result.get("success")
+    if success is not True and success is not False:
+        # No proof of a completed write or a pre-write lock refusal. Do not
+        # let execute_job invent success, or let the daemon retry this write.
+        result["success"] = False
+        result["error_class"] = "InvalidDiaryResult"
+        result.setdefault("error", "Diary write returned no boolean success")
+    result.setdefault("exit_code", 0 if result["success"] else 1)
     return result
 
 
@@ -580,7 +591,17 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     ``handle_request``, so the read-only, sqlite-integrity, stale-library,
     diverged-index, and peer-writer gates run, and argument filtering and type
     coercion match a real tools/call.
+
+    A payload carrying ``daemon_forward.MCP_REPLY_FLAG`` comes from an MCP
+    server that handed this call over because the daemon owns the palace. Its
+    result also keeps the tool's own return value, or the JSON-RPC error the
+    call was refused with, so that server can answer its client exactly as a
+    local call would have. Such a call is not ``internal``: the client sees
+    what it would have seen locally, not the daemon's fuller error text.
     """
+    from .daemon_forward import MCP_ERROR_KEY, MCP_REPLY_FLAG, MCP_RESULT_KEY
+
+    reply_as_mcp = bool(payload.get(MCP_REPLY_FLAG))
     name = payload.get("name")
     arguments = payload.get("arguments") or {}
     if not isinstance(arguments, dict):
@@ -604,10 +625,24 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     if name not in mcp_server.TOOLS:
         return {"success": False, "error": f"unknown MCP tool: {name}", "exit_code": 2}
     refusal, result = mcp_server.call_tool(
-        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=True
+        "daemon-mcp-tool", {"name": name, "arguments": arguments}, internal=not reply_as_mcp
     )
     if refusal is not None:
-        return _daemon_result_from_mcp_refusal(refusal["error"])
+        out = _daemon_result_from_mcp_refusal(refusal["error"])
+        if reply_as_mcp:
+            out[MCP_ERROR_KEY] = refusal["error"]
+        return out
+    if reply_as_mcp:
+        # Copied before the success/exit_code keys below are added to it.
+        reply = dict(result) if isinstance(result, dict) else result
+        out = _mcp_tool_job_result(result)
+        out[MCP_RESULT_KEY] = reply
+        return out
+    return _mcp_tool_job_result(result)
+
+
+def _mcp_tool_job_result(result: Any) -> dict[str, Any]:
+    """Shape a tool's raw return value as an ``mcp_tool`` job result."""
     if isinstance(result, dict):
         # Several write tools signal failure with a bare {"error": ...} and no
         # explicit success flag (e.g. tool_create_tunnel / tool_delete_tunnel
@@ -621,13 +656,22 @@ def run_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def print_job_result(result: dict[str, Any]) -> int:
-    """Replay captured daemon job output and return the intended process exit code."""
+    """Replay daemon output; only an explicit boolean success can exit zero."""
+    if not isinstance(result, dict):
+        print("mempalace: malformed daemon result", file=sys.stderr)
+        return 1
     stdout = result.get("stdout")
     stderr = result.get("stderr")
     if stdout:
         print(stdout, end="")
     if stderr:
         print(stderr, end="", file=sys.stderr)
-    if not result.get("success", True) and result.get("error") and not stderr:
+    succeeded = result.get("success") is True
+    if not succeeded and result.get("error") and not stderr:
         print(f"mempalace: {result['error']}", file=sys.stderr)
-    return int(result.get("exit_code", 0 if result.get("success", True) else 1) or 0)
+    code = result.get("exit_code", 0 if succeeded else 1)
+    # POSIX truncates exit statuses to eight bits: 256 would become success.
+    # A supplied null, bool, string or float is not an integer exit status.
+    if type(code) is not int or not 0 <= code <= 255:
+        return 1
+    return code if succeeded or code else 1

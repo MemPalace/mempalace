@@ -1511,6 +1511,15 @@
     });
   }
 
+  // Host part of a host:harness:project agent identity, from the OS this pane runs on.
+  function defaultAgentHost() {
+    const platform =
+      (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+    if (/win/i.test(platform)) return 'windows';
+    if (/mac/i.test(platform)) return 'mac';
+    return 'linux';
+  }
+
   function applyEventPreset(preset) {
     document.querySelectorAll('[data-event-preset]').forEach((btn) => {
       const isAct = btn.dataset.eventPreset === preset;
@@ -1538,7 +1547,7 @@
       typeEl.value = 'patch.ready';
     } else if (preset === 'inbox') {
       const ws = state.workspaceWing || 'mempalace';
-      toAgentEl.value = `windows:antigravity:${ws}`;
+      toAgentEl.value = `${defaultAgentHost()}:antigravity:${ws}`;
     }
     loadLogstreamEvents();
   }

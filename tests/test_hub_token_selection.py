@@ -1,13 +1,13 @@
 """Credential selection and safe retry for local clients of a palace Hub."""
 
-import io
+import http.client
 import urllib.error
-import urllib.request
 
 import pytest
 
-from mempalace import _net, server_registry
+from mempalace import server_registry
 from mempalace.hub_client import HubClient
+from tests._hub_fakes import ProvingHub
 
 
 @pytest.fixture
@@ -77,70 +77,51 @@ def test_no_local_credentials_returns_empty_candidates(isolated_home):
     assert server_registry.load_server_tokens(palace) == ()
 
 
-class _Response(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
-
-
 def test_hub_retries_the_second_token_only_after_401(isolated_home, monkeypatch):
     palace = str(isolated_home / "palace")
     _write_palace_token(palace, "stale-token")
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "current-token")
-    attempted = []
 
-    def fake_urlopen(request, timeout):
-        attempted.append((request.get_header("Authorization"), timeout))
-        if len(attempted) == 1:
-            raise urllib.error.HTTPError(
-                request.full_url,
-                401,
-                "Unauthorized",
-                {},
-                io.BytesIO(),
-            )
-        return _Response(b'{"ok": true}')
+    def answer(token, body):
+        return (401, b"") if token == "Bearer stale-token" else (200, b'{"ok": true}')
 
-    monkeypatch.setattr(_net, "urlopen", fake_urlopen)
-
-    hub = HubClient(palace, {"host": "127.0.0.1", "port": 8765})
-    assert hub.post({}, timeout=5) == {"ok": True}
-
-    assert attempted == [
-        ("Bearer stale-token", 5),
-        ("Bearer current-token", 5),
-    ]
+    hub = ProvingHub(answer)
+    try:
+        assert HubClient(palace, hub.info()).post({}, timeout=5) == {"ok": True}
+    finally:
+        hub.stop()
+    assert hub.tokens == ["Bearer stale-token", "Bearer current-token"]
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        urllib.error.HTTPError(
-            "http://127.0.0.1:8765/mcp",
-            500,
-            "boom",
-            {},
-            io.BytesIO(),
-        ),
-        urllib.error.URLError("connection reset"),
-    ],
-)
-def test_hub_does_not_retry_non_401_or_transport_failures(isolated_home, monkeypatch, error):
+def test_hub_does_not_retry_a_non_401_failure(isolated_home, monkeypatch):
     palace = str(isolated_home / "palace")
     _write_palace_token(palace, "first-token")
     monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "second-token")
-    attempted = []
+    hub = ProvingHub(lambda token, body: (500, b"boom"))
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            HubClient(palace, hub.info()).post({}, timeout=5)
+    finally:
+        hub.stop()
+    assert exc.value.code == 500
+    assert hub.tokens == ["Bearer first-token"]
 
-    def fake_urlopen(request, timeout):
-        attempted.append(request.get_header("Authorization"))
-        raise error
 
-    monkeypatch.setattr(_net, "urlopen", fake_urlopen)
+def test_hub_does_not_retry_a_transport_failure(isolated_home, monkeypatch):
+    """The connection drops after the request was sent: never replayed."""
+    palace = str(isolated_home / "palace")
+    _write_palace_token(palace, "first-token")
+    monkeypatch.setenv("MEMPALACE_MCP_HTTP_TOKEN", "second-token")
+    seen = []
 
-    with pytest.raises(type(error)):
-        HubClient(palace, {"host": "127.0.0.1", "port": 8765}).post({}, timeout=5)
+    def drop(token, body):
+        seen.append(token)
+        raise ConnectionResetError("dropped")
 
-    assert attempted == ["Bearer first-token"]
+    hub = ProvingHub(drop)
+    try:
+        with pytest.raises((OSError, http.client.HTTPException)):
+            HubClient(palace, hub.info()).post({}, timeout=5)
+    finally:
+        hub.stop()
+    assert seen == ["Bearer first-token"]

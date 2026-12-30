@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -66,6 +68,7 @@ def _run_hook(
     extra_env: dict | None = None,
     path_prefix: list[Path] | None = None,
     expected_rc: int = 0,
+    cwd: Path | None = None,
 ) -> tuple[str, str]:
     """Invoke a hook with a controlled environment and assert exit code.
 
@@ -91,6 +94,7 @@ def _run_hook(
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
         timeout=30,
         # Force a permissive umask so the hook's own ``umask 077`` inside
         # parsing subshells is provably the sole reason diagnostic files
@@ -772,3 +776,80 @@ class TestLogging:
         # Regression guard against switching back to %H:%M:%S which
         # loses both the date and the timezone.
         assert "T" in log and "Z]" in log, f"log timestamps must be ISO 8601 UTC; got: {log!r}"
+
+
+# ── untrusted workspace: nothing in the cwd may run ──────────────────
+
+
+def test_common_sh_exports_pythonsafepath() -> None:
+    """Every interpreter the hooks start inherits PYTHONSAFEPATH (Python 3.11+)."""
+    assert "\nexport PYTHONSAFEPATH=1\n" in COMMON_LIB.read_text(encoding="utf-8")
+
+
+_PYTHON_C_SITE = re.compile(r"""PYTHON_BIN" -c '""")
+_CWD_GUARD = 'if sys.path and sys.path[0] == "": del sys.path[0]'
+
+
+def test_every_python_helper_drops_the_cwd_before_importing() -> None:
+    """Each ``-c`` body removes the cwd entry ahead of its first other import.
+
+    Python 3.10 ignores PYTHONSAFEPATH, so the export alone does not cover
+    it: a workspace ``json.py`` would run in any helper that imports ``json``
+    with the empty sys.path entry still in place.
+    """
+    sites = 0
+    for script in (SAVE_HOOK, PRECOMPACT_HOOK, WAKE_HOOK, COMMON_LIB, HOOKS_DIR / "install.sh"):
+        code = script.read_text(encoding="utf-8")
+        for match in _PYTHON_C_SITE.finditer(code):
+            sites += 1
+            head = code[match.end() : match.end() + 400].lstrip()
+            where = f"{script.name}: {head.splitlines()[0][:60]!r}"
+            assert head.startswith("import sys\n"), where
+            guard = head.find(_CWD_GUARD)
+            next_import = head.find("import ", len("import sys"))
+            assert guard != -1, where
+            assert next_import == -1 or guard < next_import, where
+    assert sites >= 8, sites
+
+
+def test_hooks_ignore_a_workspace_json_module_without_pythonsafepath(tmp_path: Path) -> None:
+    """A ``json.py`` in the workspace never runs, even where PYTHONSAFEPATH is ignored.
+
+    Python 3.10 drops the variable on the floor; an interpreter wrapper that
+    unsets it reproduces that on any version. The three hooks run from the
+    workspace and between them reach the kill-switch config reader, the
+    stdin parser, the wing slug, and each hook's JSON reply.
+    """
+    home = tmp_path / "home"
+    (home / ".mempalace").mkdir(parents=True)
+    (home / ".mempalace" / "config.json").write_text(
+        json.dumps({"hooks": {"auto_save": True}}), encoding="utf-8"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = tmp_path / "executed.txt"
+    (workspace / "json.py").write_text(
+        "open(" + repr(str(marker)) + ", 'w').write('executed')\nraise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "python310"
+    wrapper.write_text(
+        "#!/bin/sh\nunset PYTHONSAFEPATH\nexec " + shlex.quote(sys.executable) + ' "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    control_env = {**os.environ, "PYTHONSAFEPATH": "1"}
+    subprocess.run([str(wrapper), "-c", "import json"], cwd=workspace, env=control_env, timeout=10)
+    assert marker.exists(), "control: the wrapper must expose the workspace module"
+    marker.unlink()
+
+    env = {"MEMPAL_PYTHON": str(wrapper)}
+    wake, _ = _run_hook(WAKE_HOOK, _session_start_payload(), home, extra_env=env, cwd=workspace)
+    assert "additional_context" in wake
+    pre, _ = _run_hook(PRECOMPACT_HOOK, _precompact_payload(), home, extra_env=env, cwd=workspace)
+    assert "user_message" in pre
+    # The pending marker preCompact left forces the followup on this stop.
+    save, _ = _run_hook(SAVE_HOOK, _stop_payload(), home, extra_env=env, cwd=workspace)
+    assert "followup_message" in save
+    assert not marker.exists(), "a workspace json.py ran inside a hook helper"
