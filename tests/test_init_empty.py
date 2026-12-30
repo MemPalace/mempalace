@@ -411,4 +411,4 @@ def test_init_help_documents_empty(capsys):
     assert _run(["init", "--help"]) == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--empty" in help_text
-    assert "no project files written to the directory" in help_text
+    assert "no edits to mempalace.yaml, entities.json or .gitignore" in help_text
