@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Backfill ``authored_at`` onto existing conversation drawers.
 
-New mines stamp ``authored_at`` automatically (see ``convo_miner._extract_authored_at``),
-but drawers mined before that change only have ``filed_at`` (ingest time). Re-mining does
-NOT fix them: the scanner skips files already mined at the current ``NORMALIZE_VERSION``.
+New mines give each exchange its own ``authored_at``. This script is for drawers that have
+no usable date and whose transcript is no longer where it was mined from. It stamps the newest
+date in the file on them. A drawer that already has a date from its transcript is left alone,
+and so is every dated drawer of a transcript that cannot be parsed. When the transcript is still
+in place, mine it again instead.
 
 This migration updates the affected drawers IN PLACE — metadata only, embeddings are left
 untouched, so there is no re-embedding cost. It is idempotent (drawers already correct are
@@ -34,10 +36,12 @@ In Docker (the MCP image), mount the volume and your session dirs read-only:
 import argparse
 import glob
 import os
+from pathlib import Path
 
 import chromadb
 
-from mempalace.convo_miner import _extract_authored_at
+from mempalace.convo_miner import _extract_authored_at, _source_timestamps
+from mempalace.normalize import normalize, recording_transforms
 
 COLLECTION = "mempalace_drawers"
 PAGE = 2000
@@ -51,6 +55,22 @@ def _index_sessions(session_dirs):
         for f in glob.glob(os.path.join(os.path.expanduser(root), "**", "*.jsonl"), recursive=True):
             index.setdefault(os.path.basename(f), f)
     return index
+
+
+def _dates_to_keep(path):
+    """The stored dates that stay as they are for this transcript; None means all of them.
+
+    When a mine dates the exchanges of the transcript, that is every timestamp in it and not
+    only the last one of each exchange: an exchange first mined while its answer was still being
+    written keeps the date it had then. A file without dated exchanges has one date for all its
+    drawers, so none is kept.
+    """
+    try:
+        with recording_transforms() as run:
+            normalize(path)
+        return set(_source_timestamps(Path(path))) if run.exchange_times else set()
+    except (OSError, ValueError):
+        return None
 
 
 def backfill_authored_at(collection, session_dirs, apply=False):
@@ -83,14 +103,17 @@ def backfill_authored_at(collection, session_dirs, apply=False):
             scanned += 1
             basename = os.path.basename(meta.get("source_file") or "")
             if basename in cache:
-                authored = cache[basename]
+                authored, keep = cache[basename]
             else:
                 path = index.get(basename)
                 authored = _extract_authored_at(path) if path else None
-                cache[basename] = authored
+                keep = _dates_to_keep(path) if authored else None
+                cache[basename] = (authored, keep)
                 if path is None and basename:
                     unresolved.add(basename)
-            if authored and meta.get("authored_at") != authored:
+            stored = meta.get("authored_at")
+            kept = stored and (keep is None or stored in keep)
+            if authored and stored != authored and not kept:
                 new_meta = dict(meta)
                 new_meta["authored_at"] = authored
                 pending_ids.append(drawer_id)
@@ -102,7 +125,7 @@ def backfill_authored_at(collection, session_dirs, apply=False):
     return {
         "scanned": scanned,
         "updated": updated,
-        "resolved_files": sum(1 for v in cache.values() if v),
+        "resolved_files": sum(1 for authored, _ in cache.values() if authored),
         "unresolved_files": len(unresolved),
     }
 

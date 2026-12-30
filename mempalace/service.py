@@ -235,6 +235,7 @@ def run_mine(payload: dict[str, Any]) -> dict[str, Any]:
                 dry_run=dry_run,
                 extract_mode=payload.get("extract") or "exchange",
                 include_subagents=bool(payload.get("include_subagents")),
+                keep_wing=bool(payload.get("keep_wing")),
             )
         elif mode == "extract":
             from .format_miner import mine_formats
@@ -535,7 +536,17 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
             else {}
         ),
     )
-    result.setdefault("exit_code", 0 if result.get("success") else 1)
+    if not isinstance(result, dict):
+        return {"success": False, "error": "Malformed diary write result", "exit_code": 1}
+    result = dict(result)
+    success = result.get("success")
+    if success is not True and success is not False:
+        # No proof of a completed write or a pre-write lock refusal. Do not
+        # let execute_job invent success, or let the daemon retry this write.
+        result["success"] = False
+        result["error_class"] = "InvalidDiaryResult"
+        result.setdefault("error", "Diary write returned no boolean success")
+    result.setdefault("exit_code", 0 if result["success"] else 1)
     return result
 
 
@@ -645,13 +656,22 @@ def _mcp_tool_job_result(result: Any) -> dict[str, Any]:
 
 
 def print_job_result(result: dict[str, Any]) -> int:
-    """Replay captured daemon job output and return the intended process exit code."""
+    """Replay daemon output; only an explicit boolean success can exit zero."""
+    if not isinstance(result, dict):
+        print("mempalace: malformed daemon result", file=sys.stderr)
+        return 1
     stdout = result.get("stdout")
     stderr = result.get("stderr")
     if stdout:
         print(stdout, end="")
     if stderr:
         print(stderr, end="", file=sys.stderr)
-    if not result.get("success", True) and result.get("error") and not stderr:
+    succeeded = result.get("success") is True
+    if not succeeded and result.get("error") and not stderr:
         print(f"mempalace: {result['error']}", file=sys.stderr)
-    return int(result.get("exit_code", 0 if result.get("success", True) else 1) or 0)
+    code = result.get("exit_code", 0 if succeeded else 1)
+    # POSIX truncates exit statuses to eight bits: 256 would become success.
+    # A supplied null, bool, string or float is not an integer exit status.
+    if type(code) is not int or not 0 <= code <= 255:
+        return 1
+    return code if succeeded or code else 1
