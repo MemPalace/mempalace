@@ -34,12 +34,8 @@ def cmd_init(args):
 
     cfg = MempalaceConfig()
     if empty:
-        # Open the palace before any setting is saved, so a palace that
-        # refuses the requested backend or model leaves config.json as it was.
-        # The model goes through the environment, as --palace and --backend do.
-        if getattr(args, "embedding_model", None):
-            os.environ["MEMPALACE_EMBEDDING_MODEL"] = args.embedding_model
-        _bootstrap_empty_palace(cfg.palace_path)
+        _init_empty(args, cfg, explicit_palace)
+        return
 
     # Before any setter below writes the file, so a new config.json records
     # --palace too. Only explicit choices are written: a MEMPALACE_PALACE_PATH
@@ -58,14 +54,6 @@ def cmd_init(args):
     embedding_model = getattr(args, "embedding_model", None)
     if embedding_model:
         cfg.set_embedding_model(embedding_model)
-
-    if empty:
-        # An empty palace for agent-driven writes (MCP drawers, diary, KG):
-        # no entity or room detection, no mempalace.yaml, entities.json or
-        # .gitignore edit in the project, no mine prompt.
-        _record_init_backend(args, cfg)
-        _print_empty_palace_ready(cfg, args.dir)
-        return
 
     # --llm is ON by default. --no-llm is the explicit opt-out. Provider
     # precedence is unchanged (Ollama localhost first, then openai-compat,
@@ -235,15 +223,74 @@ def _record_init_backend(args, cfg) -> None:
         _record_env_backend(cfg)
 
 
+def _init_empty(args, cfg, explicit_palace) -> None:
+    """``init --empty``: an empty palace for agent-driven writes (MCP drawers,
+    diary, KG). No entity or room detection, no mempalace.yaml, entities.json
+    or .gitignore edit in the project, no mine prompt.
+
+    The palace is opened before any setting is saved, so a palace that refuses
+    the requested backend or model, or another writer's lease, leaves
+    config.json as it was. A config directory that obviously cannot be used
+    is refused before the palace is touched.
+    """
+    problem = _config_dir_problem(cfg.config_dir)
+    if problem:
+        print(f"mempalace: cannot save settings in {cfg.config_dir}: {problem}", file=sys.stderr)
+        sys.exit(1)
+    # The model goes through the environment, as --palace and --backend do.
+    embedding_model = getattr(args, "embedding_model", None)
+    if embedding_model:
+        os.environ["MEMPALACE_EMBEDDING_MODEL"] = embedding_model
+    _bootstrap_empty_palace(cfg.palace_path)
+
+    lang_arg = getattr(args, "lang", None)
+    try:
+        cfg.init(palace_path=explicit_palace)
+        if lang_arg:
+            cfg.set_entity_languages(lang_arg.split(","))
+        if embedding_model:
+            cfg.set_embedding_model(embedding_model)
+        _record_init_backend(args, cfg)
+    except OSError as exc:
+        print(
+            f"mempalace: the palace at {cfg.palace_path} is ready, but settings could "
+            f"not be saved in {cfg.config_dir}: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    _print_empty_palace_ready(cfg, args.dir)
+
+
+def _config_dir_problem(config_dir) -> "str | None":
+    """Why ``config_dir`` obviously cannot hold config.json, or None.
+
+    Creates nothing: checks the directory, or the nearest ancestor that
+    exists when it has yet to be made.
+    """
+    path = os.path.abspath(config_dir)
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    if not os.path.isdir(path):
+        return f"{path} is not a directory"
+    if not os.access(path, os.W_OK | os.X_OK):
+        return f"{path} is not writable"
+    return None
+
+
 def _bootstrap_empty_palace(palace_path) -> None:
     """Create the palace's drawers collection for ``init --empty``.
 
-    Goes through :func:`mempalace.palace.get_collection` with ``create=True``,
+    Holds the writer lease (:func:`mempalace.palace.mine_palace_lock`, as
+    ``mempalace mine`` does) from before the palace is opened, so a palace
+    another writer holds is refused before any storage is created. Goes
+    through :func:`mempalace.palace.get_collection` with ``create=True``,
     the same open the miner uses for its first write, so the selected backend
     builds its storage and a brand-new collection records the configured
-    embedding model's identity. An existing palace is only opened: nothing in
-    it is changed or removed. Afterwards ``mempalace status`` and the MCP
-    ``mempalace_status`` / ``mempalace_search`` tools answer with an empty
+    embedding model's identity. An existing palace keeps its drawers: none
+    are added or removed, though opening it is a write like any other open
+    (the backend may update its storage files, and may tighten the palace
+    directory's permissions to 0700). Afterwards ``mempalace status`` and the
+    MCP ``mempalace_status`` / ``mempalace_search`` tools answer with an empty
     palace instead of "No palace found" (search still loads the embedding
     model, so it needs the model downloaded).
     """
@@ -255,10 +302,21 @@ def _bootstrap_empty_palace(palace_path) -> None:
         EmbeddingFunctionMismatchError,
     )
     from ..embedding import EmbeddingFunctionUnavailableError, UnknownEmbeddingModelError
-    from ..palace import MineAlreadyRunning, get_backend_for_palace, get_collection
+    from ..palace import (
+        MineAlreadyRunning,
+        get_backend_for_palace,
+        get_collection,
+        mine_palace_lock,
+    )
 
     try:
-        get_collection(palace_path, create=True)
+        with mine_palace_lock(palace_path):
+            get_collection(palace_path, create=True)
+            try:
+                backend = get_backend_for_palace(palace_path)
+                backend.close_palace(PalaceRef(id=palace_path, local_path=palace_path))
+            except Exception:  # noqa: BLE001 - releasing handles is best-effort
+                pass
     except (
         UnknownEmbeddingModelError,
         EmbeddingFunctionUnavailableError,
@@ -272,16 +330,12 @@ def _bootstrap_empty_palace(palace_path) -> None:
     except (BackendMismatchError, MineAlreadyRunning, OSError) as exc:
         print(f"mempalace: could not create the palace at {palace_path}: {exc}", file=sys.stderr)
         sys.exit(1)
-    try:
-        backend = get_backend_for_palace(palace_path)
-        backend.close_palace(PalaceRef(id=palace_path, local_path=palace_path))
-    except Exception:  # noqa: BLE001 - releasing handles is best-effort; the CLI exits next
-        pass
 
 
 def _print_empty_palace_ready(cfg, project_dir) -> None:
     print(f"\n  Palace ready: {cfg.palace_path}")
-    print(f"  Nothing was mined, and no project files were written to {project_dir}.")
+    print("  Nothing was mined, and no mempalace.yaml, entities.json or .gitignore")
+    print(f"  entry was written to {project_dir}.")
     print("  Add memories through the MCP tools, or run")
     print(f"  `mempalace mine {shlex.quote(project_dir)}` later to mine it.")
 

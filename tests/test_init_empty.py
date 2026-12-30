@@ -287,12 +287,18 @@ def test_empty_refusal_leaves_the_palace_and_config_json_unchanged(
         assert not config_file.exists()
 
 
-def test_empty_refuses_a_palace_another_writer_holds(env, capsys):
-    """A held writer lock is a clean refusal, not a traceback."""
+@pytest.mark.parametrize("prior_config", [False, True])
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+def test_empty_refuses_a_palace_another_writer_holds(env, tmp_path, capsys, backend, prior_config):
+    """A held writer lease is a clean refusal before any storage or setting is written."""
     import subprocess
 
     palace = str(env["palace"])
-    argv = ["init", str(env["project"]), "--empty", "--backend", "sqlite_exact"]
+    config_file = env["config_dir"] / "config.json"
+    if prior_config:
+        env["config_dir"].mkdir()
+        config_file.write_text('{"entity_languages": ["en"]}', encoding="utf-8")
+    config_before = config_file.read_bytes() if prior_config else None
     holder = subprocess.Popen(
         [
             sys.executable,
@@ -310,7 +316,13 @@ def test_empty_refuses_a_palace_another_writer_holds(env, capsys):
     )
     try:
         assert holder.stdout.readline().strip() == "held"
-        code = _run_empty([*argv, "--palace", palace])
+        # Everything beside the palace, minus the holder's lock file.
+        around_before = sorted(os.listdir(tmp_path))
+        code = _run_empty(
+            ["init", str(env["project"]), "--empty", "--backend", backend, "--palace", palace]
+            + ["--lang", "fr"]
+        )
+        around_after = sorted(os.listdir(tmp_path))
     finally:
         holder.communicate(input="", timeout=60)
 
@@ -318,7 +330,46 @@ def test_empty_refuses_a_palace_another_writer_holds(env, capsys):
     err = capsys.readouterr().err
     assert "could not create the palace" in err
     assert "Traceback" not in err
-    assert not (env["config_dir"] / "config.json").exists()
+    assert not env["palace"].exists()
+    assert around_after == around_before
+    if prior_config:
+        assert config_file.read_bytes() == config_before
+    else:
+        assert not config_file.exists()
+
+
+@pytest.mark.parametrize("backend", ["chroma", "sqlite_exact"])
+def test_empty_refuses_a_config_dir_that_is_a_file_before_creating_the_palace(
+    env, monkeypatch, tmp_path, capsys, backend
+):
+    config_path = tmp_path / "not-a-dir"
+    config_path.write_text("a regular file\n", encoding="utf-8")
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_path))
+
+    code = _run_empty(
+        ["init", str(env["project"]), "--empty", "--backend", backend]
+        + ["--palace", str(env["palace"])]
+    )
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "cannot save settings" in err
+    assert "is not a directory" in err
+    assert not env["palace"].exists()
+    assert config_path.read_text(encoding="utf-8") == "a regular file\n"
+
+
+def test_empty_reports_a_config_save_failure_without_a_traceback(env, capsys):
+    def refuse(*_a, **_k):
+        raise PermissionError(13, "Permission denied", str(env["config_dir"]))
+
+    with patch.object(MempalaceConfig, "init", refuse):
+        code = _run_empty(["init", str(env["project"]), "--empty", "--palace", str(env["palace"])])
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "settings could not be saved" in err
+    assert "Permission denied" in err
 
 
 def test_empty_keeps_the_drawers_of_an_existing_palace(env):
