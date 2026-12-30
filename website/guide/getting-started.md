@@ -56,6 +56,12 @@ This scans your project directory and:
 - Creates rooms from your folder structure
 - Ensures the `~/.mempalace/` config directory exists
 
+If you don't want your project files in the palace (for example, the code
+changes too fast across branches and your agents will write memories
+themselves through MCP), run `mempalace init . --empty` instead. It creates
+an empty palace that `mempalace status` and the MCP tools can use right away,
+and writes nothing into the project directory. Skip step 2 in that case.
+
 ### 2. Mine Your Data
 
 ```bash
