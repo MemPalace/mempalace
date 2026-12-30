@@ -1723,6 +1723,9 @@ class TestDeleteBySource:
             room="webdesign",
             content="GG Sauna Dachdecker real client memory that must survive.",
             source_file="notes/clients.md",
+            # A second, intentional wing in this fixture palace — explicit
+            # wing creation under the #3157 guard.
+            create_wing=True,
         )
 
     def test_dry_run_counts_preserved_memory_separately(self, monkeypatch, config, palace_path, kg):
@@ -2038,6 +2041,190 @@ class TestDeletePurgesRevisions:
         assert result["revisions_deleted"] is None
         assert result["revisions_error"] == "revision purge failed: PermissionError"
         assert self._revised_ids(palace_path) == {"drawer_proj_backend_aaa"}
+
+
+# ── add_drawer wing guard (#3157) ─────────────────────────────────────────
+class TestAddDrawerWingGuard:
+    """#3157 — silent wing misfiling via add_drawer.
+
+    A drawer filed under a wing name the palace does not hold is a NEW
+    wing, and a misspelled project name is how those appear: the drawer
+    then reads back fine, and searches for the intended wing silently
+    miss it, with no signal anywhere. The guard rejects that case unless
+    ``create_wing`` is set, and every success response carries
+    ``created_wing`` so a caller never files blind.
+    """
+
+    def test_first_filing_into_empty_palace_is_allowed_and_reports_creation(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """An empty palace's first filing creates its first wing — first-save
+        callers rely on it being accepted, and the response says so."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_add_drawer
+
+        result = tool_add_drawer(wing="myproject", room="general", content="first filing")
+        assert result["success"] is True
+        assert result["created_wing"] is True
+
+        result = tool_add_drawer(
+            wing="myproject", room="general", content="second filing, same wing"
+        )
+        assert result["success"] is True
+        assert result["created_wing"] is False
+
+    def test_unknown_wing_on_nonempty_palace_is_rejected_by_default(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_add_drawer, tool_status
+
+        assert tool_add_drawer(wing="myproject", room="general", content="seed")["success"] is True
+
+        # The repro from #3157: a typo'd wing name used to succeed silently.
+        typo = tool_add_drawer(wing="myprojet", room="general", content="typo'd wing filing")
+        assert typo["success"] is False
+        assert "create_wing" in typo["error"]
+        assert typo["rejected_wing"] == "myprojet"
+        assert typo["known_wings"] == ["myproject"]
+
+        # Nothing was filed under the typo'd wing.
+        assert tool_status()["total_drawers"] == 1
+
+    def test_create_wing_true_files_and_reports_creation(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_add_drawer
+
+        assert tool_add_drawer(wing="myproject", room="general", content="seed")["success"] is True
+
+        result = tool_add_drawer(
+            wing="otherproject",
+            room="general",
+            content="new wing filing",
+            create_wing=True,
+        )
+        assert result["success"] is True
+        assert result["created_wing"] is True
+
+    def test_spelling_of_a_held_wing_is_allowed_without_create_wing(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """Wing matching accepts a surface spelling of a held wing, the same
+        way search matches — filing ``My-Project`` into a palace holding
+        ``my-project`` is not a new wing (both are the ``my_project`` wing)."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_add_drawer
+
+        assert tool_add_drawer(wing="my-project", room="general", content="seed")["success"] is True
+
+        result = tool_add_drawer(
+            wing="My-Project", room="general", content="same wing, other spelling"
+        )
+        assert result["success"] is True
+        assert result["created_wing"] is False
+
+    def test_rejected_filing_leaves_no_wal_intent(
+        self, monkeypatch, config, palace_path, kg, tmp_path
+    ):
+        """A rejection is a no-op: it must not leave a WAL intent behind, the
+        way a pre-sanitization name rejection does."""
+        import json
+
+        from mempalace import mcp_server, wal
+
+        wal_file = tmp_path / "write_log.jsonl"
+        monkeypatch.setattr(wal, "_WAL_FILE", wal_file)
+        monkeypatch.setattr(wal, "_WAL_INITIALIZED_DIR", None)
+
+        _patch_mcp_server(monkeypatch, config, kg)
+
+        assert (
+            mcp_server.tool_add_drawer(wing="myproject", room="general", content="seed")["success"]
+            is True
+        )
+        mcp_server.tool_add_drawer(wing="myprojet", room="general", content="typo'd wing filing")
+
+        entries = [json.loads(line) for line in wal_file.read_text().splitlines()]
+        add_drawer_entries = [e for e in entries if e.get("operation") == "add_drawer"]
+        # Only the seed's intent + outcome — the rejection filed no intent.
+        assert len(add_drawer_entries) == 2
+        assert add_drawer_entries[-1]["result"]["success"] is True
+
+    def test_undeterminable_backend_falls_back_to_pre_guard_filing(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """A backend that reports occupancy but no wing names: a filing into a
+        non-empty palace is still accepted (pre-guard behaviour) and
+        ``created_wing`` is absent — a present key is a definitive
+        true/false, and the guard could not tell whether this was a creation.
+        (The guard's ``known_wings(col)`` is empty here, so it degrades to
+        the ``col.count()`` check instead of the wing-name match.)"""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        # Seed so the palace is non-empty, then hide the wing list the way an
+        # opaque backend would (occupancy readable, wings not).
+        assert (
+            mcp_server.tool_add_drawer(wing="myproject", room="general", content="seed")["success"]
+            is True
+        )
+        monkeypatch.setattr(mcp_server, "known_wings", lambda col: frozenset())
+
+        # With a wing-reporting backend this would be a rejection (a new name
+        # on a non-empty palace); on an opaque one it falls back to filing,
+        # with ``created_wing`` omitted because it cannot be determined.
+        result = mcp_server.tool_add_drawer(
+            wing="otherproject", room="general", content="filing on an opaque backend"
+        )
+        assert result["success"] is True
+        assert "created_wing" not in result
+
+    def test_checkpoint_files_an_unknown_wing_via_create_wing(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """``mempalace_checkpoint`` files verbatim into the palace's wings, so
+        an unknown wing is an explicit creation there — it must pass
+        ``create_wing=True`` to ``add_drawer``, or the #3157 guard would
+        reject the filing on a non-empty palace and the session save would
+        lose the memory. A plain ``add_drawer`` to the same wing is rejected,
+        proving the checkpoint path is what opts in."""
+        from mempalace import mcp_server
+
+        _patch_mcp_server(monkeypatch, config, kg)
+        # A non-empty palace: a plain add_drawer to a new wing is rejected.
+        assert (
+            mcp_server.tool_add_drawer(wing="myproject", room="general", content="seed")["success"]
+            is True
+        )
+        plain = mcp_server.tool_add_drawer(
+            wing="session-save", room="notes", content="same wing, plain call"
+        )
+        assert plain["success"] is False
+        assert "create_wing" in plain["error"]
+
+        # Checkpoint routes through the same guard, but must opt in.
+        passed = []
+        real_add_drawer = mcp_server.tool_add_drawer
+
+        def _spy(**kwargs):
+            passed.append(kwargs)
+            return real_add_drawer(**kwargs)
+
+        monkeypatch.setattr(mcp_server, "tool_add_drawer", _spy)
+        monkeypatch.setattr(
+            mcp_server, "tool_check_duplicate", lambda *a, **k: {"is_duplicate": False}
+        )
+
+        result = mcp_server.tool_checkpoint(
+            items=[{"wing": "session-save", "room": "notes", "content": "a checkpointed memory"}]
+        )
+        assert result["added"]
+        assert result["errors"] == []
+        # The checkpoint call opted into wing creation; the plain call above did not.
+        assert passed
+        assert all(kw.get("create_wing") is True for kw in passed)
 
 
 # ── KG Tools ────────────────────────────────────────────────────────────
