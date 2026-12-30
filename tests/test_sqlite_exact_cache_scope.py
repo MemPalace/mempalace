@@ -152,3 +152,24 @@ def test_unattributed_write_retains_conservative_cache_reset(cached_pair):
     assert handle._vector_cache == {}
     assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["a", "b"]]
     assert loads == ["drawers", "closets", "drawers"]
+
+
+def test_status_does_not_block_on_busy_handle_or_warm_a_cold_cache(cached_pair):
+    from concurrent.futures import ThreadPoolExecutor
+
+    backend, ref, drawers, _, loads = cached_pair
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for lock in (backend._clients_lock, drawers._handle.lock):
+            with lock:
+                partial = worker.submit(backend.exact_cache_status, ref.local_path).result(
+                    timeout=3
+                )
+                assert partial["partial"] is True
+    assert backend.exact_cache_status(ref.local_path) == {
+        "numpy_matrices": 2,
+        "native_indexes": 0,
+        "vector_bytes": 32,
+    }
+    drawers.delete(ids=["a"])
+    assert backend.exact_cache_status(ref.local_path)["vector_bytes"] == 16
+    assert loads == ["drawers", "closets"]
