@@ -125,17 +125,22 @@ Tools that modify the palace are refused with JSON-RPC error `-32005` while the 
 
 File verbatim content into the palace. Identical content (same deterministic drawer ID) is silently skipped. For similarity-based duplicate detection before filing, use `mempalace_check_duplicate`.
 
+**Wing guard:** filing under a name the palace does not hold creates a new wing — and a misspelled project name is how those appear, because the drawer then reads back fine while searches for the intended wing miss it. A new wing name is therefore refused by default, and the response reports whether a wing was created, so a caller never files blind.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `wing` | string | **Yes** | Wing (project name) |
+| `wing` | string | **Yes** | Wing (project name). A name the palace does not hold is rejected unless `create_wing=true`; surface spellings of a held wing (e.g. a legacy `wing_` prefix or hyphens) are always accepted, resolved the way search resolves them |
 | `room` | string | **Yes** | Room (aspect: backend, decisions, etc.) |
 | `content` | string | **Yes** | Verbatim content to store |
 | `source_file` | string | No | Where this came from |
 | `added_by` | string | No | Who is filing (default: "mcp") |
+| `create_wing` | boolean | No | `true` = file into a wing the palace does not hold, creating it (default `false`, which rejects a new wing name) |
 | `created_by` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 | `from_agent` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 
-**Returns:** `{ success, drawer_id, wing, room }`
+**Returns:** on success, `{ success, drawer_id, wing, room, created_wing }`, where `created_wing` is `true` when this call created a new wing (an empty palace's first filing always creates), and `false` when an **equivalent wing already exists**: the name resolves to a wing the palace holds, and the spelling you passed may itself be new to `mempalace_list_wings` — filing into `wing_alpha` when only `alpha` holds drawers returns `false`, and then `list_wings` shows both names (search treats them as one). On rejection, `{ success: false, error, rejected_wing, known_wings }` — `error` names the rejected wing and says to pass `create_wing=true`, and `known_wings` is the sorted list of wings the palace holds.
+
+One fallback: a palace with drawers on a backend that cannot report its wings keeps the pre-guard behaviour — the filing is accepted and `created_wing` is absent. A present `created_wing` key is a definitive `true` or `false`; only an absent key is non-definitive.
 
 ---
 
@@ -153,6 +158,8 @@ Save a whole session in one call. Semantic-dedups each item, files the non-dupli
 | `from_agent` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 
 **Returns:** `{ added: [...], duplicates: [...], errors: [...], diary? }`
+
+**Wings:** checkpoint files with `create_wing` itself, so an item naming a wing the palace does not hold is an explicit creation, not a rejection by the `mempalace_add_drawer` guard. Each `added` entry is the `mempalace_add_drawer` result and carries `created_wing` for any wing it created.
 
 ---
 
@@ -289,6 +296,8 @@ List drawers with pagination. Optional wing/room filter. Returns IDs, wings, roo
 ### `mempalace_update_drawer`
 
 Update an existing drawer's content and/or metadata (wing, room). Fetches the existing drawer first; returns an error if not found.
+
+**Wing creation:** unlike `mempalace_add_drawer`, there is no wing guard here: moving a drawer into a wing name the palace does not hold creates that wing, and the response carries no `created_wing` (the drawer keeps its id, so nothing about it signals a creation). That is left in on purpose — the move names an explicit destination for a drawer you already hold by id, whereas the add path's guard protects callers who file by content. As with the add path, the new name sits beside any equivalent wing in `mempalace_list_wings` even though search treats them as one.
 
 Before the overwrite, the replaced text and metadata are appended verbatim to `drawer_revisions.jsonl` in the palace directory. If that append fails, the update is refused. Revisions are kept across updates and are not capped. Deleting the drawer (`mempalace_delete_drawer`, `mempalace_delete_drawers` or `mempalace_delete_by_source`) removes them.
 

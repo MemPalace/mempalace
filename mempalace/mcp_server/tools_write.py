@@ -505,10 +505,11 @@ def _add_drawer_wing_guard(col, wing: str, create_wing: bool):
     Returns ``(rejection, created_wing)``: ``rejection`` is a ready
     response dict when the wing must not be filed (the caller returns it
     unchanged, before the WAL intent), else None. ``created_wing`` is True
-    when the write will create a new wing, False when the wing already
-    exists, and None when it cannot be determined (a palace with drawers
-    on a backend that cannot report its wings: filed, pre-guard
-    behaviour).
+    when the write will create a new wing, False when an equivalent wing
+    already exists (the name resolves to a held wing — the spelling
+    itself may still be new to ``list_wings``), and None when it cannot
+    be determined (a palace with drawers on a backend that cannot report
+    its wings: filed, pre-guard behaviour).
     """
     known = known_wings(col)
     if not known:
@@ -560,10 +561,14 @@ def tool_add_drawer(
 
     Wing guard: filing under a name no wing in this palace holds
     is rejected unless ``create_wing=true`` — see
-    ``_add_drawer_wing_guard``. The success response always carries
-    ``created_wing`` (true when this call created a wing, false when it
-    already existed, absent when it could not be determined), so a caller
-    never files blind.
+    ``_add_drawer_wing_guard``. The success response carries
+    ``created_wing`` (true when this call created a wing, false when an
+    equivalent wing already exists — the name resolves to a wing the
+    palace holds, and the spelling itself may still be new to
+    ``list_wings``: filing into ``wing_alpha`` when only ``alpha``
+    exists returns false, then both names list, though search treats
+    them as one; absent only when it could not be determined), so a
+    caller never files blind.
     """
     global _metadata_cache
     try:
