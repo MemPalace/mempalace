@@ -202,14 +202,21 @@ class TestTimelineAndRelationshipProvenance:
             assert fact["source_closet"] is None
             assert fact["source_file"] is None
 
-    def test_every_read_path_agrees_on_confidence_and_source_closet(self, kg):
-        kg.add_triple("Alice", "works_at", "NewCo", confidence=0.42, source_closet="career")
+    def test_every_read_path_agrees_on_provenance(self, kg):
+        kg.add_triple(
+            "Alice",
+            "works_at",
+            "NewCo",
+            confidence=0.42,
+            source_closet="career",
+            source_file="jobs.md",
+        )
 
         (entity_fact,) = kg.query_entity("Alice", direction="outgoing")
         (timeline_fact,) = kg.timeline("Alice")
         (relationship_fact,) = kg.query_relationship("works_at")
 
-        for key in ("confidence", "source_closet"):
+        for key in ("confidence", "source_closet", "source_file"):
             assert timeline_fact[key] == entity_fact[key]
             assert relationship_fact[key] == entity_fact[key]
 
