@@ -642,7 +642,16 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
         # above can yield before that decision, and the diary below can yield
         # independently after the item has committed.
         with suspend_embedding_section_hook():
-            res = tool_add_drawer(wing=wing, room=room, content=content, added_by=resolved_added_by)
+            res = tool_add_drawer(
+                wing=wing,
+                room=room,
+                content=content,
+                added_by=resolved_added_by,
+                # Checkpoint saves verbatim into the palace's wings; an
+                # unknown wing is an explicit creation here, not a
+                # typo-fork the add_drawer guard rejects by default.
+                create_wing=True,
+            )
         if res.get("success"):
             out["added"].append(res)
         else:

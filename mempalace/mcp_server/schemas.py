@@ -395,11 +395,32 @@ TOOLS = {
         "handler": tool_check_duplicate,
     },
     "mempalace_add_drawer": {
-        "description": "File verbatim content into the palace. Checks for duplicates first.",
+        "description": (
+            "File verbatim content into the palace. Checks for "
+            "duplicates first. A wing this palace does not hold is "
+            "rejected unless you also set create_wing=true."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "wing": {"type": "string", "description": "Wing (project name)"},
+                "wing": {
+                    "type": "string",
+                    "description": (
+                        "Wing (project name). A wing this palace does not "
+                        "hold is rejected unless you also set "
+                        "create_wing=true — otherwise a misspelled name "
+                        "silently forks a wing that reads back fine while "
+                        "searches for the intended wing miss it (#3157)."
+                    ),
+                },
+                "create_wing": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true to file into a wing this palace does not "
+                        "hold, creating it. Default false. Surface "
+                        "spellings of a held wing are always accepted."
+                    ),
+                },
                 "room": {
                     "type": "string",
                     "description": "Room (aspect: backend, decisions, meetings...)",
