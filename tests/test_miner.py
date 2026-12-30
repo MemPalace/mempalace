@@ -437,9 +437,7 @@ class TestMinerEntityTunnelsToggle:
             ]
         }
         assert apply_proposal(plan, config=cfg) == 1
-        assert any(
-            t["source"]["room"] == "entity:Zed" for t in palace_graph.list_tunnels()
-        )
+        assert any(t["source"]["room"] == "entity:Zed" for t in palace_graph.list_tunnels())
 
 
 def test_load_config_uses_defaults_when_yaml_missing():
