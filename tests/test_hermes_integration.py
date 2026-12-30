@@ -581,7 +581,7 @@ def test_kg_add_persists_to_palace_local_sqlite(initialized_provider, palace_pat
 def test_kg_query_tool_returns_triple_id_and_source_file(initialized_provider, palace_path):
     from mempalace.knowledge_graph import KnowledgeGraph
 
-    db_path = str(Path(palace_path).parent / "knowledge_graph.sqlite3")
+    db_path = str(Path(palace_path) / "knowledge_graph.sqlite3")
     writer = KnowledgeGraph(db_path=db_path)
     try:
         tid = writer.add_triple("user", "likes", "coffee", source_file="chat.md")
@@ -600,7 +600,7 @@ def test_kg_query_tool_returns_triple_id_and_source_file(initialized_provider, p
 def test_kg_timeline_tool_returns_triple_id(initialized_provider, palace_path):
     from mempalace.knowledge_graph import KnowledgeGraph
 
-    db_path = str(Path(palace_path).parent / "knowledge_graph.sqlite3")
+    db_path = str(Path(palace_path) / "knowledge_graph.sqlite3")
     writer = KnowledgeGraph(db_path=db_path)
     try:
         tid = writer.add_triple("user", "likes", "coffee")
