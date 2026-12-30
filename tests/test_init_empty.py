@@ -152,13 +152,11 @@ def test_empty_leaves_an_existing_project_config_byte_identical(env):
     assert _snapshot(project) == before
 
 
-@pytest.mark.parametrize("kind", ["missing", "file", "dotdot", "symlink_loop"])
+@pytest.mark.parametrize("kind", ["missing", "file", "symlink_loop"])
 def test_empty_refuses_a_path_that_is_not_a_directory(env, tmp_path, capsys, kind):
     target = tmp_path / "porject"
     if kind == "file":
         target.write_text("not a directory\n", encoding="utf-8")
-    elif kind == "dotdot":
-        target = tmp_path / "missing" / ".." / "project"  # "project" exists; "missing" does not
     elif kind == "symlink_loop":
         target.symlink_to(target)
 
@@ -169,6 +167,26 @@ def test_empty_refuses_a_path_that_is_not_a_directory(env, tmp_path, capsys, kin
     assert not (tmp_path / "missing").exists()
     assert not env["palace"].exists()
     assert not env["config_dir"].exists()
+
+
+def test_empty_dotdot_path_follows_the_platform(env, tmp_path, capsys):
+    """``missing/../project``: POSIX looks up ``missing`` first, Windows drops the ``..`` first."""
+    target = tmp_path / "missing" / ".." / "project"  # "project" exists; "missing" does not
+    before = _snapshot(env["project"])
+
+    code = _run_empty(["init", str(target), "--empty", "--palace", str(env["palace"])])
+
+    if sys.platform == "win32":
+        # The path names the real project directory, so it is accepted like any other.
+        assert code == 0
+        assert env["palace"].exists()
+    else:
+        assert code == 1
+        assert f"Directory not found: {target}" in capsys.readouterr().out
+        assert not env["palace"].exists()
+        assert not env["config_dir"].exists()
+    assert not (tmp_path / "missing").exists()
+    assert _snapshot(env["project"]) == before
 
 
 def test_empty_cannot_be_combined_with_auto_mine(env, capsys):
