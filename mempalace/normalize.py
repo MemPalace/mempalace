@@ -1320,7 +1320,7 @@ def _format_tool_result(content, tool_name: str) -> str:
     # Read/Edit/Write — omit result (content is in palace or git).
     # MemPalace's own read tools — omit too: their results are palace
     # content, and mining them back files copies as new drawers, so a
-    # deleted drawer stays searchable through the copy (#3321). The
+    # deleted drawer stays searchable through the copy. The
     # tool_use line still shows the call happened.
     if tool_name in ("Read", "Edit", "Write") or _is_mempalace_read_tool(tool_name):
         _record("tool_result_omitted")

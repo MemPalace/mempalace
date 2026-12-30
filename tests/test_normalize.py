@@ -428,9 +428,7 @@ def test_format_tool_result_mempalace_write_and_other_mcp_kept():
     assert _format_tool_result("drawer filed", "mcp__mempalace__mempalace_add_drawer") == (
         "→ drawer filed"
     )
-    assert _format_tool_result("some output", "mcp__other__mempalace_search") == (
-        "→ some output"
-    )
+    assert _format_tool_result("some output", "mcp__other__mempalace_search") == ("→ some output")
     assert _format_tool_result("some output", "mcp__other__search") == "→ some output"
 
 
