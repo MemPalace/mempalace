@@ -940,7 +940,7 @@ def test_failed_dashscope_build_keeps_media_gate_setup_error(monkeypatch, tmp_pa
         store_media_asset(asset, str(tmp_path / "palace"))
 
 
-def test_set_embedder_cli_relabels_legacy_bare_dashscope_identity(monkeypatch, tmp_path, capsys):
+def test_set_embedder_cli_records_full_dashscope_identity(monkeypatch, tmp_path, capsys):
     import sys
 
     from mempalace import palace
@@ -995,3 +995,36 @@ def test_set_embedder_cli_relabels_legacy_bare_dashscope_identity(monkeypatch, t
 
     stored = collection.get_stored_embedder_identity()
     assert stored.model_name == f"dashscope-multimodal:{MODEL}:512"
+
+
+def test_opening_palace_with_bare_dashscope_identity_raises(monkeypatch, tmp_path):
+    from mempalace import palace
+    from mempalace.backends.base import EmbedderIdentity, EmbedderIdentityMismatchError
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    palace_path = tmp_path / "palace"
+    (config_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "palace_path": str(palace_path),
+                "embedding_model": "dashscope-multimodal",
+                "embedding_api_url": BASE_URL,
+                "embedding_api_model": MODEL,
+                "dashscope_dimension": 512,
+            }
+        )
+    )
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    monkeypatch.delenv("MEMPALACE_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("MEMPALACE_DASHSCOPE_DIMENSION", raising=False)
+    monkeypatch.delenv("MEMPALACE_DASHSCOPE_TPM", raising=False)
+    monkeypatch.setattr(embedding, "_EF_CACHE", {})
+
+    collection = palace.get_collection(str(palace_path), create=True)
+    collection.set_embedder_identity(EmbedderIdentity("dashscope-multimodal", 512))
+    palace.clear_validated_embedder_identity(str(palace_path))
+
+    with pytest.raises(EmbedderIdentityMismatchError, match="dashscope-multimodal"):
+        palace.get_collection(str(palace_path), create=False)

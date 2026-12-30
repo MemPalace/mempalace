@@ -76,11 +76,7 @@ Set the API key with `MEMPALACE_EMBEDDING_API_KEY` or `embedding_api_key` in `co
 
 Dimensions depend on the model. `tongyi-embedding-vision-plus` and `tongyi-embedding-vision-plus-2026-03-06` accept 64, 128, 256, 512, 1024, and 1152, with default 1152. `tongyi-embedding-vision-flash` and `tongyi-embedding-vision-flash-2026-03-06` accept 64, 128, 256, 512, and 768, with default 768. Unset `dashscope_dimension` to use the model default. `dashscope_tpm` defaults to 200000. Changing the model or dimension requires re-embedding, so run `mempalace repair rebuild-index`.
 
-A palace which recorded the bare name `dashscope-multimodal` from a local patch can be re-labelled only if its vectors came from the same model and dimension. Use:
-
-```bash
-mempalace palace set-embedder --model dashscope-multimodal --force
-```
+A palace from a local patch can have only the name `dashscope-multimodal` in its record. MemPalace reads that as MiniLM and refuses to open it. Run `mempalace repair rebuild-index` to embed it again.
 
 ### Apple Silicon mining
 
