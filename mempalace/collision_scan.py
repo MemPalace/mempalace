@@ -19,7 +19,9 @@ collision ~2^-96. The scan exists for two reasons:
 
 The scan does NOT fire on re-mines — an incoming drawer that matches a
 stored one of the same source is a re-write, even when its ``chunk_index``
-moved (a diary entry keeps its id when an earlier entry grows).
+moved (a diary entry keeps its id when an earlier entry grows). Nor does it
+fire on a drawer someone moved to another wing or room: ``write_file_drawers``
+files the source's text around it before it scans.
 """
 
 from __future__ import annotations

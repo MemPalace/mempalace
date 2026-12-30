@@ -21,7 +21,7 @@ then creates a fresh empty segment under the same UUID. The previous vectors
 Vector search starts returning the "HNSW capacity divergence" message and
 falling back to BM25-only sqlite results. Operators see:
 
-- `mempalace search "<test>"` prints `NOTICE: vector search disabled — HNSW index has diverged from SQLite.` and `Match:  bm25=<score>  (vector disabled)` (MCP `mempalace_search` returns `"fallback": "bm25_only_via_sqlite"`, `"vector_disabled": true`)
+- `mempalace search "<test>"` prints `NOTICE: vector search disabled — HNSW index is damaged or has diverged from SQLite.` and `Match:  bm25=<score>  (vector disabled)` (MCP `mempalace_search` returns `"fallback": "bm25_only_via_sqlite"`, `"vector_disabled": true`)
 - HNSW element count drops from the expected N to <1000 (just the fresh
   empty segment's accumulating writes)
 

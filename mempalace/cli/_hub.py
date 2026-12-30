@@ -289,6 +289,19 @@ def _forward_mine_to_hub(args, palace_path: str, *, include_ignored=None) -> boo
         arguments["include_ignored"] = include_ignored
     if include_subagents:
         arguments["include_subagents"] = True
+    if mode == "convos" and args.wing and getattr(args, "keep_wing", False):
+        # Not refused on an older hub like the overrides above: the save hooks
+        # always pass it, and a second copy in --wing beats a session not saved.
+        if "mine_keep_wing" in hub.capabilities:
+            arguments["keep_wing"] = True
+        else:
+            print(
+                f"mempalace: palace hub {hub.base_url} (pid {hub.pid}) does not support "
+                f"--keep-wing; a session already filed in another wing may get a second "
+                f"copy in {args.wing!r}. Upgrade MemPalace in the hub's environment and "
+                "restart the hub.",
+                file=sys.stderr,
+            )
 
     print(f"mempalace: forwarding mine to palace hub {hub.base_url} (pid {hub.pid})")
     try:

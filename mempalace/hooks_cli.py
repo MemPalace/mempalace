@@ -713,11 +713,13 @@ def hold_palace_lock_for_hook_mine(stack, palace_path: str, source: str, mode: s
         return
 
 
-def _daemon_mine_dedupe_key(source: str, mode: str) -> str:
+def _daemon_mine_dedupe_key(source: str, mode: str, wing: Optional[str] = None) -> str:
     try:
         source_key = str(Path(source).expanduser().resolve())
     except OSError:
         source_key = str(Path(source).expanduser())
+    if wing:
+        return "hook:mine:v2:" + json.dumps([source_key, mode, wing], separators=(",", ":"))
     return f"hook:mine:{mode}:{source_key}"
 
 
@@ -1009,14 +1011,21 @@ def _mine_sync():
                         wait=True,
                         timeout=60,
                     )
-                    result = job.get("result") or {}
+                    result = job.get("result")
                     if _job_deferred_by_lock(job):
                         # Parked behind the palace lock, not failed: the daemon
                         # runs it once the holder exits. Saying "failed" here
                         # would be a false report.
                         _log(f"Daemon sync mine deferred: {_lock_deferral_reason(job)}")
-                    elif job.get("state") != "succeeded" or not result.get("success", True):
-                        _log(f"Daemon sync mine failed: {result.get('error', job.get('error'))}")
+                    elif (
+                        job.get("state") != "succeeded"
+                        or not isinstance(result, dict)
+                        or result.get("success") is not True
+                    ):
+                        error = result.get("error") if isinstance(result, dict) else None
+                        _log(
+                            f"Daemon sync mine failed: {error or job.get('error') or 'invalid result'}"
+                        )
                 except DaemonWaitTimeout as exc:
                     # Accepted, and the daemon still runs it: not a failure.
                     _log(f"Daemon sync mine still {exc.state}: job {exc.job_id}")
@@ -1325,7 +1334,10 @@ def _diary_write_in_process(arguments: dict) -> dict:
 
     for delay in _DIARY_LOCK_RETRY_DELAYS + (None,):
         result = _diary_write_locked(tool_diary_write, **arguments)
-        if result.get("success") or result.get("error_class") != LOCK_REFUSAL_ERROR_CLASS:
+        if (
+            result.get("success") is not False
+            or result.get("error_class") != LOCK_REFUSAL_ERROR_CLASS
+        ):
             break
         if delay is not None:
             time.sleep(delay)
@@ -1365,9 +1377,10 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
         _log("Diary checkpoint forwarded to the palace hub")
     else:
         result = _diary_write_in_process(arguments)
-    if not result.get("success"):
+    if not isinstance(result, dict) or result.get("success") is not True:
         # The save marker stays put, so the next Stop files a fresh checkpoint.
-        _log(f"Diary checkpoint failed: {result.get('error', 'unknown')}")
+        error = result.get("error", "unknown") if isinstance(result, dict) else "invalid result"
+        _log(f"Diary checkpoint failed: {error}")
         return False
     _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
     messages_folded = int(payload.get("messages_folded") or 0)
@@ -1480,8 +1493,12 @@ def _save_diary_direct(
                 # Daemon accepted context — don't fall back (would double-write).
                 _log(f"Daemon diary checkpoint failed: {exc}")
                 return {"drawers_filed": 0, "messages_folded": 0}
-            result = job.get("result") or {}
-            if job.get("state") == "succeeded" and result.get("success"):
+            result = job.get("result")
+            if (
+                job.get("state") == "succeeded"
+                and isinstance(result, dict)
+                and result.get("success") is True
+            ):
                 _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
                 try:
                     ack_file = STATE_DIR / "last_checkpoint"
@@ -1500,7 +1517,8 @@ def _save_diary_direct(
                 # to re-file it here -- that would duplicate verbatim content.
                 _log(f"Daemon diary checkpoint deferred: {_lock_deferral_reason(job)}")
                 return {"drawers_filed": 0, "messages_folded": 0}
-            _log(f"Daemon diary checkpoint failed: {result.get('error', job.get('error'))}")
+            error = result.get("error") if isinstance(result, dict) else None
+            _log(f"Daemon diary checkpoint failed: {error or job.get('error') or 'invalid result'}")
             return {"drawers_filed": 0, "messages_folded": 0}
 
         queued = _queue_diary_checkpoint(
@@ -1556,6 +1574,9 @@ def _ingest_transcript(transcript_path: str):
         _log_hook_write_blocked(routing, "transcript ingest")
         return
 
+    # Derived from the project, not chosen by a person: ``keep_wing`` makes it
+    # the wing for a new session only. One a backfill or ``wings split`` already
+    # filed elsewhere grows there instead of getting a second copy here.
     wing = _project_wing(str(path))
     try:
         if routing.use_daemon:
@@ -1566,9 +1587,10 @@ def _ingest_transcript(transcript_path: str):
                         "source": str(path),
                         "mode": "convos",
                         "wing": wing,
+                        "keep_wing": True,
                         "agent": "mempalace",
                     },
-                    dedupe_key=_daemon_mine_dedupe_key(str(path), "convos"),
+                    dedupe_key=_daemon_mine_dedupe_key(str(path), "convos", wing),
                     wait=False,
                 )
                 _log(f"Transcript ingest submitted to daemon: {path.name}")
@@ -1582,7 +1604,10 @@ def _ingest_transcript(transcript_path: str):
         # transcript should not stack up parallel ingest mines.
         # ``_spawn_mine`` logs its own line when it skips a target that is
         # already being mined, so "started" is only claimed for a real spawn.
-        if _spawn_mine(_mempalace_command("mine", str(path), "--mode", "convos", "--wing", wing)):
+        cmd = _mempalace_command(
+            "mine", str(path), "--mode", "convos", "--keep-wing", "--wing", wing
+        )
+        if _spawn_mine(cmd):
             _log(f"Transcript ingest started: {path.name} -> {wing}")
     except OSError as exc:
         _log(f"Transcript ingest spawn failed: {path.name}: {exc}")
