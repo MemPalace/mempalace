@@ -299,7 +299,8 @@ def test_failed_rename_leaves_no_ledger_entry(tmp_path, monkeypatch):
     assert quarantine_stale_hnsw(str(palace)) == []
     assert seg_dir.is_dir()
     assert _ledger(palace) == {}
-    assert hnsw_capacity_status(str(palace), COLLECTION_NAME)["diverged"] is False
+    # The unsafe segment is still in place, and the next open would refuse it.
+    assert hnsw_capacity_status(str(palace), COLLECTION_NAME)["diverged"] is True
 
 
 def test_failed_second_rename_preserves_existing_ledger_entry(tmp_path, monkeypatch):

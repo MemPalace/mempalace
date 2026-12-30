@@ -230,7 +230,7 @@ mempal_log "stop" "$CONVERSATION_ID" "spawning background mine wing=$WING transc
     if mempal_run_mempalace --version >/dev/null 2>&1; then
         mempal_run_mempalace mine "$TRANSCRIPT_DIR" \
             --mode convos \
-            --wing "$WING" \
+            --wing "$WING" --hook-routing \
             >> "$MEMPAL_AGY_LOG" 2>&1 < /dev/null
         mempal_log "stop" "$CONVERSATION_ID" "background mine finished wing=$WING"
     else

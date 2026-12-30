@@ -885,6 +885,7 @@ def test_cmd_mine_convos_mode(mock_config_cls):
             dry_run=True,
             extract_mode="general",
             include_subagents=False,
+            keep_wing=False,
         )
 
 
@@ -959,11 +960,13 @@ def test_cmd_mine_convos_mode_threads_include_subagents_flag(mock_config_cls):
         include_ignored=[],
         extract="exchange",
         include_subagents=True,
+        keep_wing=True,
     )
     with patch("mempalace.convo_miner.mine_convos") as mock_mine:
         cmd_mine(args)
         kwargs = mock_mine.call_args.kwargs
         assert kwargs["include_subagents"] is True
+        assert kwargs["keep_wing"] is True
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -1045,6 +1048,7 @@ def test_cmd_mine_daemon_payload_carries_include_subagents(mock_config_cls):
         max_chunks_per_file=None,
         redetect_origin=False,
         include_subagents=True,
+        keep_wing=True,
     )
     with patch("mempalace.daemon.submit_job", return_value={"id": "job-1"}) as mock_submit:
         with patch("mempalace.convo_miner.mine_convos") as mock_mine:
@@ -1054,6 +1058,7 @@ def test_cmd_mine_daemon_payload_carries_include_subagents(mock_config_cls):
     payload = mock_submit.call_args.args[1]
     assert payload["mode"] == "convos"
     assert payload["include_subagents"] is True
+    assert payload["keep_wing"] is True
 
 
 @patch("mempalace.cli.MempalaceConfig")
