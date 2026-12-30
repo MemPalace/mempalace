@@ -18,7 +18,9 @@ def cmd_init(args):
         if getattr(args, "auto_mine", False):
             print("mempalace: --empty and --auto-mine cannot be combined", file=sys.stderr)
             sys.exit(2)
-        if not Path(args.dir).expanduser().resolve().exists():
+        # is_dir() on the path as given: a file, a dangling ``missing/..``
+        # or a symlink loop is refused here, not normalized away.
+        if not Path(args.dir).expanduser().is_dir():
             print(f"ERROR: Directory not found: {args.dir}")
             sys.exit(1)
 
@@ -31,6 +33,14 @@ def cmd_init(args):
         os.environ["MEMPALACE_PALACE_PATH"] = explicit_palace
 
     cfg = MempalaceConfig()
+    if empty:
+        # Open the palace before any setting is saved, so a palace that
+        # refuses the requested backend or model leaves config.json as it was.
+        # The model goes through the environment, as --palace and --backend do.
+        if getattr(args, "embedding_model", None):
+            os.environ["MEMPALACE_EMBEDDING_MODEL"] = args.embedding_model
+        _bootstrap_empty_palace(cfg.palace_path)
+
     # Before any setter below writes the file, so a new config.json records
     # --palace too. Only explicit choices are written: a MEMPALACE_PALACE_PATH
     # set in the shell keeps applying from the environment, not frozen here.
@@ -51,11 +61,8 @@ def cmd_init(args):
 
     if empty:
         # An empty palace for agent-driven writes (MCP drawers, diary, KG):
-        # no entity or room detection, no files in the project (no
-        # mempalace.yaml, entities.json or .gitignore edit), no mine prompt.
-        # The backend is recorded after the palace opens, so a palace built by
-        # another backend is refused without changing config.json's backend.
-        _bootstrap_empty_palace(cfg, args.dir)
+        # no entity or room detection, no mempalace.yaml, entities.json or
+        # .gitignore edit in the project, no mine prompt.
         _record_init_backend(args, cfg)
         _print_empty_palace_ready(cfg, args.dir)
         return
@@ -228,7 +235,7 @@ def _record_init_backend(args, cfg) -> None:
         _record_env_backend(cfg)
 
 
-def _bootstrap_empty_palace(cfg, project_dir) -> None:
+def _bootstrap_empty_palace(palace_path) -> None:
     """Create the palace's drawers collection for ``init --empty``.
 
     Goes through :func:`mempalace.palace.get_collection` with ``create=True``,
@@ -237,7 +244,8 @@ def _bootstrap_empty_palace(cfg, project_dir) -> None:
     embedding model's identity. An existing palace is only opened: nothing in
     it is changed or removed. Afterwards ``mempalace status`` and the MCP
     ``mempalace_status`` / ``mempalace_search`` tools answer with an empty
-    palace instead of "No palace found".
+    palace instead of "No palace found" (search still loads the embedding
+    model, so it needs the model downloaded).
     """
     from ..backends import BackendMismatchError, PalaceRef
     from ..backends.base import (
@@ -247,9 +255,8 @@ def _bootstrap_empty_palace(cfg, project_dir) -> None:
         EmbeddingFunctionMismatchError,
     )
     from ..embedding import EmbeddingFunctionUnavailableError, UnknownEmbeddingModelError
-    from ..palace import get_backend_for_palace, get_collection
+    from ..palace import MineAlreadyRunning, get_backend_for_palace, get_collection
 
-    palace_path = cfg.palace_path
     try:
         get_collection(palace_path, create=True)
     except (
@@ -262,7 +269,7 @@ def _bootstrap_empty_palace(cfg, project_dir) -> None:
     ) as exc:
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
-    except (BackendMismatchError, OSError) as exc:
+    except (BackendMismatchError, MineAlreadyRunning, OSError) as exc:
         print(f"mempalace: could not create the palace at {palace_path}: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
@@ -274,7 +281,7 @@ def _bootstrap_empty_palace(cfg, project_dir) -> None:
 
 def _print_empty_palace_ready(cfg, project_dir) -> None:
     print(f"\n  Palace ready: {cfg.palace_path}")
-    print(f"  Nothing was written to {project_dir} and nothing was mined.")
+    print(f"  Nothing was mined, and no project files were written to {project_dir}.")
     print("  Add memories through the MCP tools, or run")
     print(f"  `mempalace mine {shlex.quote(project_dir)}` later to mine it.")
 

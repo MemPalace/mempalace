@@ -30,6 +30,7 @@ def env(tmp_path, monkeypatch):
         "MEMPAL_PALACE_PATH",
         "MEMPALACE_BACKEND",
         "MEMPALACE_BACKEND_EXPLICIT",
+        "MEMPALACE_EMBEDDING_MODEL",
     ):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
@@ -151,14 +152,21 @@ def test_empty_leaves_an_existing_project_config_byte_identical(env):
     assert _snapshot(project) == before
 
 
-def test_empty_refuses_a_missing_project_and_creates_nothing(env, tmp_path, capsys):
-    typo = tmp_path / "porject"
+@pytest.mark.parametrize("kind", ["missing", "file", "dotdot", "symlink_loop"])
+def test_empty_refuses_a_path_that_is_not_a_directory(env, tmp_path, capsys, kind):
+    target = tmp_path / "porject"
+    if kind == "file":
+        target.write_text("not a directory\n", encoding="utf-8")
+    elif kind == "dotdot":
+        target = tmp_path / "missing" / ".." / "project"  # "project" exists; "missing" does not
+    elif kind == "symlink_loop":
+        target.symlink_to(target)
 
-    code = _run_empty(["init", str(typo), "--empty", "--palace", str(env["palace"])])
+    code = _run_empty(["init", str(target), "--empty", "--palace", str(env["palace"])])
 
     assert code == 1
-    assert f"Directory not found: {typo}" in capsys.readouterr().out
-    assert not typo.exists()
+    assert f"Directory not found: {target}" in capsys.readouterr().out
+    assert not (tmp_path / "missing").exists()
     assert not env["palace"].exists()
     assert not env["config_dir"].exists()
 
@@ -239,22 +247,78 @@ def test_empty_honors_backend(env, kg, monkeypatch):
     assert status["backend"] == "sqlite_exact"
 
 
-def test_empty_refuses_a_palace_built_by_another_backend(env, capsys):
+@pytest.mark.parametrize("prior_config", [False, True])
+@pytest.mark.parametrize(
+    "built_with, requested",
+    [
+        ("sqlite_exact", ["--backend", "chroma", "--embedding-model", "embeddinggemma"]),
+        ("chroma", ["--embedding-model", "embeddinggemma"]),
+    ],
+    ids=["other-backend", "other-model"],
+)
+def test_empty_refusal_leaves_the_palace_and_config_json_unchanged(
+    env, capsys, built_with, requested, prior_config
+):
     palace = env["palace"]
-    palace.mkdir()
     from mempalace.palace import get_collection
 
-    get_collection(str(palace), create=True, backend="sqlite_exact")
-    before = _snapshot(palace)
+    get_collection(str(palace), create=True, backend=built_with)
+    config_file = env["config_dir"] / "config.json"
+    if prior_config:
+        env["config_dir"].mkdir(exist_ok=True)
+        config_file.write_text(
+            json.dumps({"palace_path": str(palace), "backend": built_with}), encoding="utf-8"
+        )
+    config_before = config_file.read_bytes() if prior_config else None
+    # Names, not bytes: opening a Chroma palace bumps its SQLite header.
+    before = sorted(os.listdir(palace))
 
     code = _run_empty(
-        ["init", str(env["project"]), "--empty", "--backend", "chroma", "--palace", str(palace)]
+        ["init", str(env["project"]), "--empty", "--palace", str(palace), "--lang", "fr"]
+        + requested
     )
 
     assert code == 1
-    assert "could not create the palace" in capsys.readouterr().err
-    assert _snapshot(palace) == before
-    assert "backend" not in _config_json(env)
+    assert "mempalace: " in capsys.readouterr().err
+    assert sorted(os.listdir(palace)) == before
+    if prior_config:
+        assert config_file.read_bytes() == config_before
+    else:
+        assert not config_file.exists()
+
+
+def test_empty_refuses_a_palace_another_writer_holds(env, capsys):
+    """A held writer lock is a clean refusal, not a traceback."""
+    import subprocess
+
+    palace = str(env["palace"])
+    argv = ["init", str(env["project"]), "--empty", "--backend", "sqlite_exact"]
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from mempalace.palace import mine_palace_lock\n"
+            "with mine_palace_lock(sys.argv[1]):\n"
+            "    print('held', flush=True)\n"
+            "    sys.stdin.read()\n",
+            palace,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        code = _run_empty([*argv, "--palace", palace])
+    finally:
+        holder.communicate(input="", timeout=60)
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "could not create the palace" in err
+    assert "Traceback" not in err
+    assert not (env["config_dir"] / "config.json").exists()
 
 
 def test_empty_keeps_the_drawers_of_an_existing_palace(env):
@@ -296,4 +360,4 @@ def test_init_help_documents_empty(capsys):
     assert _run(["init", "--help"]) == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--empty" in help_text
-    assert "no files written to the project directory" in help_text
+    assert "no project files written to the directory" in help_text

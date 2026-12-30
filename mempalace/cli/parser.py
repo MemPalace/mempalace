@@ -87,7 +87,7 @@ def main():
         action="store_true",
         help=(
             "Create an empty palace without scanning the project: no entity or room "
-            "detection, no files written to the project directory, no mine prompt. "
+            "detection, no project files written to the directory, no mine prompt. "
             "The palace is ready for MCP writes and `mempalace status` right away. "
             "Cannot be combined with --auto-mine."
         ),
