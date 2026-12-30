@@ -24,8 +24,6 @@ from mempalace.backends import (
     get_backend,
 )
 from mempalace.backends.chroma import (
-    _CORRUPT_SUFFIX,
-    _DRIFT_SUFFIX,
     _HNSW_METADATA_STABILITY_ATTEMPTS,
     _HNSW_METADATA_STABILITY_DELAY_SECONDS,
     _HNSW_MISSING_METADATA_DATA_FLOOR,
@@ -392,6 +390,7 @@ def test_chroma_lexical_search_uses_sqlite_fts_not_full_collection_scan(tmp_path
     conn.close()
 
     class _NoScanCollection:
+        id = 1
         name = "mempalace_drawers"
 
         def count(self):
@@ -2233,7 +2232,8 @@ def test_make_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeyp
 
     calls: list[str] = []
 
-    def _spy(path, stale_seconds=300.0):
+    def _spy(path, stale_seconds=300.0, *, require_replay=False):
+        assert require_replay is True
         calls.append(path)
         return []
 
@@ -2264,7 +2264,8 @@ def test_make_client_gates_invalid_metadata_on_first_call(tmp_path, monkeypatch)
         calls.append(path)
         return []
 
-    def _stale(path, stale_seconds=300.0):
+    def _stale(path, stale_seconds=300.0, *, require_replay=False):
+        assert require_replay is True
         return []
 
     monkeypatch.setattr("mempalace.backends.chroma.quarantine_invalid_hnsw_metadata", _invalid)
@@ -2291,7 +2292,8 @@ def test_make_client_quarantines_each_palace_independently(tmp_path, monkeypatch
 
     calls: list[str] = []
 
-    def _spy(path, stale_seconds=300.0):
+    def _spy(path, stale_seconds=300.0, *, require_replay=False):
+        assert require_replay is True
         calls.append(path)
         return []
 
@@ -2308,12 +2310,15 @@ def test_make_client_quarantines_each_palace_independently(tmp_path, monkeypatch
 # ── _client() cold-start gate (#1121, #1132, #1263) ──────────────────────
 
 
-def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch):
-    """The instance ``_client()`` path must run ``quarantine_stale_hnsw``
-    on first open, mirroring the ``make_client()`` static helper. Before
-    PR #1173's wiring was extended here, CLI mining / search / repair /
-    status all skipped the quarantine pass and would SIGSEGV on a stale
-    HNSW segment (#1121, #1132, #1263)."""
+def test_client_refuses_corrupt_segment_with_unknown_replay_on_first_open(tmp_path, monkeypatch):
+    """The cold-open safety pass refuses an unsafe index with unknown replay.
+
+    This fixture has an empty placeholder database, so it cannot establish
+    recovery coverage. Real complete-queue rebuilds are covered by the public
+    fresh-process tests in test_hnsw_recovery_public.py.
+    """
+    from mempalace.backends.chroma import HNSWReplayIncompleteError
+
     now = 1_700_000_000.0
     palace, seg = _make_palace_with_segment(
         tmp_path,
@@ -2321,26 +2326,24 @@ def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch)
         sqlite_mtime=now,
         meta_bytes=_CORRUPT_META,
     )
-
+    before = {p.name: p.read_bytes() for p in seg.iterdir()}
     monkeypatch.setattr(ChromaBackend, "_quarantined_paths", set())
-
+    opened = []
+    monkeypatch.setattr(
+        "mempalace.backends.chroma.chromadb.PersistentClient",
+        lambda **kwargs: opened.append(kwargs),
+    )
     backend = ChromaBackend()
     try:
-        backend._client(str(palace))
+        with pytest.raises(HNSWReplayIncompleteError, match="could not be established"):
+            backend._client(str(palace))
     finally:
         backend.close()
-
-    assert not seg.exists(), "_client() should have quarantined the corrupt segment"
-    quarantined_segments = []
-    for palace_entry in palace.iterdir():
-        is_quarantined = _DRIFT_SUFFIX in palace_entry.name or _CORRUPT_SUFFIX in palace_entry.name
-        if is_quarantined:
-            quarantined_segments.append(palace_entry)
-
-    assert len(quarantined_segments) == 1
-    quarantined_name = quarantined_segments[0].name
-    assert quarantined_name.count(_CORRUPT_SUFFIX) == 1
-    assert _DRIFT_SUFFIX not in quarantined_name
+    assert before == {p.name: p.read_bytes() for p in seg.iterdir()}
+    assert opened == []
+    assert str(palace) not in ChromaBackend._quarantined_paths
+    assert not list(palace.glob("*.corrupt-*"))
+    assert not list(palace.glob("*.drift-*"))
 
 
 def test_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeypatch):
@@ -2355,7 +2358,8 @@ def test_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeypatch)
 
     calls: list[str] = []
 
-    def _spy(path, stale_seconds=300.0):
+    def _spy(path, stale_seconds=300.0, *, require_replay=False):
+        assert require_replay is True
         calls.append(path)
         return []
 
@@ -2390,7 +2394,8 @@ def test_client_rearms_quarantine_on_mtime_change(tmp_path, monkeypatch):
 
     calls: list[str] = []
 
-    def _spy(path, stale_seconds=300.0):
+    def _spy(path, stale_seconds=300.0, *, require_replay=False):
+        assert require_replay is True
         calls.append(path)
         return []
 
@@ -2949,10 +2954,10 @@ def test_chroma_backend_preflights_metadata_before_persistent_client(tmp_path, m
     backend._client(str(palace))
 
     assert calls == [
-        ("collection_type", str(palace)),
-        ("blob", str(palace)),
         ("invalid", str(palace)),
         ("stale", str(palace)),
+        ("collection_type", str(palace)),
+        ("blob", str(palace)),
     ]
 
 
@@ -2997,14 +3002,14 @@ def test_chroma_backend_quarantine_rearms_on_mtime_refresh(tmp_path, monkeypatch
     backend._client(str(palace))
 
     assert calls == [
-        ("collection_type", str(palace)),
-        ("blob", str(palace)),
         ("invalid", str(palace)),
         ("stale", str(palace)),
         ("collection_type", str(palace)),
         ("blob", str(palace)),
         ("invalid", str(palace)),
         ("stale", str(palace)),
+        ("collection_type", str(palace)),
+        ("blob", str(palace)),
     ]
 
 
@@ -3047,14 +3052,14 @@ def test_chroma_backend_requarantines_after_inode_replacement(tmp_path, monkeypa
     backend._client(str(palace))
 
     assert calls == [
-        ("collection_type", str(palace)),
-        ("blob", str(palace)),
         ("invalid", str(palace)),
         ("stale", str(palace)),
         ("collection_type", str(palace)),
         ("blob", str(palace)),
         ("invalid", str(palace)),
         ("stale", str(palace)),
+        ("collection_type", str(palace)),
+        ("blob", str(palace)),
     ]
 
 

@@ -214,12 +214,13 @@ def _legacy_repair_after_prompt(palace_path, collection_name, args):
     from ..backends.chroma import ChromaBackend
     from ..migrate import confirm_destructive_action
     from ..palace import MineAlreadyRunning, mine_palace_lock
-    from ..repair import index_read_recovery_guidance
+    from ..repair import index_read_recovery_guidance, preflight_legacy_index_open
 
     if not confirm_destructive_action("Repair", palace_path, assume_yes=False):
         return None
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
             backend = ChromaBackend()
             try:
                 try:
@@ -324,6 +325,7 @@ def _cmd_regular_repair(args):
         _preview_legacy_repair,
         index_read_recovery_guidance,
         maybe_repair_poisoned_max_seq_id_before_rebuild,
+        preflight_legacy_index_open,
         print_sqlite_integrity_abort,
         resolve_repair_preflight_errors,
         sqlite_integrity_errors,
@@ -480,8 +482,6 @@ def _cmd_regular_repair(args):
             sys.exit(1)
         return
 
-    backend = ChromaBackend()
-
     # Hold this palace's mine lease across extraction, backup, and rebuild.
     # Those steps take minutes on a large palace and used to run unlocked, so
     # a hook miner starting in that window won the lock and the rebuild then
@@ -494,6 +494,8 @@ def _cmd_regular_repair(args):
     assume_yes = bool(getattr(args, "yes", False))
     try:
         with mine_palace_lock(palace_path):
+            preflight_legacy_index_open(palace_path, collection_name)
+            backend = ChromaBackend()
             # Try to read existing drawers
             try:
                 col = backend.get_collection(palace_path, collection_name)

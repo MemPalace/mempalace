@@ -47,9 +47,9 @@ def _print_search_results_bm25_only(
     hits = result.get("results", [])
 
     print(
-        "\n  NOTICE: vector search disabled — HNSW index has diverged from SQLite.\n"
-        "          Showing BM25-only results. Run `mempalace repair` to restore "
-        "vector search.\n"
+        "\n  NOTICE: vector search disabled — HNSW index is damaged or has diverged from SQLite.\n"
+        "          Showing BM25-only results. To restore vector search, run\n"
+        f"          `{REBUILD_FROM_SQLITE_COMMAND}`.\n"
     )
     if _has_distance_cutoff(max_distance):
         print("  NOTICE: --max-distance is ignored: BM25-only results have no vector distance.\n")

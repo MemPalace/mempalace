@@ -60,7 +60,8 @@ mempalace mine <dir> --wing myapp
 |--------|---------|-------------|
 | `<dir>` | — | Directory to mine |
 | `--mode` | `projects` | `projects` for code/docs, `convos` for chat exports |
-| `--wing` | directory name | Wing name override |
+| `--wing` | directory name | Wing name override. Without it, a conversation file already filed in another wing stays there |
+| `--keep-wing` | — | With `--mode convos --wing`: only new files go to that wing; files already filed elsewhere are updated where they are instead of filed a second time |
 | `--agent` | `mempalace` | Agent name tag |
 | `--limit` | `0` (all) | Max files to process |
 | `--dry-run` | — | Preview without filing |

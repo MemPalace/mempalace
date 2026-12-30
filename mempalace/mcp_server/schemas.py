@@ -548,7 +548,10 @@ TOOLS = {
                 },
                 "wing": {
                     "type": "string",
-                    "description": "Target wing (default: source directory name).",
+                    "description": (
+                        "Target wing (default: source directory name; a conversation "
+                        "file already filed in another wing stays there)."
+                    ),
                 },
                 "agent": {
                     "type": "string",
@@ -586,6 +589,15 @@ TOOLS = {
                         "Also mine Claude Code subagent transcripts (subagents/ dirs), "
                         "matching CLI --include-subagents. Convos mode only; ignored by "
                         "other modes. Default: false."
+                    ),
+                },
+                "keep_wing": {
+                    "type": "boolean",
+                    "x-mempalace-strict": True,
+                    "description": (
+                        "Use wing only for conversation files not filed yet, matching CLI "
+                        "--keep-wing; files already in another wing are updated there. "
+                        "Convos mode only. Default: false."
                     ),
                 },
             },
