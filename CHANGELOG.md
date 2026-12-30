@@ -11,15 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **`mempalace init <dir> --empty` creates an empty palace without touching the project.**
-  It skips entity and room detection and the mine prompt, and writes nothing
-  into `<dir>`: no `mempalace.yaml`, no `entities.json`, no `.gitignore`
-  entry, and an existing `mempalace.yaml` stays as it is. It still refuses a
-  directory that does not exist, applies `--palace`, `--lang`,
+  It skips entity and room detection and the mine prompt, and writes no
+  project files into `<dir>`: no `mempalace.yaml`, no `entities.json`, no
+  `.gitignore` entry, and an existing `mempalace.yaml` stays as it is (a
+  palace you put inside `<dir>` with `--palace` still lives there). It still
+  refuses a path that is not a directory, applies `--palace`, `--lang`,
   `--embedding-model` and `--backend`, and creates the drawer collection
   through the selected backend, so `mempalace status`, `mempalace_status` and
-  `mempalace_search` answer with an empty palace instead of an error. An
-  existing palace is opened, never cleared. For teams whose agents write
-  memories through MCP and whose code should not be mined.
+  `mempalace_search` answer with an empty palace instead of an error (search
+  still needs the embedding model, which is downloaded on first use). A
+  palace that refuses the requested backend or model leaves `config.json`
+  unchanged. An existing palace is opened, never cleared. For teams whose
+  agents write memories through MCP and whose code should not be mined.
   ([#557](https://github.com/MemPalace/mempalace/issues/557))
 
 ## [3.13.0] — 2026-12-19
