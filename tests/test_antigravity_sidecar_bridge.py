@@ -227,6 +227,29 @@ def test_older_hub_without_search_lexical_uses_union_without_local_fallback(
     ) in hub.calls
 
 
+@pytest.mark.parametrize("supports_lexical", [False, True])
+def test_e5_sidecar_only_forwards_lexical_to_an_incompatible_hub(
+    tmp_path, monkeypatch, supports_lexical
+):
+    mod = _load_bridge("test_agy_bridge_e5_lexical")
+    monkeypatch.setattr(mod, "_palace_path", lambda: str(tmp_path / "palace"))
+    (tmp_path / "config.json").write_text('{"embedding_model": "e5-small"}')
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    hub = _FakeHub(
+        {"mempalace_search": {"results": []}},
+        capabilities=["search_lexical"] if supports_lexical else [],
+    )
+
+    res = mod._search_via_hub(hub, query="test", limit=5, wing=None, room=None, strategy="lexical")
+
+    if supports_lexical:
+        assert res["strategy"] == "lexical"
+        assert hub.calls[0][1]["candidate_strategy"] == "lexical"
+    else:
+        assert res is None
+        assert hub.calls == []
+
+
 def test_hub_transport_error_falls_back_to_local(tmp_path, monkeypatch) -> None:
     """When the hub dies mid-session, bridge falls back cleanly to local handlers."""
     mod = _load_bridge("test_agy_bridge_fallback")

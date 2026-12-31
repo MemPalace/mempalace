@@ -4,7 +4,7 @@ Returns a ChromaDB-compatible embedding function — either a local ONNX model
 bound to a user-selected ONNX Runtime execution provider, or an
 OpenAI-compatible HTTP ``/v1/embeddings`` endpoint.
 
-Three embedding-model options are available, selected via
+Embedding-model options are selected via
 ``MEMPALACE_EMBEDDING_MODEL`` or ``embedding_model`` in
 ``~/.mempalace/config.json``:
 
@@ -21,6 +21,15 @@ Three embedding-model options are available, selected via
   or ``embeddinggemma_batch_size`` in ``config.json`` for palaces whose
   drawers are long enough that the default sub-batch exceeds available
   memory.
+* ``e5-small`` - ``intfloat/multilingual-e5-small`` (fp32), 384-dim,
+  multilingual, with an approximately 470 MB model download.
+  Same rebuild-index caveat when switching an existing palace.
+* ``generic-onnx`` - any HuggingFace-hosted ONNX encoder, fully
+  config-driven: repo, ONNX file, pooling, prefixes and the
+  persisted EF name come from ``embedding_onnx_*`` settings in
+  ``config.json`` (each overridable via the matching
+  ``MEMPALACE_EMBEDDING_ONNX_*`` env var). See
+  :mod:`mempalace.generic_onnx_embedding`.
 * ``openai-compat`` — embeddings served by any OpenAI-compatible
   ``/v1/embeddings`` endpoint (LM Studio, llama.cpp, vLLM, Ollama's OpenAI
   shim, or a self-hosted server) instead of a local ONNX model. Useful for
@@ -53,7 +62,9 @@ than CPU, so both ``auto`` and an explicit ``coreml`` resolve to CPU for it.
 The same applies to an accelerator that runs but computes the model wrongly:
 ``embeddinggemma`` on CoreML returns NaN or all-zero vectors without raising,
 so ``auto`` never selects CoreML for it and an explicitly requested one is
-rejected by a witness embedding at load time.
+rejected by a witness embedding at load time. ``generic-onnx`` and ``e5-small``
+can fail on batches under CoreML, so ``auto`` never selects it for them either;
+an explicit ``coreml`` is used as requested.
 """
 
 from __future__ import annotations
@@ -165,8 +176,17 @@ _UNSUPPORTED_MODEL_PROVIDERS = {
 # (7.9 vs 16.0 docs/s on an M4 Max), so nothing is lost by skipping it.
 # An explicit embedding_device=coreml is still honoured — the witness probe in
 # EmbeddinggemmaONNX._lazy_load catches it and falls back to CPU.
+#
+# generic-onnx and its e5-small preset × CoreML: with multilingual-e5-small and
+# multilingual-e5-base, every call with more than one text raised ``Unable to
+# compute the prediction using a neural network model`` (onnxruntime 1.23.2,
+# macOS 15.8, x86_64). Single texts work, so opening a palace looks fine and the
+# first mine fails. CoreML was also slower than CPU for single texts there.
+# An explicit embedding_device=coreml is still honoured, with no CPU fallback.
 _AUTO_PROVIDER_DENYLIST = {
     "embeddinggemma": {"CoreMLExecutionProvider"},
+    "generic-onnx": {"CoreMLExecutionProvider"},
+    "e5-small": {"CoreMLExecutionProvider"},
 }
 
 # Providers whose InferenceSession must not take two ``run()`` calls at once.
@@ -1195,7 +1215,7 @@ class OpenAICompatEmbeddingFunction:
 
 
 _KNOWN_EMBEDDING_MODELS = frozenset(
-    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat"}
+    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat", "e5-small", "generic-onnx"}
 )
 # Families whose near misses refuse instead of falling back to MiniLM: each
 # entry is (prefix, suggested names). A name is a near miss of a family when it
@@ -1470,9 +1490,11 @@ def _normalize_stored_model_name(name) -> str:
     here.
     """
     stored = str(name or "").strip().lower()
-    if stored.startswith("embeddinggemma2:"):
+    # Generic vector-space digests must never fall through to legacy MiniLM.
+    if stored.startswith(("embeddinggemma2:", "generic-onnx:")):
         return stored
-    if stored in _KNOWN_EMBEDDING_MODELS and stored != "embeddinggemma2":
+    # A bare E5 label predates the pinned identity and cannot prove E5 vectors.
+    if stored in _KNOWN_EMBEDDING_MODELS and stored not in ("embeddinggemma2", "e5-small"):
         return stored
     return "minilm"
 
@@ -1651,6 +1673,12 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
                 intra_op_num_threads=threads,
                 batch_size=_resolve_embeddinggemma_batch_size(),
             )
+        elif model in ("e5-small", "generic-onnx"):
+            from .generic_onnx_embedding import build_generic_onnx_ef
+
+            ef = build_generic_onnx_ef(
+                model, preferred_providers=providers, intra_op_num_threads=threads
+            )
         else:
             # minilm, and every unrecognized value (see _resolve_embedding_model).
             ef_cls = _build_ef_class()
@@ -1715,6 +1743,8 @@ def current_model_name(model: Optional[str] = None) -> str:
     This is the configured ``embedding_model`` (``"minilm"`` /
     ``"embeddinggemma"`` / ...), not the embedding function's internal
     ``name()`` (which is spoofed to ``"default"`` for ChromaDB compatibility).
+    Generic ONNX and the E5 preset return the cached EF's vector-space identity
+    without loading weights.
     Unrecognized names resolve to ``"minilm"``, the model that embeds them,
     and near misses raise :class:`UnknownEmbeddingModelError`.
     """
@@ -1724,7 +1754,8 @@ def current_model_name(model: Optional[str] = None) -> str:
         name = MempalaceConfig().embedding_model  # already resolved
     else:
         name = _resolve_embedding_model(model)
-    if name == "embeddinggemma2":
+    if name in ("embeddinggemma2", "generic-onnx", "e5-small"):
+        # Identity belongs to the cached EF snapshot, not freshly read config.
         return get_embedding_function(model=name).identity
     return name
 

@@ -29,6 +29,18 @@ reciprocal_rank_fusion = search_benchmark.reciprocal_rank_fusion
 run_benchmark = search_benchmark.run_benchmark
 
 
+def test_live_hub_search_skips_incompatible_e5_hub(tmp_path, monkeypatch):
+    from mempalace.hub_client import HubClient
+
+    (tmp_path / "config.json").write_text('{"embedding_model": "e5-small"}')
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(tmp_path))
+    palace = str(tmp_path / "palace")
+    hub = HubClient(palace, {"port": 8765, "search_config_fingerprint": "legacy-e5"})
+    monkeypatch.setattr(HubClient, "discover", classmethod(lambda cls, _path: hub))
+
+    assert search_benchmark._live_hub_search(palace) is None
+
+
 def test_load_benchmark_cases_validates_and_preserves_private_labels(tmp_path):
     dataset = tmp_path / "private-search.jsonl"
     dataset.write_text(

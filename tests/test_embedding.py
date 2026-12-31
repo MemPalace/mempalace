@@ -102,7 +102,10 @@ def test_embeddinggemma_near_miss_raises_instead_of_falling_back(monkeypatch, ca
     message = str(excinfo.value)
     assert repr(model.strip().lower()) in message
     assert "did you mean 'embeddinggemma' or 'embeddinggemma2'?" in message
-    assert "Valid values: embeddinggemma, embeddinggemma2, minilm, openai-compat" in message
+    assert (
+        "Valid values: e5-small, embeddinggemma, embeddinggemma2, generic-onnx, minilm, openai-compat"
+        in message
+    )
     assert isinstance(excinfo.value, ValueError)
     assert not _FakeMiniLM.built
     assert not _fallback_warnings(caplog)
@@ -124,7 +127,10 @@ def test_openai_compat_near_miss_raises_instead_of_falling_back(monkeypatch, cap
     assert repr(model.strip().lower()) in message
     assert "did you mean 'openai-compat'?" in message
     assert "embeddinggemma' or" not in message
-    assert "Valid values: embeddinggemma, embeddinggemma2, minilm, openai-compat" in message
+    assert (
+        "Valid values: e5-small, embeddinggemma, embeddinggemma2, generic-onnx, minilm, openai-compat"
+        in message
+    )
     assert "Not falling back to 'minilm'" in message
     assert not _FakeMiniLM.built
     assert not _fallback_warnings(caplog)
@@ -393,6 +399,40 @@ def test_auto_skips_coreml_for_embeddinggemma(monkeypatch):
         ["CPUExecutionProvider"],
         "cpu",
     )
+
+
+@pytest.mark.parametrize("model", ["generic-onnx", "e5-small"])
+def test_coreml_for_generic_onnx_is_explicit_only(monkeypatch, model):
+    """CoreML fails on batches for these encoders, so auto must not pick it.
+
+    CUDA stays preferred, and an explicit coreml request is still honoured.
+    """
+    available = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: available)
+    assert embedding._resolve_providers("auto", model) == (["CPUExecutionProvider"], "cpu")
+    assert embedding._resolve_providers("coreml", model) == (available, "coreml")
+
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers", lambda: ["CUDAExecutionProvider", *available]
+    )
+    assert embedding._resolve_providers("auto", model) == (
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        "cuda",
+    )
+
+
+@pytest.mark.parametrize("model", ["generic-onnx", "e5-small"])
+def test_generic_onnx_embedder_is_built_without_coreml_on_auto(monkeypatch, model):
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_ONNX_REPO", "example/encoder")
+    monkeypatch.setattr(embedding, "_EF_CACHE", {})
+    monkeypatch.setattr(
+        "onnxruntime.get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    ef = embedding.get_embedding_function(device="auto", model=model)
+
+    assert ef._providers == ["CPUExecutionProvider"]
 
 
 @pytest.mark.parametrize("model", ["minilm", None])
