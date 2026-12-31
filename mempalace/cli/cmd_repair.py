@@ -63,8 +63,10 @@ def cmd_repair_status(args):
     if not _maintenance_requires_chroma(palace_path, "repair-status"):
         raise SystemExit(2)
     from ..repair import status as repair_status
+    from .status_counts import warn_on_count_drop
 
     repair_status(palace_path=palace_path)
+    warn_on_count_drop(palace_path)
 
 
 def cmd_integrity_check(args):
