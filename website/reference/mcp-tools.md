@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-Detailed parameter schemas for all 47 MCP tools.
+Detailed parameter schemas for all 48 MCP tools.
 
 ## Palace — Read Tools
 
@@ -377,6 +377,47 @@ Chronological timeline of facts.
 | `entity` | string | No | Entity to get timeline for (omit for full timeline) |
 
 **Returns:** `{ entity, timeline: [{ subject, predicate, object, valid_from, valid_to, current }], count }`
+
+---
+
+### `mempalace_kg_diff`
+
+See what changed across the graph since a previous session. Pass a date or the
+`timestamp` of an entry returned by `mempalace_diary_read`.
+
+```json
+{"since": "2026-04-15T17:40:21.482601+00:00", "limit": 20}
+```
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `since` | string | **Yes** | Inclusive UTC start. A diary timestamp rounds down to the whole second so same-second changes can repeat. |
+| `before` | string | No | Exclusive UTC end. Defaults to the start of the next second, including changes in the current second. |
+| `limit` | integer | No | Changes per page across all three groups (1–100, default 100) |
+| `offset` | integer | No | Changes to skip (default 0) |
+
+Both bounds accept `YYYY-MM-DD` (midnight UTC) or `YYYY-MM-DDTHH:MM:SSZ`.
+Use an explicit `before` to include scheduled changes. Each change gives the
+UTC second `at`, subject, predicate, and the basis for its time.
+
+- `added` gives the object, triple ID and `valid_from`. An undated start uses
+  `extracted_at` only if the fact was still valid then.
+- `invalidated` gives the old object, triple ID and `valid_to`. A date-only
+  end takes effect at `23:59:59Z`, matching KG point-in-time queries. This
+  also applies when `kg_invalidate` defaults to today's date.
+- `updated` gives both objects and triple IDs. A `shared_boundary` means
+  exactly one value ended and a different value began for the same subject
+  and predicate at the same explicit UTC timestamp. Separate calls can
+  produce this pattern. Ambiguous groups stay in the first two lists.
+
+The graph records validity intervals. Backdated facts appear at their
+effective dates. Metadata edits and the original write order cannot be
+recovered. Entity names reflect their current spelling.
+
+Pagination orders changes by time, then triple ID (the new ID for an update)
+before splitting each page into groups. While `has_more` is true, reuse the
+returned `since` and `before` and increase `offset` by `count`. Each request
+reads a fresh snapshot, so concurrent edits can shift later pages.
 
 ---
 
