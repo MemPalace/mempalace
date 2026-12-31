@@ -584,13 +584,14 @@ def tool_add_drawer(
                 documents=[content],
                 metadatas=[{**base_meta, "chunk_index": 0}],
             )
+            # The write can land even if the readback below fails.
+            _invalidate_drawer_caches()
             inserted = col.get(ids=[drawer_id], include=[])
             if not _get_result_ids(inserted):
                 raise RuntimeError(
                     "Drawer write was acknowledged but the new ID is not readable. "
                     "The palace index may be stale; run reconnect or repair."
                 )
-            _invalidate_overview_caches()
             logger.info(f"Filed drawer: {drawer_id} -> {wing}/{room}")
             outcome = {
                 "success": True,
@@ -619,6 +620,7 @@ def tool_add_drawer(
             )
         assert_no_collisions(list(zip(chunk_ids, chunk_metas)), col)
         col.upsert(ids=chunk_ids, documents=chunk_docs, metadatas=chunk_metas)
+        _invalidate_drawer_caches()
         # Probe the LAST chunk id, not the first — its presence confirms
         # the whole batch landed, not just the leading row.
         inserted = col.get(ids=[chunk_ids[-1]], include=[])
@@ -627,7 +629,6 @@ def tool_add_drawer(
                 "Drawer write was acknowledged but the new ID is not readable. "
                 "The palace index may be stale; run reconnect or repair."
             )
-        _invalidate_overview_caches()
         logger.info(f"Filed drawer: {drawer_id} -> {wing}/{room} ({len(chunk_ids)} chunks)")
         outcome = {
             "success": True,
@@ -665,7 +666,7 @@ def _delete_record(col, drawer_id: str, record, *, bulk: bool = False):
     _wal_log("delete_drawer", details)
 
     col.delete(ids=record["ids"])
-    _invalidate_overview_caches()
+    _invalidate_drawer_caches()
 
     from ..palace import drawers_removed
 
@@ -1055,7 +1056,7 @@ def tool_mine(
         return payload
     finally:
         if not dry_run:
-            _invalidate_overview_caches()
+            _invalidate_drawer_caches()
             _return_freed_heap_to_os()
 
 
@@ -1202,7 +1203,7 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
     )
     try:
         col.delete(where=where)
-        _invalidate_overview_caches()
+        _invalidate_drawer_caches()
         purged = drawers_removed(
             _config.palace_path,
             aaak_source=source_file,
@@ -1265,7 +1266,7 @@ def tool_sync(project_dir: str = None, wing: str = None, apply: bool = False):
             return {"success": False, "error": f"sync failed: {exc}"}
     finally:
         if apply:
-            _invalidate_overview_caches()
+            _invalidate_drawer_caches()
 
 
 def _with_source_bytes(payload: dict) -> dict:
@@ -1751,11 +1752,13 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
             )
 
             col.upsert(ids=chunk_ids, documents=chunk_docs, metadatas=chunk_metas)
+            _invalidate_drawer_caches()
 
             keep_ids = set(chunk_ids)
             stale_ids = [old_id for old_id in record["ids"] if old_id not in keep_ids]
             if stale_ids:
                 col.delete(ids=stale_ids)
+                _invalidate_drawer_caches()
 
             outcome["chunks"] = len(chunk_ids)
             outcome["chunk_ids"] = chunk_ids
@@ -1767,6 +1770,7 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
             update_kwargs["metadatas"] = [new_meta]
 
             col.update(**update_kwargs)
+            _invalidate_drawer_caches()
             logger.info("Updated drawer: %s", drawer_id)
 
         # A closet quotes the source file, not the stored drawer, so it only
@@ -1782,7 +1786,6 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                 aaak_ids=[drawer_id, *record["ids"]],
                 closet_sources=[source_file] if source_file else (),
             ).get("closets_deleted", 0)
-        _invalidate_overview_caches()
         if revision_id:
             outcome["revision_id"] = revision_id
         _wal_result("update_drawer", outcome)

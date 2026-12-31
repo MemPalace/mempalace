@@ -69,6 +69,7 @@ _graph_cache_lock = threading.Lock()
 _graph_cache_nodes = None
 _graph_cache_edges = None
 _graph_cache_time = 0.0
+_graph_cache_generation = 0
 _GRAPH_CACHE_TTL = 60.0  # seconds — graph changes less often than metadata
 
 
@@ -177,12 +178,26 @@ def _nodes_edges_from_grouped_rows(rows):
 
 
 def invalidate_graph_cache():
-    """Clear the graph cache. Called from mcp_server.py on writes."""
-    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time
+    """Clear the room graph and keep in-flight scans from repopulating the cache."""
+    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time, _graph_cache_generation
     with _graph_cache_lock:
+        _graph_cache_generation += 1
         _graph_cache_nodes = None
         _graph_cache_edges = None
         _graph_cache_time = 0.0
+
+
+def _cache_graph(generation: int, nodes: dict, edges: list) -> None:
+    """Keep a non-empty snapshot only if no write invalidated it during the scan."""
+    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time
+    if not nodes:
+        return
+    with _graph_cache_lock:
+        if generation != _graph_cache_generation:
+            return
+        _graph_cache_nodes = nodes
+        _graph_cache_edges = edges
+        _graph_cache_time = time.time()
 
 
 class GraphUnavailable(RuntimeError):
@@ -252,26 +267,23 @@ def build_graph(col=None, config=None):
         nodes: dict of {room: {wings: set, halls: set, count: int}}
         edges: list of {room, wing_a, wing_b, hall} — one per tunnel crossing
     """
-    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time
     now = time.time()
     # NOTE: warm cache ignores col/config args — intentional for the MCP server's
     # single-palace use case. Callers switching collections must invalidate first.
     with _graph_cache_lock:
         if _graph_cache_nodes is not None and (now - _graph_cache_time) < _GRAPH_CACHE_TTL:
             return _graph_cache_nodes, _graph_cache_edges
+        # Scan outside the lock. A concurrent write must be able to invalidate
+        # the graph without waiting for a full metadata read.
+        generation = _graph_cache_generation
 
     # Only when the caller did not pass a collection: MCP tools. Tests that
     # inject ``col=`` keep the client paging path against that collection.
     if col is None:
         sqlite_graph = _try_sqlite_nodes_edges(config)
         if sqlite_graph is not None:
-            nodes, edges = sqlite_graph
-            if nodes:
-                with _graph_cache_lock:
-                    _graph_cache_nodes = nodes
-                    _graph_cache_edges = edges
-                    _graph_cache_time = time.time()
-            return nodes, edges
+            _cache_graph(generation, *sqlite_graph)
+            return sqlite_graph
         col = _get_collection(config)
     if not col:
         return {}, []
@@ -330,14 +342,7 @@ def build_graph(col=None, config=None):
             "dates": sorted(data["dates"])[-5:] if data["dates"] else [],
         }
 
-    # Only cache non-empty graphs so new data is picked up immediately
-    # when the palace is first populated.
-    if nodes:
-        with _graph_cache_lock:
-            _graph_cache_nodes = nodes
-            _graph_cache_edges = edges
-            _graph_cache_time = time.time()
-
+    _cache_graph(generation, nodes, edges)
     return nodes, edges
 
 

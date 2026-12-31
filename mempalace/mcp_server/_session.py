@@ -730,6 +730,16 @@ def _invalidate_overview_caches():
     _graph_rows_cache = None
 
 
+def _invalidate_drawer_caches():
+    """Discard drawer summaries and the room graph after writes or reconnect."""
+    from ..palace_graph import invalidate_graph_cache
+
+    # Opening a collection for a read can clear the overview caches too.
+    # Keep that path from evicting an unchanged traversal graph.
+    _invalidate_overview_caches()
+    invalidate_graph_cache()
+
+
 def _palace_db_fingerprint():
     """Stats of the Chroma database and its WAL, or None when unavailable.
 
