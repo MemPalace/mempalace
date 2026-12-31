@@ -425,6 +425,9 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
             continue
         if not isinstance(entry, dict):
             continue
+        if entry.get("type") == "attachment":
+            prompt = _queued_user_prompt(entry.get("attachment"))
+            entry = {**entry, "type": "user", "message": {"content": prompt}}
         msg_type = entry.get("type", "")
         # system, summary and other entries carry session bookkeeping and UI
         # chrome rather than conversation, so skipping them is not recorded.
@@ -485,6 +488,24 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
     if len(messages) >= 2:
         return _messages_to_transcript(messages)
     return None
+
+
+def _queued_user_prompt(attachment):
+    """The content of a prompt that Claude picked up while working, or None.
+
+    Claude Code writes it as a ``queued_command`` attachment, not as a ``user``
+    entry. Task notifications and messages from other agents or the host app
+    arrive the same way, but are not the user's words.
+    """
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return None
+    if attachment.get("commandMode") != "prompt" or attachment.get("isMeta"):
+        return None
+    # Older versions of Claude Code write no origin.
+    origin = attachment.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") != "human":
+        return None
+    return attachment.get("prompt")
 
 
 def _try_codex_jsonl(content: str) -> Optional[str]:
