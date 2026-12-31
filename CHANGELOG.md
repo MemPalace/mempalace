@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Entity tunnels can now be switched off: set `entity_tunnels: false` in
+  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
+  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
+  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
+  (#2950)
 - **`mempalace init <dir> --empty` creates an empty palace without scaffolding the project.**
   It skips entity and room detection and the mine prompt, and writes no
   `mempalace.yaml`, no `entities.json` and no `.gitignore` entry into

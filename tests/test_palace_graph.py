@@ -254,6 +254,33 @@ class TestTraverse:
         assert len(result) == 1
         assert result[0]["room"] == "auth"
 
+    def test_traverse_finishes_the_last_returned_hop_without_expanding_it(self, monkeypatch):
+        class Rooms(dict):
+            scans = 0
+
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        def room(*wings, count=1):
+            return {"wings": list(wings), "count": count, "halls": []}
+
+        nodes = Rooms(start=room("root"), left=room("root", "a"), right=room("root", "b"))
+        nodes.update({f"room-{i}": room("a") for i in range(50)})
+        # The left branch fills the result limit, but the right branch has
+        # the highest-count room at the same distance.
+        nodes["popular"] = room("b", "c", count=10)
+        nodes["far"] = room("c", count=100)
+        monkeypatch.setitem(traverse.__globals__, "build_graph", lambda *_: (nodes, []))
+
+        result = traverse("start", max_hops=3)
+
+        assert len(result) == 50
+        assert [r["room"] for r in result[:4]] == ["start", "left", "right", "popular"]
+        assert result[3]["connected_via"] == ["b"]
+        assert result[-1]["room"] == "room-45"
+        assert nodes.scans <= 3  # Only start, left, and right need expansion.
+
 
 # --- find_tunnels ---
 
