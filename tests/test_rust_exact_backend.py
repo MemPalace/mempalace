@@ -426,7 +426,8 @@ def test_native_index_is_shared_across_fresh_wrappers(native_backend, monkeypatc
     writer.add(ids=["b"], documents=["beta"], embeddings=[[0.0, 1.0]])
     assert search() == [["a", "b"]]
     refreshed_loads = len(loads)
-    assert refreshed_loads > cold_loads
+    assert refreshed_loads == cold_loads, "1-row add should sync incrementally without full reload"
+    assert backend.exact_cache_stats(palace.local_path)["incremental_syncs"] >= 1
     assert search() == [["a", "b"]]
     assert len(loads) == refreshed_loads, "warm wrapper unexpectedly reloaded after mutation"
 
@@ -518,6 +519,12 @@ def test_exact_status_counts_shared_storage_once_and_tracks_invalidation(native_
         "vector_bytes": 8,
     }
     col.delete(ids=["a"])
+    assert col.query(query_embeddings=[[1, 0]]).ids == [[]]
+    assert status()["vector_bytes"] == 0
+    col.add(ids=["b"], documents=["b"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+    assert col.query(query_embeddings=[[1, 0]]).ids == [["b"]]
+    assert status()["vector_bytes"] == 8
+    backend.close_palace(palace)
     assert status()["vector_bytes"] == 0
 
 
@@ -592,7 +599,7 @@ def test_shared_view_outlives_writes_and_close(native_backend):
     assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["a"]]
     old = np.asarray(col._native_index)[:, :1]
     col.update(ids=["a"], embeddings=[[0, 1]], metadatas=[{"room": "s"}])
-    assert col._native_index is None
+    assert col._native_index is not None
     assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [[]]
     assert col.query(query_embeddings=[[0, 1]]).distances == [[0.0]]
     new = np.asarray(col._native_index)
@@ -657,7 +664,13 @@ def test_large_matrix_slice_keeps_native_pages_alive(native_backend):
     del matrix
     col.update(ids=[str(count - 1)], embeddings=[first])
     assert col.query(query_embeddings=[last], n_results=1).distances == [[1.0]]
-    assert not np.shares_memory(tail, np.asarray(col._native_index))
+    # A 1-row update keeps the immutable base shared with a delta segment while
+    # leaving the caller's slice of the original base matrix untouched.
+    assert col._native_index.has_delta() is True
+    np.testing.assert_array_equal(tail, last)
+    compacted = col._native_index.compact()
+    assert not np.shares_memory(tail, np.asarray(compacted))
+    del compacted
     backend.close_palace(palace)
     gc.collect()
     np.testing.assert_array_equal(tail, last)
