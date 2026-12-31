@@ -140,3 +140,29 @@ def test_hold_script_ignores_a_planted_sqlite3_module(tmp_path):
             _out, err = proc.communicate(timeout=10)
     assert "HIJACKED" not in err
     assert first in {"ready", "busy", "idle", "failed"}, (first, err)
+
+
+def test_start_holder_passes_pythonsafepath_env(monkeypatch, tmp_path):
+    """_start_holder sets PYTHONSAFEPATH=1 in the lock-holder child environment."""
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    captured = {}
+
+    class _FakeProc:
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return _FakeProc()
+
+    monkeypatch.setattr(_inproc_sqlite.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(_inproc_sqlite, "_read_holder_line", lambda proc: "failed")
+    assert _inproc_sqlite._start_holder(str(tmp_path / "x.sqlite3"), (0, 0)) is None
+    assert captured["env"]["PYTHONSAFEPATH"] == "1"

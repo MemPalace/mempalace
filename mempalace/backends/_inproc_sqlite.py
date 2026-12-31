@@ -74,6 +74,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+from .._proc import safe_child_env
 from ..config import connect_sqlite_read
 
 logger = logging.getLogger(__name__)
@@ -456,6 +457,7 @@ def _start_holder(db_path: str, ident: tuple[int, int]) -> Optional[_Holder]:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=safe_child_env(),
             text=True,
         )
     except OSError:
