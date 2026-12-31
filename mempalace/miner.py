@@ -22,6 +22,7 @@ from typing import Optional
 
 from . import paths
 from ._env import env_str, parse_number
+from .collision_scan import CollisionError
 from .entity_detector import (
     _apply_known_systems_prepass,
     _entity_blocklist,
@@ -585,6 +586,53 @@ def _is_dedicated_python_environment(dir_path: Path) -> bool:
         return False
 
 
+def _has_pyvenv_home(dir_path: Path) -> bool:
+    """Recognize configuration, not an inert file with the same name.
+
+    A nonempty ``home`` setting is configuration evidence, not enough alone
+    to distinguish an installed environment from a template. Do not
+    require that path to exist on this machine: copied environments and
+    Windows paths inspected on POSIX still need the same classification.
+    Unreadable, undecodable and symlinked markers provide no evidence.
+    """
+    marker = dir_path / "pyvenv.cfg"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return False
+        with marker.open(encoding="utf-8-sig") as config:
+            for line in config:
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "home" and value.strip() and "\x00" not in value:
+                    return True
+    except (OSError, UnicodeError):
+        pass
+    return False
+
+
+def _has_pyvenv_layout(dir_path: Path) -> bool:
+    """Require interpreter and package-directory evidence beside the config.
+
+    Inspect names/types only; never run an interpreter. An incomplete or
+    template-only tree stays visible rather than hiding possible source.
+    """
+    interpreters = (
+        dir_path / "bin" / "python",
+        dir_path / "bin" / "python3",
+        dir_path / "bin" / "pypy",
+        dir_path / "bin" / "pypy3",
+        dir_path / "Scripts" / "python.exe",
+    )
+    if not any(interpreter.is_file() for interpreter in interpreters):
+        return False
+    if (dir_path / "Lib" / "site-packages").is_dir():
+        return True
+    return any(
+        site_packages.is_dir()
+        for lib in ("lib", "lib64")
+        for site_packages in (dir_path / lib).glob("python*/site-packages")
+    )
+
+
 def _is_python_environment(dir_path: Path) -> bool:
     """True for a virtualenv (``pyvenv.cfg``) or conda env (``conda-meta/``).
 
@@ -600,7 +648,9 @@ def _is_python_environment(dir_path: Path) -> bool:
     returning False, and an uncaught error would abort the whole scan.
     """
     try:
-        if (dir_path / "pyvenv.cfg").is_file() or (dir_path / "conda-meta").is_dir():
+        if (dir_path / "conda-meta").is_dir():
+            return True
+        if _has_pyvenv_home(dir_path) and _has_pyvenv_layout(dir_path):
             return True
         return _is_legacy_virtualenv(dir_path)
     except OSError:
@@ -1882,6 +1932,7 @@ def process_file(
     max_chunks_per_file: Optional[int] = None,
     mined_mtimes: Optional[dict] = None,
     aaak_col=None,
+    palace_path: Optional[str] = None,
 ) -> tuple:
     """Read, chunk, route, and file one file.
 
@@ -1894,7 +1945,8 @@ def process_file(
     surface a separate counter in the mine summary. It is
     ``"purge_failed"`` when the stale-drawer purge raised: the new drawers
     stay marked unfinished, and the mine counts it as an error rather than a
-    skip.
+    skip. A file whose drawer ids belong to another source is refused and
+    counted the same way.
 
     ``mined_mtimes`` is :func:`prefetch_complete_mtimes`'s map for this
     mine. A file it proves already filed is skipped without querying the
@@ -2002,7 +2054,7 @@ def process_file(
             for chunk in chunks
         ]
 
-        def rebuild_closets(drawers_added):
+        def rebuild_closets(drawers_added, drawers):
             # Build closet — the searchable index pointing to these drawers.
             # Purge unconditionally: the old drawers this closet pointed at are
             # gone, so a re-mine that ends up with zero filed drawers must still
@@ -2043,7 +2095,8 @@ def process_file(
 
         # The project miner's own drawers for this path are replaced; a
         # conversation, diary or manual drawer filed under the same path stays.
-        # A failed stale-drawer purge is an error the mine counts, not a skip.
+        # A failed stale-drawer purge or an id collision is an error the mine
+        # counts, not a skip, and does not stop the files after this one.
         try:
             drawers_added = write_file_drawers(
                 collection,
@@ -2051,9 +2104,10 @@ def process_file(
                 drawers,
                 aaak_col=aaak_col,
                 owner="project",
+                palace_path=palace_path,
                 before_complete=rebuild_closets,
             )
-        except StaleDrawerPurgeFailed as exc:
+        except (StaleDrawerPurgeFailed, CollisionError) as exc:
             print(f"  ! [error] {filepath.name[:50]:50} {exc}", file=sys.stderr)
             return 0, room, "purge_failed"
 
@@ -2465,6 +2519,7 @@ def _mine_impl(
                     dry_run=dry_run,
                     closets_col=closets_col,
                     aaak_col=aaak_col,
+                    palace_path=palace_path,
                     chunk_size=cfg_chunk_size,
                     chunk_overlap=cfg_chunk_overlap,
                     min_chunk_size=cfg_min_chunk_size,
@@ -2787,16 +2842,26 @@ def _compute_entity_tunnels_for_wing(wing: str, config=None) -> int:
 
     Returns the number of tunnels created or refreshed. Zero means no
     eligible entity exists in this wing yet (or no hallway records do).
+    Returns ``0`` without touching the hallway store when the
+    ``entity_tunnels`` config knob is off — the gate lives here, in the
+    automatic miner path, and NOT in ``palace_graph.entity_tunnels_for_wing``
+    or ``tunnels_tool.apply_proposal``, so explicit
+    ``mempalace tunnels propose --yes`` keeps working.
     """
+    from .config import MempalaceConfig
     from .hallways import entity_strength_records
     from .palace_graph import entity_tunnels_for_wing
 
+    cfg = config or MempalaceConfig()
+    if not cfg.entity_tunnels:
+        return 0
+
     # Not every hallway of the palace: the tunnels read one strength per
     # (wing, entity), so the store hands over only that.
-    hallways = entity_strength_records(config=config)
+    hallways = entity_strength_records(config=cfg)
     if not hallways:
         return 0
-    created = entity_tunnels_for_wing(wing, hallways, config=config)
+    created = entity_tunnels_for_wing(wing, hallways, config=cfg)
     return len(created)
 
 

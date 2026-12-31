@@ -251,7 +251,9 @@ def test_convo_remine_of_a_longer_transcript_files_every_exchange(tmp_path):
 
     rows = convo.rows()
     assert len(rows) == 6
-    assert {meta["chunk_total"] for _, meta in rows} == {6}
+    # The first exchange reads the same alone as it does in the longer
+    # transcript, so its drawer is settled and keeps the count it was filed with.
+    assert sorted(meta["chunk_total"] for _, meta in rows) == [1, 6, 6, 6, 6, 6]
     col = get_collection(convo.palace)
     assert file_already_mined(col, str(convo.doc), check_mtime=True, extract_mode="exchange")
 

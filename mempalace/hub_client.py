@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import urllib.error
+from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -26,6 +27,9 @@ HUB_VERIFY_TIMEOUT_S = 30.0
 # queues behind whatever the hub is already running, so this is long enough
 # that a slow-but-live hub is not mistaken for a dead one.
 HUB_TOOL_TIMEOUT_S = 120.0
+
+# The tools that take a path on this machine, and the argument that holds it.
+PATH_ARGUMENTS = {"mempalace_mine": "source", "mempalace_sync": "project_dir"}
 
 # Every setting that changes what a hub search returns, as
 # (MempalaceConfig attribute, env vars that override it, scope). The CLI keeps
@@ -177,6 +181,26 @@ FORWARD_ERRORS = (
 def sent_nothing(exc: BaseException) -> bool:
     """Whether the request was refused before any byte of it was sent."""
     return isinstance(exc, HubIdentityError)
+
+
+def _with_callers_path(request):
+    """``request`` with a relative path made absolute from this process's directory.
+
+    The hub would resolve it in the directory it was started in. ``..`` stays in
+    the path, so that the tool resolves it after a link as it does without a hub.
+    """
+    params = request.get("params") if isinstance(request, Mapping) else None
+    if not isinstance(params, Mapping) or request.get("method") != "tools/call":
+        return request
+    name, arguments = params.get("name"), params.get("arguments")
+    key = PATH_ARGUMENTS.get(name) if isinstance(name, str) else None
+    value = arguments.get(key) if key and isinstance(arguments, Mapping) else None
+    if not isinstance(value, str) or not value.strip():
+        return request
+    path = os.path.expanduser(value)
+    if not os.path.isabs(path):
+        path = str(Path.cwd() / path)
+    return {**request, "params": {**params, "arguments": {**arguments, key: path}}}
 
 
 def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
@@ -342,7 +366,7 @@ class HubClient:
 
     def post(self, request: Mapping, *, timeout: float = HUB_PROXY_TIMEOUT_S):
         """POST one JSON-RPC request to ``/mcp``; None for an empty body (a notification)."""
-        body = dumps_internal(request).encode("utf-8")
+        body = dumps_internal(_with_callers_path(request)).encode("utf-8")
         with self._open(f"{self.base_url}/mcp", body, timeout) as response:
             raw = response.read()
         if not raw:

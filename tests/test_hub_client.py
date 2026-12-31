@@ -7,6 +7,7 @@ import os
 import socket
 import threading
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -94,6 +95,11 @@ def _unauthorized_then(reply):
     return answer
 
 
+def _tool_call(name, arguments):
+    params = {"name": name, "arguments": arguments}
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+
+
 class TestRequests:
     def _client(self, isolated_home, hub, **info):
         return HubClient(str(isolated_home / "palace"), hub.info(**info))
@@ -136,6 +142,55 @@ class TestRequests:
             "params": {"name": "mempalace_search", "arguments": {"query": "q"}},
         }
 
+    @pytest.mark.parametrize(
+        "tool, key", [("mempalace_mine", "source"), ("mempalace_sync", "project_dir")]
+    )
+    @pytest.mark.parametrize(
+        "typed, sent",
+        [
+            (".", "work"),
+            ("docs", "work/docs"),
+            ("link/../docs", "work/link/../docs"),  # the tool follows the link, then goes up
+            ("~/other", "other"),
+        ],
+    )
+    def test_a_relative_path_is_that_of_the_caller(
+        self, isolated_home, proving_hub, monkeypatch, tool, key, typed, sent
+    ):
+        """The hub keeps the working directory it was started in, which is not the caller's."""
+        (isolated_home / "work").mkdir()
+        monkeypatch.chdir(isolated_home / "work")
+        hub = proving_hub()
+        request = _tool_call(tool, {key: typed, "wing": "w"})
+        self._client(isolated_home, hub).post(request)
+        body = json.loads(hub.bodies[0])
+        path = body["params"]["arguments"][key]
+        assert Path(path) == isolated_home / sent
+        assert body == _tool_call(tool, {key: path, "wing": "w"})
+        assert request == _tool_call(tool, {key: typed, "wing": "w"})  # a replay here reads it
+
+    @pytest.mark.parametrize(
+        "request_",
+        [
+            _tool_call("mempalace_mine", {"source": os.path.abspath("project")}),
+            _tool_call("mempalace_mine", {"source": ""}),
+            _tool_call("mempalace_mine", {"source": "  "}),
+            _tool_call("mempalace_mine", {"source": ["docs"]}),
+            _tool_call("mempalace_mine", {}),
+            _tool_call("mempalace_mine", "docs"),
+            _tool_call("mempalace_sync", {"wing": "w"}),
+            _tool_call("mempalace_delete_by_source", {"source_file": "docs/a.md"}),
+            _tool_call(["mempalace_mine"], {"source": "docs"}),
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["docs"]},
+            {**_tool_call("mempalace_mine", {"source": "docs"}), "method": "ping"},
+            ["docs"],
+        ],
+    )
+    def test_any_other_request_is_sent_as_it_is(self, isolated_home, proving_hub, request_):
+        hub = proving_hub()
+        self._client(isolated_home, hub).post(request_)
+        assert json.loads(hub.bodies[0]) == request_
+
     def test_an_empty_body_is_none(self, isolated_home, proving_hub):
         hub = proving_hub(lambda token, body: (200, b""))
         assert (
@@ -167,6 +222,31 @@ def _relay_server(handler):
         return V6(("::1", 0), handler)
     except OSError:
         pytest.skip("no second loopback address to relay from")
+
+
+@pytest.mark.parametrize("server", ["thin", "full", "light"])
+def test_each_stdio_server_sends_the_callers_path(isolated_home, proving_hub, monkeypatch, server):
+    from mempalace import mcp_light_server, mcp_proxy, mcp_server
+
+    hub = proving_hub(lambda token, body: (200, b'{"result": {"tools": [], "content": []}}'))
+    palace = str(isolated_home / "palace")
+    client = HubClient(palace, hub.info())
+    monkeypatch.setattr(HubClient, "discover", classmethod(lambda cls, palace: client))
+    monkeypatch.setattr(mcp_server, "_hub_proxy_target", lambda: client)
+    (isolated_home / "work").mkdir()
+    monkeypatch.chdir(isolated_home / "work")
+    call = _tool_call("mempalace_mine", {"source": "docs"})
+    if server == "thin":
+        mcp_proxy._handle(call, palace, mcp_proxy._LocalServer())
+    elif server == "full":
+        mcp_server._dispatch_stdio_request(call)
+    else:
+        call = _tool_call("palace_exec", {"action": "mine", "source": "docs"})
+        mcp_light_server._LightHubProxy(client, palace).handle(call)
+    sent = [body for body in map(json.loads, hub.bodies) if body["method"] == "tools/call"]
+    assert [body["params"]["arguments"] for body in sent] == [
+        {"source": str(isolated_home / "work" / "docs")}
+    ]
 
 
 class TestListenerProof:

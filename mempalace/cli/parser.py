@@ -201,7 +201,24 @@ def main():
             "no --source preserves legacy projects-mode mining."
         ),
     )
-    p_mine.add_argument("--wing", default=None, help="Wing name (default: directory name)")
+    p_mine.add_argument(
+        "--wing",
+        default=None,
+        help=(
+            "Wing name (default: directory name; a conversation file already "
+            "filed in another wing stays there)"
+        ),
+    )
+    p_mine.add_argument(
+        "--keep-wing",
+        action="store_true",
+        default=False,
+        help=(
+            "With --mode convos --wing: file only new conversation files into that "
+            "wing, and update those already filed elsewhere where they are, instead "
+            "of filing a second copy. The save hooks pass it."
+        ),
+    )
     p_mine.add_argument(
         "--related-drawer-id",
         default=None,
@@ -1274,6 +1291,10 @@ def main():
         raise
     except KeyboardInterrupt:
         exit_code = 130
+        raise
+    except RuntimeError as exc:
+        exit_code = 1
+        _exit_on_refused_index(exc)
         raise
     except BaseException:
         exit_code = 1

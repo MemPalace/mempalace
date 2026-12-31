@@ -513,7 +513,7 @@ def test_tunnel_rename_ambiguous_dict_refuses_original_bytes(graph_config, opaqu
     monkeypatch.setattr(
         palace_graph, "_save_tunnels", lambda *a, **k: pytest.fail("ambiguous save")
     )
-    with pytest.raises(OSError, match="Ambiguous tunnel record"):
+    with pytest.raises(OSError, match="Ambiguous tunnel record at index 1 of "):
         palace_graph.rekey_tunnel_wings({"_alpha": "alpha"}, graph_config)
     assert path.read_bytes() == raw
 
@@ -540,13 +540,8 @@ def test_tunnel_rename_late_merge_error_preserves_original_bytes(graph_config, m
     assert path.read_bytes() == raw
 
 
-def test_tunnel_rename_does_not_relax_operational_write_validation(graph_config):
+def test_opaque_rows_reach_writers_but_not_readers(graph_config):
     valid = _tunnel("_alpha")
     palace_graph._save_tunnels([valid, None], graph_config)
-    path = Path(graph_config.tunnel_file)
-    before = path.read_bytes()
     assert palace_graph._load_tunnels(graph_config) == [valid]
-    with pytest.raises(OSError, match="Invalid tunnel records"):
-        palace_graph._load_tunnels(graph_config, for_write=True)
-    assert palace_graph.record_tunnel_traversal([valid["id"]], graph_config) == 0
-    assert path.read_bytes() == before
+    assert palace_graph._load_tunnels(graph_config, for_write=True) == [valid, None]

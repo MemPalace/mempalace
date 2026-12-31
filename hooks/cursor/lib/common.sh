@@ -36,10 +36,14 @@ MEMPAL_STATE_DIR="${MEMPAL_STATE_DIR:-$HOME/.mempalace/hook_state}"
 mkdir -p "$MEMPAL_STATE_DIR" 2>/dev/null
 MEMPAL_CURSOR_LOG="$MEMPAL_STATE_DIR/cursor_hook.log"
 
-# Use the installed CLI's interpreter for routing and mining. The Python
-# used for parsing Cursor input may not have MemPalace installed.
+# Mine with $MEMPAL_PYTHON when it can import mempalace, else with the
+# installed CLI. MEMPAL_PYTHON is documented as the interpreter that parses
+# Cursor's input, so it may not have MemPalace installed. Same order as
+# hooks/mempal_hook_run.sh.
 mempal_cursor_mine() {
-    if [ -n "${MEMPAL_PYTHON:-}" ]; then
+    if [ -n "${MEMPAL_PYTHON:-}" ] && "$MEMPAL_PYTHON" -c 'import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
+import mempalace' </dev/null >/dev/null 2>&1; then
         "$MEMPAL_PYTHON" -c 'import sys
 if sys.path and sys.path[0] == "": del sys.path[0]
 import runpy
