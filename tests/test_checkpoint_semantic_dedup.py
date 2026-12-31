@@ -3,6 +3,9 @@
 import pytest
 
 from mempalace import mcp_light_server as light, mcp_server as mcp
+from mempalace.backends import get_backend
+from mempalace.config import MempalaceConfig
+from mempalace.palace import get_collection
 
 OLD = {"wing": "ops", "room": "policy", "content": "Keep the daily archive for 14 days."}
 NEW = {**OLD, "content": "Keep the daily archive for 30 days."}
@@ -73,6 +76,46 @@ def test_checkpoint_revisions_and_retries(writer):
     assert result["added"][2]["reason"] == "already_exists"
     assert result["errors"] == result["duplicates"] == []
     assert len(writer) == 5
+
+
+def test_checkpoint_sqlite_preserves_revisions_and_retries_after_reopen(tmp_path, monkeypatch):
+    palace_path = str(tmp_path / "palace")
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "sqlite_exact")
+    monkeypatch.setattr(mcp, "_config", MempalaceConfig(tmp_path / "config", palace_path))
+    monkeypatch.setattr(mcp, "_collection_cache", None)
+
+    def checkpoint(request_id, items):
+        error, result = mcp.call_tool(
+            request_id,
+            {"name": TOOL, "arguments": {"items": items, "semantic_dedup": False}},
+        )
+        assert error is None, error
+        assert result["errors"] == result["duplicates"] == []
+        assert len(result["added"]) == len(items)
+        assert mcp._collection_cache is None  # The request released its lease and closed storage.
+        return result["added"]
+
+    def stored_documents():
+        try:
+            collection = get_collection(palace_path, create=False, read_only=True)
+            rows = collection.get(include=["documents"])
+            return collection.count(), dict(zip(rows.ids, rows.documents))
+        finally:
+            get_backend("sqlite_exact").close_palace(palace_path)
+
+    original, revision, repeated = checkpoint(1, [OLD, NEW, OLD])
+    original_id = original["drawer_id"]
+    revision_id = revision["drawer_id"]
+    assert original_id != revision_id
+    assert repeated["reason"] == "already_exists"
+    assert repeated["drawer_id"] == original_id
+    expected = (2, {original_id: OLD["content"], revision_id: NEW["content"]})
+    assert stored_documents() == expected
+
+    (reopened_retry,) = checkpoint(2, [OLD])
+    assert reopened_retry["reason"] == "already_exists"
+    assert reopened_retry["drawer_id"] == original_id
+    assert stored_documents() == expected
 
 
 def test_checkpoint_opt_out_preserves_errors_and_diary(writer):
