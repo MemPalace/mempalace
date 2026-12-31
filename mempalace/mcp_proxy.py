@@ -33,7 +33,10 @@ from .hub_client import (
     FORWARD_ERRORS,
     SEARCH_TOOL_NAMES,
     HubClient,
+    filter_read_only_tools_list,
+    mcp_read_only_env,
     proxy_error_response,
+    read_only_forward_refusal,
     search_settings_overridden,
     sent_nothing,
 )
@@ -200,9 +203,10 @@ class _LocalServer:
     which is the whole point of this module: a proxied session never pays it.
     """
 
-    def __init__(self):
+    def __init__(self, *, read_only: bool = False):
         self._module = None
         self._load_error: BaseException | None = None
+        self._read_only = bool(read_only)
 
     def note_forwarded_request(self) -> None:
         """Count a request the hub answers as activity for the idle-exit watchdog.
@@ -245,7 +249,11 @@ class _LocalServer:
                 # and the proxy keeps answering over stdout.
                 args = mcp_server._parse_args(sys.argv[1:])
                 mcp_server._apply_server_flags(
-                    palace=args.palace, backend=args.backend, read_only=args.read_only
+                    palace=args.palace,
+                    backend=args.backend,
+                    read_only=args.read_only
+                    or getattr(self, "_read_only", False)
+                    or mcp_read_only_env(),
                 )
 
                 for start in (
@@ -263,6 +271,8 @@ class _LocalServer:
                 # Remember the failure so the next request does not dup again.
                 self._load_error = exc
                 raise
+        if getattr(self, "_read_only", False) or mcp_read_only_env():
+            self._module._apply_server_flags(read_only=True)
         return self._module
 
 
@@ -303,11 +313,17 @@ def _search_stays_local(request: dict, backend) -> bool:
     return search_settings_overridden(backend)
 
 
-def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
+def _handle(request: dict, palace_path, local: _LocalServer, backend=None, read_only: bool = False):
     """Route one request: live hub first, this process otherwise."""
     if not isinstance(request, dict):
         # What the full server answers it with.
         return _json_rpc_error(None, -32600, "Invalid Request")
+    effective_read_only = bool(read_only) or mcp_read_only_env()
+    if effective_read_only:
+        local._read_only = True
+        refusal = read_only_forward_refusal(request)
+        if refusal is not None:
+            return refusal
     if _search_stays_local(request, backend):
         # The hub is fine; this one search just runs with this session's settings.
         try:
@@ -321,7 +337,10 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
         local.note_forwarded_request()
         base_url = hub.base_url
         try:
-            return _annotate_forwarded_update_status(request, hub.post(request))
+            response = _annotate_forwarded_update_status(request, hub.post(request))
+            if effective_read_only:
+                response = filter_read_only_tools_list(request, response)
+            return response
         except FORWARD_ERRORS as exc:
             # Reaching the hub and getting an HTTP error means it may have run
             # the call; so does any mid-flight failure on a mutating tool, an
@@ -345,16 +364,22 @@ def _handle(request: dict, palace_path, local: _LocalServer, backend=None):
             ):
                 return _proxy_error(request, base_url, exc)
             logger.warning("Hub at %s unreachable (%s); handling request locally", base_url, exc)
-            return _annotate_degraded(module.handle_request(request))
+            response = _annotate_degraded(module.handle_request(request))
+            if effective_read_only:
+                response = filter_read_only_tools_list(request, response)
+            return response
     try:
         module = local.load()
     except Exception as exc:
         logger.error("Local server could not start: %s", exc)
         return _local_server_error(request, exc)
-    return _annotate_degraded(module.handle_request(request))
+    response = _annotate_degraded(module.handle_request(request))
+    if effective_read_only:
+        response = filter_read_only_tools_list(request, response)
+    return response
 
 
-def _run_proxy_loop(palace_path, backend=None) -> None:
+def _run_proxy_loop(palace_path, backend=None, read_only: bool = False) -> None:
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             try:
@@ -362,7 +387,10 @@ def _run_proxy_loop(palace_path, backend=None) -> None:
             except (AttributeError, OSError):
                 pass
 
+    effective_read_only = bool(read_only) or mcp_read_only_env()
     local = _LocalServer()
+    if effective_read_only:
+        local._read_only = True
     while True:
         try:
             line = sys.stdin.readline()
@@ -391,7 +419,9 @@ def _run_proxy_loop(palace_path, backend=None) -> None:
             payload = dumps_client(_json_rpc_error(None, -32700, "Parse error"))
         else:
             try:
-                response = _handle(request, palace_path, local, backend)
+                response = _handle(
+                    request, palace_path, local, backend, read_only=effective_read_only
+                )
                 if response is not None:
                     payload = dumps_client(response)
             except KeyboardInterrupt:
