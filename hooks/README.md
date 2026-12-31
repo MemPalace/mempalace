@@ -149,6 +149,22 @@ export MEMPALACE_HOOKS_AUTO_SAVE=false
 
 When disabled, both the stop hook and precompact hook pass through without blocking. You can still save manually with `mempalace mine <dir> --mode convos`.
 
+### Skipping the Transcript Mine for Some Sessions
+
+An optional key under `hooks` in the same config file stops the hooks from mining matching transcripts:
+
+```json
+{
+  "hooks": {
+    "transcript_skip_cwd": ["/scratch(/|$)"]
+  }
+}
+```
+
+`transcript_skip_cwd` is a list of regular expressions, searched anywhere in the session's working directory. Write paths with forward slashes, also on Windows. The path has no trailing slash, so `/scratch/` matches only folders below `scratch`; `/scratch(/|$)` also matches `scratch` itself. Matching is case-sensitive unless the pattern starts with `(?i)`. For a linked git worktree, both its own path and its main checkout are tried.
+
+Only the transcript mine is skipped. The Stop and SessionEnd hooks still write their diary checkpoint, which contains short excerpts of recent messages. Drawers already filed stay, and running `mempalace mine` yourself ignores the key. An invalid pattern, or an entry that is not a string, is ignored and the transcript is mined; `hook.log` records both that and every skip. Integrations that run their own mine command (Cursor, Antigravity) do not read this key.
+
 ### mempalace CLI
 
 The relevant commands are:
