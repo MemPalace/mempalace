@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [3.13.0] — 2026-12-19
+## [3.13.0] — 2026-12-31
 
 The hub is closed to other processes and users on the same machine: a
 loopback hub now requires its token, and local clients send that token, or
