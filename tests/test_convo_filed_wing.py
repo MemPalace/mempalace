@@ -109,8 +109,9 @@ def test_backfill_files_growth_where_the_session_is(sessions, lookup, mode, caps
     capsys.readouterr()
 
     sessions.backfill(extract_mode=mode, dry_run=True)
-    dry_run = capsys.readouterr().out.splitlines()
-    assert [line.endswith(" -> alpha") for line in dry_run if "[DRY RUN]" in line] == [True, False]
+    # Sorted by file name: the scan takes the files in the order the file system lists them.
+    dry_run = sorted(li for li in capsys.readouterr().out.splitlines() if "[DRY RUN]" in li)
+    assert [line.endswith(" -> alpha") for line in dry_run] == [True, False]
     assert {drawer_id for drawer_id, _, _ in sessions.rows()} == filed
 
     hallways = []

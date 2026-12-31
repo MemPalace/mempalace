@@ -235,8 +235,9 @@ def test_agy_cli_strict_validation_passes_when_installed() -> None:
     report = json.loads(proc.stdout)
     assert report.get("name") == "mempalace"
     assert report.get("findings") == []
-    assert report.get("components") == {
-        "agents": 0,
+    # Newer versions of agy count more kinds, so only the kinds the bundle has are compared.
+    components = {kind: count for kind, count in report["components"].items() if count}
+    assert components == {
         "hooks": 2,
         "mcpServers": 1,
         "rules": 1,
