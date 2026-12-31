@@ -227,6 +227,7 @@ non-default backend is opt-in.
 | `chroma` _(default)_ | Local (embedded) | bundled | – | ✓ | – |
 | `sqlite_exact` | Local (exact NumPy) | bundled | – | ✓ | – |
 | `rust_exact` | Local (native vectors) | wheel / compiled | – | ✓ | – |
+| `sqlite_vec` | Local (sqlite-vec cosine scan) | `mempalace[sqlite_vec]` | – | ✓ | – |
 | `milvus` | Local (Lite) · Server opt-in | `mempalace[milvus]` | ✓ | ✓ | `MEMPALACE_MILVUS_URI` |
 | `qdrant` | Server (REST) | bundled | ✓ | ✓ | `MEMPALACE_QDRANT_URL` |
 | `pgvector` | Server (Postgres) | `mempalace[pgvector]` | ✓ | ✓ | `MEMPALACE_PGVECTOR_DSN` |
