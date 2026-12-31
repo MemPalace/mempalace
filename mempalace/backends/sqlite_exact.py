@@ -17,6 +17,7 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -224,9 +225,13 @@ class _VectorFacets:
 
     def append(self, wing, room, source_file) -> None:
         # SQLite returns scalar values here, including JSON arrays as text.
-        for key, raw in zip(_CACHED_META_KEYS, (wing, room, source_file)):
+        self.append_decoded(decode_value(wing), decode_value(room), decode_value(source_file))
+
+    def append_decoded(self, wing, room, source_file) -> None:
+        """Append already-decoded facet values without double-decoding."""
+        for key, value in zip(_CACHED_META_KEYS, (wing, room, source_file)):
             values = self.values[key]
-            self.codes[key].append(values.setdefault(decode_value(raw), len(values)))
+            self.codes[key].append(values.setdefault(value, len(values)))
 
     def clone_with_updates(self, updates: list[tuple[int, Any, Any, Any]]) -> _VectorFacets:
         """Return a copy with only modified facet columns CoW-cloned."""
@@ -1929,7 +1934,7 @@ class SQLiteExactCollection(BaseCollection):
                 return "full_reload", None, tx_snapshot, False
             epoch, floor_seq, global_head_seq, coll_head_seq, min_rowid, max_rowid = probe
             old_epoch, old_seq, old_min_rowid, old_max_rowid = watermark
-            if epoch != old_epoch or old_seq < floor_seq:
+            if epoch != old_epoch or old_seq < floor_seq or global_head_seq < old_seq:
                 return "full_reload", None, tx_snapshot, False
             new_watermark = (epoch, global_head_seq, min_rowid, max_rowid)
             if coll_head_seq <= old_seq:
@@ -2031,7 +2036,7 @@ class SQLiteExactCollection(BaseCollection):
                     w, r, sf = delta_meta_updates[rid]
                     d_facets.append(w, r, sf)
                 else:
-                    d_facets.append(
+                    d_facets.append_decoded(
                         old_delta.facets.raw_value_at("wing", slot, reverse),
                         old_delta.facets.raw_value_at("room", slot, reverse),
                         old_delta.facets.raw_value_at("source_file", slot, reverse),
@@ -2045,8 +2050,8 @@ class SQLiteExactCollection(BaseCollection):
                 d_matrix[pos] = vec
                 d_facets.append(wing, room, source_file)
                 pos += 1
-                with np.errstate(over="ignore", under="ignore"):
-                    d_norms[upsert_start:pos] = np.linalg.norm(d_matrix[upsert_start:pos], axis=1)
+            with np.errstate(over="ignore", under="ignore"):
+                d_norms[upsert_start:pos] = np.linalg.norm(d_matrix[upsert_start:pos], axis=1)
         for key in dropped_keys:
             d_facets.values.pop(key, None)
         return _Segment(
@@ -2246,7 +2251,7 @@ class SQLiteExactCollection(BaseCollection):
                 out_ids.append(base.ids[slot])
                 out_matrix[out_idx] = base.matrix[slot]
                 out_norms[out_idx] = base.norms[slot]
-                out_facets.append(
+                out_facets.append_decoded(
                     base.facets.raw_value_at("wing", slot, base_rev),
                     base.facets.raw_value_at("room", slot, base_rev),
                     base.facets.raw_value_at("source_file", slot, base_rev),
@@ -2256,7 +2261,7 @@ class SQLiteExactCollection(BaseCollection):
                 out_ids.append(delta.ids[slot])
                 out_matrix[out_idx] = delta.matrix[slot]
                 out_norms[out_idx] = delta.norms[slot]
-                out_facets.append(
+                out_facets.append_decoded(
                     delta.facets.raw_value_at("wing", slot, delta_rev),
                     delta.facets.raw_value_at("room", slot, delta_rev),
                     delta.facets.raw_value_at("source_file", slot, delta_rev),
@@ -3114,11 +3119,10 @@ class SQLiteExactCollection(BaseCollection):
             try:
                 cur.execute(
                     """
-                    INSERT INTO meta(key, value) VALUES (?, '2')
-                    ON CONFLICT(key) DO UPDATE SET
-                        value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (_CHANGELOG_EPOCH_KEY,),
+                    (_CHANGELOG_EPOCH_KEY, uuid.uuid4().hex),
                 )
                 has_clog = cur.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vector_changelog'"
@@ -3431,6 +3435,7 @@ class SQLiteExactBackend(BaseBackend):
             cached = clients.get(palace_path)
             inherited_vectors: Optional[dict[int, _SegmentedVectors]] = None
             inherited_native: Optional[dict[str, Any]] = None
+            inherited_from_sig: Optional[tuple] = None
             if cached is not None and not cached.closed:
                 if read_only and cached.immutable:
                     # An immutable snapshot freezes the clean-database view.
@@ -3438,7 +3443,8 @@ class SQLiteExactBackend(BaseBackend):
                     # the immutable snapshot stale. A lone sidecar with an
                     # unchanged database remains a transient mid-open state.
                     wal_exists, shm_exists = self._wal_sidecar_state(db_path)
-                    changed = self._database_signature(db_path) != cached.immutable_signature
+                    new_sig = self._database_signature(db_path)
+                    changed = new_sig != cached.immutable_signature
                     try:
                         wal_has_data = wal_exists and os.path.getsize(db_path + "-wal") > 0
                     except FileNotFoundError:
@@ -3446,9 +3452,17 @@ class SQLiteExactBackend(BaseBackend):
                     # Native read-only opens may leave empty sidecars. They
                     # contain no commit and must not evict the warm index.
                     if (wal_has_data and shm_exists) or changed:
-                        inherited_vectors, inherited_native = self._retire_read_only_handle(
-                            palace_path, cached, detach_caches=True
+                        old_sig = cached.immutable_signature
+                        same_inode = (
+                            old_sig is not None
+                            and new_sig[1] != 0
+                            and old_sig[1] != 0
+                            and new_sig[:2] == old_sig[:2]
                         )
+                        inherited_vectors, inherited_native = self._retire_read_only_handle(
+                            palace_path, cached, detach_caches=same_inode
+                        )
+                        inherited_from_sig = old_sig if same_inode else None
                         cached = None
                 if cached is not None:
                     return cached
@@ -3456,6 +3470,9 @@ class SQLiteExactBackend(BaseBackend):
                 # Capture before opening/reading so a concurrent writer cannot
                 # make an old snapshot appear to have the new file's signature.
                 signature = self._database_signature(db_path)
+                if inherited_from_sig is not None and signature[:2] != inherited_from_sig[:2]:
+                    inherited_vectors = None
+                    inherited_native = None
                 conn, immutable = self._connect_read_only(db_path)
             else:
                 conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -3668,8 +3685,8 @@ class SQLiteExactBackend(BaseBackend):
         for sql in statements:
             conn.execute(sql)
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES (?, '1')",
-            (_CHANGELOG_EPOCH_KEY,),
+            "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+            (_CHANGELOG_EPOCH_KEY, uuid.uuid4().hex),
         )
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, '0')",

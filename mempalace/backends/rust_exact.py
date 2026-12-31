@@ -93,6 +93,7 @@ class _NativeSnapshot:
     version: Optional[tuple]
     index: Any
     view: Optional[_SegmentedVectors] = None
+    collection_id: Optional[int] = None
 
 
 def _compute_norms(matrix: np.ndarray, scratch_bytes: Optional[int] = None) -> np.ndarray:
@@ -313,7 +314,9 @@ class RustExactCollection(SQLiteExactCollection):
             new_view = (
                 _build_native_view(updated, cached.view) if _can_export_view(updated) else None
             )
-            cache[self._collection_name] = _NativeSnapshot(stamped, updated, new_view)
+            cache[self._collection_name] = _NativeSnapshot(
+                stamped, updated, new_view, collection_id=collection_id
+            )
             self._record_cache_stat("noop_syncs")
             return updated
 
@@ -354,13 +357,17 @@ class RustExactCollection(SQLiteExactCollection):
             logger.warning("Failed to build NumPy view after incremental sync: %s", e)
             return None
 
-        cache[self._collection_name] = _NativeSnapshot(stamped, updated, new_view)
+        cache[self._collection_name] = _NativeSnapshot(
+            stamped, updated, new_view, collection_id=collection_id
+        )
         self._record_cache_stat("incremental_syncs")
         if not upserts and not delete_rowids and meta_updates:
             self._record_cache_stat("metadata_only_syncs")
         return updated
 
-    def _full_reload_native(self, cur, db_file: str, snapshot: tuple) -> Optional[Any]:
+    def _full_reload_native(
+        self, cur, db_file: str, collection_id: int, snapshot: tuple
+    ) -> Optional[Any]:
         cache = self._handle._native_cache
         try:
             index = _load_native_index(db_file, self._collection_name, self._handle.immutable)
@@ -371,13 +378,17 @@ class RustExactCollection(SQLiteExactCollection):
                 stamped = snapshot if self._index_version(cur) == snapshot else None
             except _SnapshotChanged:
                 stamped = None
-            cache[self._collection_name] = _NativeSnapshot(stamped, None)
+            cache[self._collection_name] = _NativeSnapshot(
+                stamped, None, collection_id=collection_id
+            )
             return None
         try:
             stamped = snapshot if self._index_version(cur) == snapshot else None
         except _SnapshotChanged:
             stamped = None
-        cache[self._collection_name] = _NativeSnapshot(stamped, index, view)
+        cache[self._collection_name] = _NativeSnapshot(
+            stamped, index, view, collection_id=collection_id
+        )
         self._record_cache_stat("full_reloads")
         return index
 
@@ -388,14 +399,19 @@ class RustExactCollection(SQLiteExactCollection):
         if not os.path.isfile(db_file):
             return None
         version = self._index_version(cur)
+        collection_id = self._collection_id(cur)
         cache = self._handle._native_cache
         cached = cache.get(self._collection_name)
-        if cached is not None and cached.version == version:
-            return cached.index
-
-        collection_id = self._collection_id(cur)
         if (
             cached is not None
+            and cached.collection_id == collection_id
+            and cached.version == version
+        ):
+            return cached.index
+
+        if (
+            cached is not None
+            and cached.collection_id == collection_id
             and cached.index is not None
             and _supports_incremental(cached.index)
             and cached.index.watermark() is not None
@@ -408,14 +424,14 @@ class RustExactCollection(SQLiteExactCollection):
         cache.pop(self._collection_name, None)
         del cached
         self._handle._vector_cache.pop(collection_id, None)
-        return self._full_reload_native(cur, db_file, version)
+        return self._full_reload_native(cur, db_file, collection_id, version)
 
     def _vector_snapshot(self, cur, collection_id):
         # A room filter or include=embeddings can be the very first query.
         if hasattr(_NativeVectorIndex, "__array_interface__"):
             self._ensure_native_index(cur)
         cached = self._handle._native_cache.get(self._collection_name)
-        if cached is not None and cached.view is not None:
+        if cached is not None and cached.collection_id == collection_id and cached.view is not None:
             return cached.view
         if cached is not None and cached.index is not None:
             # Older extensions cannot export their storage. Keep just the

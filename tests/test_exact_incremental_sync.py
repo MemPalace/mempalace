@@ -647,15 +647,21 @@ def test_vacuum_maintenance_bumps_epoch_and_forces_safe_reload(exact_backend):
         assert reader.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b", "c"]]
         reader_reloads0 = peer_backend.exact_cache_stats(palace.local_path)["full_reloads"]
 
+        db_path = os.path.join(palace.local_path, _DB_FILENAME)
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            epoch_before = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_EPOCH_KEY,)
+            ).fetchone()[0]
+
         col.delete(ids=["a"])
         col.run_maintenance("compact")
 
-        db_path = os.path.join(palace.local_path, _DB_FILENAME)
-        with sqlite3.connect(db_path) as conn:
-            epoch = conn.execute(
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            epoch_after = conn.execute(
                 "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_EPOCH_KEY,)
             ).fetchone()[0]
-            assert int(epoch) >= 2
+            assert epoch_after != epoch_before
+            assert len(epoch_after) == 32
             assert int(conn.execute("SELECT COUNT(*) FROM vector_changelog").fetchone()[0]) == 0
 
         assert col.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["b", "c"]]
@@ -1805,3 +1811,374 @@ def test_hybrid_search_parity_after_incremental_mutations(exact_backend, monkeyp
         )
     finally:
         backend.close_palace(palace)
+
+
+# ---------------------------------------------------------------------------
+# 10. Targeted verifier regression tests (collection_id, backup/file-swap,
+#     \x01mpesc: double-decoding, linear O(M) Python delta norm computation)
+# ---------------------------------------------------------------------------
+
+
+def test_delete_and_recreate_same_collection_name_has_no_ghost_rows(exact_backend):
+    """Deleting and recreating a collection with the same name changes collection_id;
+    a warm peer/RO handle must reload instead of merging delta rows onto deleted base."""
+    kind, backend, palace = exact_backend
+    writer = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    writer.add(
+        ids=["ghost1", "ghost2"],
+        documents=["old one", "old two"],
+        metadatas=[{"wing": "w_old"}, {"wing": "w_old"}],
+        embeddings=[[1.0, 0.0], [0.9, 0.1]],
+    )
+    peer_backend = SQLiteExactBackend() if kind == "sqlite_exact" else RustExactBackend()
+    try:
+        reader = peer_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert reader.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [
+            ["ghost1", "ghost2"]
+        ]
+        reloads0 = peer_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+
+        # Delete & recreate "drawers" (AUTOINCREMENT gives a new collection_id) + add 1 row.
+        backend.delete_collection(palace.local_path, "drawers")
+        recreated = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+        recreated.add(
+            ids=["fresh1"],
+            documents=["new one"],
+            metadatas=[{"wing": "w_new"}],
+            embeddings=[[0.0, 1.0]],
+        )
+
+        # Peer reader must NEVER return ghost1/ghost2 on either unfiltered or filtered paths.
+        assert reader.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["fresh1"]]
+        assert reader.query(
+            query_embeddings=[[1.0, 0.0]], where={"wing": "w_old"}, n_results=5
+        ).ids == [[]]
+        assert reader.query(
+            query_embeddings=[[1.0, 0.0]], where={"wing": "w_new"}, n_results=5
+        ).ids == [["fresh1"]]
+        assert peer_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads0 + 1
+    finally:
+        peer_backend.close()
+
+
+def test_rust_exact_contract_delete_and_recreate_has_no_ghost_rows(tmp_path, monkeypatch):
+    """Contract-mock test verifying RustExactCollection._NativeSnapshot.collection_id guard."""
+    _ContractMockNativeIndex.load_calls = []
+    monkeypatch.setattr(rust_exact_mod, "_NativeVectorIndex", _ContractMockNativeIndex)
+
+    writer_backend = SQLiteExactBackend()
+    reader_backend = RustExactBackend()
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    try:
+        writer = writer_backend.get_collection(
+            palace=palace, collection_name="drawers", create=True
+        )
+        writer.add(
+            ids=["ghost1", "ghost2"],
+            documents=["g1", "g2"],
+            metadatas=[{"wing": "w1"}, {"wing": "w1"}],
+            embeddings=[[1.0, 0.0], [0.8, 0.2]],
+        )
+        reader = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert reader.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [
+            ["ghost1", "ghost2"]
+        ]
+        assert len(_ContractMockNativeIndex.load_calls) == 1
+
+        writer_backend.delete_collection(palace.local_path, "drawers")
+        recreated = writer_backend.get_collection(
+            palace=palace, collection_name="drawers", create=True
+        )
+        recreated.add(
+            ids=["fresh1"],
+            documents=["f1"],
+            metadatas=[{"wing": "w2"}],
+            embeddings=[[0.0, 1.0]],
+        )
+
+        # Must drop the old collection_id=1 snapshot and reload collection_id=2 cleanly.
+        assert reader.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["fresh1"]]
+        assert reader.query(
+            query_embeddings=[[1.0, 0.0]], where={"wing": "w1"}, n_results=5
+        ).ids == [[]]
+        assert len(_ContractMockNativeIndex.load_calls) == 2
+    finally:
+        reader_backend.close()
+        writer_backend.close()
+
+
+def test_backup_restore_lower_global_seq_and_file_swap_safety(exact_backend, tmp_path, monkeypatch):
+    """Restoring an earlier backup (same epoch, lower global_head_seq, same rowid bounds)
+    and swapping in an unrelated DB file must trigger full reloads, never stale no-ops."""
+    kind, backend, palace = exact_backend
+    db_path = os.path.join(palace.local_path, _DB_FILENAME)
+    backup_path = str(tmp_path / "earlier_backup.sqlite3")
+
+    col = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    col.add(
+        ids=["a", "b"],
+        documents=["da", "db"],
+        metadatas=[{"wing": "w"}, {"wing": "w"}],
+        embeddings=[[1.0, 0.0], [0.0, 1.0]],
+    )
+    with col._handle.lock:
+        col._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        col._handle.conn.commit()
+    # Snapshot earlier timeline (epoch E, global_head_seq=2, rowids=[1, 2]).
+    with (
+        contextlib.closing(sqlite3.connect(db_path)) as src,
+        contextlib.closing(sqlite3.connect(backup_path)) as dst,
+    ):
+        src.backup(dst)
+
+    # Advance timeline with same rowid bounds [1, 2] and higher global_head_seq=4.
+    col.update(ids=["a", "b"], embeddings=[[0.0, 1.0], [1.0, 0.0]])
+    with col._handle.lock:
+        col._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        col._handle.conn.commit()
+
+    reader_backend = SQLiteExactBackend() if kind == "sqlite_exact" else RustExactBackend()
+    try:
+        ro = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["b", "a"]]
+        reloads_before = reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+
+        # Restore earlier backup into db_path (same epoch, same min/max rowid, LOWER global_head_seq!).
+        backend.close_palace(palace)
+        with (
+            contextlib.closing(sqlite3.connect(backup_path)) as src,
+            contextlib.closing(sqlite3.connect(db_path)) as dst,
+        ):
+            src.backup(dst)
+            dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            dst.commit()
+
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b"]]
+        assert (
+            reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+            == reloads_before + 1
+        )
+
+        # Now create a completely unrelated palace with identical shape/seq but its own UUID epoch,
+        # and verify overwriting db_path forces a reload via unique UUID epoch!
+        other_dir = str(tmp_path / "other_palace")
+        other_palace = PalaceRef(id=other_dir, local_path=other_dir)
+        other_backend = SQLiteExactBackend()
+        try:
+            ocol = other_backend.get_collection(
+                palace=other_palace, collection_name="drawers", create=True
+            )
+            ocol.add(
+                ids=["a", "b"],
+                documents=["other-a", "other-b"],
+                metadatas=[{"wing": "w"}, {"wing": "w"}],
+                embeddings=[[0.0, 1.0], [1.0, 0.0]],
+            )
+            with ocol._handle.lock:
+                ocol._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                ocol._handle.conn.commit()
+        finally:
+            other_backend.close()
+
+        other_db = os.path.join(other_dir, _DB_FILENAME)
+        with (
+            contextlib.closing(sqlite3.connect(db_path)) as c1,
+            contextlib.closing(sqlite3.connect(other_db)) as c2,
+        ):
+            e1 = c1.execute(
+                "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_EPOCH_KEY,)
+            ).fetchone()[0]
+            e2 = c2.execute(
+                "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_EPOCH_KEY,)
+            ).fetchone()[0]
+            assert e1 != e2
+            assert len(e1) == 32 and len(e2) == 32
+
+        reloads_before_swap = reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+        if os.name != "nt":
+            os.replace(other_db, db_path)
+        else:
+            with (
+                contextlib.closing(sqlite3.connect(other_db)) as src,
+                contextlib.closing(sqlite3.connect(db_path)) as dst,
+            ):
+                src.backup(dst)
+                dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst.commit()
+
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["b", "a"]]
+        assert (
+            reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+            == reloads_before_swap + 1
+        )
+
+        # Verify _connect passes detach_caches=False whenever (st_dev, st_ino) changes or st_ino==0.
+        reader_backend.close_palace(palace)
+        with contextlib.closing(sqlite3.connect(db_path)) as cleanup:
+            cleanup.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            cleanup.commit()
+        ro2 = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert ro2._handle.immutable is True
+        ro2.query(query_embeddings=[[1.0, 0.0]], n_results=5)
+        detach_flags: list[bool] = []
+        orig_retire = reader_backend._retire_read_only_handle
+
+        def spy_retire(path, handle, *, detach_caches=False):
+            detach_flags.append(detach_caches)
+            return orig_retire(path, handle, detach_caches=detach_caches)
+
+        orig_sig_fn = reader_backend._database_signature
+
+        def fake_swapped_inode_sig(path):
+            sig = orig_sig_fn(path)
+            return (sig[0], sig[1] + 999999, *sig[2:])
+
+        monkeypatch.setattr(reader_backend, "_retire_read_only_handle", spy_retire)
+        monkeypatch.setattr(reader_backend, "_database_signature", fake_swapped_inode_sig)
+        reopened = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert detach_flags == [False]
+        assert not reopened._handle._vector_cache
+        assert not reopened._handle._native_cache
+
+        # Also verify st_ino == 0 falls back conservatively to detach_caches=False.
+        reopened.query(query_embeddings=[[1.0, 0.0]], n_results=5)
+        monkeypatch.setattr(
+            reader_backend,
+            "_database_signature",
+            lambda path: (orig_sig_fn(path)[0], 0, *orig_sig_fn(path)[2:]),
+        )
+        reopened2 = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert detach_flags == [False, False]
+        assert not reopened2._handle._vector_cache
+        assert not reopened2._handle._native_cache
+    finally:
+        reader_backend.close()
+
+
+def test_escaped_prefix_facets_not_double_decoded_across_deltas_and_compaction(
+    exact_backend, monkeypatch
+):
+    """Facet strings starting with ``\\x01mpesc:`` must survive multiple delta writes
+    and in-memory compaction without being double-decoded."""
+    _, backend, palace = exact_backend
+    monkeypatch.setattr(sqlite_exact_mod, "_MAX_DELTA_ROWS", 3)
+    monkeypatch.setattr(sqlite_exact_mod, "_COMPACT_BASE_BYTES_LIMIT", 4 * 1024 * 1024)
+
+    tricky_wing = "\x01mpesc:wing\\0name"
+    tricky_room = "\x01mpesc:room\\\\slash"
+    tricky_src = "\x01mpesc:src\\0file.md"
+    plain_wing = "wing\x00name"
+
+    col = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    col.add(
+        ids=["base0", "base1"],
+        documents=["b0", "b1"],
+        metadatas=[
+            {"wing": tricky_wing, "room": tricky_room, "source_file": tricky_src},
+            {"wing": plain_wing, "room": "plain", "source_file": "plain.md"},
+        ],
+        embeddings=[[1.0, 0.0], [0.0, 1.0]],
+    )
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": tricky_wing}).ids == [["base0"]]
+
+    # Delta 1: add a row with \x01mpesc:-prefixed facets.
+    col.add(
+        ids=["d1"],
+        documents=["d1"],
+        metadatas=[{"wing": tricky_wing, "room": tricky_room, "source_file": tricky_src}],
+        embeddings=[[0.9, 0.1]],
+    )
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": tricky_wing}).ids == [
+        ["base0", "d1"]
+    ]
+
+    # Delta 2: add another row -> copies surviving d1 via reverse_lookup() -> append_decoded().
+    col.add(
+        ids=["d2"],
+        documents=["d2"],
+        metadatas=[{"wing": "other", "room": "other", "source_file": "other.md"}],
+        embeddings=[[0.8, 0.2]],
+    )
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": tricky_wing}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"room": tricky_room}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"source_file": tricky_src}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": plain_wing}).ids == [["base1"]]
+
+    # Delta 3 & 4: cross _MAX_DELTA_ROWS=3 -> triggers in-memory compaction copying both
+    # base0 and d1 via reverse_lookup() -> append_decoded()!
+    col.add(
+        ids=["d3", "d4"],
+        documents=["d3", "d4"],
+        metadatas=[{"wing": "other"}, {"wing": "other"}],
+        embeddings=[[0.7, 0.3], [0.6, 0.4]],
+    )
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": tricky_wing}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"room": tricky_room}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"source_file": tricky_src}).ids == [
+        ["base0", "d1"]
+    ]
+    assert col.query(query_embeddings=[[1.0, 0.0]], where={"wing": plain_wing}).ids == [["base1"]]
+    assert backend.exact_cache_stats(palace.local_path)["compactions"] >= 1
+
+
+def test_python_delta_builder_computes_norms_once_per_batch(tmp_path, monkeypatch):
+    """_build_python_delta_segment must call np.linalg.norm once per batch, not O(M^2)."""
+    backend = SQLiteExactBackend()
+    palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))
+    try:
+        col = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+        col.add(
+            ids=["base0"],
+            documents=["b0"],
+            metadatas=[{"wing": "w"}],
+            embeddings=[[1.0, 0.0, 0.0, 0.0]],
+        )
+        col.query(query_embeddings=[[1.0, 0.0, 0.0, 0.0]], n_results=1)
+
+        batch_n = 25
+        batch_vecs = [[float(i + 1), 2.0, 3.0, 4.0] for i in range(batch_n)]
+        col.add(
+            ids=[f"d{i}" for i in range(batch_n)],
+            documents=["x"] * batch_n,
+            metadatas=[{"wing": "w"}] * batch_n,
+            embeddings=batch_vecs,
+        )
+
+        orig_norm = np.linalg.norm
+        batch_norm_shapes: list[tuple[int, ...]] = []
+
+        def counting_norm(x, *args, **kwargs):
+            if getattr(x, "ndim", 0) == 2:
+                batch_norm_shapes.append(tuple(x.shape))
+            return orig_norm(x, *args, **kwargs)
+
+        monkeypatch.setattr(np.linalg, "norm", counting_norm)
+        res = col.query(query_embeddings=[[1.0, 0.0, 0.0, 0.0]], n_results=5)
+        assert res.ids[0][0] == "base0"
+        assert batch_norm_shapes == [(batch_n, 4)], (
+            f"expected 1 vectorized norm call for {batch_n}-row delta batch, got {batch_norm_shapes}"
+        )
+    finally:
+        backend.close()
