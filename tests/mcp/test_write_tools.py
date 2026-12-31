@@ -2109,3 +2109,27 @@ class TestIdentityAliasAttribution:
         payload = json.loads(resp["result"]["content"][0]["text"])
         stored = col.get(ids=[payload["drawer_id"]], include=["metadatas"])
         assert stored["metadatas"][0].get("added_by") == "explicit-agent"
+
+
+@pytest.mark.parametrize("new_repeat", [1, 200], ids=["to-short", "to-long"])
+@pytest.mark.parametrize("repeat", [1, 200], ids=["single", "chunked"])
+def test_readding_original_text_after_update_keeps_the_edit(
+    monkeypatch, config, palace_path, kg, repeat, new_repeat
+):
+    _patch_mcp_server(monkeypatch, config, kg)
+    _client, col = _get_collection(palace_path, create=True)
+    from mempalace.mcp_server import tool_add_drawer, tool_get_drawer, tool_update_drawer
+
+    original = "The API key rotates every Monday. " * repeat
+    edited = "The API key rotates every Friday. " * new_repeat
+    drawer_id = tool_add_drawer(wing="w", room="r", content=original)["drawer_id"]
+    tool_update_drawer(drawer_id, content=edited)
+    again = tool_add_drawer(wing="w", room="r", content=original)
+
+    assert tool_get_drawer(again["drawer_id"])["content"] == original
+    assert tool_get_drawer(drawer_id)["content"] == edited
+
+    # filing the same text again stays idempotent on the new id
+    third = tool_add_drawer(wing="w", room="r", content=original)
+    assert third["reason"] == "already_exists"
+    assert third["drawer_id"] == again["drawer_id"]
