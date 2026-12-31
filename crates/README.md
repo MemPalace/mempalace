@@ -2,10 +2,25 @@
 
 The optional Rust accelerator shares `sqlite_exact.sqlite3` with the Python
 `sqlite_exact` backend. No database migration is needed. Python still handles
-writes, document hydration, and complex filters; Rust loads an owned contiguous
-float buffer and performs cosine scans. Wing names are interned; rooms remain
-strings. The implementation does not guarantee 64-byte alignment or particular
-SIMD instructions.
+writes, document hydration, and complex filters. Rust loads the float32 vectors
+and compact wing, room and source labels in one SQLite read transaction.
+NumPy gets a read-only, row-major view of the same vector buffer. A view keeps
+its frozen native owner alive even after cache eviction. A write invalidates
+the snapshot so subsequent searches see the new vectors and filter values.
+
+The loader reserves space for the matrix, IDs, norms and filter codes from
+the row count in that transaction. On macOS matrices of at least 1 MiB use
+anonymous memory pages. Dropping the last reference releases those pages
+directly to the OS, even when a growing collection needs a slightly larger
+buffer on the next load. The SQLite file and float32 representation stay
+unchanged. Smaller matrices and other platforms use a Rust vector.
+
+Rust scans the union of wing aliases in one pass and breaks distance ties by
+row order. On macOS, the adapter scores unfiltered collections of at least
+10,000 rows with NumPy so Accelerate can handle the matrix product. Rust ranks
+the resulting float32 distances. Other native scans use the Rust cosine
+implementation. Complex filters and embedding returns use NumPy on the shared
+buffer with the same reduction order as `sqlite_exact`.
 
 - `mempalace-core`: safe little-endian SQLite decoding, collection-scoped loading,
   deterministic top-k ranking, and Rayon parallel scans.
@@ -24,9 +39,13 @@ artifacts. Wheels are distributed separately from the ordinary Python package.
 
 Verify `python -c "import mempalace_core_rs"`, then select `--backend rust_exact`
 or set `MEMPALACE_BACKEND=rust_exact`. The disk format continues to autodetect as
-`sqlite_exact`; native acceleration is an explicit selection. If the extension
-is unavailable, the adapter uses the Python backend. Complex filters and requests
-for returned embeddings also use Python and may consume its larger vector cache.
+`sqlite_exact`. If the extension is unavailable or the native load fails,
+the adapter can use the Python backend. When an older wheel cannot share
+storage, a mixed workload switches to the Python cache for that snapshot.
+Use the [exact search profiler](../benchmarks/README.md#exact-search-memory-and-latency)
+with `--require-shared` to verify the installed pair. Each collection and
+connection lifetime has its own snapshot. Separate processes and separate
+read-only and writable handles can have independent buffers.
 
 ## Build and test from source
 

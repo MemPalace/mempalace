@@ -240,6 +240,12 @@ def _resolve_fuzzy_wing(wing: Optional[str]) -> Optional[str]:
     if not wing:
         return wing
     try:
+        if _get_mcp_server()._known_exact_wing(wing):
+            return wing
+    except Exception:
+        # A failed optimization must still resolve suffixes before writes.
+        pass
+    try:
         wings_resp = _get_mcp_server().tool_list_wings()
         if isinstance(wings_resp, dict) and "wings" in wings_resp:
             return _match_fuzzy_wing(wing, wings_resp["wings"])

@@ -426,7 +426,8 @@ def test_native_index_is_shared_across_fresh_wrappers(native_backend, monkeypatc
     writer.add(ids=["b"], documents=["beta"], embeddings=[[0.0, 1.0]])
     assert search() == [["a", "b"]]
     refreshed_loads = len(loads)
-    assert refreshed_loads > cold_loads
+    assert refreshed_loads == cold_loads, "1-row add should sync incrementally without full reload"
+    assert backend.exact_cache_stats(palace.local_path)["incremental_syncs"] >= 1
     assert search() == [["a", "b"]]
     assert len(loads) == refreshed_loads, "warm wrapper unexpectedly reloaded after mutation"
 
@@ -489,3 +490,371 @@ def test_native_load_failure_after_commit_falls_back_after_cursor_exit(native_ba
     result = col.query(query_embeddings=[[1.0, 0.0]])
     assert result.documents == [["changed"]]
     assert result.distances[0] == pytest.approx([2.0])
+
+
+def test_exact_status_counts_shared_storage_once_and_tracks_invalidation(native_backend):
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(ids=["a"], documents=["a"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+
+    def status():
+        return backend.exact_cache_status(palace.local_path)
+
+    assert status() == {
+        "native_available": True,
+        "shared_matrices": 0,
+        "numpy_matrices": 0,
+        "native_indexes": 0,
+        "vector_bytes": 0,
+    }
+    col.query(query_embeddings=[[1, 0]])
+    assert status()["native_indexes"] == 1
+    assert status()["vector_bytes"] == 8
+    col.query(query_embeddings=[[1, 0]], where={"room": "r"})
+    assert status() == {
+        "native_available": True,
+        "numpy_matrices": 1,
+        "native_indexes": 1,
+        "shared_matrices": 1,
+        "vector_bytes": 8,
+    }
+    col.delete(ids=["a"])
+    assert col.query(query_embeddings=[[1, 0]]).ids == [[]]
+    assert status()["vector_bytes"] == 0
+    col.add(ids=["b"], documents=["b"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+    assert col.query(query_embeddings=[[1, 0]]).ids == [["b"]]
+    assert status()["vector_bytes"] == 8
+    backend.close_palace(palace)
+    assert status()["vector_bytes"] == 0
+
+
+@pytest.mark.parametrize("first", ["native", "filtered", "embeddings"])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_shared_matrix_in_both_orders(native_backend, monkeypatch, first, read_only):
+    import numpy as np
+
+    backend, palace = native_backend
+    writer = backend.get_collection(palace=palace, collection_name="test", create=True)
+    writer.add(
+        ids=["a", "b", "c", "d"],
+        documents=["alpha", "beta", "gamma", "delta"],
+        embeddings=[[1, 0], [0, 1], [1, 0], [-1, 0]],
+        metadatas=[
+            {"wing": "w", "room": "r", "source_file": "a\x00b"},
+            {"wing": "w", "room": "s"},
+            {"wing": "wing_w", "room": "r", "source_file": "a\x00b"},
+            {},
+        ],
+    )
+
+    def reject_second_scan(*args, **kwargs):
+        pytest.fail("the shared index should satisfy this query without another SQLite scan")
+
+    monkeypatch.setattr(RustExactCollection, "_load_all_vectors", reject_second_scan)
+    monkeypatch.setattr(RustExactCollection, "_rows", reject_second_scan)
+    queries = {
+        "native": ({}, ["a", "c", "b", "d"]),
+        "filtered": (
+            {"where": {"$and": [{"wing": {"$in": ["wing_w", "w"]}}, {"room": "r"}]}},
+            ["a", "c"],
+        ),
+        "embeddings": ({"include": ["embeddings"], "where": {"source_file": "a\x00b"}}, ["a", "c"]),
+    }
+    owner = None
+    for name in [first, *queries]:
+        col = backend.get_collection(
+            palace=palace, collection_name="test", options={"read_only": read_only}
+        )
+        kwargs, expected = queries[name]
+        result = col.query(query_embeddings=[[1, 0]], **kwargs)
+        assert result.ids == [expected]
+        if name == "embeddings":
+            assert result.embeddings == [[[1.0, 0.0], [1.0, 0.0]]]
+            result.embeddings[0][0][0] = 99
+        if owner is None:
+            owner = col._native_index
+        assert owner is not None and col._native_index is owner
+        assert not col._handle._vector_cache
+        view = col._handle._native_cache["test"].view[1]
+        assert view.base is owner
+        assert view.__array_interface__["data"] == (owner.__array_interface__["data"][0], True)
+        assert np.shares_memory(view, np.asarray(owner))
+        assert not view.flags.owndata and not view.flags.writeable
+        assert view[0, 0] == 1
+        with pytest.raises(ValueError):
+            view.flags.writeable = True
+        with pytest.raises(ValueError):
+            view[0, 0] = 0
+        assert backend.exact_cache_status(palace.local_path)["vector_bytes"] == 32
+
+
+def test_shared_view_outlives_writes_and_close(native_backend):
+    import gc
+
+    import numpy as np
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(ids=["a"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+    assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["a"]]
+    old = np.asarray(col._native_index)[:, :1]
+    col.update(ids=["a"], embeddings=[[0, 1]], metadatas=[{"room": "s"}])
+    assert col._native_index is not None
+    assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [[]]
+    assert col.query(query_embeddings=[[0, 1]]).distances == [[0.0]]
+    new = np.asarray(col._native_index)
+    assert not np.shares_memory(old, new)
+    with pytest.raises(IndexError):
+        col._native_index.id_at(1)
+    backend.close_palace(palace)
+    assert col._native_index is None
+    gc.collect()
+    assert old.tolist() == [[1.0]]
+    assert new.tolist() == [[0.0, 1.0]]
+
+
+def test_shared_norms_match_numpy_across_partial_batches(native_backend, monkeypatch):
+    import numpy as np
+
+    from mempalace.backends import rust_exact
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    rng = np.random.default_rng(72)
+    vectors = rng.standard_normal((17, 385), dtype=np.float32)
+    vectors[-1] = 0
+    col.add(
+        ids=[str(i) for i in range(len(vectors))],
+        documents=["text"] * len(vectors),
+        embeddings=vectors.tolist(),
+    )
+    col.query(query_embeddings=[vectors[0].tolist()], n_results=1)
+    expected = np.linalg.norm(vectors, axis=1)
+    for budget in (1, 5 * vectors.strides[0], vectors.nbytes):
+        monkeypatch.setattr(rust_exact, "_NORM_SCRATCH_BYTES", budget)
+        _, matrix, norms, _ = rust_exact._numpy_view(col._native_index)
+        np.testing.assert_array_equal(norms.view(np.uint32), expected.view(np.uint32))
+        np.testing.assert_array_equal(matrix, vectors)
+
+
+def test_large_matrix_slice_keeps_native_pages_alive(native_backend):
+    import gc
+
+    import numpy as np
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    # Cross the 1 MiB macOS mapping threshold, including a partial final page.
+    count = 1025
+    first = [1.0] + [0.0] * 255
+    last = [0.0] * 255 + [1.0]
+    col.add(
+        ids=[str(i) for i in range(count)],
+        documents=["alpha"] * count,
+        embeddings=[first] * (count - 1) + [last],
+        metadatas=[{"room": "r"}] * count,
+    )
+    result = col.query(query_embeddings=[last], where={"room": "r"}, n_results=1)
+    assert result.ids == [[str(count - 1)]]
+    matrix = np.asarray(col._native_index)
+    assert matrix.base is col._native_index
+    assert not matrix.flags.writeable
+    assert matrix.ctypes.data == col._native_index.__array_interface__["data"][0]
+    tail = matrix[-1]
+    del matrix
+    col.update(ids=[str(count - 1)], embeddings=[first])
+    assert col.query(query_embeddings=[last], n_results=1).distances == [[1.0]]
+    # A 1-row update keeps the immutable base shared with a delta segment while
+    # leaving the caller's slice of the original base matrix untouched.
+    assert col._native_index.has_delta() is True
+    np.testing.assert_array_equal(tail, last)
+    compacted = col._native_index.compact()
+    assert not np.shares_memory(tail, np.asarray(compacted))
+    del compacted
+    backend.close_palace(palace)
+    gc.collect()
+    np.testing.assert_array_equal(tail, last)
+
+
+def test_shared_matrix_typed_and_general_filters_match_sqlite(native_backend):
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(
+        ids=["a", "b", "c", "d"],
+        documents=["alpha", "beta", "gamma", "delta"],
+        embeddings=[[1, 0], [0, 1], [1, 0], [0, 0]],
+        metadatas=[{"source_file": 2}, {"source_file": "2"}, {"source_file": 3.5}, {}],
+    )
+    peer = SQLiteExactBackend()
+    try:
+        other = peer.get_collection(palace=palace, collection_name="test")
+        for kwargs in [
+            {"where": {"source_file": 2}},
+            {"where": {"source_file": "2"}},
+            {"where": {"source_file": {"$in": [2, 3.5]}}},
+            {"where_document": {"$contains": "ta"}},
+            {"where": {"$or": [{"source_file": 2}, {"source_file": "2"}]}},
+        ]:
+            params = dict(
+                query_embeddings=[[1, 0], [0, 1]],
+                include=["documents", "distances", "embeddings", "metadatas"],
+                **kwargs,
+            )
+            assert col.query(**params) == other.query(**params)
+            assert col._native_index is not None and not col._handle._vector_cache
+    finally:
+        peer.close()
+
+
+def test_legacy_extension_mixed_queries_hold_one_matrix(tmp_path, monkeypatch):
+    import mempalace.backends.rust_exact as rust_module
+
+    class LegacyIndex:
+        @classmethod
+        def load_from_sqlite(cls, *_args):
+            return cls()
+
+        def is_empty(self):
+            return False
+
+        def query_parallel(self, *_args):
+            return [("a", 0.0)]
+
+    monkeypatch.setattr(rust_module, "_NativeVectorIndex", LegacyIndex)
+    backend = RustExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "test", create=True)
+        col.add(ids=["a"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert col._native_index is not None
+        assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["a"]]
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert col._native_index is None
+        assert backend.exact_cache_status(str(tmp_path))["vector_bytes"] == 8
+    finally:
+        backend.close()
+
+
+def test_legacy_extension_darwin_skips_accelerate_without_len(tmp_path, monkeypatch):
+    """On macOS (sys.platform == 'darwin'), legacy native indices lacking len()/dim()/
+    rank_distances() must fall back to query_parallel() instead of raising AttributeError."""
+    import mempalace.backends.rust_exact as rust_module
+
+    calls = []
+
+    class LegacyIndex:
+        @classmethod
+        def load_from_sqlite(cls, *_args):
+            return cls()
+
+        def is_empty(self):
+            return False
+
+        def query_parallel(self, *args):
+            calls.append(args)
+            return [("a", 0.0)]
+
+    monkeypatch.setattr(rust_module.sys, "platform", "darwin")
+    monkeypatch.setattr(rust_module, "_NativeVectorIndex", LegacyIndex)
+    backend = RustExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "test", create=True)
+        col.add(ids=["a"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert len(calls) == 1
+        assert col._native_index is not None
+        assert backend.exact_cache_status(str(tmp_path))["native_indexes"] == 1
+        assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["a"]]
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert col._native_index is None
+        assert backend.exact_cache_status(str(tmp_path))["vector_bytes"] == 8
+    finally:
+        backend.close()
+
+
+def test_shared_wing_union_keeps_row_order_for_ties_and_escaped_labels(native_backend):
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(
+        ids=["first", "second", "third"],
+        documents=["a", "b", "c"],
+        embeddings=[[1, 0]] * 3,
+        metadatas=[{"wing": "x\x00y"}, {"wing": "plain"}, {"wing": "other"}],
+    )
+    params = dict(query_embeddings=[[1, 0]], n_results=1)
+    assert col.query(**params, where={"wing": "x\x00y"}).ids == [["first"]]
+    where = {"wing": {"$in": ["missing", "plain", "x\x00y"]}}
+    assert col.query(**params, where=where).ids == [["first"]]
+    assert col.query(**params, where=where, include=["embeddings"]).ids == [["first"]]
+
+
+def test_shared_distance_ranking_validates_layout_and_ties(native_backend):
+    import numpy as np
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(ids=["c", "a", "b"], documents=["C", "A", "B"], embeddings=[[1, 0]] * 3)
+    col.query(query_embeddings=[[1, 0]], where={"room": "missing"})
+    native = col._native_index
+    data = np.array([0.5, 0, 0.5], dtype=np.float32).tobytes()
+    assert native.rank_distances(data, 2) == [("a", 0.0), ("c", 0.5)]
+    assert native.rank_distances(data, 0) == []
+    for invalid in [data[:-1], data[:4], np.array([0, 1, np.nan], dtype=np.float32).tobytes()]:
+        with pytest.raises(ValueError):
+            native.rank_distances(invalid, 2)
+
+
+def test_shared_load_error_reuses_fallback_and_recovers_on_write(native_backend, monkeypatch):
+    from mempalace.backends import rust_exact
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    col.add(ids=["one"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+    calls = []
+
+    def fail(index):
+        calls.append(True)
+        raise ValueError("unsupported layout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rust_exact, "_numpy_view", fail)
+        assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["one"]]
+        # SQLite may advance data_version when the native reader opens a
+        # WAL for the first time. The successful retry establishes the version.
+        attempts = len(calls)
+        assert attempts > 0
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["one"]]
+        assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["one"]]
+        assert len(calls) == attempts
+        assert col._native_index is None
+        assert backend.exact_cache_status(palace.local_path)["vector_bytes"] == 8
+    col.update(ids=["one"], embeddings=[[0, 1]])
+    assert col.query(query_embeddings=[[0, 1]]).distances == [[0.0]]
+    assert col._native_index is not None and not col._handle._vector_cache
+
+
+def test_shared_cache_for_empty_collection_and_peer_commit(native_backend):
+    import numpy as np
+
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    backend, palace = native_backend
+    col = backend.get_collection(palace=palace, collection_name="test", create=True)
+    kwargs = dict(query_embeddings=[[1, 0]], where={"room": "r"}, include=["embeddings"])
+    assert col.query(**kwargs).ids == [[]]
+    assert np.asarray(col._native_index).shape == (0, 0)
+    peer = SQLiteExactBackend()
+    try:
+        writer = peer.get_collection(palace=palace, collection_name="test")
+        writer.add(ids=["a"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+        assert col.query(**kwargs).embeddings == [[[1.0, 0.0]]]
+        before = col._native_index
+        writer.update(ids=["a"], embeddings=[[0, 1]], metadatas=[{"room": "s"}])
+        assert col.query(**kwargs).ids == [[]]
+        assert col.query(query_embeddings=[[0, 1]]).distances == [[0.0]]
+        assert col._native_index is not before
+        assert backend.exact_cache_status(palace.local_path)["vector_bytes"] == 8
+    finally:
+        peer.close()
