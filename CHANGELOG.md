@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`kg_timeline` and `KnowledgeGraph.query_relationship` return each fact's `confidence`,
+  `source_closet` and `source_file`.** `query_entity` already returned all three for an
+  exact name, but the timeline and relationship reads dropped them, so a fact's provenance
+  depended on which read path surfaced it. The three keys now carry the stored values on
+  every fact those reads return, and no existing key changes. (#2749)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
