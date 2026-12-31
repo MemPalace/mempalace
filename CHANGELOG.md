@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Knowledge graph facts carry their triple `id` when read back.** The `id` is the one
+  `add_triple`, `kg_add` and `kg_supersede` return, so a caller can match a fact it reads
+  back to the id a write returned for it, including when several rows share a subject,
+  predicate and object and two of them carry identical dates. `kg_query`, `kg_timeline`,
+  `KnowledgeGraph.query_entity` and `query_relationship` facts all gain it. Facts found
+  through the candidate-name fallback also gain `source_file`, which `query_entity`
+  already returned for an exact name. No existing key changes. (#2184)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
