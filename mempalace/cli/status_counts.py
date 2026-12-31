@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..fsio import atomic_write_json, open_source_file
+from ..paths import DIRNAME
 
 _CLOSETS = "mempalace_closets"
 _MAX_STATE_BYTES = 64 * 1024
@@ -121,7 +122,7 @@ def warn_on_count_drop(palace_path):
             return
         if not (Path(palace_path) / "chroma.sqlite3").is_file():
             return
-        path = Path(palace_path) / ".mempalace" / "status_counts.json"
+        path = Path(palace_path) / DIRNAME / "status_counts.json"
         with _observation_lock(path.parent) as acquired:
             if not acquired:
                 return

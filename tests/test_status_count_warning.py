@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +33,7 @@ def isolated_environment(tmp_path, monkeypatch):
 
 def seed(palace, drawers=1202, closets=1, drawer_name="mempalace_drawers"):
     palace.mkdir(exist_ok=True)
-    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn, conn:
         conn.executescript("""
             CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT);
             CREATE TABLE segments (id TEXT PRIMARY KEY, collection TEXT, scope TEXT);
@@ -52,7 +53,7 @@ def seed(palace, drawers=1202, closets=1, drawer_name="mempalace_drawers"):
 
 
 def set_count(palace, count, segment="drawers"):
-    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn, conn:
         conn.execute("DELETE FROM embeddings WHERE segment_id = ?", (segment,))
         conn.executemany("INSERT INTO embeddings(segment_id) VALUES (?)", [(segment,)] * count)
 
@@ -65,6 +66,23 @@ def observe(palace):
 
 def state_file(palace):
     return palace / ".mempalace" / "status_counts.json"
+
+
+def test_seed_and_set_count_close_connections(tmp_path, monkeypatch):
+    connections = []
+    connect = sqlite3.connect
+
+    def track_connection(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track_connection)
+    palace = seed(tmp_path / "palace")
+    set_count(palace, 1)
+    for conn in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
 
 
 def test_first_observation_quiet_then_closet_zero_warns(tmp_path, capsys):
@@ -122,7 +140,7 @@ def test_unknown_preserves_known_baseline(tmp_path, capsys, unavailable):
     elif unavailable == "bad_db":
         db.write_bytes(b"not a database")
     else:
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             if unavailable == "missing_collection":
                 conn.execute("DELETE FROM collections WHERE id = 'drawers'")
             else:
@@ -136,7 +154,7 @@ def test_unknown_preserves_known_baseline(tmp_path, capsys, unavailable):
 def test_unknown_one_collection_does_not_discard_other_success(tmp_path, capsys):
     palace = seed(tmp_path / "palace")
     observe(palace)
-    with sqlite3.connect(palace / "chroma.sqlite3") as conn:
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn, conn:
         conn.execute("DELETE FROM collections WHERE id = 'drawers'")
     set_count(palace, 0, "closets")
     observe(palace)
@@ -156,7 +174,7 @@ def test_palace_and_configured_collection_scopes(tmp_path, monkeypatch, capsys):
         json.dump({"collection_name": "custom_drawers"}, handle)
     # A new CLI invocation starts with an empty configuration cache.
     get_configured_collection_name.cache_clear()
-    with sqlite3.connect(first / "chroma.sqlite3") as conn:
+    with closing(sqlite3.connect(first / "chroma.sqlite3")) as conn, conn:
         conn.execute("INSERT INTO collections VALUES ('custom', 'custom_drawers')")
         conn.execute("INSERT INTO segments VALUES ('custom', 'custom', 'METADATA')")
         conn.execute("INSERT INTO max_seq_id VALUES ('custom', 0)")
