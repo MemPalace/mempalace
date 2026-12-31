@@ -149,3 +149,46 @@ def test_fts_ranking_and_hydration_share_snapshot_on_rowid_reuse(palace, tmp_pat
         assert not reader._handle.conn.in_transaction
     finally:
         backend.close()
+
+
+def test_moved_rowids_use_fts_identity_before_scope_and_limit(palace):
+    drawers, closets = palace
+    add(drawers, "same", "needle drawer", "west")
+    add(drawers, "other", "haystack", "east")
+    add(closets, "same", "needle closet", "north")
+    with drawers._cursor(write=True) as cur:
+        # Move the matching drawer outside its former range, give its old
+        # address to a non-match, and move a different collection into range.
+        cur.execute("UPDATE documents SET rowid = 100 WHERE rowid = 1")
+        cur.execute("UPDATE documents SET rowid = 1 WHERE rowid = 2")
+        cur.execute("UPDATE documents SET rowid = 2 WHERE rowid = 3")
+        # Simulate an older database whose stale sync flag was never cleared.
+        cur.execute("UPDATE meta SET value='1' WHERE key='fts5_rowid_synced'")
+
+    for col, wing in [(drawers, "west"), (closets, "north")]:
+        assert checked(col, "needle", k=1) == ["same"]
+        assert checked(col, "needle", {"wing": wing}, k=1) == ["same"]
+        assert not checked(col, "needle", {"wing": "east"}, k=1)
+    assert checked(drawers, "haystack", {"wing": "east"}, k=1) == ["other"]
+
+
+@pytest.mark.parametrize("operation", ["delete", "update", "delete_collection"])
+def test_moved_rowids_preserve_other_collection_on_write(palace, operation, tmp_path):
+    drawers, closets = palace
+    add(drawers, "a", "needle drawer", "west")
+    add(closets, "b", "needle closet", "north")
+    with drawers._cursor(write=True) as cur:
+        cur.execute("UPDATE documents SET rowid = 100 WHERE rowid = 1")
+        cur.execute("UPDATE documents SET rowid = 1 WHERE rowid = 2")
+        cur.execute("UPDATE documents SET rowid = 2 WHERE rowid = 100")
+    if operation == "delete":
+        drawers.delete(ids=["a"])
+    elif operation == "update":
+        drawers.update(ids=["a"], documents=["replacement"])
+    else:
+        backend = SQLiteExactBackend()
+        try:
+            backend.delete_collection(str(tmp_path), "drawers")
+        finally:
+            backend.close()
+    assert checked(closets, "needle") == ["b"]

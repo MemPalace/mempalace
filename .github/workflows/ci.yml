@@ -171,6 +171,7 @@ jobs:
           MEMPALACE_REQUIRE_NATIVE: "1"
         run: >-
           python -m pytest tests/test_rust_exact_backend.py
-          tests/test_backend_conformance.py tests/test_sqlite_exact_backend.py -v
+          tests/test_backend_conformance.py tests/test_sqlite_exact_backend.py
+          tests/test_exact_incremental_sync.py -v
 
 

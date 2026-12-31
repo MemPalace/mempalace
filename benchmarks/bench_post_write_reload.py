@@ -724,14 +724,21 @@ def generate_synthetic_palace(
     if manifest_path.is_file() and db_path.is_file():
         try:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if all(existing.get(k) == v for k, v in expected_manifest.items()):
+            if isinstance(existing, dict) and all(
+                existing.get(k) == v for k, v in expected_manifest.items()
+            ):
                 return existing
         except (OSError, ValueError):
             pass
 
-    if seed_dir.exists():
-        shutil.rmtree(seed_dir)
-    seed_dir.mkdir(parents=True, exist_ok=True)
+    # A missing, interrupted or mismatched manifest is not evidence of
+    # ownership. Acquire a new directory atomically; never clear a user path.
+    try:
+        seed_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Cannot reuse seed cache {seed_dir}: choose a new path or a matching cache"
+        ) from exc
 
     t0 = time.perf_counter()
     # Initialize canonical SQLiteExactBackend schema & collections first.
@@ -3023,7 +3030,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed-cache",
         type=Path,
-        help="Directory to cache/reuse the synthetic seed DB across pre/post runs",
+        help="New directory or matching existing synthetic seed cache (never overwritten)",
     )
     parser.add_argument(
         "--backend",

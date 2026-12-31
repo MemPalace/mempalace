@@ -191,6 +191,51 @@ impl PyNativeVectorIndex {
         self.inner.dim()
     }
 
+    /// Stream a single SQLite read transaction without opening the live DB
+    /// via another SQLite runtime. No borrowed Python buffer escapes a row.
+    #[staticmethod]
+    #[pyo3(signature = (rows, count, dim, watermark=None))]
+    fn load_from_rows(
+        rows: &Bound<'_, PyAny>,
+        count: usize,
+        dim: usize,
+        watermark: Option<(String, i64, i64, i64)>,
+    ) -> PyResult<Self> {
+        let mut builder = mempalace_core::SnapshotBuilder::new(dim, count);
+        for item in rows.iter()? {
+            let item = item?;
+            #[allow(clippy::type_complexity)]
+            let (rowid, id, blob, wing, room, source): (
+                i64,
+                String,
+                Bound<'_, PyBytes>,
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+            ) = item.extract()?;
+            let wing = extract_filter_value(&wing)?;
+            let room = extract_filter_value(&room)?;
+            let source = extract_filter_value(&source)?;
+            builder
+                .push(
+                    rowid,
+                    id,
+                    blob.as_bytes(),
+                    [wing.as_ref(), room.as_ref(), source.as_ref()],
+                )
+                .map_err(to_py_err)?;
+        }
+        let wm = watermark.map(|(epoch, seq, min_rowid, max_rowid)| ChangelogWatermark {
+            epoch,
+            seq,
+            min_rowid,
+            max_rowid,
+        });
+        Ok(Self {
+            inner: builder.finish(wm).map_err(to_py_err)?,
+        })
+    }
+
     pub fn base_len(&self) -> usize {
         self.inner.base_len()
     }

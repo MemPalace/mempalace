@@ -163,3 +163,29 @@ def test_post_write_reload_cli_palace_backup_mode(tmp_path):
     report = json.loads(json_out.read_text(encoding="utf-8"))
     assert report["all_parity_passed"] is True
     assert report["dataset"]["source"] == "palace_backup"
+
+
+@pytest.mark.parametrize("manifest", [None, "not JSON", "[]", '{"seed": 12}'])
+def test_seed_cache_refuses_existing_unrecognized_directory(tmp_path, manifest):
+    bench = _load_bench_module()
+    cache = tmp_path / "existing"
+    cache.mkdir()
+    (cache / "keep").write_text("untouched")
+    (cache / "sqlite_exact.sqlite3").write_bytes(b"not a benchmark")
+    if manifest is not None:
+        (cache / "seed_manifest.json").write_text(manifest)
+    before = {p.name: p.read_bytes() for p in cache.iterdir()}
+    with pytest.raises(FileExistsError, match="choose a new path"):
+        bench.generate_synthetic_palace(cache, num_drawers=24, dim=8)
+    assert {p.name: p.read_bytes() for p in cache.iterdir()} == before
+
+
+def test_seed_cache_reuses_matching_seed_only(tmp_path):
+    bench = _load_bench_module()
+    cache = tmp_path / "new"
+    first = bench.generate_synthetic_palace(cache, num_drawers=24, dim=8)
+    before = _sha256(cache / "sqlite_exact.sqlite3")
+    assert bench.generate_synthetic_palace(cache, num_drawers=24, dim=8) == first
+    with pytest.raises(FileExistsError):
+        bench.generate_synthetic_palace(cache, num_drawers=24, dim=8, seed=99)
+    assert _sha256(cache / "sqlite_exact.sqlite3") == before

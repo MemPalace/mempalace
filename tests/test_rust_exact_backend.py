@@ -99,6 +99,28 @@ def native_backend(tmp_path):
         backend.close()
 
 
+def test_native_stream_checks_count_order_layout_and_cursor(native_backend):
+    from mempalace.backends.rust_exact import _NativeVectorIndex
+
+    def row(i):
+        return (i, str(i), bytes(8), None, 1, "source")
+
+    load = _NativeVectorIndex.load_from_rows
+    index = load(iter([row(1), row(2)]), 2, 2, ("e", 2, 1, 2))
+    assert index.watermark() == ("e", 2, 1, 2)
+    assert index.base_len() == 2
+    with pytest.raises(ValueError, match="fewer"):
+        load([row(1)], 2, 2)
+    with pytest.raises(ValueError, match="more"):
+        load([row(1)], 0, 2)
+    with pytest.raises(ValueError, match="ascending"):
+        load([row(2), row(1)], 2, 2)
+    with pytest.raises(ValueError, match="length"):
+        load([row(1)], 1, 3)
+    with pytest.raises(ValueError, match="bounds"):
+        load([row(1)], 1, 2, ("e", 1, 1, 3))
+
+
 def test_native_mutations_invalidate_all_wrappers(native_backend):
     backend, palace = native_backend
     col = backend.get_collection(palace=palace, collection_name="test", create=True)
@@ -137,7 +159,7 @@ def test_native_wing_set_merges_each_wings_hits(tmp_path, monkeypatch):
 
     class FakeIndex:
         @staticmethod
-        def load_from_sqlite(*_args):
+        def load_from_rows(*_args):
             return FakeIndex()
 
         def is_empty(self):
@@ -406,9 +428,9 @@ def test_native_index_is_shared_across_fresh_wrappers(native_backend, monkeypatc
 
     class CountingIndex:
         @staticmethod
-        def load_from_sqlite(*args):
+        def load_from_rows(*args):
             loads.append(args)
-            return original.load_from_sqlite(*args)
+            return original.load_from_rows(*args)
 
     monkeypatch.setattr(rust_module, "_NativeVectorIndex", CountingIndex)
 
@@ -477,7 +499,7 @@ def test_native_load_failure_after_commit_falls_back_after_cursor_exit(native_ba
 
     class FailingLoader:
         @staticmethod
-        def load_from_sqlite(*args):
+        def load_from_rows(*args):
             peer = SQLiteExactBackend()
             try:
                 changed = peer.get_collection(palace=palace, collection_name="test")
@@ -713,7 +735,7 @@ def test_legacy_extension_mixed_queries_hold_one_matrix(tmp_path, monkeypatch):
 
     class LegacyIndex:
         @classmethod
-        def load_from_sqlite(cls, *_args):
+        def load_from_rows(cls, *_args):
             return cls()
 
         def is_empty(self):
@@ -746,7 +768,7 @@ def test_legacy_extension_darwin_skips_accelerate_without_len(tmp_path, monkeypa
 
     class LegacyIndex:
         @classmethod
-        def load_from_sqlite(cls, *_args):
+        def load_from_rows(cls, *_args):
             return cls()
 
         def is_empty(self):

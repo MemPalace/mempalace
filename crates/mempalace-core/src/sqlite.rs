@@ -249,9 +249,6 @@ pub(crate) fn load_from_sqlite_with_options<P: AsRef<Path>>(
     };
     let dim = usize::try_from(dim.unwrap_or(0))
         .map_err(|_| MemPalaceError::InvalidArgument("negative dimension".into()))?;
-    let expected_bytes = dim
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| MemPalaceError::InvalidArgument("dimension overflow".into()))?;
 
     let wing = if document_columns.iter().any(|c| c == "wing") {
         "wing"
@@ -274,91 +271,137 @@ pub(crate) fn load_from_sqlite_with_options<P: AsRef<Path>>(
         |row| row.get(0),
     )?;
 
-    let mut base = BaseSegment::empty(dim);
-    let mut wings = FilterColumn::default();
-    let mut rooms = FilterColumn::default();
-    let mut sources = FilterColumn::default();
-
+    let mut builder = SnapshotBuilder::new(dim, count);
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid, id, embedding, {wing}, {room}, {source} \
              FROM documents WHERE collection_id = ?1 ORDER BY rowid"
         ))?;
         let mut rows = stmt.query([collection_id])?;
-
         while let Some(row) = rows.next()? {
-            let rowid: i64 = row.get(0)?;
-            let id: String = row.get(1)?;
-            let blob_ref = row.get_ref(2)?.as_blob()?;
+            builder.push_embedding(row.get(0)?, row.get(1)?, row.get_ref(2)?.as_blob()?)?;
+            builder.wings.insert_sql(row.get_ref(3)?)?;
+            builder.rooms.insert_sql(row.get_ref(4)?)?;
+            builder.sources.insert_sql(row.get_ref(5)?)?;
+        }
+    }
+    let watermark = probe_watermark(&conn, &builder.base.rowids)?;
+    let _ = conn.execute_batch("COMMIT;");
+    builder.finish(watermark)
+}
 
-            if dim == 0 || blob_ref.len() != expected_bytes {
-                return Err(MemPalaceError::InvalidArgument(format!(
-                    "invalid embedding length for document {id}"
-                )));
-            }
+/// Assemble one immutable base from an ordered snapshot. The Python adapter
+/// streams from its own SQLite connection; the CLI uses the same builder.
+pub struct SnapshotBuilder {
+    count: usize,
+    base: BaseSegment,
+    wings: FilterColumn,
+    rooms: FilterColumn,
+    sources: FilterColumn,
+}
 
-            if base.len() >= count {
-                return Err(MemPalaceError::InvalidArgument(
-                    "more embedding rows than expected".into(),
-                ));
-            }
-
-            if let Some(&prev) = base.rowids.last() {
-                if rowid <= prev {
-                    return Err(MemPalaceError::InvalidArgument(
-                        "document rowids are not strictly ascending".into(),
-                    ));
-                }
-            }
-
-            // Validate the first blob before reserving. Counting and scanning
-            // in one read transaction avoids resize peaks on large collections.
-            if base.is_empty() {
-                let size = count.checked_mul(dim).ok_or_else(|| {
-                    MemPalaceError::InvalidArgument("matrix size overflow".into())
-                })?;
-                base.vectors = VectorStorage::allocate(size)?;
-                // Reserving the known row count also avoids leaving large
-                // retired allocations behind on each cache invalidation.
-                reserve_snapshot(&mut base.rowids, count)?;
-                reserve_snapshot(&mut base.ids, count)?;
-                reserve_snapshot(&mut base.norms, count)?;
-                for column in [&mut wings, &mut rooms, &mut sources] {
-                    column.reserve_codes(count)?;
-                }
-            }
-
-            let vector =
-                decode_vector_le_into(blob_ref, dim, &id, &mut base.vectors, base.ids.len() * dim)?;
-            base.norms.push(l2_norm(vector));
-            base.rowids.push(rowid);
-            base.ids.push(id);
-
-            wings.insert_sql(row.get_ref(3)?)?;
-            rooms.insert_sql(row.get_ref(4)?)?;
-            sources.insert_sql(row.get_ref(5)?)?;
+impl SnapshotBuilder {
+    pub fn new(dim: usize, count: usize) -> Self {
+        Self {
+            count,
+            base: BaseSegment::empty(dim),
+            wings: FilterColumn::default(),
+            rooms: FilterColumn::default(),
+            sources: FilterColumn::default(),
         }
     }
 
-    if base.len() != count {
-        return Err(MemPalaceError::InvalidArgument(
-            "fewer embedding rows than expected".into(),
-        ));
+    fn push_embedding(
+        &mut self,
+        rowid: i64,
+        id: String,
+        blob: &[u8],
+    ) -> Result<(), MemPalaceError> {
+        let base = &mut self.base;
+        let dim = base.dim;
+        if dim == 0 || dim.checked_mul(std::mem::size_of::<f32>()) != Some(blob.len()) {
+            return Err(MemPalaceError::InvalidArgument(format!(
+                "invalid embedding length for document {id}"
+            )));
+        }
+        if base.len() >= self.count {
+            return Err(MemPalaceError::InvalidArgument(
+                "more embedding rows than expected".into(),
+            ));
+        }
+        if base.rowids.last().is_some_and(|prev| rowid <= *prev) {
+            return Err(MemPalaceError::InvalidArgument(
+                "document rowids are not strictly ascending".into(),
+            ));
+        }
+        // Validate the first blob before reserving a single fixed matrix.
+        if base.is_empty() {
+            let size = self
+                .count
+                .checked_mul(dim)
+                .ok_or_else(|| MemPalaceError::InvalidArgument("matrix size overflow".into()))?;
+            base.vectors = VectorStorage::allocate(size)?;
+            reserve_snapshot(&mut base.rowids, self.count)?;
+            reserve_snapshot(&mut base.ids, self.count)?;
+            reserve_snapshot(&mut base.norms, self.count)?;
+            for column in [&mut self.wings, &mut self.rooms, &mut self.sources] {
+                column.reserve_codes(self.count)?;
+            }
+        }
+        let vector =
+            decode_vector_le_into(blob, dim, &id, &mut base.vectors, base.ids.len() * dim)?;
+        base.norms.push(l2_norm(vector));
+        base.rowids.push(rowid);
+        base.ids.push(id);
+        Ok(())
     }
 
-    let watermark = probe_watermark(&conn, &base.rowids)?;
-    let _ = conn.execute_batch("COMMIT;");
+    pub fn push(
+        &mut self,
+        rowid: i64,
+        id: String,
+        blob: &[u8],
+        facets: [crate::FilterValue<'_>; 3],
+    ) -> Result<(), MemPalaceError> {
+        self.push_embedding(rowid, id, blob)?;
+        self.wings.push_value(facets[0])?;
+        self.rooms.push_value(facets[1])?;
+        self.sources.push_value(facets[2])
+    }
 
-    let live_count = base.len();
-    Ok(VectorIndex {
-        base: Arc::new(base),
-        base_wings: Arc::new(wings),
-        base_rooms: Arc::new(rooms),
-        base_sources: Arc::new(sources),
-        base_filter_gen: (0, 0, 0),
-        base_tombstones: TombstoneBits::new(live_count),
-        delta: Arc::new(DeltaSegment::empty(dim)),
-        live_count,
-        watermark,
-    })
+    pub fn finish(
+        self,
+        watermark: Option<ChangelogWatermark>,
+    ) -> Result<VectorIndex, MemPalaceError> {
+        if self.base.len() != self.count
+            || [&self.wings, &self.rooms, &self.sources]
+                .iter()
+                .any(|col| col.codes().len() != self.count)
+        {
+            return Err(MemPalaceError::InvalidArgument(
+                "fewer embedding rows than expected".into(),
+            ));
+        }
+        if let Some(wm) = &watermark {
+            if wm.min_rowid != self.base.rowids.first().copied().unwrap_or(0)
+                || wm.max_rowid != self.base.rowids.last().copied().unwrap_or(0)
+            {
+                return Err(MemPalaceError::InvalidArgument(
+                    "rowid bounds disagree with vector snapshot".into(),
+                ));
+            }
+        }
+        let dim = self.base.dim;
+        Ok(VectorIndex {
+            base: Arc::new(self.base),
+            base_wings: Arc::new(self.wings),
+            base_rooms: Arc::new(self.rooms),
+            base_sources: Arc::new(self.sources),
+            base_filter_gen: (0, 0, 0),
+            base_tombstones: TombstoneBits::new(self.count),
+            delta: Arc::new(DeltaSegment::empty(dim)),
+            live_count: self.count,
+            watermark,
+        })
+    }
 }
