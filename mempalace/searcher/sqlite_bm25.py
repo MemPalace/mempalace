@@ -402,7 +402,10 @@ def _merge_bm25_union_candidates(
             if distance is not None and _beyond_max_distance(distance, max_distance, metric):
                 stats["filtered_by_max_distance"] = stats.get("filtered_by_max_distance", 0) + 1
                 continue
+        sort_key = None
         if distance is not None:
+            # Match the vector path's unrounded key when RRF compares the two pools.
+            sort_key = _boosted_cosine_distance(distance, 0.0, metric)
             distance = round(distance, 4)
         entry = {
             "drawer_id": _result_drawer_id(meta, hit.id),
@@ -422,6 +425,7 @@ def _merge_bm25_union_candidates(
             "closet_boost": 0.0,
             "matched_via": "bm25_backend",
             "bm25_score": round(float(hit.score), 3),
+            "_sort_key": sort_key,
             "_source_file_full": full_source,
             "_chunk_index": meta.get("chunk_index"),
         }
