@@ -37,18 +37,10 @@ def _mcp_read_only_refusal(req_id, tool_name: str):
     write outside the palace database, which the peer-writer lease has no reason
     to arbitrate but read-only still has to refuse.
     """
-    if not _READ_ONLY or tool_name not in _READ_ONLY_REFUSED_TOOLS:
+    if not _is_read_only() or tool_name not in _READ_ONLY_REFUSED_TOOLS:
         return None
 
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "error": {
-            "code": -32003,
-            "message": "Server is in read-only mode; this tool is disabled",
-            "data": {"tool": tool_name},
-        },
-    }
+    return _tool_capabilities.read_only_refusal(req_id, tool_name)
 
 
 def _mcp_diverged_index_refusal(req_id, tool_name: str):
@@ -1092,6 +1084,7 @@ def handle_request(request):
         # In read-only mode, hide the refused tools so clients don't advertise
         # write capabilities they can't use (dispatch also refuses them).
         # Same set on both sides, or a tool would be listed and then rejected.
+        read_only = _is_read_only()
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1099,7 +1092,7 @@ def handle_request(request):
                 "tools": [
                     _tool_catalog_entry(n, t)
                     for n, t in TOOLS.items()
-                    if not (_READ_ONLY and n in _READ_ONLY_REFUSED_TOOLS)
+                    if not (read_only and n in _READ_ONLY_REFUSED_TOOLS)
                 ]
             },
         }

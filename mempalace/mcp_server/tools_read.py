@@ -1026,5 +1026,5 @@ def tool_follow_tunnels(wing: str, room: str, record: bool = True):
     if not col:
         return _collection_error_or_no_palace()
     return follow_tunnels(
-        wing, room, col=col, config=_config, record=bool(record) and not _READ_ONLY
+        wing, room, col=col, config=_config, record=bool(record) and not _is_read_only()
     )

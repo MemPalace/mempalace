@@ -459,7 +459,7 @@ def _http_status_payload(httpd) -> dict:
             active.append(dict(entry))
 
     writer = {
-        "read_only": _READ_ONLY,
+        "read_only": _is_read_only(),
         "peer_writer_read_only": _MCP_WRITER_READ_ONLY,
         "peer_writer_lock_failed": _MCP_WRITER_LOCK_FAILED,
     }
@@ -1886,7 +1886,7 @@ def _serve_http(host: str, port: int) -> None:
                 host=host,
                 port=bound_port,
                 scheme=getattr(httpd, "scheme", "http"),
-                read_only=_READ_ONLY,
+                read_only=_is_read_only(),
                 capabilities=[
                     "mine_include_ignored",
                     "mine_include_subagents",
@@ -1931,7 +1931,7 @@ def _serve_http(host: str, port: int) -> None:
             host,
             bound_port,
             " (TLS)" if getattr(httpd, "scheme", "http") == "https" else "",
-            " (read-only)" if _READ_ONLY else "",
+            " (read-only)" if _is_read_only() else "",
         )
         try:
             httpd.serve_forever(poll_interval=0.5)

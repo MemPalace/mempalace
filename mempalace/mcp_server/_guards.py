@@ -106,7 +106,7 @@ def _apply_server_flags(palace=None, backend=None, read_only=False) -> None:
     if palace:
         os.environ["MEMPALACE_PALACE_PATH"] = os.path.abspath(palace)
         _palace_flag_given = True
-    if read_only:
+    if read_only or env_bool("MEMPALACE_MCP_READ_ONLY", False):
         _READ_ONLY = True
 
 
@@ -118,6 +118,12 @@ _config = MempalaceConfig()
 # startup: from MEMPALACE_MCP_READ_ONLY here, and from --read-only by
 # _apply_server_flags().
 _READ_ONLY = globals().get("_READ_ONLY", False) or env_bool("MEMPALACE_MCP_READ_ONLY", False)
+
+
+def _is_read_only() -> bool:
+    """Whether read-only mode is active via ``--read-only`` or ``MEMPALACE_MCP_READ_ONLY``."""
+    return bool(_READ_ONLY or env_bool("MEMPALACE_MCP_READ_ONLY", False))
+
 
 _kg_by_path: dict[str, KnowledgeGraph] = {}
 _kg_cache_lock = threading.Lock()
