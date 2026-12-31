@@ -1186,6 +1186,7 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
             col=collection,
             config=config,
             max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+            return_records=False,
         )
     except WingTooLargeForHallways as exc:
         # One line per mine: the wing, the cap setting and the rebuild command.
