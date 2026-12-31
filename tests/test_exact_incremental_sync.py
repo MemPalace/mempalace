@@ -2067,6 +2067,142 @@ def test_backup_restore_lower_global_seq_and_file_swap_safety(exact_backend, tmp
         reader_backend.close()
 
 
+def test_non_immutable_readonly_handle_detects_inode_swap(exact_backend, tmp_path, monkeypatch):
+    """Non-immutable read-only handles (?mode=ro when WAL sidecars exist) must detect
+    atomic file replacement (inode change) at both _connect() and mid-query _index_version(),
+    retiring with detach_caches=False instead of staying pinned to the unlinked old inode."""
+    kind, backend, palace = exact_backend
+    db_path = os.path.join(palace.local_path, _DB_FILENAME)
+
+    writer = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    writer.add(
+        ids=["a", "b"],
+        documents=["da", "db"],
+        metadatas=[{"wing": "w"}, {"wing": "w"}],
+        embeddings=[[1.0, 0.0], [0.0, 1.0]],
+    )
+    with writer._handle.lock:
+        writer._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer._handle.conn.commit()
+
+    reader_backend = SQLiteExactBackend() if kind == "sqlite_exact" else RustExactBackend()
+    try:
+        # Opened while writer holds WAL sidecars -> non-immutable read-only handle!
+        ro = reader_backend.get_collection(
+            palace=palace, collection_name="drawers", options={"read_only": True}
+        )
+        assert ro._handle.read_only is True
+        assert ro._handle.immutable is False
+        assert ro._handle.file_identity is not None
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b"]]
+        first_handle = ro._handle
+        reloads0 = reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+
+        # 1. Cross-platform verification of _connect() retiring non-immutable handle on inode swap.
+        detach_flags: list[bool] = []
+        orig_retire = reader_backend._retire_read_only_handle
+
+        def spy_retire(path, handle, *, detach_caches=False):
+            detach_flags.append(detach_caches)
+            return orig_retire(path, handle, detach_caches=detach_caches)
+
+        orig_file_id = reader_backend._file_identity
+        fake_ino = [orig_file_id(db_path)[1]]
+
+        def fake_file_identity(path):
+            dev, _ = orig_file_id(path)
+            return (dev, fake_ino[0])
+
+        monkeypatch.setattr(reader_backend, "_retire_read_only_handle", spy_retire)
+        monkeypatch.setattr(reader_backend, "_file_identity", fake_file_identity)
+
+        fake_ino[0] += 1000
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b"]]
+        assert first_handle.closed is True
+        assert ro._handle is not first_handle
+        assert ro._handle.file_identity == (orig_file_id(db_path)[0], fake_ino[0])
+        assert detach_flags == [False]
+        assert reader_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads0 + 1
+
+        # 2. Mid-query inode swap inside _hydrate triggers _SnapshotChanged and safe reopen.
+        second_handle = ro._handle
+        reloads1 = reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+        orig_hydrate = ro._hydrate
+        swapped_mid_query = False
+
+        def swap_during_hydrate(*args, **kwargs):
+            nonlocal swapped_mid_query
+            if not swapped_mid_query:
+                swapped_mid_query = True
+                fake_ino[0] += 1000
+            return orig_hydrate(*args, **kwargs)
+
+        monkeypatch.setattr(ro, "_hydrate", swap_during_hydrate)
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b"]]
+        assert swapped_mid_query is True
+        assert second_handle.closed is True
+        assert ro._handle is not second_handle
+        assert detach_flags == [False, False]
+        assert reader_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads1 + 1
+
+        # 3. Also test real in-place DB replacement with an unrelated UUID epoch (same inode)
+        #    and, on POSIX, a real atomic os.replace() while the non-immutable handle is open.
+        monkeypatch.undo()
+        # Re-align ro._handle.file_identity with the real on-disk inode before step 3.
+        assert ro.query(query_embeddings=[[1.0, 0.0]], n_results=5).ids == [["a", "b"]]
+        assert ro._handle.file_identity == reader_backend._file_identity(db_path)
+        assert ro._handle.immutable is False
+        backend.close_palace(palace)
+        other_dir = str(tmp_path / "swapped_palace")
+        other_palace = PalaceRef(id=other_dir, local_path=other_dir)
+        other_backend = SQLiteExactBackend()
+        try:
+            ocol = other_backend.get_collection(
+                palace=other_palace, collection_name="drawers", create=True
+            )
+            ocol.add(
+                ids=["a", "b"],
+                documents=["swapped-a", "swapped-b"],
+                metadatas=[{"wing": "w_swapped"}, {"wing": "w_swapped"}],
+                embeddings=[[0.0, 1.0], [1.0, 0.0]],
+            )
+            with ocol._handle.lock:
+                ocol._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                ocol._handle.conn.commit()
+        finally:
+            other_backend.close()
+
+        other_db = os.path.join(other_dir, _DB_FILENAME)
+        reloads2 = reader_backend.exact_cache_stats(palace.local_path)["full_reloads"]
+        if os.name != "nt":
+            prev_handle = ro._handle
+            os.replace(other_db, db_path)
+            res = ro.query(query_embeddings=[[1.0, 0.0]], n_results=5, include=["documents"])
+            assert res.ids == [["b", "a"]]
+            assert res.documents == [["swapped-b", "swapped-a"]]
+            assert prev_handle.closed is True
+            assert ro._handle is not prev_handle
+            assert (
+                reader_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads2 + 1
+            )
+        else:
+            with (
+                contextlib.closing(sqlite3.connect(other_db)) as src,
+                contextlib.closing(sqlite3.connect(db_path)) as dst,
+            ):
+                src.backup(dst)
+                dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst.commit()
+            res = ro.query(query_embeddings=[[1.0, 0.0]], n_results=5, include=["documents"])
+            assert res.ids == [["b", "a"]]
+            assert res.documents == [["swapped-b", "swapped-a"]]
+            assert (
+                reader_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads2 + 1
+            )
+    finally:
+        reader_backend.close()
+
+
 def test_escaped_prefix_facets_not_double_decoded_across_deltas_and_compaction(
     exact_backend, monkeypatch
 ):

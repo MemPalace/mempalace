@@ -487,13 +487,18 @@ class RustExactCollection(SQLiteExactCollection):
             )
 
     def _native_hits(self, native, q, k, wings):
-        if not wings and sys.platform == "darwin" and native.len() >= 10_000:
+        if not wings and sys.platform == "darwin":
             has_delta = bool(hasattr(native, "has_delta") and native.has_delta())
             can_rank_segments = has_delta and hasattr(native, "rank_segment_distances")
             can_rank_single = (not has_delta) and hasattr(native, "rank_distances")
             cached_entry = self._handle._native_cache.get(self._collection_name)
             view = cached_entry.view if cached_entry is not None else None
-            if view is not None and (can_rank_segments or can_rank_single):
+            if (
+                view is not None
+                and (can_rank_segments or can_rank_single)
+                and hasattr(native, "len")
+                and native.len() >= 10_000
+            ):
                 # On macOS, let NumPy use Accelerate for large dense scans while
                 # Rust selects stable top-k. Only a float per row crosses back.
                 if q.size != native.dim():

@@ -737,6 +737,43 @@ def test_legacy_extension_mixed_queries_hold_one_matrix(tmp_path, monkeypatch):
         backend.close()
 
 
+def test_legacy_extension_darwin_skips_accelerate_without_len(tmp_path, monkeypatch):
+    """On macOS (sys.platform == 'darwin'), legacy native indices lacking len()/dim()/
+    rank_distances() must fall back to query_parallel() instead of raising AttributeError."""
+    import mempalace.backends.rust_exact as rust_module
+
+    calls = []
+
+    class LegacyIndex:
+        @classmethod
+        def load_from_sqlite(cls, *_args):
+            return cls()
+
+        def is_empty(self):
+            return False
+
+        def query_parallel(self, *args):
+            calls.append(args)
+            return [("a", 0.0)]
+
+    monkeypatch.setattr(rust_module.sys, "platform", "darwin")
+    monkeypatch.setattr(rust_module, "_NativeVectorIndex", LegacyIndex)
+    backend = RustExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "test", create=True)
+        col.add(ids=["a"], documents=["alpha"], embeddings=[[1, 0]], metadatas=[{"room": "r"}])
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert len(calls) == 1
+        assert col._native_index is not None
+        assert backend.exact_cache_status(str(tmp_path))["native_indexes"] == 1
+        assert col.query(query_embeddings=[[1, 0]], where={"room": "r"}).ids == [["a"]]
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a"]]
+        assert col._native_index is None
+        assert backend.exact_cache_status(str(tmp_path))["vector_bytes"] == 8
+    finally:
+        backend.close()
+
+
 def test_shared_wing_union_keeps_row_order_for_ties_and_escaped_labels(native_backend):
     backend, palace = native_backend
     col = backend.get_collection(palace=palace, collection_name="test", create=True)

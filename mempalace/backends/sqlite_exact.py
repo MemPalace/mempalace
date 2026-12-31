@@ -840,6 +840,10 @@ class _SQLiteExactHandle:
         # a writer may commit and remove its sidecars between searches.
         self.immutable = immutable
         self.immutable_signature = None
+        # Track (st_dev, st_ino) for read-only handles so non-immutable handles
+        # detect atomic file replacement (POSIX os.replace / mv) instead of
+        # reading an unlinked inode forever.
+        self.file_identity: Optional[tuple[int, int]] = None
         self.has_dimension_column = True
         self.has_locus_columns = True
         self.closed = False
@@ -1474,6 +1478,14 @@ class SQLiteExactCollection(BaseCollection):
                 self._backend._database_signature(db_file) != self._handle.immutable_signature
                 or wal_has_frames
             ):
+                raise _SnapshotChanged()
+        elif (
+            self._handle.read_only
+            and self._handle.file_identity is not None
+            and self._backend is not None
+        ):
+            db_file = os.path.join(self._handle.palace_path, _DB_FILENAME)
+            if self._backend._file_identity(db_file) != self._handle.file_identity:
                 raise _SnapshotChanged()
         return (
             self._handle.conn,
@@ -3294,9 +3306,12 @@ class SQLiteExactBackend(BaseBackend):
                     counts["native_indexes"] += 1
                     if hasattr(index, "base_len") and hasattr(index, "delta_len"):
                         rows = int(index.base_len()) + int(index.delta_len())
-                    else:
+                    elif hasattr(index, "len"):
                         rows = int(index.len())
-                    counts["vector_bytes"] += rows * int(index.dim()) * 4
+                    else:
+                        rows = 0
+                    dim = int(index.dim()) if hasattr(index, "dim") else 0
+                    counts["vector_bytes"] += rows * dim * 4
             finally:
                 handle.lock.release()
         if detailed:
@@ -3306,6 +3321,12 @@ class SQLiteExactBackend(BaseBackend):
     @staticmethod
     def _db_path(palace_path: str) -> str:
         return os.path.join(palace_path, _DB_FILENAME)
+
+    @staticmethod
+    def _file_identity(db_path: str) -> tuple[int, int]:
+        """Return ``(st_dev, st_ino)`` via lock-safe ``os.stat`` (no fd opened)."""
+        stat = os.stat(db_path)
+        return (stat.st_dev, stat.st_ino)
 
     @staticmethod
     def _database_signature(db_path: str) -> tuple:
@@ -3464,12 +3485,22 @@ class SQLiteExactBackend(BaseBackend):
                         )
                         inherited_from_sig = old_sig if same_inode else None
                         cached = None
+                elif read_only and cached.file_identity is not None:
+                    # Non-immutable read-only handles observe in-place SQLite
+                    # commits via PRAGMA data_version, but on POSIX an atomic
+                    # file swap (os.replace / mv) leaves the open descriptor
+                    # pinned to the unlinked old inode. Detect inode changes via
+                    # lock-safe os.stat() and reopen without inheriting caches.
+                    if self._file_identity(db_path) != cached.file_identity:
+                        self._retire_read_only_handle(palace_path, cached, detach_caches=False)
+                        cached = None
                 if cached is not None:
                     return cached
             if read_only:
                 # Capture before opening/reading so a concurrent writer cannot
                 # make an old snapshot appear to have the new file's signature.
                 signature = self._database_signature(db_path)
+                file_id = self._file_identity(db_path)
                 if inherited_from_sig is not None and signature[:2] != inherited_from_sig[:2]:
                     inherited_vectors = None
                     inherited_native = None
@@ -3477,6 +3508,7 @@ class SQLiteExactBackend(BaseBackend):
             else:
                 conn = sqlite3.connect(db_path, check_same_thread=False)
                 immutable = False
+                file_id = None
             try:
                 conn.row_factory = sqlite3.Row
                 lock = threading.RLock()
@@ -3488,6 +3520,9 @@ class SQLiteExactBackend(BaseBackend):
                     immutable=immutable,
                 )
                 handle.immutable_signature = signature if immutable else None
+                handle.file_identity = (
+                    file_id if (file_id is not None and file_id[1] != 0) else None
+                )
                 handle.lifetime = self._palace_lifetimes.setdefault(palace_path, object())
                 if inherited_vectors:
                     handle._vector_cache = inherited_vectors
