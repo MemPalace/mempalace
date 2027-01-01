@@ -284,6 +284,33 @@ def test_partial_graph_failure_can_retry_after_metadata_moved(
     assert migrate_wing_names(graph_config.palace_path, confirm=True) is False
 
 
+def test_failed_topic_registry_write_is_retried_in_the_same_process(graph_config, monkeypatch):
+    from mempalace import migrate, miner
+
+    _seed_drawers(graph_config, ["_alpha"])
+    registry = Path(graph_config.palace_path) / "synthetic-entities.json"
+    registry.write_text(json.dumps({"topics_by_wing": {"_alpha": ["memory"], "alpha": ["tea"]}}))
+    monkeypatch.setattr(miner, "_ENTITY_REGISTRY_PATH", str(registry))
+    on_disk = miner.get_topics_by_wing()
+    original = migrate.atomic_write_json
+
+    def fail_registry(path, data, **kwargs):
+        if str(path) == str(registry):
+            raise OSError("synthetic write failure")
+        return original(path, data, **kwargs)
+
+    monkeypatch.setattr(migrate, "atomic_write_json", fail_registry)
+    with pytest.raises(OSError, match="synthetic write failure"):
+        migrate_wing_names(graph_config.palace_path, confirm=True)
+    # The cached copy must still say what the file says.
+    assert miner.get_topics_by_wing() == on_disk
+
+    monkeypatch.setattr(migrate, "atomic_write_json", original)
+    assert migrate_wing_names(graph_config.palace_path, confirm=True)
+    assert json.loads(registry.read_text())["topics_by_wing"] == {"alpha": ["tea", "memory"]}
+    assert not (Path(graph_config.palace_path) / "wing-name-migration.pending.json").exists()
+
+
 @pytest.mark.parametrize("filename", ["hallways.json", "tunnels.json"])
 def test_corrupt_graph_is_kept_and_failure_reported(graph_config, filename, capsys):
     _seed_drawers(graph_config, ["_alpha"])
