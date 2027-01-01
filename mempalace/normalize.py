@@ -417,6 +417,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
     lines = [line.strip() for line in content.strip().split("\n") if line.strip()]
     messages = []
     tool_use_map = {}  # tool_use_id → tool_name
+    call_turn = None  # index of the assistant turn that tool results belong to
 
     for line in lines:
         try:
@@ -425,7 +426,8 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
             continue
         if not isinstance(entry, dict):
             continue
-        if entry.get("type") == "attachment":
+        is_queued = entry.get("type") == "attachment"
+        if is_queued:
             prompt = _queued_user_prompt(entry.get("attachment"))
             entry = {**entry, "type": "user", "message": {"content": prompt}}
         msg_type = entry.get("type", "")
@@ -456,16 +458,19 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
             if text:
                 text = strip_noise(text)
             if text:
-                if is_tool_only and messages and messages[-1][0] == "assistant":
+                if is_tool_only and call_turn is not None:
                     # Append tool results to the previous assistant message
-                    prev_role, prev_text, prev_sent = messages[-1]
-                    messages[-1] = (
+                    prev_role, prev_text, prev_sent = messages[call_turn]
+                    messages[call_turn] = (
                         prev_role,
                         prev_text + "\n" + text,
                         later_timestamp(prev_sent, sent),
                     )
                 elif not is_tool_only:
                     messages.append(("user", text, sent))
+                    # A queued prompt can come between a call and its result.
+                    if not is_queued:
+                        call_turn = None
                 else:
                     _record("tool_result_omitted")
         elif msg_type == "assistant":
@@ -484,6 +489,7 @@ def _try_claude_code_jsonl(content: str) -> Optional[str]:
                     )
                 else:
                     messages.append(("assistant", text, sent))
+                call_turn = len(messages) - 1
 
     if len(messages) >= 2:
         return _messages_to_transcript(messages)

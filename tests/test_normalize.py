@@ -2213,6 +2213,17 @@ def test_claude_code_jsonl_keeps_prompt_typed_while_claude_works(fields):
     )
 
 
+def test_claude_code_jsonl_keeps_tool_result_after_a_queued_prompt():
+    """A prompt between a tool call and its result does not part the two."""
+    attachment = {"type": "queued_command", "commandMode": "prompt", "prompt": "Use staging"}
+    entries = _session_with_queued_command(attachment).split("\n")
+    entries[2], entries[3] = entries[3], entries[2]
+    result = _try_claude_code_jsonl("\n".join(entries))
+    assert (
+        result == "> Deploy the site\n[Bash] make\n→ built\n\n> Use staging\nDeployed to staging.\n"
+    )
+
+
 @pytest.mark.parametrize(
     "fields",
     [
