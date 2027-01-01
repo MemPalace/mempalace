@@ -896,6 +896,10 @@ def test_search_union_uses_sqlite_exact_lexical_search(tmp_path, monkeypatch):
 
     monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "sqlite_exact")
     monkeypatch.setattr(embedding_wrapper, "_embed_texts", fake_embed)
+    # With the real pool floor the vector query returns all four drawers, so
+    # "rare" would arrive as a vector hit. A floor of 1 keeps the vector pool
+    # at three and leaves "rare" to the lexical side, which is what is tested.
+    monkeypatch.setattr("mempalace.searcher._MIN_RERANK_POOL", 1)
 
     col = get_collection(str(tmp_path), create=True)
     col.add(

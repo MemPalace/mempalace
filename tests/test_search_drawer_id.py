@@ -382,7 +382,8 @@ def test_cli_scoped_search_uses_existing_filter_fallback(capsys):
         "$and": [{"wing": {"$in": ["keep", "wing_keep"]}}, {"room": "notes"}]
     }
     assert "where" not in fallback_call.kwargs
-    assert fallback_call.kwargs["n_results"] == 30
+    # n_results=2 would ask for 30; the retry is held to the 50-row pool floor.
+    assert fallback_call.kwargs["n_results"] == 50
 
     assert "keep document" in output
     assert "drop document" not in output
