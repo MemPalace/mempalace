@@ -1089,3 +1089,46 @@ def test_failed_source_retries_each_pass_and_recovers_without_source_change(
         unchanged.setattr(normalize_module, "read_source_text", failed_read)
         _mine(source, palace)
     assert len(attempts) == 2, "the recovered snapshot must skip subsequent reads"
+
+
+_JSONL = (
+    '{"type":"user","message":{"content":"What is the plan?"}}\n'
+    '{"type":"assistant","message":{"content":"Start with the schema, then the API."}}\n'
+)
+
+
+def test_streamed_jsonl_skips_unchanged_second_mine(tmp_path, monkeypatch):
+    source = tmp_path / "session.jsonl"
+    source.write_text(_JSONL, encoding="utf-8")
+    palace = tmp_path / "palace"
+    _mine(source, palace)
+    assert _filed_at_current_state(palace, source)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("unchanged JSONL was normalized again")
+
+    monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", unexpected_read)
+    _mine(source, palace)
+
+
+@pytest.mark.parametrize("overflow", [False, True], ids=["append", "oversized-line"])
+def test_streamed_jsonl_growth_during_read(tmp_path, monkeypatch, overflow):
+    from mempalace._source_state import SourceChangedDuringReadError
+
+    source = tmp_path / "session.jsonl"
+    source.write_text(_JSONL, encoding="utf-8")
+    detect = normalize_module._detect_jsonl_line_parser
+
+    def append_after_detection(lines):
+        parser = detect(lines)
+        with source.open("ab") as stream:
+            stream.write(b"x" * 300000 if overflow else b"{}\n")
+        return parser
+
+    monkeypatch.setattr(normalize_module, "_detect_jsonl_line_parser", append_after_detection)
+    monkeypatch.setattr(normalize_module, "_MAX_TRANSCRIPT_BYTES", 1000)
+    metadata = {}
+    error = OSError if overflow else SourceChangedDuringReadError
+    with pytest.raises(error, match="too large" if overflow else "Source changed"):
+        normalize_module.normalize_conversations_with_mtime(str(source), source_metadata=metadata)
+    assert metadata == {}
