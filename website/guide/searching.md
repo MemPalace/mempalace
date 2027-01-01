@@ -28,6 +28,8 @@ mempalace search "deploy process" --results 10
 3. Optional wing/room filters narrow the search scope — standard metadata filtering in the underlying vector store.
 4. Results are returned with similarity scores and source metadata.
 
+Two results from the same file can share a sentence or two. That is the overlap between neighbouring drawers, not duplicate storage; see [Mining](/guide/mining#projects-mode-default).
+
 ### Why Scoping Matters
 
 Wing/room filtering is useful when a single palace contains many unrelated projects or people. Narrowing the search to a specific wing (or wing + room) means the vector store only scores candidates inside that scope, which keeps retrieval predictable as the palace grows.
