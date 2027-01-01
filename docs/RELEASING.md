@@ -118,3 +118,14 @@ pre-release (`vX.Y.Z-rc1`) — `version-guard.yml` skips the strict manifest
 match for pre-release tags. (Note: a published GitHub Release still triggers
 `publish.yml`; use a **draft** release, or a plain pushed tag, for dry runs you
 don't want uploaded.)
+
+### After a release
+
+[`published-package.yml`](../.github/workflows/published-package.yml) installs
+the released package and a wheel built from `develop` every day, with whatever
+dependency versions PyPI resolves that day, then mines and searches a tiny
+folder. If only its `pypi` jobs fail, a new dependency release broke the
+published version and `develop` already works with it: cut a patch release. If
+the `develop` jobs fail too, fix `develop` first. Each job prints the installed
+versions, to compare with the last green run. To check an installed copy by
+hand, run `python scripts/smoke_installed.py` with that environment's Python.

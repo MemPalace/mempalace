@@ -1,0 +1,70 @@
+name: Published package
+
+# CI installs a checkout, on the day a change is made. Users install the
+# published package later, with whatever dependency versions exist by then:
+# tokenizers 1.0 broke embedding in every new install of 3.12.0 while CI was
+# green (#3236). This installs mempalace the way a new user does, every day.
+#
+# `pypi` is the released package; `develop` is a wheel built from this
+# checkout. Both red: a dependency broke us and develop needs a fix. Only
+# `pypi` red: develop already works, so a release fixes it.
+# The versions to blame are printed at the top of the smoke step's log; compare
+# them with the last green run.
+
+on:
+  schedule:
+    - cron: "23 5 * * *" # daily, 05:23 UTC
+  workflow_dispatch:
+  # Only to test a change to the check itself.
+  pull_request:
+    paths:
+      - ".github/workflows/published-package.yml"
+      - "scripts/smoke_installed.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: ${{ matrix.source }} (${{ matrix.os }}, ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # Which legs fail is the diagnosis, so let them all finish.
+      fail-fast: false
+      matrix:
+        source: [pypi, develop]
+        os: [ubuntu-latest]
+        # The oldest and newest supported versions: dependencies drop the one
+        # and lack wheels for the other first.
+        python-version: ["3.10", "3.14"]
+        include:
+          - { source: pypi, os: windows-latest, python-version: "3.13" }
+          - { source: develop, os: windows-latest, python-version: "3.13" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # No pip cache and no lockfile: the point is what the index resolves to today.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the released package from PyPI
+        if: matrix.source == 'pypi'
+        run: python -m pip install mempalace
+      - name: Build this checkout's wheel and install it
+        if: matrix.source == 'develop'
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/mempalace-*.whl
+      # Downloads the ~80 MB embedding model on every run, uncached on purpose:
+      # that download is part of a new user's first mine.
+      - name: Mine and search
+        run: python scripts/smoke_installed.py
