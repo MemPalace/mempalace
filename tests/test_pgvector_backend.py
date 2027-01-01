@@ -2114,3 +2114,65 @@ def test_execute_retry_covers_executemany(monkeypatch):
     client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
     client._execute("INSERT ...", [(1,), (2,)], many=True)
     assert len(handed_out) == 2
+
+
+def _client_with_pages(monkeypatch, *, index_page, exact_page, has_index=True):
+    """The real client on a fake psycopg. ``index_page`` answers the vector search,
+    ``exact_page`` the same search sorted in a way the index cannot serve."""
+    statements = []
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            statements.append(sql)
+
+        def fetchall(self):
+            if "pg_indexes" in statements[-1]:
+                return [(1,)] if has_index else []
+            return exact_page if "distance + 0" in statements[-1] else index_page
+
+    conn = types.SimpleNamespace(
+        closed=False, cursor=_Cursor, commit=lambda: None, rollback=lambda: None
+    )
+    _install_fake_psycopg(monkeypatch, [conn])
+    client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
+    return client, statements
+
+
+def _page(*ids):
+    return [(row_id, "doc", {"wing": "w"}, rank / 10) for rank, row_id in enumerate(ids)]
+
+
+def test_query_rows_reads_a_short_index_page_again_exactly(monkeypatch):
+    """An HNSW scan filters the nearest rows after it has picked them, so a wing
+    that is far from the query came back empty although it had drawers."""
+    client, _ = _client_with_pages(monkeypatch, index_page=[], exact_page=_page("a", "b"))
+
+    rows = client.query_rows(
+        "drawers", vector=[1.0, 0.0], limit=2, where={"wing": "w"}, with_embedding=False
+    )
+
+    assert [row["id"] for row in rows] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("index_page", "has_index"),
+    [(_page("a", "b"), True), (_page("a"), False)],
+    ids=["full-page", "short-page-without-index"],
+)
+def test_query_rows_reads_once_when_the_page_is_complete(monkeypatch, index_page, has_index):
+    client, statements = _client_with_pages(
+        monkeypatch, index_page=index_page, exact_page=_page("x", "y"), has_index=has_index
+    )
+
+    rows = client.query_rows(
+        "drawers", vector=[1.0, 0.0], limit=2, where={"wing": "w"}, with_embedding=False
+    )
+
+    assert [row["id"] for row in rows] == [record[0] for record in index_page]
+    assert sum("<=>" in sql for sql in statements) == 1

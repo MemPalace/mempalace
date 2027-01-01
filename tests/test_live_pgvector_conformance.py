@@ -332,6 +332,30 @@ def test_live_reindex_advisory_lock_race(live, tmp_path):
     assert state["index_build_complete"] is True
 
 
+def test_live_search_is_complete_once_the_index_exists(live, tmp_path):
+    """The HNSW index must not hide drawers: a wing that is far from the query and
+    a page above ``hnsw.ef_search`` (40) come back as they do without the index."""
+    _backend, make, _ns = live
+    col = make(tmp_path)
+    col.add(
+        ids=[f"near{i}" for i in range(200)] + [f"far{i}" for i in range(5)],
+        documents=["doc"] * 205,
+        metadatas=[{"wing": "near"}] * 200 + [{"wing": "far"}] * 5,
+        embeddings=[[1.0, i / 1000] for i in range(200)] + [[i / 100, 1.0] for i in range(5)],
+    )
+
+    def search():
+        far = col.query(query_embeddings=[[1.0, 0.0]], n_results=5, where={"wing": "far"})
+        page = col.query(query_embeddings=[[1.0, 0.0]], n_results=60)
+        return far.ids[0], len(page.ids[0])
+
+    assert search() == (["far4", "far3", "far2", "far1", "far0"], 60)
+    assert col.run_maintenance("reindex").status == "ran"
+    # Postgres would rather scan a table this small than use the index.
+    col._client._execute("SET enable_seqscan = off")
+    assert search() == (["far4", "far3", "far2", "far1", "far0"], 60)
+
+
 def test_live_analyze_maintenance(live, tmp_path):
     _backend, make, _ns = live
     col = make(tmp_path)
