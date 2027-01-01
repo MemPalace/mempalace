@@ -30,6 +30,7 @@ def _make_fake_collection(metadatas, ids=None):
 # Patch chromadb at import time so palace_graph can be imported
 with patch.dict("sys.modules", {"chromadb": MagicMock()}):
     from mempalace.palace_graph import (
+        GraphUnavailable,
         _fuzzy_match,
         build_graph,
         find_tunnels,
@@ -213,6 +214,29 @@ class TestBuildGraph:
         nodes, edges = build_graph(col=col_empty)
         assert nodes == {}
         assert edges == []
+
+    @pytest.mark.parametrize("result", ["empty", "error", "unchanged"])
+    def test_only_a_conflicting_scan_forces_another_read(self, result):
+        snapshot = [{"room": "design", "wing": "project"}]
+        first = _make_fake_collection(snapshot)
+        later = _make_fake_collection(snapshot if result == "unchanged" else [])
+
+        def finish_later_scan_first():
+            if result == "error":
+                later.count.side_effect = OSError("unavailable")
+                with pytest.raises(GraphUnavailable):
+                    build_graph(col=later)
+            else:
+                build_graph(col=later)
+            return 1
+
+        first.count.side_effect = finish_later_scan_first
+        assert "design" in build_graph(col=first)[0]
+        # Empty graphs aren't cached. A successful empty scan must still
+        # keep the earlier reader from bringing a deleted room back.
+        current = _make_fake_collection([{"room": "plans", "wing": "project"}])
+        nodes, _ = build_graph(col=current)
+        assert set(nodes) == ({"plans"} if result == "empty" else {"design"})
 
 
 # --- traverse ---

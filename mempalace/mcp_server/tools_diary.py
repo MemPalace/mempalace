@@ -105,6 +105,7 @@ def tool_diary_write(
                 documents=[entry],
                 metadatas=[{**base_metadata, "chunk_index": 0}],
             )
+            _invalidate_drawer_caches()
             logger.info(f"Diary entry: {entry_id} -> {wing}/diary/{topic}")
             return {
                 "success": True,
@@ -152,6 +153,7 @@ def tool_diary_write(
                 }
             )
         col.add(ids=chunk_ids, documents=chunk_docs, metadatas=chunk_metas)
+        _invalidate_drawer_caches()
         logger.info(f"Diary entry: {entry_id} -> {wing}/diary/{topic} ({len(chunk_ids)} chunks)")
         return {
             "success": True,
@@ -492,6 +494,7 @@ def _tool_reconnect_locked():
     _collection_open_error = None
     _palace_db_inode = 0
     _palace_db_mtime = 0.0
+    _invalidate_drawer_caches()
     ChromaBackend._quarantined_paths.discard(_config.palace_path)
     # Force probe re-run on next _get_client by clearing the flag now;
     # _refresh_vector_disabled_flag will re-set it if the divergence
