@@ -73,19 +73,24 @@ def test_live_old_holder_is_not_stolen_and_dead_holder_has_one_successor(tmp_pat
         processes.append((process, result))
         return process, result
 
+    def published(result):
+        try:
+            return result.read_text()
+        except (FileNotFoundError, PermissionError):
+            # Not there yet. Windows refuses to open a file that is being renamed.
+            return ""
+
     def outcome(process, result):
         deadline = time.monotonic() + 10
         while True:
-            if result.exists():
-                value = result.read_text()
-                if value:
-                    return value
+            value = published(result)
+            if value:
+                return value
             if process.poll() is not None:
                 # A result can be published between the first check and exit.
-                if result.exists():
-                    value = result.read_text()
-                    if value:
-                        return value
+                value = published(result)
+                if value:
+                    return value
                 pytest.fail(process.stderr.read().decode() or "worker exited without result")
             assert time.monotonic() < deadline, "worker did not report lock outcome"
             time.sleep(0.01)
