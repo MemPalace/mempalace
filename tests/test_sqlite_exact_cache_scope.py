@@ -60,15 +60,17 @@ def test_other_collection_write_preserves_warm_drawers(cached_pair, operation):
 
 
 def test_written_collection_refreshes_vector_metadata_and_tie_order(cached_pair):
-    _, _, drawers, _, loads = cached_pair
+    backend, ref, drawers, _, loads = cached_pair
     drawers.update(ids=["a"], metadatas=[{"wing": "moved"}], embeddings=[[0, 1]])
     assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["b", "a"]]
     assert drawers.query(query_embeddings=[[1, 0]], where={"wing": "keep"}).ids == [["b"]]
-    assert loads == ["drawers", "closets", "drawers"]
+    assert loads == ["drawers", "closets"]
+    assert backend.exact_cache_stats(ref.local_path)["incremental_syncs"] >= 1
     drawers.update(ids=["a"], embeddings=[[1, 0]])
     assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["a", "b"]]
     drawers.delete(ids=["b"])
     assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["a"]]
+    assert loads == ["drawers", "closets"]
 
 
 def test_failed_write_keeps_committed_cache_and_answers(cached_pair):
@@ -116,19 +118,20 @@ def test_cache_scope_lookup_failure_rolls_back_before_commit(cached_pair, monkey
 
 
 def test_peer_write_still_invalidates_and_refreshes(cached_pair):
-    _, ref, drawers, _, loads = cached_pair
+    backend, ref, drawers, _, loads = cached_pair
     peer = SQLiteExactBackend()
     try:
         other = peer.get_collection(palace=ref, collection_name="drawers", create=False)
         other.update(ids=["a"], embeddings=[[0, 1]])
         assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["b", "a"]]
-        assert loads == ["drawers", "closets", "drawers"]
+        assert loads == ["drawers", "closets"]
+        assert backend.exact_cache_stats(ref.local_path)["incremental_syncs"] >= 1
     finally:
         peer.close()
 
 
 def test_peer_commit_is_not_hidden_by_unrelated_local_write(cached_pair):
-    _, ref, drawers, closets, loads = cached_pair
+    backend, ref, drawers, closets, loads = cached_pair
     peer = SQLiteExactBackend()
     try:
         other = peer.get_collection(palace=ref, collection_name="drawers", create=False)
@@ -137,7 +140,8 @@ def test_peer_commit_is_not_hidden_by_unrelated_local_write(cached_pair):
         # the next drawer search must still notice the earlier peer commit.
         closets.update(ids=["a"], metadatas=[{"wing": "local-change"}])
         assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["b", "a"]]
-        assert loads == ["drawers", "closets", "drawers"]
+        assert loads == ["drawers", "closets"]
+        assert backend.exact_cache_stats(ref.local_path)["incremental_syncs"] >= 1
     finally:
         peer.close()
 
@@ -151,4 +155,41 @@ def test_unattributed_write_retains_conservative_cache_reset(cached_pair):
         cur.execute("INSERT INTO meta(key, value) VALUES (?, ?)", ("cache-scope-test", "1"))
     assert handle._vector_cache == {}
     assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["a", "b"]]
+    assert loads == ["drawers", "closets", "drawers"]
+
+
+def test_status_does_not_block_on_busy_handle_or_warm_a_cold_cache(cached_pair):
+    from concurrent.futures import ThreadPoolExecutor
+
+    backend, ref, drawers, _, loads = cached_pair
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for lock in (backend._clients_lock, drawers._handle.lock):
+            with lock:
+                partial = worker.submit(backend.exact_cache_status, ref.local_path).result(
+                    timeout=3
+                )
+                assert partial["partial"] is True
+    assert backend.exact_cache_status(ref.local_path) == {
+        "numpy_matrices": 2,
+        "native_indexes": 0,
+        "vector_bytes": 32,
+    }
+    # Deleting all rows from drawers promotes the dead base to empty on sync.
+    drawers.delete(ids=["a", "b"])
+    assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [[]]
+    assert backend.exact_cache_status(ref.local_path)["vector_bytes"] == 16
+    assert loads == ["drawers", "closets"]
+
+
+def test_legacy_db_without_changelog_falls_back_to_full_reload(cached_pair):
+    from mempalace.backends.sqlite_exact import _CHANGELOG_TRIGGERS
+
+    _, _, drawers, _, loads = cached_pair
+    conn = drawers._handle.conn
+    for trigger in _CHANGELOG_TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    conn.execute("DROP TABLE vector_changelog")
+    conn.commit()
+    drawers.update(ids=["a"], embeddings=[[0, 1]])
+    assert drawers.query(query_embeddings=[[1, 0]], n_results=5).ids == [["b", "a"]]
     assert loads == ["drawers", "closets", "drawers"]

@@ -1221,3 +1221,55 @@ def test_light_stdio_parse_error_is_32700():
     assert response["id"] is None
     assert response["error"]["code"] == -32700
     assert response["jsonrpc"] == "2.0"
+
+
+@pytest.mark.parametrize("backend_name", ["sqlite_exact", "rust_exact"])
+def test_light_exact_wing_avoids_recount_after_cache_expiry(monkeypatch, config, kg, backend_name):
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    _patch_light_server(monkeypatch, config, kg)
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", backend_name)
+    backend = SQLiteExactBackend()
+    try:
+        col = backend.get_collection(config.palace_path, config.collection_name, create=True)
+        col.add(
+            ids=["a", "b", "c", "d", "e"],
+            documents=["alpha", "beta", "gamma", "delta", "epsilon"],
+            embeddings=[[1, 0]] * 5,
+            metadatas=[
+                {"wing": "auth"},
+                {"wing": "project_auth"},
+                {"wing": "archive", "ingest_mode": "registry"},
+                {"wing": "project_archive"},
+                {"wing": "notes", "is_sentinel": True},
+            ],
+        )
+        real = mcp_server.tool_list_wings
+        recounts = []
+
+        def counted():
+            recounts.append(1)
+            return real()
+
+        monkeypatch.setattr(mcp_server, "tool_list_wings", counted)
+        assert mcp_light_server._resolve_fuzzy_wing("auth") == "auth"
+        assert not recounts
+        assert mcp_light_server._resolve_fuzzy_wing("archive") == "project_archive"
+        assert len(recounts) == 1
+        assert mcp_light_server._resolve_fuzzy_wing("project_archive") == "project_archive"
+        assert len(recounts) == 1
+        col.delete(ids=["a"])
+        monkeypatch.setattr(mcp_server, "_taxonomy_cache_time", 0.0)
+        assert mcp_light_server._resolve_fuzzy_wing("auth") == "project_auth"
+        assert len(recounts) == 2
+    finally:
+        backend.close()
+
+
+def test_light_wing_probe_error_still_uses_suffix_resolution(monkeypatch):
+    def broken(wing):
+        raise RuntimeError("probe unavailable")
+
+    monkeypatch.setattr(mcp_server, "_known_exact_wing", broken)
+    monkeypatch.setattr(mcp_server, "tool_list_wings", lambda: {"wings": {"project_auth": 1}})
+    assert mcp_light_server._resolve_fuzzy_wing("auth") == "project_auth"

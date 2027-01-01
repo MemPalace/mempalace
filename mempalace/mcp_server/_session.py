@@ -254,7 +254,8 @@ def _get_collection(create=False):
     # Operator read-only mode must never bootstrap a collection. In
     # particular, sqlite_exact's normal create/open path initializes WAL,
     # schema, FTS metadata, and commits before the first read.
-    if _READ_ONLY:
+    read_only = _is_read_only()
+    if read_only:
         create = False
     try:
         backend_name = _selected_backend_name()
@@ -278,7 +279,7 @@ def _get_collection(create=False):
         # the schema-initializing read/write path. This lets recall coexist
         # with a daemon/HTTP writer. _acquire_mcp_writer_lock() discards this
         # cached read-only collection before a promoted mutation is handled.
-        collection_read_only = _READ_ONLY or (
+        collection_read_only = read_only or (
             backend_name in {"sqlite_exact", "rust_exact"}
             and getattr(_args, "transport", "stdio") == "stdio"
             and _MCP_WRITER_LOCK_CM is None

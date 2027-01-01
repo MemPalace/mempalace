@@ -86,6 +86,32 @@ class TestReadTools:
         assert "hnsw_capacity" not in result
         assert result.get("vector_disabled") is not True
 
+    def test_status_reports_rust_fallback_without_warming_index(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import mcp_server
+        from mempalace.backends import get_backend, rust_exact
+
+        monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "rust_exact")
+        monkeypatch.setattr(rust_exact, "_NativeVectorIndex", None)
+        backend = get_backend("rust_exact")
+        col = backend.get_collection(palace_path, "mempalace_drawers", create=True)
+        col.add(ids=["d"], documents=["text"], embeddings=[[1, 0]])
+        _patch_mcp_server(monkeypatch, config, kg)
+        result = mcp_server.tool_status()
+        assert result["backend"] == "rust_exact"
+        assert result["exact_cache"] == {
+            "native_available": False,
+            "shared_matrices": 0,
+            "native_indexes": 0,
+            "numpy_matrices": 0,
+            "vector_bytes": 0,
+        }
+        col.query(query_embeddings=[[1, 0]])
+        cache = mcp_server.tool_status()["exact_cache"]
+        assert cache["numpy_matrices"] == 1
+        assert cache["vector_bytes"] == 8
+
     def test_read_only_sqlite_exact_real_read_does_not_mutate_storage(
         self, monkeypatch, config, palace_path, kg
     ):

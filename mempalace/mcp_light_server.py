@@ -39,6 +39,7 @@ from .hub_client import (  # noqa: E402
     FORWARD_ERRORS,
     SEARCH_TOOL_NAMES,
     HubClient,
+    mcp_read_only_env,
     proxy_error_response,
     search_settings_overridden,
     sent_nothing,
@@ -55,8 +56,10 @@ from .search_util import _cosine_scale_distance  # noqa: E402
 from .stored_text import dumps_client  # noqa: E402
 from .timeutil import recency_key  # noqa: E402
 from .tool_capabilities import (  # noqa: E402
+    READ_ONLY_ALLOWED_TOOLS,
     READ_ONLY_REFUSED_TOOLS,
     TOOL_CAPABILITIES,
+    read_only_refusal,
 )
 from .version import __version__  # noqa: E402
 
@@ -239,6 +242,12 @@ def _resolve_fuzzy_wing(wing: Optional[str]) -> Optional[str]:
     """Resolve unique exact or '_suffix' wing names. Never substring-match."""
     if not wing:
         return wing
+    try:
+        if _get_mcp_server()._known_exact_wing(wing):
+            return wing
+    except Exception:
+        # A failed optimization must still resolve suffixes before writes.
+        pass
     try:
         wings_resp = _get_mcp_server().tool_list_wings()
         if isinstance(wings_resp, dict) and "wings" in wings_resp:
@@ -898,9 +907,24 @@ def _unknown_target_error(req_id) -> Dict[str, Any]:
 
 
 def _is_read_only() -> bool:
+    if _READ_ONLY or mcp_read_only_env():
+        return True
     if _mcp_server_loaded():
-        return bool(_get_mcp_server()._READ_ONLY)
-    return _READ_ONLY
+        return bool(_get_mcp_server()._is_read_only())
+    return False
+
+
+def _light_read_only_refusal(req_id, underlying: str) -> Optional[Dict[str, Any]]:
+    """Refusal owed locally for ``underlying`` when read-only mode is active."""
+    if underlying in READ_ONLY_REFUSED_TOOLS:
+        return read_only_refusal(req_id, underlying)
+    if underlying not in READ_ONLY_ALLOWED_TOOLS:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Unknown tool: {underlying}"},
+        }
+    return None
 
 
 def _supported_protocol_versions():
@@ -909,7 +933,9 @@ def _supported_protocol_versions():
     return _SUPPORTED_PROTOCOL_VERSIONS
 
 
-def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def handle_light_request(
+    request: Dict[str, Any], *, read_only: Optional[bool] = None
+) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC request for the lightweight MCP server."""
     if _mcp_server_loaded():
         _get_mcp_server()._last_request_time = time.monotonic()
@@ -927,6 +953,7 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(params, dict):
         params = {}
     req_id = request.get("id")
+    effective_read_only = _is_read_only() if read_only is None else bool(read_only)
 
     if method == "initialize":
         versions = _supported_protocol_versions()
@@ -949,9 +976,8 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "tools/list":
         # In read-only mode, only palace_query is exposed
         tools_list = []
-        read_only = _is_read_only()
         for name, tool_def in LIGHT_TOOLS.items():
-            if read_only and name in ("palace_exec", "palace_coordinate"):
+            if effective_read_only and name in ("palace_exec", "palace_coordinate"):
                 continue
             # Same annotation rules as the full catalog: a closed world, and
             # only palace_query (the one tool read-only mode keeps) is a read.
@@ -995,6 +1021,10 @@ def handle_light_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         underlying_name = _classify_underlying_tool(tool_name, arguments)
         if not underlying_name:
             return _unknown_target_error(req_id)
+        if effective_read_only:
+            ro_refusal = _light_read_only_refusal(req_id, underlying_name)
+            if ro_refusal is not None:
+                return ro_refusal
         srv = _get_mcp_server()
         # A writer lease the preflight takes lasts this call only (see call_tool).
         lease_held_before = srv._MCP_WRITER_LOCK_CM is not None
@@ -1204,6 +1234,7 @@ def _hub_for_light_session(args) -> Optional[HubClient]:
     """Return the live hub for a plain stdio light session, or None."""
     if (
         getattr(args, "read_only", False)
+        or _is_read_only()
         or getattr(args, "backend", None)
         or getattr(args, "collection", None)
     ):
@@ -1224,13 +1255,17 @@ class _LightHubProxy:
     unloaded while a live hub is serving the palace.
     """
 
-    def __init__(self, hub: HubClient, palace_path: str) -> None:
+    def __init__(self, hub: HubClient, palace_path: str, *, read_only: bool = False) -> None:
         self.hub: Optional[HubClient] = hub
         self.base_url = hub.base_url
         self.palace_path = palace_path
+        self._read_only = bool(read_only)
         self._tool_schemas: Optional[Dict[str, set]] = None
         self._wings_cache: Optional[list] = None
         self._local_initialized = False
+
+    def _session_read_only(self) -> bool:
+        return self._read_only or _is_read_only()
 
     def _set_hub(self, hub: HubClient) -> None:
         self.hub = hub
@@ -1296,13 +1331,17 @@ class _LightHubProxy:
     def _fallback_local(self, request: Dict[str, Any], *, degraded: bool = False):
         if not self._local_initialized:
             srv = _get_mcp_server()
-            srv._apply_server_flags(palace=self.palace_path or None)
+            srv._apply_server_flags(
+                palace=self.palace_path or None, read_only=self._session_read_only()
+            )
             for start in (srv._start_idle_exit_watchdog, srv._start_write_stall_watchdog):
                 try:
                     start()
                 except Exception:
                     logger.debug("watchdog did not start", exc_info=True)
             self._local_initialized = True
+        elif self._session_read_only():
+            _get_mcp_server()._apply_server_flags(read_only=True)
         resp = dispatch_light_stdio_request(request)
         if degraded:
             from .mcp_proxy import _annotate_degraded
@@ -1346,12 +1385,13 @@ class _LightHubProxy:
                 "id": None,
                 "error": {"code": -32600, "message": "Invalid Request"},
             }
+        read_only = self._session_read_only()
         method = request.get("method") or ""
         if method != "tools/call":
-            return handle_light_request(request)
+            return handle_light_request(request, read_only=read_only)
 
         params = request.get("params") or {}
-        if not isinstance(params, dict) or "name" not in params:
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return {
                 "jsonrpc": "2.0",
                 "id": request.get("id"),
@@ -1366,6 +1406,14 @@ class _LightHubProxy:
             }
 
         arguments = params.get("arguments") or {}
+        underlying = _classify_underlying_tool(tool_name, arguments)
+        if not underlying:
+            return _unknown_target_error(request.get("id"))
+        if read_only:
+            ro_refusal = _light_read_only_refusal(request.get("id"), underlying)
+            if ro_refusal is not None:
+                return ro_refusal
+
         unwrapped = _unwrap_wrapper_input(arguments)
         query_target = None
         try:
@@ -1386,10 +1434,6 @@ class _LightHubProxy:
                     ]
                 },
             }
-
-        underlying = _classify_underlying_tool(tool_name, arguments)
-        if not underlying:
-            return _unknown_target_error(request.get("id"))
 
         if underlying in SEARCH_TOOL_NAMES and search_settings_overridden():
             return self._fallback_local(request, degraded=False)
@@ -1480,6 +1524,19 @@ def _dispatch_light_request(request, dispatch, *, read_lock=nullcontext):
         and request.get("jsonrpc") == "2.0"
         and request.get("method") == "tools/call"
     ):
+        params = request.get("params") or {}
+        if (
+            isinstance(params, dict)
+            and isinstance(params.get("name"), str)
+            and params["name"] in LIGHT_TOOLS
+        ):
+            underlying = _classify_underlying_tool(params["name"], params.get("arguments") or {})
+            if not underlying:
+                return _unknown_target_error(request.get("id"))
+            if _is_read_only():
+                ro_refusal = _light_read_only_refusal(request.get("id"), underlying)
+                if ro_refusal is not None:
+                    return ro_refusal
         rewritten = _rewrite_tools_call_for_hub(request, read_lock=read_lock)
         if isinstance(rewritten, dict) and rewritten.get("_unknown_target"):
             return _unknown_target_error(request.get("id"))
@@ -1545,7 +1602,11 @@ def main():
         "--backend",
         help="Storage backend to use (default: config/env/detected/chroma)",
     )
-    parser.add_argument("--read-only", action="store_true", help="Run in read-only mode")
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Run in read-only mode (env MEMPALACE_MCP_READ_ONLY)",
+    )
     args = parser.parse_args()
 
     _restore_stdout()
@@ -1562,7 +1623,11 @@ def main():
         return
 
     srv = _get_mcp_server()
-    srv._apply_server_flags(palace=args.palace, backend=args.backend, read_only=args.read_only)
+    srv._apply_server_flags(
+        palace=args.palace,
+        backend=args.backend,
+        read_only=bool(args.read_only) or _is_read_only(),
+    )
     if args.collection:
         srv._config.collection_name = args.collection
 

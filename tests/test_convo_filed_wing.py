@@ -7,6 +7,7 @@ runs first, and after ``wings split``, one session has one set of drawers.
 
 import json
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -109,8 +110,13 @@ def test_backfill_files_growth_where_the_session_is(sessions, lookup, mode, caps
     capsys.readouterr()
 
     sessions.backfill(extract_mode=mode, dry_run=True)
-    dry_run = capsys.readouterr().out.splitlines()
-    assert [line.endswith(" -> alpha") for line in dry_run if "[DRY RUN]" in line] == [True, False]
+    dry_run_lines = [line for line in capsys.readouterr().out.splitlines() if "[DRY RUN]" in line]
+    by_file = {line.split("[DRY RUN] ", 1)[1].split(" -> ", 1)[0]: line for line in dry_run_lines}
+    assert len(dry_run_lines) == 2
+    assert {name: line.endswith(" -> alpha") for name, line in by_file.items()} == {
+        "s1.jsonl": True,
+        "s2.jsonl": False,
+    }
     assert {drawer_id for drawer_id, _, _ in sessions.rows()} == filed
 
     hallways = []
@@ -307,3 +313,57 @@ def test_filed_wing_prefers_the_registry_row_while_its_wing_has_drawers():
     assert wing(("a", "convos"), ("b", "convos"), ("b", "convos")) == "b"
     # Rows another producer filed for the same path do not place the transcript.
     assert wing(("notes", None), ("notes", "sweep")) is None
+
+
+def test_scan_convos_returns_deterministic_order_on_unsorted_os_walk(tmp_path, monkeypatch):
+    """scan_convos sorts directories in-place and filenames before recursing."""
+    beta = tmp_path / "-Users-me-dev-beta"
+    alpha = tmp_path / "-Users-me-dev-alpha"
+    nested_b = alpha / "sub_b"
+    nested_a = alpha / "sub_a"
+    for directory in (beta, nested_b, nested_a):
+        directory.mkdir(parents=True)
+
+    f_root_z = tmp_path / "z_root.jsonl"
+    f_root_a = tmp_path / "a_root.jsonl"
+    f_alpha_z = alpha / "s9.jsonl"
+    f_alpha_a = alpha / "s1.jsonl"
+    f_nested_b = nested_b / "nb.jsonl"
+    f_nested_a = nested_a / "na.jsonl"
+    f_beta_z = beta / "s2.jsonl"
+    f_beta_a = beta / "s0.jsonl"
+    for path in (
+        f_root_z,
+        f_root_a,
+        f_alpha_z,
+        f_alpha_a,
+        f_nested_b,
+        f_nested_a,
+        f_beta_z,
+        f_beta_a,
+    ):
+        path.write_text("{}\n", encoding="utf-8")
+
+    def reverse_walk(top):
+        entries = list(Path(top).iterdir())
+        dirs = sorted((e.name for e in entries if e.is_dir()), reverse=True)
+        files = sorted((e.name for e in entries if not e.is_dir()), reverse=True)
+        yield str(top), dirs, files
+        for dirname in dirs:
+            yield from reverse_walk(Path(top) / dirname)
+
+    monkeypatch.setattr(convo_miner.os, "walk", reverse_walk)
+
+    assert convo_miner.scan_convos(str(tmp_path)) == [
+        p.resolve()
+        for p in (
+            f_root_a,
+            f_root_z,
+            f_alpha_a,
+            f_alpha_z,
+            f_nested_a,
+            f_nested_b,
+            f_beta_a,
+            f_beta_z,
+        )
+    ]

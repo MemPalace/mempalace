@@ -49,12 +49,15 @@ def test_write_evicts_only_the_collection_it_touched(tmp_path):
         embeddings=VECTOR,
     )
 
-    assert len(handle._vector_cache) == 1, "the closet write must not evict the drawers matrix"
-    # The surviving entry still answers without a reload.
+    assert len(handle._vector_cache) == 2, "attributed writes must retain warm base matrices"
+    # The untouched drawers entry answers without a reload or delta ops.
     assert drawers.query(query_embeddings=VECTOR, n_results=1, include=["distances"]).ids == [
         ["d0"]
     ]
-    assert len(handle._vector_cache) == 1
+    stats = backend.exact_cache_stats(path)
+    assert stats["full_reloads"] == 2
+    assert stats["noop_syncs"] >= 1
+    assert len(handle._vector_cache) == 2
 
 
 def test_write_evicts_its_own_collection(tmp_path):
@@ -66,6 +69,7 @@ def test_write_evicts_its_own_collection(tmp_path):
     _warm(drawers, "d0")
     handle = drawers._handle
     assert len(handle._vector_cache) == 1
+    reloads_before = backend.exact_cache_stats(path)["full_reloads"]
 
     drawers.upsert(
         ids=["d1"],
@@ -74,9 +78,12 @@ def test_write_evicts_its_own_collection(tmp_path):
         embeddings=VECTOR,
     )
 
-    assert handle._vector_cache == {}, "the written collection's cache is dropped"
+    assert len(handle._vector_cache) == 1, "base matrix is retained for incremental delta sync"
 
-    # A fresh read sees the new row and re-warms the cache.
+    # A fresh read sees the new row via incremental sync without a full reload.
     result = drawers.query(query_embeddings=VECTOR, n_results=5, include=["distances"])
     assert set(result.ids[0]) == {"d0", "d1"}
     assert len(handle._vector_cache) == 1
+    stats = backend.exact_cache_stats(path)
+    assert stats["full_reloads"] == reloads_before
+    assert stats["incremental_syncs"] >= 1
