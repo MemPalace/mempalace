@@ -8,12 +8,18 @@ def _config_backend_value(palace_path: str) -> Optional[str]:
         from ..config import MempalaceConfig
 
         cfg = MempalaceConfig()
+        value = cfg._file_config.get("backend")
+        if not value:
+            # No backend configured. Return before resolving cfg.palace_path,
+            # whose canonical leaf resolution probes the configured store — a
+            # second SQLite copy opened in the parent process, which the
+            # post-mine validator's backend check must not do.
+            return None
         cfg_palace = os.path.abspath(os.path.expanduser(cfg.palace_path))
         target_palace = os.path.abspath(os.path.expanduser(palace_path))
         if cfg_palace != target_palace:
             return None
-        value = cfg._file_config.get("backend")
-        return str(value).strip().lower() if value else None
+        return str(value).strip().lower()
     except Exception:
         return None
 
