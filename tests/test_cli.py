@@ -2516,14 +2516,12 @@ def test_cmd_compress_dry_run(mock_config_cls, capsys):
     mock_config_cls.return_value.palace_path = "/fake/palace"
     args = argparse.Namespace(palace=None, wing=None, dry_run=True, config=None)
     mock_col = MagicMock()
-    mock_col.get.side_effect = [
-        {
-            "documents": ["some long text here for testing"],
-            "metadatas": [{"wing": "test", "room": "general", "source_file": "test.txt"}],
-            "ids": ["id1"],
-        },
-        {"documents": [], "metadatas": [], "ids": []},
-    ]
+    # The same row answers the id listing and the read of that id.
+    mock_col.get.return_value = {
+        "documents": ["some long text here for testing"],
+        "metadatas": [{"wing": "test", "room": "general", "source_file": "test.txt"}],
+        "ids": ["id1"],
+    }
     mock_backend = _mock_backend_for(col=mock_col)
 
     mock_dialect = MagicMock()
@@ -2579,14 +2577,12 @@ def test_cmd_compress_stores_results(mock_config_cls, capsys):
     mock_config_cls.return_value.palace_path = "/fake/palace"
     args = argparse.Namespace(palace=None, wing=None, dry_run=False, config=None)
     mock_col = MagicMock()
-    mock_col.get.side_effect = [
-        {
-            "documents": ["text"],
-            "metadatas": [{"wing": "w", "room": "r", "source_file": "f.txt"}],
-            "ids": ["id1"],
-        },
-        {"documents": [], "metadatas": [], "ids": []},
-    ]
+    # The same row answers the id listing and the read of that id.
+    mock_col.get.return_value = {
+        "documents": ["text"],
+        "metadatas": [{"wing": "w", "room": "r", "source_file": "f.txt"}],
+        "ids": ["id1"],
+    }
     mock_comp_col = MagicMock()
     mock_backend = MagicMock()
     mock_backend.get_collection.return_value = mock_col
