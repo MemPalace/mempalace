@@ -82,6 +82,7 @@ jobs:
     if: needs.plan.outputs.run_python == 'true'
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ${{ fromJson(needs.plan.outputs.linux_versions) }}
     steps:
@@ -91,9 +92,9 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --locked --extra dev
+      - run: uv venv && uv pip install -e ".[dev]"
       # The distro sqlite3 lacks a working .recover (no sqlite_dbpage), so the
       # real-CLI salvage tests skipped. Use the official CLI build, pinned by
       # hash, and make those tests fail instead of skip if it is unusable.
@@ -113,24 +114,28 @@ jobs:
       # autouse state resets in tests/conftest.py assume.
       # Coverage runs once on the canonical Python 3.13 full run using Python's
       # sys.monitoring core (COVERAGE_CORE=sysmon) so 3.10/3.11 and impacted PR
-      # runs avoid trace-hook overhead. Temp palaces land on /dev/shm when free
-      # RAM allows, and passing test tmp_paths are pruned immediately.
+      # runs avoid trace-hook overhead. Temp palaces land on /dev/shm when at
+      # least 4 GB of RAM tmpfs is free (cleaned up in a dedicated step so
+      # active xdist workers never lose TMPDIR on cancellation).
+      - name: Prepare fast temp directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTEST_TMP="$RUNNER_TEMP/pytest-tmp"
+          mkdir -p "$PYTEST_TMP"
+          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 4096 ]; then
+            PYTEST_TMP="$(mktemp -d /dev/shm/mempalace-pytest.XXXXXX)"
+          fi
+          echo "PYTEST_TMP=$PYTEST_TMP" >> "$GITHUB_ENV"
       - name: Run pytest
         shell: bash
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
           PYTHON_SCOPE: ${{ needs.plan.outputs.python_scope }}
           IMPACTED_TESTS_JSON: ${{ needs.plan.outputs.impacted_tests_json }}
+          TMPDIR: ${{ env.PYTEST_TMP }}
         run: |
           set -euo pipefail
-          PYTEST_TMP="$RUNNER_TEMP/pytest-tmp"
-          mkdir -p "$PYTEST_TMP"
-          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
-            PYTEST_TMP="$(mktemp -d /dev/shm/mempalace-pytest.XXXXXX)"
-            trap 'rm -rf "$PYTEST_TMP"' EXIT
-          fi
-          export TMPDIR="$PYTEST_TMP"
-
           if [ "$PYTHON_SCOPE" = "impacted" ]; then
             MANIFEST="$RUNNER_TEMP/impacted-tests.txt"
             python3 -c 'import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("\n".join(json.loads(os.environ["IMPACTED_TESTS_JSON"])), encoding="utf-8")' "$MANIFEST"
@@ -139,24 +144,29 @@ jobs:
             if [ "${#TARGETS[@]}" -gt 1 ]; then
               XDIST_ARGS=(-n auto --dist loadfile)
             fi
-            uv run --no-sync python -m pytest "${TARGETS[@]}" -v \
+            .venv/bin/python -m pytest "${TARGETS[@]}" -v \
               --ignore=tests/benchmarks \
               "${XDIST_ARGS[@]}" \
-              -o tmp_path_retention_policy=failed \
               --durations=15
           elif [ "$PYTHON_VERSION" = "3.13" ]; then
-            COVERAGE_CORE=sysmon uv run --no-sync python -m pytest tests/ -v \
+            COVERAGE_CORE=sysmon .venv/bin/python -m pytest tests/ -v \
               --ignore=tests/benchmarks \
               -n auto --dist loadfile \
-              -o tmp_path_retention_policy=failed \
               --cov=mempalace --cov-report=term-missing \
               --durations=25
           else
-            uv run --no-sync python -m pytest tests/ -v \
+            .venv/bin/python -m pytest tests/ -v \
               --ignore=tests/benchmarks \
               -n auto --dist loadfile \
-              -o tmp_path_retention_policy=failed \
               --durations=25
+          fi
+      - name: Clean up temp directory
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${PYTEST_TMP:-}" ] && [ -d "$PYTEST_TMP" ]; then
+            du -sh "$PYTEST_TMP" || true
+            rm -rf "$PYTEST_TMP"
           fi
 
   test-windows:
@@ -170,9 +180,9 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
           python-version: "3.13"
-      - run: uv sync --locked --extra dev
+      - run: uv venv && uv pip install -e ".[dev]"
       # ChromaDB's rust HNSW core intermittently fails compaction or reader
       # initialization on Windows ("Failed to apply logs to the hnsw segment
       # writer" / "Error creating hnsw segment reader: Nothing found on disk")
@@ -186,8 +196,7 @@ jobs:
       # scratch disk, the faster of the two. Every palace a test builds goes
       # under pytest's tmp_path, which follows TEMP.
       - run: >-
-          uv run --no-sync python -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile
-          -o tmp_path_retention_policy=failed
+          .venv/Scripts/python.exe -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile
           --cov=mempalace --cov-report=term-missing --durations=25 --reruns 2
           --reruns-delay 5 --only-rerun
           "Failed to apply logs to the hnsw segment writer|Error creating hnsw segment reader: Nothing found on disk"
@@ -207,14 +216,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
           python-version: "3.13"
-      - run: uv sync --locked --extra dev
+      - run: uv venv && uv pip install -e ".[dev]"
       # Coverage is already enforced on Linux 3.13 and Windows; keep macOS
       # focused on platform behavior without coverage trace overhead.
       - run: >-
-          uv run --no-sync python -m pytest tests/ -v --ignore=tests/benchmarks
-          -n auto --dist loadfile -o tmp_path_retention_policy=failed --durations=25
+          .venv/bin/python -m pytest tests/ -v --ignore=tests/benchmarks
+          -n auto --dist loadfile --durations=25
 
   test-milvus:
     name: Measure Milvus extra
@@ -269,6 +278,7 @@ jobs:
     if: needs.plan.outputs.run_rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: ${{ fromJson(needs.plan.outputs.rust_os) }}
     steps:
@@ -282,15 +292,15 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
           python-version: "3.12"
       - run: cargo fmt --all --check
       - name: Clippy (warnings fail the job)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --workspace --locked
       - run: cargo test -p mempalace-core -p mempalace-cli --locked
-      - run: uv sync --locked --extra dev
-      - run: uv pip install "maturin>=1.7,<2"
+      - run: uv venv
+      - run: uv pip install -e ".[dev]" "maturin>=1.7,<2"
       - name: Build and install native wheel
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
