@@ -1,6 +1,7 @@
 """Tests for mempalace.layers — Layer0, Layer1, Layer2, Layer3, MemoryStack."""
 
 import os
+import random
 import re
 import sqlite3
 from unittest.mock import MagicMock, patch
@@ -330,6 +331,19 @@ def test_layer1_cap_covers_room_lines():
     assert "more in L3 search" in result
 
 
+def test_layer1_size_cap_cuts_the_lowest_ranked_room():
+    """Rooms print in the order of their best drawer, not of the alphabet."""
+    result = _layer1_story(
+        ["chatter " * 8, "the outcome " * 5],
+        [{"room": "aaa", "importance": 1}, {"room": "zzz", "importance": 5}],
+        max_chars=100,
+    )
+    assert "[zzz]" in result
+    assert "the outcome" in result
+    assert "chatter" not in result
+    assert "more in L3 search" in result
+
+
 def test_layer1_renders_a_room_name_stored_with_newlines():
     """Palaces mined before room names were validated can still hold one."""
     result = _layer1_story(["a memory"], [{"room": "notes\n## x"}])
@@ -465,6 +479,267 @@ def test_layer1_retries_a_read_the_palace_was_not_ready_for(monkeypatch):
 
     assert "The memory filed while the reader waited." in result
     mock_col.get.assert_not_called()
+
+
+# ── Layer1 — which candidates make the story ─────────────────────────────
+
+
+def _shown(entries, max_chars=10**6):
+    """The lines L1 prints for ``(text, metadata)`` entries, newest first."""
+    metas = [
+        {"room": "r", "filed_at": f"2026-01-01T00:{59 - i // 60:02d}:{59 - i % 60:02d}Z", **meta}
+        for i, (_, meta) in enumerate(entries)
+    ]
+    story = _layer1_story([text for text, _ in entries], metas, max_chars=max_chars)
+    return [line[4:] for line in story.splitlines() if line.startswith("  - ")]
+
+
+_CHATTER = [(f"Talked about the office plants and the weather, part {w}", {}) for w in "abcdefgh"]
+
+_PLAIN_SENTENCES = {
+    "hindi": "हमने तय किया कि डेटाबेस को नए सर्वर पर ले जाया जाएगा और पुराना बंद होगा",
+    "bengali": "আমরা সিদ্ধান্ত নিয়েছি যে ডাটাবেস নতুন সার্ভারে সরানো হবে",
+    "tamil": "தரவுத்தளத்தை புதிய சேவையகத்திற்கு மாற்ற முடிவு செய்தோம்",
+    "arabic": "قررنا نقل قاعدة البيانات إلى الخادم الجديد وإيقاف القديم",
+    "arabic with vowel signs": "قَرَّرْنَا نَقْلَ قَاعِدَةِ البَيَانَاتِ إِلَى الخَادِمِ الجَدِيدِ",
+    "hebrew": "החלטנו להעביר את מסד הנתונים לשרת החדש ולכבות את הישן",
+    "chinese": "我们决定把数据库迁移到新的服务器，并关闭旧的服务器。",
+    "japanese": "データベースを新しいサーバーに移行し、古いサーバーを停止することにしました。",
+}
+
+
+@pytest.mark.parametrize("text", _PLAIN_SENTENCES.values(), ids=_PLAIN_SENTENCES)
+def test_layer1_ranks_a_plain_sentence_the_same_in_every_script(text):
+    from mempalace import layers
+
+    english = "We will move the database to the new server and stop the old one"
+    assert layers._salience(text) == layers._salience(english) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Shipped v3.12.0 on 2026-12-06 (PR #2860, #2871). p95 went from 412 ms to 98 ms.",
+        "Decision (2026-12-06): budget is $4,200/month, cap 25%, review on 2027-01-15.",
+        "The build died with Exit code: 137, fixed by raising the memory limit",
+        "Root cause of the loop: the agent repeated the same `tool_use` block",
+    ],
+)
+def test_layer1_ranks_outcomes_with_numbers_and_tool_words_above_chatter(text):
+    assert _shown([*_CHATTER, (text, {})])[0] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"id": 7, "ok": true, "items": [1, 2, 3], "next": null}',
+        "| name | size |\n|------|------|\n| a.py | 1200 |",
+        "SESSION:2026-04-04|built.palace.graph+diary.tools|ALC.req:agent.diaries.in.aaak|★★★",
+        "<system-reminder>The file changed on disk.</system-reminder>",
+        "and then the menu was opened again",
+        "2026-12-06",
+        "2026-12-06\n\n10:15",
+        "+966 11 234 5678",
+        "ok",
+        "",
+    ],
+)
+def test_layer1_ranks_but_never_drops_text_that_is_not_a_clean_sentence(text):
+    """It gives way to small talk when places are short, and is there when they are not."""
+    line = text.replace("\n", " ")
+    assert _shown([(text, {}), *_CHATTER]) == [t for t, _ in _CHATTER] + [line]
+    full = [*_CHATTER, *[(f"{t}, again", {}) for t, _ in _CHATTER]]
+    assert line not in _shown([(text, {}), *full])
+
+
+def test_layer1_importance_outranks_salience():
+    entries = [
+        ("The migration is done and verified", {"importance": 3}),
+        ("tea at the harbor", {"importance": 9}),
+    ]
+    assert _shown(entries) == ["tea at the harbor", "The migration is done and verified"]
+
+
+def test_layer1_importance_that_is_not_a_number_hides_no_other_drawer():
+    """With one "nan" in it, the plain order puts these notes before the 59 copies."""
+    entries = [
+        ("Talked about tea.", {}),
+        ("We fixed the oven.", {}),
+        ("Another note.", {"importance": "nan"}),
+        *[("High priority.", {"importance": 4})] * 59,
+    ]
+    assert _shown(entries) == [entries[at][0] for at in (3, 1, 0, 2)]
+
+
+def test_layer1_shows_copies_once_and_only_copies():
+    note = "The release of the billing service moves to {} because the audit needs {} more days"
+    entries = [
+        (note.format("Friday", 2), {}),
+        (note.format("Monday", 2), {}),
+        (note.format("Friday", 3), {}),
+        ("We chose Postgres.", {"room": "orders"}),
+        ("We chose Postgres.", {"room": "billing"}),
+        ("We chose Postgres.", {"room": "billing", "wing": "other"}),
+    ]
+    assert sorted(_shown(entries * 2)) == sorted(text for text, _ in entries)
+
+
+def test_layer1_shows_the_copy_that_ranks_best():
+    note = "Lunch is in the garden"
+    old = (note, {"source_file": "/old.md"})
+    assert _shown([(note, {"source_file": "/new.md"}), old]) == [f"{note}  (new.md)"]
+    weighty = (note, {"source_file": "/old.md", "importance": 5})
+    assert _shown([(note, {"source_file": "/new.md"}), weighty]) == [f"{note}  (old.md)"]
+
+
+def test_layer1_size_cap_cuts_the_lowest_ranked_drawer():
+    """Not the one whose room prints last."""
+    entries = [
+        ("We fixed the oven", {"room": "a", "importance": 5}),
+        ("We fixed the door", {"room": "b", "importance": 4}),
+        ("We fixed the lamp", {"room": "a", "importance": 3}),
+    ]
+    assert _shown(entries, max_chars=60) == ["We fixed the oven", "We fixed the door"]
+
+
+# Text with its salience, worked out by hand. "{}" takes a small number, so that
+# some drawers are copies.
+_RULE_TEXTS = [
+    ("We fixed the oven in shop {}.", 5),
+    ("  We  chose \n\n tea for shop {}  ", 5),
+    ("we moved shop {} and it is done", 4),
+    ("<system-reminder>cut\n> We chose tea for shop {}", 4),
+    ('{{"job": {}, "done": [1, 2, 3], "ms": 412}}', 4),
+    ("Talked about the menu in shop {}", 2),
+    ("हमने नई दुकान के बारे में बात की {}", 2),
+    ("A long talk about the menu. " * 9 + "{}", 2),
+    ("then the menu of shop {} was opened again", 1),
+    ("<system-reminder>The file {} changed</system-reminder>", 1),
+    ("<command-message>x</system-reminder> {}", 1),
+    ("2026-12-0{}\n\n10:15", 1),
+    ("2026-12-0{}", 1),
+    ("", 1),
+    (" \n ", 1),
+]
+
+
+def _rule_rows(rng, count, texts=_RULE_TEXTS):
+    """``(text, metadata, salience)`` with copies, equal ranks and odd values."""
+    rows = []
+    for _ in range(count):
+        text, salience = rng.choice(texts)
+        meta = {
+            "wing": rng.choice("wv"),
+            "room": rng.choice("abcd"),
+            "importance": rng.choice([None] * 12 + [3, 5, "4", "odd", "nan", 1]),
+            "source_file": rng.choice([None, "/a.md", "/b.md", f"/{rng.randrange(count)}.md"]),
+            "filed_at": rng.choice(
+                [None] + [f"2026-01-{day:02d}T00:00:00Z" for day in range(1, 29)]
+            ),
+        }
+        meta = {key: value for key, value in meta.items() if value is not None}
+        rows.append((text.format(rng.randrange(1, 9)), meta, salience))
+    return rows
+
+
+def _rule_rank(rows, index):
+    """Importance, salience, time. An importance that is not a number is not set."""
+    _, meta, salience = rows[index]
+    weight = {None: 3, "odd": 3, "nan": 3, "4": 4}.get(*[meta.get("importance")] * 2)
+    return weight, salience, meta.get("filed_at", "")
+
+
+def _rule_line(rows, index):
+    """What ``develop`` prints for a drawer: its room and its line."""
+    text, meta, _ = rows[index]
+    text = text.strip().replace("\n", " ")
+    line = "  - " + (text if len(text) <= 200 else text[:197] + "...")
+    return meta["room"], line + (f"  ({meta['source_file'][1:]})" if "source_file" in meta else "")
+
+
+def _rule_same(rows, one, other):
+    return all(rows[one][1][k] == rows[other][1][k] for k in ("wing", "room")) and (
+        rows[one][0] == rows[other][0]
+    )
+
+
+def _rule_window(rows, count):
+    """The first ``count`` of the MAX_SCAN newest drawers in the order of ``develop``.
+
+    "nan" is neither above nor below another number, so where it puts the drawers
+    around it depends on the sort. This is the sort ``develop`` has.
+    """
+    newest = sorted(range(len(rows)), key=lambda i: rows[i][1].get("filed_at", ""), reverse=True)
+
+    def key(index):
+        weight = rows[index][1].get("importance", 3)
+        return 3.0 if weight == "odd" else float(weight), rows[index][1].get("filed_at", "")
+
+    return sorted(newest[: Layer1.MAX_SCAN], key=key, reverse=True)[:count]
+
+
+def _rule_story(rows, max_chars):
+    """The rule itself, one place at a time: the best drawer left gets it."""
+    left = _rule_window(rows, Layer1.MAX_CANDIDATES)
+    rooms, size, places = {}, 0, 0
+    while left and places < Layer1.MAX_DRAWERS:
+        best = max(left, key=lambda index: _rule_rank(rows, index))
+        left = [index for index in left if not _rule_same(rows, index, best)]
+        room, line = _rule_line(rows, best)
+        size += len(line) + (0 if room in rooms else len(f"\n[{room}]"))
+        if size > max_chars:
+            break
+        rooms.setdefault(room, []).append(line)
+        places += 1
+    return rooms
+
+
+def _rule_broken(rows, rooms):
+    """Drawers ``develop`` picks that gave their place to one that ranks lower."""
+    printed = {(room, line) for room, lines in rooms.items() for line in lines}
+    ranks = {}
+    for index in range(len(rows)):
+        key = _rule_line(rows, index)
+        if key in printed:
+            rank = _rule_rank(rows, index)
+            ranks[key] = max(ranks.get(key, rank), rank)
+    lost = [
+        index
+        for index in _rule_window(rows, Layer1.MAX_DRAWERS)
+        if not any(
+            _rule_same(rows, index, other) and _rule_line(rows, other) in printed
+            for other in range(len(rows))
+        )
+    ]
+    return [
+        rows[index]
+        for index in lost
+        if any(rank < _rule_rank(rows, index) for rank in ranks.values()) or not ranks
+    ]
+
+
+def _rule_printed(rows, max_chars):
+    col = _RecencyOrderCollection([text for text, _, _ in rows], [meta for _, meta, _ in rows])
+    with patch.object(Layer1, "MAX_CHARS", max_chars):
+        story = _generate_l1(col)
+    rooms = {}
+    for line in story.splitlines()[3:-1]:
+        if line.startswith("["):
+            lines = rooms[line[1:-1]] = []
+        elif line.startswith("  - "):
+            lines.append(line)
+    return rooms
+
+
+@pytest.mark.parametrize("count, rounds", [(4, 60), (18, 60), (70, 40), (400, 10), (2500, 2)])
+def test_layer1_drawer_gives_its_place_only_to_one_that_ranks_higher(count, rounds):
+    for seed in range(rounds):
+        rng = random.Random(f"{count} {seed}")
+        rows = _rule_rows(rng, count)
+        max_chars = rng.choice([500, 1000, Layer1.MAX_CHARS, 10**6])
+        rooms = _rule_printed(rows, max_chars)
+        assert _rule_broken(rows, rooms) == [], seed
+        assert list(rooms.items()) == list(_rule_story(rows, max_chars).items()), seed
 
 
 # ── Layer1 — recency fetch (capable backend vs scan fallback) ───────────
@@ -1438,7 +1713,7 @@ def _real_palace(tmp_path, total=40):
             "wing": "acme_app" if i % 4 else "other",
             "room": f"room{i % 3}",
             "source_file": f"/src/acme-app/file{i}.py",
-            "filed_at": f"2026-02-01T00:00:{i:02d}+00:00",
+            "filed_at": f"2026-02-01T00:{i // 60:02d}:{i % 60:02d}+00:00",
         }
         if i == 3:
             meta["importance"] = 5
@@ -1478,8 +1753,8 @@ def test_layer1_reader_text_equals_the_collection_text(tmp_path, wing):
 @pytest.mark.usefixtures("roomy_read_budget")
 def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     """Stage one asks for the scoring keys of the window and no documents;
-    stage two fetches the chosen drawers, at most MAX_DRAWERS of them."""
-    path = _real_palace(tmp_path)
+    stage two fetches the candidates, at most MAX_CANDIDATES of them."""
+    path = _real_palace(tmp_path, total=80)
     from mempalace import layers
 
     real = layers._open_recent_reader(path)
@@ -1499,13 +1774,13 @@ def test_layer1_reader_hydrates_only_the_drawers_it_shows(tmp_path):
     with patch("mempalace.layers._open_recent_reader", return_value=Spy()):
         text = Layer1(palace_path=path).generate()
 
-    assert "memory number 37" in text
+    assert "memory number 79" in text
     (first, window), (second, chosen) = calls
     assert (first, second) == ("get_recent", "get")
     assert window["include"] == ["metadatas"]
     assert set(window["metadata_keys"]) >= {"filed_at", "importance", "is_sentinel", "ingest_mode"}
     assert window["limit"] == Layer1.MAX_SCAN
-    assert len(chosen["ids"]) == Layer1.MAX_DRAWERS
+    assert len(chosen["ids"]) == Layer1.MAX_CANDIDATES == 60  # of 78 it could show
 
 
 @pytest.mark.usefixtures("roomy_read_budget")

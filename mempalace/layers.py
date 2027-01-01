@@ -20,10 +20,12 @@ which backends honour that.
 
 import hashlib
 import os
+import re
 import sys
 import threading
 import time
-from collections import defaultdict
+import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 
@@ -428,8 +430,20 @@ _IMPORTANCE_KEYS = ("importance", "emotional_weight", "weight")
 _SCORING_KEYS = (*_IMPORTANCE_KEYS, "filed_at", "is_sentinel", "ingest_mode")
 
 
+def _importance(meta) -> float:
+    """The drawer's explicit weight, or 3.0 when it has none that can be read."""
+    for key in _IMPORTANCE_KEYS:
+        val = meta.get(key)
+        if val is not None:
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                break
+    return 3.0
+
+
 def _top_moments(metas, n: int) -> list:
-    """Indexes into ``metas`` of the ``n`` drawers Layer 1 shows, best first.
+    """Indexes into ``metas`` of the ``n`` drawers Layer 1 reads, best first.
 
     Prefers high importance, then most-recent filing; ties keep their order.
 
@@ -450,20 +464,89 @@ def _top_moments(metas, n: int) -> list:
     scored = []
     for index, meta in enumerate(metas):
         meta = meta or {}
-        importance = 3.0
-        for key in _IMPORTANCE_KEYS:
-            val = meta.get(key)
-            if val is not None:
-                try:
-                    importance = float(val)
-                except (ValueError, TypeError):
-                    pass
-                break
         # By instant: naive local and UTC filed_at do not sort as text.
         # A missing or odd value sorts oldest.
-        scored.append((importance, recency_key(meta.get("filed_at")), index))
+        scored.append((_importance(meta), recency_key(meta.get("filed_at")), index))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [index for _, _, index in scored[:n]]
+
+
+# Words that report a result. English only: a result in another language is
+# ranked by the other signals.
+_OUTCOME_RE = re.compile(
+    r"\b(?:shipped|shipping|fixed|broke|broken|done|verified|decided|decision|deployed|released"
+    r"|launched|merged|reverted|resolved|root cause|blocked|failed|passed|migrated|renamed"
+    r"|removed|replaced|agreed|chose|switched)\b",
+    re.IGNORECASE,
+)
+
+# Harness text and machine output that is wordy enough to look like prose.
+_NOISE_MARKERS = (
+    "<system-reminder>",
+    "<command-message>",
+    "<local-command-caveat>",
+    "<task-notification>",
+    "```",
+    "tool_use",
+    "tool_result",
+    "Exit code:",
+    "cwd was reset",
+    "Traceback (most recent call last)",
+    "@@ -",
+)
+
+# Up to this share of letters and spaces a text ranks with JSON, logs and
+# tables. Sentences full of numbers do too, so it only ranks and never drops.
+_MIN_PROSE_RATIO = 0.78
+
+
+def _reads_as_prose(text: str) -> bool:
+    if any(marker in text for marker in _NOISE_MARKERS):
+        return False
+    # Counted per distinct character: a drawer can hold 100,000 of them.
+    # Vowel signs (Hindi, Bengali, Tamil, ...) are marks, not isalpha().
+    letters = sum(
+        count
+        for c, count in Counter(text).items()
+        if c.isalpha() or c.isspace() or unicodedata.category(c).startswith("M")
+    )
+    return letters > _MIN_PROSE_RATIO * len(text)
+
+
+def _salience(doc: str) -> int:
+    """0-5, how much a drawer reads like a moment worth waking up to.
+
+    An outcome is worth more than both signs of a clean text together, so it
+    ranks above a text without one.
+    """
+    text = doc.strip()
+    return (
+        3 * bool(_OUTCOME_RE.search(text))
+        + (not text[:1].islower())  # not "is upper": most scripts have no case
+        + _reads_as_prose(text)
+    )
+
+
+def _select_moments(candidates, n: int) -> list:
+    """The ``n`` drawers Layer 1 shows, from ``(metadata, document)`` best first.
+
+    Ranked by importance, then salience, then filing time. Copies (the same text
+    in the same room of the same wing) take one place, the one of the best copy.
+    Nothing else is filtered: a drawer never loses its place to a lower-ranked
+    one.
+    """
+
+    def rank(moment):
+        meta, doc = moment
+        weight = _importance(meta)
+        if weight != weight:  # NaN has no order, so here it counts as not set
+            weight = 3.0
+        return weight, _salience(doc), recency_key(meta.get("filed_at"))
+
+    distinct = {}
+    for meta, doc in sorted(candidates, key=rank, reverse=True):
+        distinct.setdefault((meta.get("wing"), meta.get("room"), doc), (meta, doc))
+    return list(distinct.values())[:n]
 
 
 class Layer1:
@@ -476,6 +559,7 @@ class Layer1:
     MAX_DRAWERS = 15  # at most 15 moments in wake-up
     MAX_CHARS = 3200  # hard cap on total L1 text (~800 tokens)
     MAX_SCAN = 2000  # size of the candidate window pulled for L1 generation
+    MAX_CANDIDATES = 60  # drawers of that window whose text L1 reads to choose from
 
     def __init__(self, palace_path: str = None, wing: str = None):
         cfg = MempalaceConfig()
@@ -491,11 +575,11 @@ class Layer1:
         return fetch_recent_window(col, wing=self.wing, max_scan=self.MAX_SCAN, budget=budget)
 
     def _fetch_top(self, reader) -> list:
-        """``(metadata, document)`` of the drawers L1 shows, best first.
+        """``(metadata, document)`` of the drawers L1 chooses from, best first.
 
         The same choice :func:`_top_moments` makes over the whole window, read
         in two steps: the scoring keys of the ``MAX_SCAN`` newest drawers,
-        then the ``MAX_DRAWERS`` chosen ones in full. The window's other
+        then the ``MAX_CANDIDATES`` chosen ones in full. The window's other
         documents and metadata, nearly all of what a whole-window read
         loads, are never read. Both steps share one read budget.
         """
@@ -514,7 +598,7 @@ class Layer1:
             no_retry,
         )
         kept = [(i, m) for i, m in zip(window.ids, window.metadatas) if not is_bookkeeping(m)]
-        chosen = [kept[at][0] for at in _top_moments([m for _, m in kept], self.MAX_DRAWERS)]
+        chosen = [kept[at][0] for at in _top_moments([m for _, m in kept], self.MAX_CANDIDATES)]
         if not chosen:
             return []
         full = _read_with_retry(
@@ -567,51 +651,48 @@ class Layer1:
                 raise  # a broken install, not a palace read: fail like develop did
             except Exception as exc:
                 return f"## L1 — {recent_read_failure(exc)}"
-            top = [(metas[i] or {}, docs[i] or "") for i in _top_moments(metas, self.MAX_DRAWERS)]
+            top = [
+                (metas[i] or {}, docs[i] or "") for i in _top_moments(metas, self.MAX_CANDIDATES)
+            ]
 
         if not top:
             return "## L1 — No memories yet."
 
-        # Group by room for readability
-        by_room = defaultdict(list)
-        for meta, doc in top:
-            room = meta.get("room", "general")
-            by_room[room].append((meta, doc))
-
-        # Build compact text
-        heading = "## L1 — ESSENTIAL STORY"
-        lines = []
-
+        # Group by room for readability, the room of the best drawer first. The
+        # size cap counts in rank order, so it cuts the lowest ranked drawers and
+        # not the ones whose room prints late.
+        by_room = {}
         total_len = 0
-        for room, entries in sorted(by_room.items()):
+        cut = False
+        for meta, doc in _select_moments(top, self.MAX_DRAWERS):
+            source = Path(meta.get("source_file", "")).name if meta.get("source_file") else ""
+
+            # Truncate doc to keep L1 compact
+            snippet = doc.strip().replace("\n", " ")
+            if len(snippet) > 200:
+                snippet = snippet[:197] + "..."
+
+            entry_line = f"  - {snippet}"
+            if source:
+                entry_line += f"  ({source})"
+
             # A name stored before miners validated it can hold newlines or be
             # any length. This line is only a label, so it stays on one line and
             # must not crowd out the story.
+            room = meta.get("room", "general")
             room_line = f"\n[{' '.join(str(room).split())[:MAX_NAME_LENGTH]}]"
-            if total_len + len(room_line) > self.MAX_CHARS:
-                lines.append("  ... (more in L3 search)")
+
+            total_len += len(entry_line) + (0 if room in by_room else len(room_line))
+            if total_len > self.MAX_CHARS:
+                cut = True
                 break
-            lines.append(room_line)
-            total_len += len(room_line)
+            by_room.setdefault(room, [room_line]).append(entry_line)
 
-            for meta, doc in entries:
-                source = Path(meta.get("source_file", "")).name if meta.get("source_file") else ""
-
-                # Truncate doc to keep L1 compact
-                snippet = doc.strip().replace("\n", " ")
-                if len(snippet) > 200:
-                    snippet = snippet[:197] + "..."
-
-                entry_line = f"  - {snippet}"
-                if source:
-                    entry_line += f"  ({source})"
-
-                if total_len + len(entry_line) > self.MAX_CHARS:
-                    lines.append("  ... (more in L3 search)")
-                    return fence_stored_memory(heading, "\n".join(lines))
-
-                lines.append(entry_line)
-                total_len += len(entry_line)
+        # Build compact text
+        heading = "## L1 — ESSENTIAL STORY"
+        lines = [line for room_lines in by_room.values() for line in room_lines]
+        if cut:
+            lines.append("  ... (more in L3 search)")
 
         return fence_stored_memory(heading, "\n".join(lines))
 
