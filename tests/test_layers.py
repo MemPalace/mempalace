@@ -1405,6 +1405,239 @@ def test_layer3_lock_conflict_is_not_reported_as_missing_palace():
     assert "write lock" in result
 
 
+# ── MemoryStack.brief ───────────────────────────────────────────────────
+
+
+def test_brief_reads_newest_drawers_when_more_than_20():
+    """With >20 drawers, the 20 newest appear (newest first) and the oldest do not."""
+    docs = [f"alpha{i:02d} beta{i:02d} gamma{i:02d} token{i:02d}" for i in range(25)]
+    metas = [
+        {
+            "wing": "proj",
+            "room": "notes",
+            "source_file": f"note_{i:02d}.md",
+            "filed_at": f"2026-01-{i + 1:02d}T12:00:00Z",
+        }
+        for i in range(25)
+    ]
+    col = _StorageOrderCollection(docs, metas)
+
+    with (
+        patch("mempalace.layers.MempalaceConfig") as mock_cfg,
+        patch("mempalace.layers._get_collection", return_value=col),
+    ):
+        mock_cfg.return_value.palace_path = "/fake"
+        result = MemoryStack(palace_path="/fake").brief()
+
+    lines = result.splitlines()
+    assert lines[0] == "## Brief - all (20 recent drawers)"
+    assert "topics" not in lines[0]
+    # Newest 20 (indices 24 down to 5) appear; oldest 5 (indices 0..4) do not.
+    assert "token24" in result
+    assert "token05" in result
+    assert result.index("token24") < result.index("token23") < result.index("token05")
+    for old_idx in range(5):
+        assert f"token{old_idx:02d}" not in result
+
+
+def test_brief_keeps_newer_similar_drawer_and_reports_left_out():
+    """Near-duplicate check runs newest-first, keeps the newer drawer, and prints the left-out count."""
+    docs = [
+        "The authentication service validates JWT tokens for user sessions using v1 keys.",
+        "The authentication service validates JWT tokens for user sessions using v2 keys.",
+        "Nightly database backups stream WAL archives to local encrypted storage.",
+    ]
+    metas = [
+        {
+            "wing": "proj",
+            "room": "auth",
+            "source_file": "old_auth.py",
+            "filed_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "wing": "proj",
+            "room": "auth",
+            "source_file": "new_auth.py",
+            "filed_at": "2026-03-15T00:00:00Z",
+        },
+        {
+            "wing": "proj",
+            "room": "ops",
+            "source_file": "backup.py",
+            "filed_at": "2026-02-10T00:00:00Z",
+        },
+    ]
+    col = _StorageOrderCollection(docs, metas)
+
+    with (
+        patch("mempalace.layers.MempalaceConfig") as mock_cfg,
+        patch("mempalace.layers._get_collection", return_value=col),
+    ):
+        mock_cfg.return_value.palace_path = "/fake"
+        result = MemoryStack(palace_path="/fake").brief(wing="proj")
+
+    header = result.splitlines()[0]
+    assert "showing 2 of 3 recent drawers" in header
+    assert "1 similar drawer left out" in header
+    assert "v2 keys" in result
+    assert "new_auth.py" in result
+    assert "v1 keys" not in result
+    assert "old_auth.py" not in result
+    assert "Nightly database backups" in result
+
+
+def test_brief_header_count_matches_printed_drawers_after_2000_char_cut():
+    """Long drawers stop at the 2000-character cut and the header reports only what was printed."""
+    docs = [f"Entry {i:02d} " + (f"word{i:02d} " * 45) for i in range(20)]
+    metas = [
+        {
+            "wing": "proj",
+            "room": "notes",
+            "source_file": f"long_{i:02d}.md",
+            "filed_at": f"2026-04-{i + 1:02d}T00:00:00Z",
+        }
+        for i in range(20)
+    ]
+    col = _StorageOrderCollection(docs, metas)
+
+    with (
+        patch("mempalace.layers.MempalaceConfig") as mock_cfg,
+        patch("mempalace.layers._get_collection", return_value=col),
+    ):
+        mock_cfg.return_value.palace_path = "/fake"
+        result = MemoryStack(palace_path="/fake").brief()
+
+    lines = result.splitlines()
+    drawer_lines = [line for line in lines[1:] if line.startswith("[")]
+    assert 0 < len(drawer_lines) < 20
+    assert lines[0] == f"## Brief - all (showing {len(drawer_lines)} of 20 recent drawers)"
+    assert lines[-1] == "  ..."
+    assert len(result) <= MemoryStack.BRIEF_MAX_CHARS
+    # Newest drawer is first.
+    assert "Entry 19" in drawer_lines[0]
+
+
+def test_brief_one_real_drawer_with_many_bookkeeping_rows_counts_one():
+    """Bookkeeping rows are dropped from the wider scan window and never counted as drawers."""
+    docs = [f"[registry] /chats/empty_{i}.jsonl" for i in range(60)]
+    metas = [
+        {
+            "wing": "proj",
+            "room": "_registry",
+            "source_file": f"/chats/empty_{i}.jsonl",
+            "ingest_mode": "registry",
+            "filed_at": f"2026-05-{(i % 28) + 1:02d}T00:00:00Z",
+        }
+        for i in range(60)
+    ]
+    # Add sentinels too, plus one real drawer older than the bookkeeping rows.
+    docs += ["[empty]"] * 20 + ["The real architectural decision about caching."]
+    metas += [
+        {
+            "wing": "proj",
+            "room": "docs",
+            "source_file": f"/docs/blank_{i}.pdf",
+            "is_sentinel": True,
+            "filed_at": "2026-06-01T00:00:00Z",
+        }
+        for i in range(20)
+    ] + [
+        {
+            "wing": "proj",
+            "room": "architecture",
+            "source_file": "cache.md",
+            "filed_at": "2026-01-15T00:00:00Z",
+        }
+    ]
+    col = _StorageOrderCollection(docs, metas)
+
+    with (
+        patch("mempalace.layers.MempalaceConfig") as mock_cfg,
+        patch("mempalace.layers._get_collection", return_value=col),
+    ):
+        mock_cfg.return_value.palace_path = "/fake"
+        result = MemoryStack(palace_path="/fake").brief(wing="proj")
+
+    lines = result.splitlines()
+    assert lines[0] == "## Brief - wing=proj (1 recent drawer)"
+    assert len(lines) == 2
+    assert "real architectural decision about caching" in lines[1]
+    assert "[registry]" not in result
+    assert "[empty]" not in result
+
+
+def test_brief_uses_get_recent_with_room_filter_and_wider_window():
+    """brief reads via get_recent with wing+room where filter and Layer1-sized window."""
+    captured = {}
+    mock_col = MagicMock()
+
+    def fake_get_recent(*, limit, where=None, order_field="filed_at", include=None):
+        captured["limit"] = limit
+        captured["where"] = where
+        captured["order_field"] = order_field
+        captured["include"] = include
+        return GetResult(
+            ids=["d1"],
+            documents=["Scoped drawer content."],
+            metadatas=[{"wing": "proj", "room": "backend", "filed_at": "2026-04-01T00:00:00Z"}],
+        )
+
+    mock_col.get_recent = fake_get_recent
+
+    with (
+        patch("mempalace.layers.MempalaceConfig") as mock_cfg,
+        patch("mempalace.layers._get_collection", return_value=mock_col) as mock_open,
+    ):
+        mock_cfg.return_value.palace_path = "/fake"
+        result = MemoryStack(palace_path="/fake").brief(wing="proj", room="backend")
+
+    mock_open.assert_called_once_with("/fake", create=False, read_only=True)
+    assert captured["limit"] == Layer1.MAX_SCAN
+    assert captured["order_field"] == "filed_at"
+    assert captured["include"] == ["documents", "metadatas"]
+    assert captured["where"] == {
+        "$and": [{"wing": {"$in": wing_aliases("proj")}}, {"room": "backend"}]
+    }
+    assert result.startswith("## Brief - wing=proj, room=backend (1 recent drawer)")
+
+
+def test_brief_preserves_empty_error_and_busy_messages(monkeypatch):
+    """Missing palace, empty scope, retrieval error, and lock conflict keep their wording."""
+    from mempalace.palace import MineAlreadyRunning
+
+    monkeypatch.setattr("mempalace.layers._READ_RETRY_DELAY", 0)
+
+    # Missing palace
+    with patch("mempalace.layers.MempalaceConfig") as mock_cfg:
+        mock_cfg.return_value.palace_path = "/nonexistent/palace"
+        stack = MemoryStack(palace_path="/nonexistent/palace")
+    assert stack.brief().startswith("No palace found")
+
+    # Lock conflict
+    with patch(
+        "mempalace.layers._open_for_read",
+        side_effect=MineAlreadyRunning("palace /fake is held by PID 42"),
+    ):
+        busy = stack.brief()
+    assert busy.startswith("## Palace is busy")
+
+    # Empty scope
+    empty_col = MagicMock()
+    empty_col.get_recent.return_value = GetResult.empty()
+    with patch("mempalace.layers._open_for_read", return_value=empty_col):
+        empty = stack.brief(wing="missing", room="empty")
+    assert empty.startswith("No drawers found")
+    assert "wing=missing" in empty
+    assert "room=empty" in empty
+
+    # Retrieval error
+    broken_col = MagicMock()
+    broken_col.get_recent.side_effect = RuntimeError("db error")
+    with patch("mempalace.layers._open_for_read", return_value=broken_col):
+        err = stack.brief(wing="proj")
+    assert err == "Retrieval error: db error"
+
+
 # ── Layer1 on the backend's recent reader ───────────────────────────────
 
 
@@ -1624,3 +1857,84 @@ def test_layer1_does_not_read_twice_when_the_reader_times_out(tmp_path):
         text = Layer1(palace_path=path).generate()
     assert text.startswith("## L1 — ")
     assert "memory number" not in text
+
+
+def _brief_with_collection(col, **kwargs):
+    with patch("mempalace.layers._open_for_read", return_value=col):
+        return MemoryStack(palace_path="/fake").brief(**kwargs)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_brief_bookkeeping_beyond_window_does_not_claim_empty_scope(paged):
+    from types import SimpleNamespace
+
+    docs = ["registry"] * 2100 + ["Older real drawer"]
+    metas = [{"ingest_mode": "registry", "filed_at": "2026-05-01"}] * 2100 + [
+        {"room": "notes", "filed_at": "2026-01-01"}
+    ]
+    col = _RecencyOrderCollection(docs, metas)
+    calls = []
+    if paged:
+
+        def get(**kwargs):
+            calls.append(kwargs)
+            return col.get(**kwargs)
+
+        reader = SimpleNamespace(get=get)
+    else:
+        reader = col
+    result = _brief_with_collection(reader, wing="proj")
+    assert "No drawers found in the scanned window" in result
+    assert "other drawers may exist outside this window" in result
+    assert "Older real drawer" not in result
+    if paged:
+        assert sum(c["limit"] for c in calls) == Layer1.MAX_SCAN
+        assert max(c["offset"] + c["limit"] for c in calls) == Layer1.MAX_SCAN
+
+
+def test_brief_long_labels_and_first_entry_stay_within_character_limit():
+    col = _StorageOrderCollection(
+        ["The actual drawer content."],
+        [
+            {
+                "room": "r" * 3000,
+                "source_file": "/" + "s" * 3000,
+                "filed_at": "2026-05-01",
+            }
+        ],
+    )
+    result = _brief_with_collection(col, wing="w" * 3000, room="r" * 3000)
+    assert len(result) <= MemoryStack.BRIEF_MAX_CHARS
+    assert "(1 recent drawer)" in result.splitlines()[0]
+    assert "The actual drawer content." in result
+    assert len([line for line in result.splitlines() if line.startswith("[")]) == 1
+    assert "..." in result
+
+
+def test_brief_nonempty_capped_window_discloses_limit_and_counts_printed_rows():
+    docs = [f"entry{i} " + f"word{i} " * 50 for i in range(2101)]
+    metas = [
+        {"room": "notes", "filed_at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"}
+        for i in range(2101)
+    ]
+    result = _brief_with_collection(_RecencyOrderCollection(docs, metas))
+    lines = result.splitlines()
+    printed = len([line for line in lines if line.startswith("[")])
+    assert 0 < printed < 20
+    assert lines[0] == f"## Brief - all (showing {printed} of 20 recent drawers)"
+    assert lines[-1] == "Scan limit reached; other drawers may exist outside this window."
+    assert len(result) <= MemoryStack.BRIEF_MAX_CHARS
+
+
+def test_recent_window_fallback_respects_non_page_aligned_limit():
+    from types import SimpleNamespace
+
+    from mempalace.layers import fetch_recent_window
+
+    col = _StorageOrderCollection(["a", "b", "c", "d"], [{}] * 4)
+    info = {}
+    docs, _ = fetch_recent_window(
+        SimpleNamespace(get=col.get), max_scan=3, budget=None, _scan_info=info
+    )
+    assert docs == ["a", "b", "c"]
+    assert info == {"capped": True}

@@ -109,6 +109,31 @@ mempalace split <dir> --output-dir ~/split-output/
 | `--dry-run` | — | Preview without writing |
 | `--min-sessions` | `2` | Only split files with N+ sessions |
 
+## `mempalace brief`
+
+Show a condensed overview of the newest drawers in the palace, a wing, or a room.
+Near-duplicate drawers are collapsed (keeping the newest) and output is capped at
+2000 characters.
+
+```bash
+mempalace brief
+mempalace brief --wing myapp
+mempalace brief --wing myapp --room backend
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--wing` | all | Wing to show |
+| `--room` | all | Room to show |
+
+The brief reads a bounded window (at least 2,000 rows) and orders the returned
+drawers newest-first. Backends without recency pushdown scan in storage order,
+so this is not a guarantee of the globally newest drawers. Bookkeeping rows
+count toward the read limit but are not displayed. A scan-limit notice means
+other drawers may remain outside the window, even if none were found inside it.
+Displayed scope and source labels are shortened when needed to fit the output
+limit; retrieval still uses the original wing and room filters.
+
 ## `mempalace wake-up`
 
 Show L0 + L1 wake-up context (~600–900 tokens).
