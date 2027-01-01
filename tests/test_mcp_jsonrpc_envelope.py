@@ -17,6 +17,15 @@ from _mcp_server_helpers import _UNLOADABLE_JSON_KINDS, _unloadable_json_line
 import mempalace.mcp_server as mcp
 
 
+def test_tool_reply_preserves_verbatim_text_without_pretty_printing():
+    result = {"events": [{"body": "héllo 中文\n  second line", "metadata": {"n": 0}}]}
+    reply = mcp._tool_call_response(7, result)
+    text = reply["result"]["content"][0]["text"]
+    assert json.loads(text) == result
+    assert "中文" in text
+    assert "\n" not in text
+
+
 def _run_loop(monkeypatch, lines):
     """Drive _run_stdio_loop over `lines` and return the parsed responses.
 
