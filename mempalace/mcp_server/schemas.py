@@ -362,7 +362,7 @@ TOOLS = {
                 "include_media": {
                     "type": "boolean",
                     "x-mempalace-strict": True,
-                    "description": "Opt in to local image/audio/video assets and text in the shared EmbeddingGemma 2 space. Returns media paths and metadata with cosine ranking.",
+                    "description": "Opt in to local media assets and text in the shared embedding space. Requires embeddinggemma2 or dashscope-multimodal (images only). Returns media paths and metadata with cosine ranking.",
                 },
                 "query_task": {
                     "type": "string",

@@ -49,13 +49,35 @@ runs MemPalace. Environment values take precedence. Without a configured model,
 | `embeddinggemma` / ONNX | Yes | Install `mempalace[gpu]` | Install `mempalace[dml]` | Skipped by `auto`; explicit requests must pass a health check or fall back to CPU | No; interpreted as `auto` |
 | `embeddinggemma2` / PyTorch, experimental | Yes | Requires a CUDA-enabled PyTorch build | No; interpreted as `auto` | No; interpreted as `auto` | Yes, when PyTorch and the model health checks support it |
 | `openai-compat` / HTTP endpoint | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides |
+| `dashscope-multimodal` / HTTP endpoint | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides |
 
 `auto` selects an available provider compatible with the model. For the built-in
 ONNX models this means CUDA, then DirectML, then CPU. EmbeddingGemma 2 prefers
 CUDA, then MPS, then CPU. An unavailable accelerator warns and falls back to CPU.
 An enabled ONNX accelerator can still run unsupported graph nodes on CPU; its
-presence does not mean every operation runs on the GPU. For `openai-compat`,
-hardware selection belongs to the endpoint and `embedding_device` has no effect.
+presence does not mean every operation runs on the GPU. For `openai-compat` and
+`dashscope-multimodal`, hardware selection belongs to the endpoint and
+`embedding_device` has no effect.
+
+### DashScope multimodal embeddings
+
+`dashscope-multimodal` uses Alibaba Cloud DashScope's native multimodal embedding API. Configure it in `config.json`:
+
+```json
+{
+  "embedding_model": "dashscope-multimodal",
+  "embedding_api_url": "https://dashscope.aliyuncs.com",
+  "embedding_api_model": "tongyi-embedding-vision-plus",
+  "dashscope_dimension": 1152,
+  "dashscope_tpm": 200000
+}
+```
+
+Set the API key with `MEMPALACE_EMBEDDING_API_KEY` or `embedding_api_key` in `config.json`. Text and images leave your machine when this provider is selected. It sends text and local images only. Images must be JPEG or PNG and at most 3 MB. Local video and audio are rejected. `.webp` files are skipped with a warning.
+
+Dimensions depend on the model. `tongyi-embedding-vision-plus` and `tongyi-embedding-vision-plus-2026-03-06` accept 64, 128, 256, 512, 1024, and 1152, with default 1152. `tongyi-embedding-vision-flash` and `tongyi-embedding-vision-flash-2026-03-06` accept 64, 128, 256, 512, and 768, with default 768. Unset `dashscope_dimension` to use the model default. `dashscope_tpm` defaults to 200000. Changing the model or dimension requires re-embedding, so run `mempalace repair rebuild-index`.
+
+A palace from a local patch can have only the name `dashscope-multimodal` in its record. MemPalace reads that as MiniLM and refuses to open it. Run `mempalace repair rebuild-index` to embed it again.
 
 ### Apple Silicon mining
 

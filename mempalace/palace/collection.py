@@ -194,11 +194,16 @@ def _enforce_embedder_identity(
                 except Exception:
                     logger.debug("embedder-identity record failed", exc_info=True)
         elif has_rows:
-            if model_name.startswith("embeddinggemma2:"):
+            if model_name.startswith(("embeddinggemma2:", "dashscope-multimodal:")):
+                provider_name = (
+                    "EmbeddingGemma 2"
+                    if model_name.startswith("embeddinggemma2:")
+                    else "DashScope multimodal"
+                )
                 raise EmbedderIdentityMismatchError(
                     f"collection {collection_name!r} has vectors but no recorded embedding identity; "
                     "the vectors may come from a different model or modality configuration. "
-                    "Rebuild the index before using it with EmbeddingGemma 2."
+                    f"Rebuild the index before using it with {provider_name}."
                 )
             warnings.warn(
                 f"palace collection {collection_name!r} has no recorded embedder "
@@ -352,10 +357,10 @@ def get_collection(
         # Validate provider configuration before opening storage. The identity
         # checker intentionally degrades gracefully for legacy collections,
         # but invalid EmbeddingGemma 2 settings must not be hidden by it.
-        if configured_model == "embeddinggemma2":
+        if configured_model in {"embeddinggemma2", "dashscope-multimodal"}:
             from ..embedding import get_embedding_function
 
-            get_embedding_function(model="embeddinggemma2")
+            get_embedding_function(model=configured_model)
     backend_obj = get_backend_for_palace(palace_path, explicit=backend)
     palace_ref = PalaceRef(id=palace_path, local_path=palace_path)
     backend_options = {"read_only": True} if read_only else None
@@ -510,6 +515,17 @@ def set_palace_embedder_identity(
         new = EmbedderIdentity(
             model_name=current_model_name(target),
             dimension=get_embedding_function(model=target).dimension,
+        )
+    elif core_embedder and target == "dashscope-multimodal":
+        # DashScope is recorded by endpoint model and dimension, never the
+        # bare name (which reads as a legacy MiniLM palace). Built from config
+        # without constructing the client or making an HTTP request.
+        from ..embedding import _configured_dashscope_identity
+
+        identity_name, identity_dimension = _configured_dashscope_identity()
+        new = EmbedderIdentity(
+            model_name=identity_name,
+            dimension=identity_dimension,
         )
     else:
         # Explicit override of a non-configured model: record the name only,

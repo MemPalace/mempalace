@@ -58,6 +58,7 @@ rejected by a witness embedding at load time.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import logging
@@ -65,6 +66,8 @@ import os
 import re
 import shutil
 import threading
+import time
+from pathlib import Path
 from typing import Optional
 
 from ._once import first_time
@@ -1064,6 +1067,71 @@ class EmbeddingAPIError(RuntimeError):
         super().__init__(redact_secrets(message))
 
 
+def _validate_embedding_rows(
+    rows,
+    n: int,
+    *,
+    url: str,
+    expected_dim: Optional[int] = None,
+    require_usable: bool = False,
+) -> list:
+    """Validate an embeddings array and return L2-normalized vectors.
+
+    Shared by the OpenAI-compatible and DashScope providers. Rows may arrive
+    out of order but their ``index`` values must be exactly ``0..n-1`` so
+    positional alignment with the request is provable. ``require_usable``
+    additionally rejects NaN/Inf and zero-norm vectors; those would poison a
+    cosine index while looking like a successful embedding.
+    """
+    import numpy as np
+
+    if len(rows) != n:
+        raise EmbeddingAPIError(
+            f"Embedding API at {url} returned {len(rows)} embeddings for {n} inputs"
+        )
+    try:
+        rows = sorted(rows, key=lambda d: d.get("index", -1))
+        indices = [r.get("index") for r in rows]
+    except AttributeError as e:
+        raise EmbeddingAPIError(f"Embedding API at {url} returned non-object rows: {e}") from e
+    if indices != list(range(n)):
+        raise EmbeddingAPIError(
+            f"Embedding API at {url} returned non-contiguous or duplicate "
+            f"'index' values; cannot align embeddings with inputs"
+        )
+    try:
+        arr = np.asarray([r["embedding"] for r in rows], dtype=np.float32)
+    except (KeyError, TypeError, ValueError) as e:
+        from mempalace.llm_client import ECHO_LIMIT
+
+        raise EmbeddingAPIError(
+            f"Embedding API at {url} returned malformed embeddings: {str(e)[:ECHO_LIMIT]}"
+        ) from e
+    if arr.ndim != 2:
+        raise EmbeddingAPIError(
+            f"Embedding API at {url} returned non-vector embeddings (shape {arr.shape})"
+        )
+    if expected_dim is not None and arr.shape[1] != expected_dim:
+        raise EmbeddingAPIError(
+            f"Embedding API at {url} returned embedding width {arr.shape[1]} "
+            f"(expected dimension {expected_dim})"
+        )
+    if require_usable:
+        if not bool(np.isfinite(arr).all()):
+            raise EmbeddingAPIError(
+                f"Embedding API at {url} returned NaN or infinite embedding values"
+            )
+        norms = np.linalg.norm(arr, axis=1)
+        if not bool(np.isfinite(norms).all()) or bool(np.any(norms <= 0.0)):
+            raise EmbeddingAPIError(
+                f"Embedding API at {url} returned zero or invalid embedding vectors"
+            )
+    # L2-normalize so cosine == dot product (collection uses hnsw:space=cosine),
+    # matching EmbeddinggemmaONNX above.
+    norms = np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12
+    return (arr / norms).tolist()
+
+
 class OpenAICompatEmbeddingFunction:
     """ChromaDB-compatible EF backed by an OpenAI-compatible ``/v1/embeddings``
     endpoint (LM Studio, llama.cpp, vLLM, Ollama's OpenAI shim, etc.).
@@ -1143,8 +1211,6 @@ class OpenAICompatEmbeddingFunction:
         :class:`EmbeddingAPIError` naming the endpoint rather than a cryptic
         numpy error — a silent wrong result would break the 100%-recall promise.
         """
-        import numpy as np
-
         from mempalace.llm_client import ECHO_LIMIT
 
         if not isinstance(data, dict):
@@ -1158,44 +1224,369 @@ class OpenAICompatEmbeddingFunction:
                 f"Embedding API at {self._url} returned no 'data' array: "
                 f"{str(data.get('error', data))[:ECHO_LIMIT]}"
             )
-        if len(rows) != n:
-            raise EmbeddingAPIError(
-                f"Embedding API at {self._url} returned {len(rows)} embeddings for {n} inputs"
-            )
         # The endpoint may return rows out of order — sort by index, then
         # require the indices to be exactly 0..n-1 so positional alignment is
         # provably correct (a server using absolute or duplicate indices would
         # otherwise pass the count check yet map vectors to the wrong texts).
-        try:
-            rows = sorted(rows, key=lambda d: d.get("index", -1))
-            indices = [r.get("index") for r in rows]
-        except AttributeError as e:
+        return _validate_embedding_rows(rows, n, url=self._url)
+
+
+# ── DashScope multimodal embedding API ───────────────────────────────────
+# Native Alibaba Cloud Model Studio endpoint for multimodal embedding models
+# such as ``tongyi-embedding-vision-plus``. Selected opt-in via
+# ``embedding_model == "dashscope-multimodal"``. Endpoint/model/key reuse the
+# ``embedding_api_*`` settings; dimension and TPM limit come from
+# ``MempalaceConfig.dashscope_dimension`` / ``dashscope_tpm``.
+_DASHSCOPE_MODEL_DIMENSIONS = {
+    "tongyi-embedding-vision-plus": (frozenset({64, 128, 256, 512, 1024, 1152}), 1152),
+    "tongyi-embedding-vision-plus-2026-03-06": (
+        frozenset({64, 128, 256, 512, 1024, 1152}),
+        1152,
+    ),
+    "tongyi-embedding-vision-flash": (frozenset({64, 128, 256, 512, 768}), 768),
+    "tongyi-embedding-vision-flash-2026-03-06": (
+        frozenset({64, 128, 256, 512, 768}),
+        768,
+    ),
+}
+_DASHSCOPE_BATCH_SIZE = 10
+_DASHSCOPE_WINDOW_SECONDS = 60.0
+_DASHSCOPE_MAX_RETRIES = 5
+_DASHSCOPE_RETRY_BASE_DELAY = 2.0
+_DASHSCOPE_RETRY_MAX_DELAY = 30.0
+_DASHSCOPE_IMAGE_TOKEN_ESTIMATE = 1024
+_DASHSCOPE_MAX_IMAGE_BYTES = 3 * 1024 * 1024
+_DASHSCOPE_ENDPOINT_PATH = "/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding"
+_DASHSCOPE_IMAGE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+
+
+def _normalize_dashscope_model(model: str) -> str:
+    return str(model).strip().lower()
+
+
+def _dashscope_dimension_rules(model: str) -> tuple[frozenset[int], int]:
+    """Return ``(valid_dimensions, default_dimension)`` for ``model``."""
+    normalized = _normalize_dashscope_model(model)
+    rules = _DASHSCOPE_MODEL_DIMENSIONS.get(normalized)
+    if rules is None:
+        supported = ", ".join(sorted(_DASHSCOPE_MODEL_DIMENSIONS))
+        raise ValueError(
+            f"unsupported DashScope multimodal model {normalized!r}; supported models: {supported}"
+        )
+    return rules
+
+
+def _resolve_dashscope_dimension(model: str, configured: Optional[int] = None) -> int:
+    """Resolve configured dimension for ``model`` or return its default."""
+    normalized = _normalize_dashscope_model(model)
+    allowed, default = _dashscope_dimension_rules(normalized)
+    value = default if configured is None else configured
+    if value not in allowed:
+        valid = ", ".join(str(item) for item in sorted(allowed))
+        raise ValueError(
+            f"dashscope_dimension {value!r} is not supported by {normalized!r}; "
+            f"valid dimensions: {valid}"
+        )
+    return value
+
+
+def _estimate_dashscope_text_tokens(text: str) -> int:
+    """Estimate tokens conservatively: ASCII ~4 chars/token, non-ASCII 1 each."""
+    ascii_chars = sum(1 for char in text if ord(char) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, (ascii_chars + 3) // 4 + non_ascii)
+
+
+def _configured_dashscope_model_and_dimension(cfg) -> tuple[str, int]:
+    """Resolve the configured DashScope model id and its dimension."""
+    api_model = cfg.embedding_api_model
+    if not api_model:
+        raise ValueError(
+            "embedding_model='dashscope-multimodal' requires a model — set "
+            "embedding_api_model in ~/.mempalace/config.json or the "
+            "MEMPALACE_EMBEDDING_API_MODEL env var (e.g. tongyi-embedding-vision-plus)"
+        )
+    normalized = _normalize_dashscope_model(api_model)
+    dimension = _resolve_dashscope_dimension(normalized, cfg.dashscope_dimension)
+    return normalized, dimension
+
+
+def _configured_dashscope_identity(cfg=None) -> tuple[str, int]:
+    """Return ``(identity, dimension)`` from config without building or probing."""
+    if cfg is None:
+        from .config import MempalaceConfig
+
+        cfg = MempalaceConfig()
+    api_model, dimension = _configured_dashscope_model_and_dimension(cfg)
+    return f"dashscope-multimodal:{api_model}:{dimension}", dimension
+
+
+class DashScopeMultiModalEmbeddingFunction:
+    """ChromaDB-compatible EF for DashScope's native multimodal endpoint.
+
+    Text requests are sent as ``input.contents = [{"text": ...}, ...]`` with
+    the requested dimension in ``parameters.dimension``. Local image media is
+    sent as a Base64 Data URI (JPEG and PNG up to 3 MB); the model does not
+    accept local video or audio, so those are rejected before any request.
+    Requests are capped at 10 items and paced by a thread-safe 60-second
+    sliding token window. Only HTTP 429 and 5xx responses are retried, with a
+    bounded exponential backoff.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: Optional[str] = None,
+        dimension: Optional[int] = None,
+        tpm: Optional[int] = None,
+    ):
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("base_url must be a non-empty URL")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty model id")
+        self._api_model = _normalize_dashscope_model(model)
+        self.dimension = _resolve_dashscope_dimension(self._api_model, dimension)
+        self.modalities = "text+vision"
+        if tpm is None:
+            from .config import DEFAULT_DASHSCOPE_TPM
+
+            self._tpm = DEFAULT_DASHSCOPE_TPM
+        else:
+            if isinstance(tpm, bool) or not isinstance(tpm, int) or tpm <= 0:
+                raise ValueError("tpm must be a positive integer")
+            self._tpm = tpm
+        self._url = self._resolve_url(base_url)
+        self._api_key = api_key
+        self._window: list[list[float]] = []
+        self._rate_lock = threading.Lock()
+        _warn_if_external_embedding(base_url)
+
+    @staticmethod
+    def _resolve_url(base_url: str) -> str:
+        """Accept a bare host, an ``/api/v1`` base, or the full endpoint URL."""
+        url = base_url.strip().rstrip("/")
+        if url.endswith(_DASHSCOPE_ENDPOINT_PATH):
+            return url
+        if url.endswith("/api/v1"):
+            return url + _DASHSCOPE_ENDPOINT_PATH[len("/api/v1") :]
+        return url + _DASHSCOPE_ENDPOINT_PATH
+
+    def name(self) -> str:
+        return f"dashscope_multimodal_emb_{self._api_model}_{self.dimension}".replace("/", "_")
+
+    @property
+    def identity(self) -> str:
+        """Stable identity recording the endpoint model and vector width."""
+        return f"dashscope-multimodal:{self._api_model}:{self.dimension}"
+
+    def _headers(self) -> dict:
+        headers = {"User-Agent": f"mempalace/{__version__}"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def embed_query(self, input):  # noqa: A002 — ChromaDB EF protocol uses `input`
+        return self(input)
+
+    def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol uses `input`
+        texts = as_text_batch(input)
+        if not texts:
+            return []
+        batches: list[tuple[list[dict], int]] = []
+        current: list[dict] = []
+        current_tokens = 0
+        for text in texts:
+            tokens = _estimate_dashscope_text_tokens(text)
+            if tokens > self._tpm:
+                raise EmbeddingAPIError(
+                    f"DashScope embedding input needs an estimated {tokens} tokens, "
+                    f"above the configured TPM limit {self._tpm}"
+                )
+            if current and (
+                len(current) >= _DASHSCOPE_BATCH_SIZE or current_tokens + tokens > self._tpm
+            ):
+                batches.append((current, current_tokens))
+                current = []
+                current_tokens = 0
+            current.append({"text": text})
+            current_tokens += tokens
+        if current:
+            batches.append((current, current_tokens))
+
+        out: list = []
+        for contents, estimated_tokens in batches:
+            out.extend(self._request_contents(contents, estimated_tokens))
+        return out
+
+    @staticmethod
+    def _is_retryable(exc) -> bool:
+        status = getattr(exc, "status", None)
+        if isinstance(status, bool) or not isinstance(status, int):
+            return False
+        return status == 429 or 500 <= status < 600
+
+    @staticmethod
+    def _usage_input_tokens(data) -> Optional[int]:
+        if not isinstance(data, dict):
+            return None
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        value = usage.get("input_tokens")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    def _prune_window(self, now: float) -> None:
+        self._window = [
+            entry for entry in self._window if now - entry[0] < _DASHSCOPE_WINDOW_SECONDS
+        ]
+
+    def _reserve_tokens(self, tokens: int) -> list[float]:
+        if tokens > self._tpm:
             raise EmbeddingAPIError(
-                f"Embedding API at {self._url} returned non-object rows: {e}"
-            ) from e
-        if indices != list(range(n)):
-            raise EmbeddingAPIError(
-                f"Embedding API at {self._url} returned non-contiguous or duplicate "
-                f"'index' values; cannot align embeddings with inputs"
+                f"DashScope embedding request needs an estimated {tokens} tokens, "
+                f"above the configured TPM limit {self._tpm}"
             )
-        try:
-            arr = np.asarray([r["embedding"] for r in rows], dtype=np.float32)
-        except (KeyError, TypeError, ValueError) as e:
+        while True:
+            with self._rate_lock:
+                now = time.monotonic()
+                self._prune_window(now)
+                used = sum(entry[1] for entry in self._window)
+                if used + tokens <= self._tpm:
+                    entry = [now, float(tokens)]
+                    self._window.append(entry)
+                    return entry
+                oldest = self._window[0][0]
+                wait = oldest + _DASHSCOPE_WINDOW_SECONDS - now
+            if wait > 0:
+                time.sleep(wait)
+
+    def _update_reservation(self, entry: list[float], tokens: int) -> None:
+        with self._rate_lock:
+            entry[1] = float(tokens)
+
+    def _release_reservation(self, entry: list[float]) -> None:
+        with self._rate_lock:
+            self._window = [item for item in self._window if item is not entry]
+
+    def _request_contents(self, contents: list[dict], estimated_tokens: int) -> list:
+        from mempalace.llm_client import LLMError, post_json
+
+        payload = {
+            "model": self._api_model,
+            "input": {"contents": contents},
+            "parameters": {"dimension": self.dimension},
+        }
+        headers = self._headers()
+        attempt = 0
+        while True:
+            reservation = self._reserve_tokens(estimated_tokens)
+            try:
+                data = post_json(self._url, payload, headers, timeout=_EF_API_TIMEOUT)
+            except LLMError as e:
+                self._release_reservation(reservation)
+                if self._is_retryable(e) and attempt < _DASHSCOPE_MAX_RETRIES:
+                    delay = min(
+                        _DASHSCOPE_RETRY_BASE_DELAY * (2**attempt),
+                        _DASHSCOPE_RETRY_MAX_DELAY,
+                    )
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise EmbeddingAPIError(
+                    f"Embedding API request to {self._url} failed: {e}. Check that the "
+                    "endpoint is reachable and embedding_api_url / embedding_api_model / "
+                    "embedding_api_key are correct."
+                ) from e
+            except Exception as e:
+                self._release_reservation(reservation)
+                raise EmbeddingAPIError(
+                    f"Embedding API request to {self._url} failed: {type(e).__name__}: {e}"
+                ) from e
+            actual = self._usage_input_tokens(data)
+            self._update_reservation(reservation, estimated_tokens if actual is None else actual)
+            return self._vectors_from_response(data, len(contents))
+
+    def _vectors_from_response(self, data, n: int) -> list:
+        from mempalace.llm_client import ECHO_LIMIT
+
+        if not isinstance(data, dict):
             raise EmbeddingAPIError(
-                f"Embedding API at {self._url} returned malformed embeddings: {e}"
-            ) from e
-        if arr.ndim != 2:
-            raise EmbeddingAPIError(
-                f"Embedding API at {self._url} returned non-vector embeddings (shape {arr.shape})"
+                f"Embedding API at {self._url} returned a non-object response: "
+                f"{str(data)[:ECHO_LIMIT]}"
             )
-        # L2-normalize so cosine == dot product (collection uses
-        # hnsw:space=cosine), matching EmbeddinggemmaONNX above.
-        norms = np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12
-        return (arr / norms).tolist()
+        output = data.get("output")
+        if not isinstance(output, dict):
+            detail = data.get("error", data.get("message", data))
+            raise EmbeddingAPIError(
+                f"Embedding API at {self._url} returned no 'output' object: "
+                f"{str(detail)[:ECHO_LIMIT]}"
+            )
+        rows = output.get("embeddings")
+        if not isinstance(rows, list):
+            raise EmbeddingAPIError(
+                f"Embedding API at {self._url} returned no 'output.embeddings' array: "
+                f"{str(output.get('error', output))[:ECHO_LIMIT]}"
+            )
+        return _validate_embedding_rows(
+            rows,
+            n,
+            url=self._url,
+            expected_dim=self.dimension,
+            require_usable=True,
+        )
+
+    @staticmethod
+    def _image_data_uri(value) -> str:
+        if not isinstance(value, (str, os.PathLike)):
+            raise TypeError("image input must be a local filesystem path")
+        raw = os.fspath(value)
+        if raw.lower().startswith(("http://", "https://")):
+            raise ValueError("remote image URLs are not accepted; provide a local file path")
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"image file does not exist: {path}")
+        media_type = _DASHSCOPE_IMAGE_MEDIA_TYPES.get(path.suffix.lower())
+        if media_type is None:
+            raise ValueError(
+                f"unsupported image format {path.suffix or '(none)'}; DashScope "
+                "multimodal embeddings accept JPEG and PNG images"
+            )
+        size = path.stat().st_size
+        if size <= 0:
+            raise ValueError(f"image file is empty: {path}")
+        if size > _DASHSCOPE_MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"image file {path} is {size} bytes, exceeding the 3 MB "
+                f"({_DASHSCOPE_MAX_IMAGE_BYTES}-byte) DashScope limit"
+            )
+        encoded = base64.b64encode(path.read_bytes()).decode("utf-8")
+        return f"data:{media_type};base64,{encoded}"
+
+    def embed_media(self, input, media_type: str) -> list[float]:  # noqa: A002
+        """Embed one local image file; local video and audio are rejected."""
+        media_type = str(media_type).strip().lower()
+        if media_type not in {"image", "audio", "video"}:
+            raise ValueError("media_type must be one of: image, audio, video")
+        if media_type == "audio":
+            raise ValueError("DashScope multimodal embeddings do not support audio input")
+        if media_type == "video":
+            raise ValueError(
+                "DashScope multimodal embeddings support video only via a public URL; "
+                "local video files are not supported"
+            )
+        data_uri = self._image_data_uri(input)
+        return self._request_contents([{"image": data_uri}], _DASHSCOPE_IMAGE_TOKEN_ESTIMATE)[0]
 
 
 _KNOWN_EMBEDDING_MODELS = frozenset(
-    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat"}
+    {"minilm", "embeddinggemma", "embeddinggemma2", "openai-compat", "dashscope-multimodal"}
 )
 # Families whose near misses refuse instead of falling back to MiniLM: each
 # entry is (prefix, suggested names). A name is a near miss of a family when it
@@ -1205,6 +1596,7 @@ _KNOWN_EMBEDDING_MODELS = frozenset(
 _GUARDED_MODEL_FAMILIES = (
     ("embeddinggemma", ("embeddinggemma", "embeddinggemma2")),
     ("openai", ("openai-compat",)),
+    ("dashscope", ("dashscope-multimodal",)),
 )
 _NEAR_MISS_DISTANCE = 2
 
@@ -1460,19 +1852,22 @@ def _normalize_stored_model_name(name) -> str:
     ``embedding_model`` with MiniLM but recorded the raw name
     (``"all-minilm-l6-v2"``, ``"none"`` from a JSON null, ``"minilm-l6"``,
     even a typo such as ``"embedinggemma2"``). So a recorded name that is
-    neither a supported model nor an ``embeddinggemma2:`` identity reads as
-    ``"minilm"``; supported names and gemma2 identities are returned as is
-    and stay strict. A bare ``"embeddinggemma2"`` is legacy too: EmbeddingGemma
-    2 palaces always record the full ``embeddinggemma2:<model>@<revision>:...``
-    identity, so the bare name can only come from a build that did not know
-    the model and embedded with MiniLM. Only for core embedders: a
-    ``server_embedder`` backend's names are its own and must not go through
-    here.
+    neither a supported model nor a full ``embeddinggemma2:`` /
+    ``dashscope-multimodal:`` identity reads as ``"minilm"``; supported names
+    and those full identities are returned as is and stay strict. A bare
+    ``"embeddinggemma2"`` or ``"dashscope-multimodal"`` is legacy too: those
+    palaces always record their full model/dimension identity, so the bare
+    name can only come from a build that did not know the model and embedded
+    with MiniLM. Only for core embedders: a ``server_embedder`` backend's
+    names are its own and must not go through here.
     """
     stored = str(name or "").strip().lower()
-    if stored.startswith("embeddinggemma2:"):
+    if stored.startswith(("embeddinggemma2:", "dashscope-multimodal:")):
         return stored
-    if stored in _KNOWN_EMBEDDING_MODELS and stored != "embeddinggemma2":
+    if stored in _KNOWN_EMBEDDING_MODELS and stored not in {
+        "embeddinggemma2",
+        "dashscope-multimodal",
+    }:
         return stored
     return "minilm"
 
@@ -1634,6 +2029,50 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
         )
         return ef
 
+    if model == "dashscope-multimodal":
+        from .config import MempalaceConfig
+
+        cfg = MempalaceConfig()
+        url = cfg.embedding_api_url
+        if not url:
+            raise ValueError(
+                "embedding_model='dashscope-multimodal' requires an endpoint — set "
+                "embedding_api_url in ~/.mempalace/config.json or the "
+                "MEMPALACE_EMBEDDING_API_URL env var"
+            )
+        api_model, dimension = _configured_dashscope_model_and_dimension(cfg)
+        api_key = cfg.embedding_api_key
+        tpm = cfg.dashscope_tpm
+        # Include a fingerprint of the key (never the raw secret) and every
+        # vector-space/rate-limit setting so changed settings bust the cache.
+        key_fp = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
+        dashscope_cache_key = (
+            "dashscope-multimodal",
+            url,
+            api_model,
+            key_fp,
+            dimension,
+            tpm,
+        )
+        with _EF_CACHE_LOCK:
+            cached = _EF_CACHE.get(dashscope_cache_key)
+            if cached is not None:
+                return cached
+            dashscope_ef = DashScopeMultiModalEmbeddingFunction(
+                base_url=url,
+                model=api_model,
+                api_key=api_key,
+                dimension=dimension,
+                tpm=tpm,
+            )
+            _EF_CACHE[dashscope_cache_key] = dashscope_ef
+        logger.info(
+            "Embedding function initialized (dashscope-multimodal url=%s model=%s dimension=%s)",
+            url,
+            api_model,
+            dimension,
+        )
+        return dashscope_ef
     providers, effective = _resolve_providers(device, model)
     cache_key = (model, tuple(providers))
     cached = _EF_CACHE.get(cache_key)  # lock-free fast path; dict.get is GIL-atomic
@@ -1684,6 +2123,9 @@ def describe_device(device: Optional[str] = None, model: Optional[str] = None) -
     if model == "openai-compat":
         url = (cfg or MempalaceConfig()).embedding_api_url
         return f"openai-compat ({url})" if url else "openai-compat"
+    if model == "dashscope-multimodal":
+        url = (cfg or MempalaceConfig()).embedding_api_url
+        return f"dashscope-multimodal ({url})" if url else "dashscope-multimodal"
     if device is None:
         device = (cfg or MempalaceConfig()).embedding_device
     if model == "embeddinggemma2":
@@ -1726,6 +2168,8 @@ def current_model_name(model: Optional[str] = None) -> str:
         name = _resolve_embedding_model(model)
     if name == "embeddinggemma2":
         return get_embedding_function(model=name).identity
+    if name == "dashscope-multimodal":
+        return _configured_dashscope_identity()[0]
     return name
 
 
@@ -1742,6 +2186,8 @@ def probe_dimension(device: Optional[str] = None, model: Optional[str] = None) -
     name = current_model_name(model)
     if name.startswith("embeddinggemma2:"):
         return get_embedding_function(device=device, model="embeddinggemma2").dimension
+    if name.startswith("dashscope-multimodal:"):
+        return _configured_dashscope_identity()[1]
     cached = _DIM_CACHE.get(name)
     if cached is not None:
         return cached

@@ -392,7 +392,8 @@ def _asset_media_embedder():
     if not callable(getattr(embedder, "embed_media", None)):
         raise RuntimeError(
             "repairing mempalace_assets requires an embedding provider with native "
-            "media support; select EmbeddingGemma 2 and enable the asset modality"
+            "media support; select EmbeddingGemma 2 (with the asset modality) or "
+            "dashscope-multimodal"
         )
     return embedder
 
