@@ -38,8 +38,8 @@ The generation process:
 5. Truncates to fit within 3,200 characters
 
 Step 1 asks the storage backend for the newest drawers directly when it can
-push the ordering into storage (pgvector does; it advertises
-`supports_recency_order`). Backends without that capability page through the
+push the ordering into storage (Chroma, `sqlite_exact` and pgvector do; they
+advertise `supports_recency_order`). Backends without that capability page through the
 collection in storage order and sort the window locally, so on a palace larger
 than the window the newest drawers may not all be in the running.
 

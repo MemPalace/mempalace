@@ -3189,6 +3189,7 @@ class SQLiteExactBackend(BaseBackend):
             "supports_metadata_filters",
             "supports_metadata_facets",
             "supports_lexical_search",
+            "supports_recency_order",
             "local_mode",
         }
     )

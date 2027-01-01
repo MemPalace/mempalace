@@ -2178,6 +2178,7 @@ def test_sqlite_exact_wing_alias_recency_is_exact(monkeypatch, tmp_path, hours):
     zone = timezone(timedelta(hours=hours))
     monkeypatch.setattr(timeutil, "_LOCAL_TZ", zone)
     backend, col = _collection(tmp_path)
+    assert "supports_recency_order" in backend.capabilities
     try:
         _mixed_form_palace(col, zone)
 
