@@ -460,9 +460,18 @@ TOOLS = {
                         "wing": {"type": "string", "description": "Target wing (optional)"},
                     },
                 },
+                "semantic_dedup": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Skip similar items across the palace by default. Set false to keep "
+                        "distinct revisions. The writer still recognizes retries with the "
+                        "same content ID in the same wing and room."
+                    ),
+                },
                 "dedup_threshold": {
                     "type": "number",
-                    "description": "Similarity threshold 0-1 for the per-item dedup check (default 0.9)",
+                    "description": "Similarity threshold 0-1 when semantic_dedup is true (default 0.9)",
                 },
                 "added_by": {
                     "type": "string",

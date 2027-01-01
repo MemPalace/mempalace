@@ -570,11 +570,15 @@ def _tool_reconnect_locked():
         return {"success": False, "error": str(e)}
 
 
-def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
+def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None, *, semantic_dedup=True):
     """Batch session save in a single call.
 
-    Semantic-dedups each item, files the non-duplicates as drawers, then
-    writes one diary entry. Collapses the per-item ``check_duplicate`` /
+    By default, skip semantically similar items before filing the rest.
+    Set ``semantic_dedup=False`` to keep distinct revisions and rely on
+    the writer's existing per-wing, per-room content IDs for retries.
+    The similarity threshold then has no effect. Successful retries stay
+    in ``added`` with the writer's ``already_exists`` reason.
+    Collapses the per-item ``check_duplicate`` /
     ``add_drawer`` / ``diary_write`` sequence into one MCP request so the
     host UI renders a single tool-call card (and keeps its spinner up for
     the whole save) instead of one card per underlying call.
@@ -594,6 +598,8 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
     # must record an error and be skipped, never raise and abort the whole
     # batch (the already-filed items in this call would otherwise be lost
     # from the response).
+    if not isinstance(semantic_dedup, bool):
+        return {"error": "semantic_dedup must be a boolean"}
     try:
         dedup_threshold = float(dedup_threshold)
     except (ValueError, TypeError):
@@ -630,7 +636,7 @@ def tool_checkpoint(items, diary=None, dedup_threshold=0.9, added_by=None):
                 {"item": item, "error": "wing, room, content must be non-empty strings"}
             )
             continue
-        dup = tool_check_duplicate(content, threshold=dedup_threshold)
+        dup = tool_check_duplicate(content, threshold=dedup_threshold) if semantic_dedup else {}
         if dup.get("is_duplicate"):
             out["duplicates"].append({"room": room, "matches": dup.get("matches", [])})
             continue
