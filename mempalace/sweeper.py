@@ -5,9 +5,11 @@ primary miners dropped.
 
 Algorithm, per session:
 
-    cursor = max(timestamp of sweeper-written drawers for this session_id)
+    cursor = max(timestamp of sweeper-written drawers for this session_id
+                 and this file)
     For each user/assistant message in the jsonl:
-        if cursor is not None and message.timestamp < cursor: skip
+        newest = max(timestamp of the messages of the session up to this one)
+        if cursor is not None and newest < cursor: skip
         else: upsert a drawer keyed by (session_id, message_uuid)
 
 Properties:
@@ -20,6 +22,12 @@ Properties:
   - Tie-break safe: uses ``< cursor`` (not ``<=``), so if multiple
     messages share the max timestamp and only some were ingested, the
     rest are still picked up on re-run.
+  - Order safe: a prompt typed while the assistant was working is written
+    when the assistant takes it up, with the time it was typed. It counts
+    as new where it stands in the file, not by its own time.
+  - Each file for itself: the file of a subagent has the session_id of the
+    session that started it, so what is stored of one says nothing about
+    the other. A file that was moved is read again, onto the same drawers.
   - No size caps: each drawer holds one exchange, ~1-5 KB.
 
 Coordination with the primary file-level miners (``miner.py`` /
@@ -159,8 +167,12 @@ def parse_claude_jsonl(path: str) -> Iterator[dict]:
 # ── Cursor resolution ────────────────────────────────────────────────
 
 
-def get_palace_cursor(collection, session_id: str) -> Optional[str]:
+def get_palace_cursor(
+    collection, session_id: str, source_file: Optional[str] = None
+) -> Optional[str]:
     """Return the max timestamp of drawers for this session_id, or None.
+
+    With ``source_file``, only of those that were read from that file.
 
     ISO-8601 strings compare lexically in the right order, so we don't
     need to parse them. Query scans metadatas for the session via the
@@ -186,6 +198,8 @@ def get_palace_cursor(collection, session_id: str) -> Optional[str]:
         )
         return None
     metas = data.get("metadatas") or []
+    if source_file is not None:
+        metas = [m for m in metas if m and m.get("source_file") == source_file]
     timestamps = [m.get("timestamp") for m in metas if m and m.get("timestamp")]
     if not timestamps:
         return None
@@ -209,8 +223,11 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
     """Ingest every user/assistant message not already represented.
 
     For each message in the jsonl:
-      - If timestamp < cursor for that session, skip (strictly earlier
-        than anything already in the palace — already covered).
+      - If timestamp < cursor for that session, and so is that of every
+        message of the session before it in the file, skip (it stands before
+        the last message already in the palace — already covered). Once the
+        file has reached the cursor, what follows is new even with an older
+        time, as a prompt that waited for the assistant has.
       - At timestamp == cursor we do NOT skip, because multiple messages
         can share the same ISO-8601 timestamp; if only some of them were
         ingested before a crash, a `<= cursor` skip would lose the rest
@@ -230,7 +247,9 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
     * ``drawers_upserted`` — total writes = added + already_present.
     """
     collection = get_collection(palace_path, create=True)
+    source_file = source_label or jsonl_path
     cursors: dict = {}
+    newest: dict = {}
 
     drawers_added = 0
     drawers_already_present = 0
@@ -298,15 +317,16 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
     # from the directory of the path that goes into ``source_file`` below.
     # ``sync`` looks the drawer up by that path, so an identity read from any
     # other directory would answer for something the drawer never names.
-    source_dir_ino = source_directory_identity(source_label or jsonl_path)
+    source_dir_ino = source_directory_identity(source_file)
 
     for rec in parse_claude_jsonl(jsonl_path):
         sid = rec["session_id"]
         if sid not in cursors:
-            cursors[sid] = get_palace_cursor(collection, sid)
+            cursors[sid] = get_palace_cursor(collection, sid, source_file)
 
         cursor = cursors[sid]
-        if cursor is not None and rec["timestamp"] < cursor:
+        newest[sid] = max(newest.get(sid, rec["timestamp"]), rec["timestamp"])
+        if cursor is not None and newest[sid] < cursor:
             drawers_skipped += 1
             continue
 
@@ -317,7 +337,7 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
             "timestamp": rec["timestamp"],
             "message_uuid": rec["uuid"],
             "role": rec["role"],
-            "source_file": source_label or jsonl_path,
+            "source_file": source_file,
             "filed_at": utc_now_iso(),
             "ingest_mode": "sweep",
         }
