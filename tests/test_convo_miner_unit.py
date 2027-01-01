@@ -635,6 +635,11 @@ class TestDetectConvoRoom:
 
 
 class TestScanConvos:
+    def test_scan_finds_org_files(self, tmp_path):
+        chat = tmp_path / "chat.org"
+        chat.write_text("* Conversation\n", encoding="utf-8")
+        assert scan_convos(str(tmp_path)) == [chat]
+
     def test_scan_finds_txt_and_md(self, tmp_path):
         (tmp_path / "chat.txt").write_text("hello", encoding="utf-8")
         (tmp_path / "notes.md").write_text("world", encoding="utf-8")
