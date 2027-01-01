@@ -12,7 +12,7 @@ that implementation.
 
 import pytest
 
-from mempalace.lexical import bm25_scores, tokenize
+from mempalace.lexical import TOKENIZER_VERSION, bm25_scores, tokenize
 
 CORPUS = [
     "Kubernetes rollout notes: we rolled back the deploy on Friday.",
@@ -105,3 +105,26 @@ def test_cjk_query_matches_a_longer_run():
     assert scores[1] == 0
     # A short query still matches a run it is only part of.
     assert bm25_scores("授权", ["自建API授权"])[0] > 0
+
+
+def test_tokenizer_version_names_these_tokens():
+    """Changed ``TOKENS`` above? Raise ``TOKENIZER_VERSION`` and this number.
+
+    Backends store token counts under the version. Without a new number they
+    keep trusting counts that the old tokenizer made.
+    """
+    assert TOKENIZER_VERSION == 1
+
+
+def test_corpus_statistics_score_a_subset_like_the_whole_corpus():
+    for query in ("deploy kubernetes", "会議", "caf\xe9 mat", "absent"):
+        whole = bm25_scores(query, CORPUS)
+        subset = [doc for doc, score in zip(CORPUS, whole) if score > 0] + ["a b c d"]
+        lengths = [len(tokenize(doc)) for doc in CORPUS]
+        scores = bm25_scores(
+            query,
+            subset,
+            corpus_size=len(CORPUS),
+            corpus_avgdl=sum(lengths) / len(CORPUS),
+        )
+        assert scores == [score for score in whole if score > 0] + [0.0]

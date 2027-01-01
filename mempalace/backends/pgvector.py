@@ -40,14 +40,21 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import md5, sha256
 from typing import Any, Optional
 from urllib import parse as urlparse
 
-from ..lexical import bm25_scores
+from ..lexical import TOKENIZER_VERSION, bm25_scores, tokenize
 from ..secret_env import read_secret_env
-from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
+from ..stored_text import (
+    FLAG as _ESCAPED_FLAG,
+    decode_record,
+    decode_value,
+    encode_filter,
+    prepare_stored_write,
+)
 from ..timeutil import utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
 from ._numpy import np
@@ -116,6 +123,26 @@ _PUSHDOWN_OPERATORS = frozenset({"$eq", "$ne", "$in", "$nin", "$and"})
 _RECENT_SCAN_PAGE_MIN = 500
 _RECENT_SCAN_PAGE_MAX = 5000
 _RECENT_SCAN_ROW_CAP = 50_000
+# BM25 needs the mean token count of the whole collection. Each row carries its
+# own count, made by ``tokenize`` in Python, and what the count was made for:
+# the Unicode tables of that Python and the checksum of the text. The server
+# derives the checksum column from the row itself, so whoever changes the text,
+# and however, leaves a count that no longer matches and is not used. The escape
+# flag belongs to it, because it decides which text a read returns.
+_COUNT_COLUMN = f"token_count_v{TOKENIZER_VERSION}"
+_COUNTED_FOR_COLUMN = f"token_count_v{TOKENIZER_VERSION}_for"
+_CHECKSUM_COLUMN = "document_checksum"
+_CHECKSUM_SQL = f"md5(document) || coalesce((metadata -> '{_ESCAPED_FLAG}')::text, '')"
+_COUNTED_FOR = f"'{unicodedata.unidata_version} ' || "
+_IS_COUNTED = (
+    f"({_COUNT_COLUMN} IS NOT NULL "
+    f"AND {_COUNTED_FOR_COLUMN} = {_COUNTED_FOR}{_CHECKSUM_COLUMN}) IS TRUE"
+)
+# ``pg_trgm`` cannot index a text of some hundred MB (PostgreSQL 18 takes 340 and
+# refuses 380), and the write would fail with it. The index leaves out rows from
+# 100 MB on, and every search fetches them.
+_IS_INDEXED = "octet_length(document) < 100000000"
+_COUNT_BATCH = 2000
 
 
 def _json_dumps(obj: Any) -> str:
@@ -160,6 +187,94 @@ def _requires_local_filter(where: Optional[dict], where_document: Optional[dict]
             elif isinstance(value, list):
                 stack.extend(item for item in value if isinstance(item, dict))
     return False
+
+
+def _checksum(document: str, metadata: Optional[dict]) -> str:
+    """What the server's checksum column holds for a row in stored form."""
+    flag = (metadata or {}).get(_ESCAPED_FLAG)
+    digest = md5(document.encode(), usedforsecurity=False).hexdigest()
+    return digest + ("" if flag is None else str(flag))
+
+
+def _is_text_filter(where: Optional[dict]) -> bool:
+    """True when SQL and :func:`matches_where` accept the same rows for ``where``.
+
+    A full read applies both. The lexical filter has only the SQL, because it
+    counts the collection there, so it takes equality with plain text and
+    nothing else. For a list or an object containment accepts more than equality
+    does; for a number, a boolean or null ``$ne`` differs; and text that is
+    stored escaped compares differently in a row an older release wrote.
+    """
+    if not where:
+        return True
+    if not isinstance(where, dict):
+        return False
+    for key, expected in where.items():
+        if key == "$and":
+            if not isinstance(expected, list) or not all(map(_is_text_filter, expected)):
+                return False
+            continue
+        if key.startswith("$"):
+            return False
+        for op, operand in (expected if isinstance(expected, dict) else {"$eq": expected}).items():
+            if op in ("$in", "$nin") and isinstance(operand, list):
+                values = operand
+            elif op in ("$eq", "$ne"):
+                values = [operand]
+            else:
+                return False
+            if not all(isinstance(v, str) and encode_filter(v) == v for v in values):
+                return False
+    return True
+
+
+def _case_forms(server_lower: dict[str, str]) -> dict[str, str]:
+    """Map a character of a token to a pattern for what a document may hold there.
+
+    That is the character itself and those ``str.lower()`` turns into it.
+    ``server_lower`` is the server's own lowercasing. It adds the letters by
+    which the trigram index knows the same characters, because that index
+    stores text the server lowered: a Turkish database, for one, files "INDEX"
+    under a dotless "i".
+    """
+    forms: dict[str, set] = {}
+    for code in range(0x20000):  # no cased character lies above this
+        char = chr(code)
+        lowered = char.lower()
+        if lowered != char:
+            for target in lowered:
+                forms.setdefault(target, set()).add(char)
+    for char in server_lower:
+        if char.lower() == char:
+            forms.setdefault(char, set())
+    # Which of the two small sigmas a capital one becomes depends on its place in
+    # the word, and Python and the server do not agree on where a word ends.
+    forms["\u03c3"].add("\u03c2")
+    forms["\u03c2"] = {"\u03a3", "\u03c3"}
+    patterns = {}
+    for target, chars in forms.items():
+        chars.add(target)
+        chars.update(low for low in map(server_lower.get, tuple(chars)) if low and len(low) == 1)
+        # A letter the server would lower once more is one its index cannot look
+        # up (macOS does that to a Greek capital), so there any character will do.
+        lowered = {server_lower.get(char, char) for char in chars}
+        settled = all(server_lower.get(low, low) == low for low in lowered)
+        patterns[target] = f"[{''.join(sorted(chars))}]" if settled else "."
+    return patterns
+
+
+def _token_pattern(tokens: list[str], forms: dict[str, str]) -> str:
+    """Regular expression that finds every document holding one of ``tokens``.
+
+    ``ILIKE`` folds case by the locale of the database, which is not what
+    ``str.lower()`` does: a UTF-8 locale misses a final sigma and the ``C``
+    locale folds ASCII only. Here the pattern spells out the ``forms`` of each
+    character, so the server compares characters and folds nothing. A token
+    has only ``\\w`` characters, so nothing in it needs escaping.
+    """
+    return "|".join(
+        "".join(forms.get(char, char) for char in token) for token in dict.fromkeys(tokens)
+    )
 
 
 def _vector_distance(query: np.ndarray, vector: list[float] | None) -> Optional[float]:
@@ -326,6 +441,11 @@ def _hnsw_index_name(table: str) -> str:
     return _pg_identifier(f"{table}_hnsw_idx")
 
 
+def _lexical_index_name(table: str) -> str:
+    """Deterministic, collision-safe name of the trigram index of ``table``."""
+    return _pg_identifier(f"{table}_lexical_idx")
+
+
 def _field_sql(field: str, expression: Any, params: list) -> str:
     """Translate one field predicate to a JSONB containment expression."""
     if isinstance(expression, dict):
@@ -442,6 +562,7 @@ class _PgVectorClient:
         self._conn = None
         self._closed = False
         self._lock = threading.RLock()
+        self._forms: Optional[dict[str, str]] = None
 
     def _connect(self):
         try:
@@ -614,23 +735,21 @@ class _PgVectorClient:
             f"embedding vector({int(dimension)}), "
             "updated_at timestamptz)"
         )
+        try:
+            self.add_token_counts(table)
+            self.create_lexical_index(table)
+        except BackendError:
+            logger.debug("pgvector token counts not created", exc_info=True)
 
     def upsert_rows(self, table: str, rows: list[dict]) -> None:
         if not rows:
             return
-        qi = _quote_identifier(table)
-        sql = (
-            f"INSERT INTO {qi} (id, document, metadata, embedding, updated_at) "
-            "VALUES (%s, %s, %s::jsonb, %s::vector, %s) "
-            "ON CONFLICT (id) DO UPDATE SET "
-            "document = EXCLUDED.document, metadata = EXCLUDED.metadata, "
-            "embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at"
-        )
         documents, ids, metadatas = prepare_stored_write(
             [row["document"] for row in rows],
             [row["id"] for row in rows],
             [row.get("metadata") for row in rows],
         )
+        columns = ["id", "document", "metadata", "embedding", "updated_at"]
         params = [
             (
                 doc_id,
@@ -641,7 +760,222 @@ class _PgVectorClient:
             )
             for doc_id, document, meta, row in zip(ids, documents, metadatas, rows)
         ]
-        self._execute(sql, params, many=True)
+
+        def write(columns: list[str], params: list[tuple]) -> None:
+            casts = {"metadata": "::jsonb", "embedding": "::vector"}
+            values = ", ".join(f"%s{casts.get(column, '')}" for column in columns)
+            self._execute(
+                f"INSERT INTO {_quote_identifier(table)} ({', '.join(columns)}) "
+                f"VALUES ({values}) ON CONFLICT (id) DO UPDATE SET "
+                + ", ".join(f"{column} = EXCLUDED.{column}" for column in columns[1:]),
+                params,
+                many=True,
+            )
+
+        try:
+            if self.has_token_counts(table):
+                # The caller's text, not the escaped form the column holds:
+                # BM25 scores the text a read gives back.
+                counts = [
+                    (
+                        len(tokenize(row["document"])),
+                        f"{unicodedata.unidata_version} {_checksum(document, meta)}",
+                    )
+                    for document, meta, row in zip(documents, metadatas, rows)
+                ]
+                write(
+                    [*columns, _COUNT_COLUMN, _COUNTED_FOR_COLUMN],
+                    [bound + count for bound, count in zip(params, counts)],
+                )
+                return
+        except BackendError:
+            # For one, a role with rights on the five older columns only. The
+            # counts are never worth a lost write: the row goes in without.
+            logger.debug("pgvector write with token counts failed", exc_info=True)
+        write(columns, params)
+
+    # ------------------------------------------------------------------
+    # Lexical search
+    # ------------------------------------------------------------------
+    def has_token_counts(self, table: str) -> bool:
+        """Whether ``table`` has the token count columns and the checksum.
+
+        A checksum column that the server does not generate, as in a copy made
+        with ``CREATE TABLE AS``, is as good as none. Asked each time and never
+        cached: another process can add the columns at any moment, and a writer
+        that missed it would leave rows uncounted.
+        """
+        rows = self._execute(
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = to_regclass(%s) "
+            "AND NOT attisdropped AND (attname = ANY(%s) OR attname = %s AND attgenerated = 's')",
+            [
+                _quote_identifier(table),
+                [_COUNT_COLUMN, _COUNTED_FOR_COLUMN],
+                _CHECKSUM_COLUMN,
+            ],
+            fetch=True,
+        )
+        return bool(rows) and int(rows[0][0]) == 3
+
+    def add_token_counts(self, table: str) -> bool:
+        """Add the count columns and the checksum. ``False``: they are there.
+
+        Raises where the server cannot have them. Adding the checksum makes
+        Postgres write the whole table anew, under a lock.
+        """
+        if self.has_token_counts(table):
+            return False
+        # A server in FIPS mode refuses md5. Ask before every write depends on it.
+        self._execute("SELECT md5('')", fetch=True)
+        self._execute(
+            f"ALTER TABLE {_quote_identifier(table)} "
+            f"DROP COLUMN IF EXISTS {_CHECKSUM_COLUMN}, "
+            f"ADD COLUMN {_CHECKSUM_COLUMN} text GENERATED ALWAYS AS ({_CHECKSUM_SQL}) STORED, "
+            f"ADD COLUMN IF NOT EXISTS {_COUNT_COLUMN} integer, "
+            f"ADD COLUMN IF NOT EXISTS {_COUNTED_FOR_COLUMN} text"
+        )
+        return True
+
+    def case_forms(self) -> dict[str, str]:
+        """:func:`_case_forms` for this database, whose locale never changes."""
+        if self._forms is None:
+            rows = self._execute(
+                "SELECT chr(code), lower(chr(code)) FROM generate_series(65, 131071) AS code "
+                "WHERE code NOT BETWEEN 55296 AND 57343 AND lower(chr(code)) <> chr(code)",
+                fetch=True,
+            )
+            self._forms = _case_forms(dict(rows))
+        return self._forms
+
+    def uncounted_rows(self, table: str) -> int:
+        """Rows without a current token count. Needs the count columns."""
+        rows = self._execute(
+            f"SELECT count(*) FROM {_quote_identifier(table)} WHERE NOT ({_IS_COUNTED})",
+            fetch=True,
+        )
+        return int(rows[0][0])
+
+    def lexical_candidates(
+        self, table: str, *, tokens: list[str], where: Optional[dict]
+    ) -> tuple[list[dict], int, int]:
+        """Rows that can match ``tokens``, with the size of the collection.
+
+        Returns ``(rows, corpus_size, corpus_tokens)``. The server only leaves
+        out rows that BM25 would score zero. It does not rank and has no
+        ``LIMIT``, so it never decides which rows win. A row without a current
+        token count, or too large for the index, is always returned and counted
+        here, which keeps the totals exact whoever wrote it. One statement reads
+        everything, so the totals and the rows belong to the same moment.
+        """
+        qi = _quote_identifier(table)
+        scope_params: list = []
+        scope = _where_to_sql(where, scope_params)
+        pattern = _token_pattern(tokens, self.case_forms())
+        usable = f"({_IS_COUNTED} AND {_IS_INDEXED})"
+        records = self._execute(
+            "SELECT NULL, NULL, NULL, count(*), "
+            f"sum({_COUNT_COLUMN}) FILTER (WHERE {usable}) FROM {qi} WHERE {scope} "
+            f"UNION ALL SELECT id, document, metadata, 1, NULL FROM {qi} "
+            f'WHERE ({scope}) AND {usable} AND document COLLATE "C" ~ %s '
+            f"UNION ALL SELECT id, document, metadata, 0, NULL FROM {qi} "
+            f"WHERE ({scope}) AND NOT {usable}",
+            [*scope_params, *scope_params, pattern, *scope_params],
+            fetch=True,
+        )
+        rows = []
+        corpus_size = corpus_tokens = 0
+        for record in records:
+            if record[0] is None:
+                corpus_size = int(record[3])
+                corpus_tokens += int(record[4] or 0)
+                continue
+            row = self._row(record, with_embedding=False, with_distance=False)
+            if not record[3]:
+                corpus_tokens += len(tokenize(row["document"]))
+            rows.append(row)
+        return rows, corpus_size, corpus_tokens
+
+    def has_lexical_index(self, table: str) -> bool:
+        rows = self._execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() "
+            "AND tablename = %s AND indexname = %s",
+            [table, _lexical_index_name(table)],
+            fetch=True,
+        )
+        return bool(rows)
+
+    def create_lexical_index(self, table: str) -> bool:
+        """Build the trigram index, or return ``False`` where that is refused.
+
+        Without it a search reads the table on the server, which is slower but
+        gives the same rows, so a role that may not run ``CREATE EXTENSION``
+        keeps working. Not a ``tsvector`` index: that has a size limit per
+        document, and a large drawer would then fail to write.
+        """
+        try:
+            self._execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+            self._execute(
+                f"CREATE INDEX IF NOT EXISTS {_quote_identifier(_lexical_index_name(table))} "
+                f'ON {_quote_identifier(table)} USING gin (document COLLATE "C" gin_trgm_ops) '
+                f"WHERE {_IS_INDEXED}"
+            )
+        except BackendError:
+            logger.debug("pgvector trigram index not created", exc_info=True)
+            return False
+        return True
+
+    def prepare_lexical(self, table: str) -> dict:
+        """Give an existing table what a new one starts with.
+
+        Looks first and changes only what is missing, so a second run takes no
+        table lock. Returns what was done.
+        """
+        added = self.add_token_counts(table)
+        # Before the index, so the updates do not have to maintain it.
+        counted = self.count_tokens(table)
+        indexed = not self.has_lexical_index(table) and self.create_lexical_index(table)
+        return {"columns_added": added, "rows_counted": counted, "index_created": indexed}
+
+    def count_tokens(self, table: str) -> int:
+        """Store the token count of every row that has no current one.
+
+        Pages by id, so the walk ends even while another client keeps writing.
+        It never waits for a row that a writer holds, so it cannot deadlock with
+        that writer. Such a row, and one that changed after it was read, is left
+        for the next run. Returns the number of counts stored.
+        """
+        qi = _quote_identifier(table)
+        counted = 0
+        last_id = ""
+        while True:
+            records = self._execute(
+                f"SELECT id, document, metadata, {_CHECKSUM_COLUMN} FROM {qi} "
+                f"WHERE NOT ({_IS_COUNTED}) AND id > %s "
+                "ORDER BY id LIMIT %s",
+                [last_id, _COUNT_BATCH],
+                fetch=True,
+            )
+            if not records:
+                return counted
+            ids = [record[0] for record in records]
+            rows = [self._row(r, with_embedding=False, with_distance=False) for r in records]
+            stored = self._execute(
+                "WITH made AS MATERIALIZED (SELECT id, tokens, checksum "
+                "FROM unnest(%s::text[], %s::int[], %s::text[]) AS made(id, tokens, checksum) "
+                f"JOIN {qi} AS stored USING (id) WHERE stored.{_CHECKSUM_COLUMN} = checksum "
+                "FOR UPDATE OF stored SKIP LOCKED) "
+                f"UPDATE {qi} AS stored SET {_COUNT_COLUMN} = made.tokens, "
+                f"{_COUNTED_FOR_COLUMN} = {_COUNTED_FOR}made.checksum "
+                "FROM made WHERE stored.id = made.id RETURNING 1",
+                [
+                    ids,
+                    [len(tokenize(row["document"])) for row in rows],
+                    [record[3] for record in records],
+                ],
+                fetch=True,
+            )
+            counted += len(stored)
+            last_id = ids[-1]
 
     def query_rows(
         self,
@@ -1400,11 +1734,16 @@ class PgVectorCollection(BaseCollection):
         return self._client.facet_counts(self._table, field=field, where=where, limit=limit)
 
     def lexical_search(self, *, query: str, n_results: int = 10, where: Optional[dict] = None):
+        """BM25 over the collection, without fetching rows that cannot match.
+
+        Postgres only filters. Scores, order and the ``n_results`` cut are
+        made here. The scores equal those of a full read, which stays the
+        fallback for a table without token counts, a filter SQL cannot express
+        exactly and a failed statement. Equal scores are ordered by id.
+        """
         validate_where(where)
-        pushdown = None if _requires_local_filter(where) else where
-        rows = self._scroll(where=pushdown, with_embedding=False)
-        rows = [row for row in rows if matches_where(row["metadata"], where)]
-        scores = bm25_scores(query, [row["document"] for row in rows])
+        rows, corpus = self._lexical_rows(query, where)
+        scores = bm25_scores(query, [row["document"] for row in rows], **corpus)
         hits = [
             LexicalHit(
                 id=row["id"],
@@ -1415,8 +1754,28 @@ class PgVectorCollection(BaseCollection):
             for row, score in zip(rows, scores)
             if score > 0
         ]
-        hits.sort(key=lambda hit: hit.score, reverse=True)
+        hits.sort(key=lambda hit: (-hit.score, hit.id))
         return LexicalResult(hits=hits[:n_results])
+
+    def _lexical_rows(self, query: str, where: Optional[dict]) -> tuple[list[dict], dict]:
+        """Rows to score, and the collection statistics when they are a subset."""
+        self._ensure_open()
+        tokens = tokenize(query)
+        if not tokens:
+            return self._rows(ids=[]), {}  # nothing can match; still checks the table
+        if _is_text_filter(where):
+            try:
+                if self._client.has_token_counts(self._table):
+                    rows, size, total = self._client.lexical_candidates(
+                        self._table, tokens=tokens, where=where
+                    )
+                    return rows, {
+                        "corpus_size": size,
+                        "corpus_avgdl": total / size if size else None,
+                    }
+            except Exception:  # noqa: BLE001 - the full read answers instead
+                logger.debug("pgvector lexical filter failed; reading all rows", exc_info=True)
+        return self._rows(where=where), {}
 
     def close(self) -> None:
         self._closed = True
@@ -1432,7 +1791,13 @@ class PgVectorCollection(BaseCollection):
         return HealthStatus.healthy()
 
     def maintenance_state(self) -> dict:
-        empty = {"row_count": 0, "vector_index": None, "index_build_complete": False}
+        empty = {
+            "row_count": 0,
+            "vector_index": None,
+            "index_build_complete": False,
+            "lexical_pushdown": False,
+            "lexical_uncounted_rows": None,
+        }
         self._ensure_open()
         try:
             if not self._table_exists():
@@ -1442,10 +1807,21 @@ class PgVectorCollection(BaseCollection):
         except Exception:  # noqa: BLE001 - state report must not raise
             logger.debug("pgvector maintenance state probe failed", exc_info=True)
             return empty
+        # Every lexical search fetches the uncounted rows, so their number says
+        # how much of the filter's saving is lost. None: no count columns yet,
+        # and every search reads the whole table.
+        uncounted = None
+        try:
+            if self._client.has_token_counts(self._table):
+                uncounted = self._client.uncounted_rows(self._table)
+        except Exception:  # noqa: BLE001 - keep the values read above
+            logger.debug("pgvector lexical state probe failed", exc_info=True)
         return {
             "row_count": rows,
             "vector_index": "hnsw" if has_index else None,
             "index_build_complete": has_index,
+            "lexical_pushdown": uncounted is not None,
+            "lexical_uncounted_rows": uncounted,
         }
 
     def run_maintenance(self, kind: str):
@@ -1464,6 +1840,17 @@ class PgVectorCollection(BaseCollection):
         if kind == "analyze":
             self._client.analyze_table(self._table)
             return MaintenanceResult(kind="analyze", status="ran")
+        if kind == "lexical":
+            # A lock of its own: a running HNSW build must not answer for it.
+            classid, objid = _MAINTENANCE_LOCK_CLASSID, _advisory_objid(f"{self._table}:lexical")
+            if not self._client.try_advisory_lock(classid, objid):
+                return MaintenanceResult(kind="lexical", status="already_running")
+            try:
+                stats = self._client.prepare_lexical(self._table)
+            finally:
+                self._client.advisory_unlock(classid, objid)
+            status = "ran" if any(stats.values()) else "noop"
+            return MaintenanceResult(kind="lexical", status=status, stats=stats)
 
         # reindex → build the optional HNSW index. Opt-in: it makes search
         # approximate, trading the exact-scan 100%-recall default for scale.
@@ -1509,7 +1896,9 @@ class PgVectorBackend(RemoteMarkerMixin, BaseBackend):
     # so a manual VACUUM kind would be redundant. "reindex" builds the optional
     # HNSW index — an opt-in scale lever, NOT on by default, because it makes
     # vector search approximate (the exact ``<=>`` scan is the 100%-recall path).
-    maintenance_kinds = frozenset({"analyze", "reindex"})
+    # "lexical" prepares a table made by an older version for the lexical filter:
+    # token counts and the trigram index. New tables have both from the start.
+    maintenance_kinds = frozenset({"analyze", "lexical", "reindex"})
 
     def __init__(self):
         self._clients: dict[_PgVectorConfig, _PgVectorClient] = {}
