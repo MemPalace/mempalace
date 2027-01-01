@@ -22,8 +22,8 @@ The domain `mempalace.tech` is a **brand-squatting site** not affiliated with th
 ### Requirements
 
 - Python 3.10+
-- `chromadb>=0.5.0` (installed automatically)
-- `pyyaml>=6.0` (installed automatically)
+- `chromadb>=1.5.4,<2` (installed automatically)
+- `pyyaml>=6.0,<7` (installed automatically)
 
 No API key required for the core local workflow. After installation, the main storage and retrieval path runs locally.
 
