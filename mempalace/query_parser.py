@@ -1129,8 +1129,10 @@ def parse_exec_input(input_data: Any) -> Tuple[str, Dict[str, Any]]:  # noqa: C9
             obj = " ".join(obj_tokens)
             kv = _parse_key_value_tokens(flag_tokens)
             params = {"subject": subject, "predicate": predicate, "object": obj}
-            if "ended" in kv:
-                params["ended"] = kv["ended"]
+            for flag in ("ended", "at", "date"):
+                if flag in kv:
+                    params["ended"] = kv[flag]
+                    break
             return "kg_invalidate", params
 
         if kg_op == "SUPERSEDE":
@@ -1306,8 +1308,10 @@ def _parse_kg_supersede_tokens(tokens: List[str]) -> Dict[str, Any]:
         "old_object": old_val,
         "new_object": new_val,
     }
-    if "at" in kv:
-        params["at"] = kv["at"]
+    for flag in ("at", "date"):
+        if flag in kv:
+            params["at"] = kv[flag]
+            break
     return params
 
 
