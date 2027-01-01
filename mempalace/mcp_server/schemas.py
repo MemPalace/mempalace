@@ -1003,7 +1003,13 @@ TOOLS = {
                         " peer events that sync in late. Dedup by id when using this."
                     ),
                 },
-                "limit": {"type": "integer", "description": "Max events to return (default 50)"},
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        "Max events to return (default 50, max 500). The result's has_more says"
+                        " whether matching events remain past this page"
+                    ),
+                },
                 "order": {
                     "type": "string",
                     "description": "'desc' (newest first, default without cursor) or 'asc' (chronological forward, default with since_event_id, optional)",
@@ -1077,7 +1083,10 @@ TOOLS = {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max events to return when matches exist (default 50)",
+                    "description": (
+                        "Max events to return when matches exist (default 50, max 500). The"
+                        " result's has_more says whether more already match"
+                    ),
                 },
             },
         },
