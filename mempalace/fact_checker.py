@@ -258,7 +258,14 @@ def _kg_issues(kg, claims: list) -> list:
                 )
 
         # Stale fact: exact match on (subject, predicate, object) but KG
-        # closed the window in the past.
+        # closed the window in the past. An earlier period of a fact that is
+        # current again does not make the claim stale.
+        if any(
+            (fact.get("predicate") or "").lower() == claim_pred
+            and _objects_match(fact.get("object"), claim_obj)
+            for fact in current_facts
+        ):
+            continue
         now_iso = utc_now().date().isoformat()
         for fact in facts:
             if fact.get("current"):

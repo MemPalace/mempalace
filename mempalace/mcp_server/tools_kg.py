@@ -97,7 +97,12 @@ def tool_kg_add(
 
     All temporal and provenance fields are optional. ``valid_to`` lets callers
     backfill historical facts with a known end date/time in a single call
-    instead of a separate ``kg_invalidate`` call.
+    instead of a separate ``kg_invalidate`` call. Such a period is stored on
+    its own; it does not end the same fact when that is still open.
+
+    When the fact was already stored, the reply has ``reason:
+    "already_exists"``, and ``not_applied`` names the supplied fields that the
+    stored fact does not hold.
 
     Temporal values accept either ``YYYY-MM-DD`` or canonical UTC datetimes in
     the form ``YYYY-MM-DDTHH:MM:SSZ``.
@@ -126,7 +131,7 @@ def tool_kg_add(
     )
 
     try:
-        triple_id = _call_kg(
+        triple_id, not_applied = _call_kg(
             lambda kg: kg.add_triple(
                 subject,
                 predicate,
@@ -136,6 +141,7 @@ def tool_kg_add(
                 source_closet=source_closet,
                 source_file=source_file,
                 source_drawer_id=source_drawer_id,
+                return_not_applied=True,
             )
         )
     except Exception as e:
@@ -151,6 +157,10 @@ def tool_kg_add(
         "triple_id": triple_id,
         "fact": f"{subject} → {predicate} → {object}",
     }
+    if not_applied is not None:
+        outcome["reason"] = "already_exists"
+        if not_applied:
+            outcome["not_applied"] = not_applied
     _wal_result("kg_add", outcome)
     return _with_kg_notice(outcome)
 
