@@ -231,15 +231,25 @@ def _build_date_line_segment(drawer_metas):
     return f"{date_part}:L{line_start}-L{line_end}"
 
 
-def purge_file_closets(closets_col, source_file: str) -> None:
-    """Delete every closet associated with ``source_file``.
+def purge_file_closets(closets_col, source_file: str, *keep_wings: str) -> None:
+    """Delete every closet associated with ``source_file``, except those of ``keep_wings``.
 
     Call this before ``upsert_closet_lines`` on a re-mine so stale topics
     from a prior schema/version don't survive in the closet collection.
     Mirrors the drawer-purge step in process_file().
     """
     try:
-        closets_col.delete(where={"source_file": source_file})
+        if not keep_wings:
+            closets_col.delete(where={"source_file": source_file})
+            return
+        got = closets_col.get(where={"source_file": source_file}, include=["metadatas"])
+        ids = [
+            closet_id
+            for closet_id, meta in zip(got["ids"], got["metadatas"])
+            if not any(_same_wing((meta or {}).get("wing"), wing) for wing in keep_wings)
+        ]
+        if ids:
+            closets_col.delete(ids=ids)
     except Exception:
         logger.debug("Closet purge failed for %s", source_file, exc_info=True)
 

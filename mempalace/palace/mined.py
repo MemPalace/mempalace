@@ -161,6 +161,104 @@ def _paged_metadata(collection):
         offset += len(batch["ids"])
 
 
+def _source_rows(collection, source_file: str) -> list:
+    """``(id, metadata)`` of every drawer stored for ``source_file``."""
+    rows: list = []
+    offset = 0
+    while True:
+        try:
+            results = collection.get(
+                where={"source_file": source_file},
+                limit=1000,
+                offset=offset,
+                include=["metadatas"],
+            )
+        except Exception as exc:
+            raise MinedSetUnavailable(
+                f"could not read whether {source_file} is already mined; stopping "
+                f"rather than filing it again ({exc!r})"
+            ) from exc
+        ids = results.get("ids") or []
+        if not ids:
+            return rows
+        for row_id, meta in zip(ids, results.get("metadatas") or []):
+            rows.append((row_id, coerce_metadata_types(meta or {})))
+        offset += len(ids)
+
+
+def _same_wing(name, wing) -> bool:
+    """True for two spellings of one wing, such as ``acme-app`` and ``acme_app``."""
+    from ..config import normalize_wing_name
+
+    if name == wing:
+        return True
+    slug = normalize_wing_name(str(name or ""))
+    return bool(slug) and slug == normalize_wing_name(str(wing or ""))
+
+
+def _project_copies(rows: list, wing: str, owner: str = "project") -> dict:
+    """Split a source's project drawers by the wing each was mined into.
+
+    ``owner="format"`` does the same for the drawers of an extract mine.
+
+    Every wing a file is mined into holds its own copy of it. A drawer someone
+    moved to another wing still belongs to the copy of the wing its id names,
+    when that is ``wing`` or a wing that holds drawers of the source. An id
+    that names any other wing is left from a rename, and says nothing.
+    """
+    from ..retention import owns
+
+    rows = [(row_id, meta) for row_id, meta in rows if owns(owner, meta)]
+    wings = {wing, *(meta.get("wing") for _, meta in rows)}
+    copies: dict = {}
+    for row_id, meta in rows:
+        home = _home_wing(meta.get("parent_drawer_id") or row_id, meta, wings)
+        name = home if home in wings else meta.get("wing") or wing
+        copies.setdefault(name, []).append((row_id, meta))
+    return copies
+
+
+class ProjectCopy(NamedTuple):
+    """Where a project or extract mine files one source; see :func:`project_copy`."""
+
+    wing: str
+    room: Optional[str]  # None: the room the miner detects
+    replaces: frozenset  # the names under which that wing holds the source
+    others: tuple  # wings that hold a copy of their own, which stays
+
+
+def project_copy(
+    collection, source_file: str, wing: str, keep_filed: bool, owner: str = "project"
+) -> ProjectCopy:
+    """The copy of ``source_file`` that a mine by ``owner`` into ``wing`` writes.
+
+    With ``keep_filed`` nobody named ``wing``: it is the default of the folder.
+    A source that only other wings hold then stays where it is, in the copy
+    filed last and the room of most of its drawers, instead of getting another.
+    """
+    from ..metadata_types import is_bookkeeping
+
+    def filed_last(name):
+        stamps = [meta.get("source_mtime") for _, meta in copies[name]]
+        return max(filter(_is_plain_number, stamps), default=0), len(stamps)
+
+    copies = _project_copies(_source_rows(collection, source_file), wing, owner)
+    names = {name for name in copies if _same_wing(name, wing)}
+    room = None
+    if keep_filed and copies and not names:
+        wing = max(sorted(copies), key=filed_last)
+        names = {wing}
+        rooms = [
+            str(meta.get("room") or "general")
+            for row_id, meta in copies[wing]
+            if not is_bookkeeping(meta, row_id)
+        ]
+        room = max(sorted(set(rooms)), key=rooms.count, default=None)
+    others = tuple(sorted(name for name in copies if name not in names))
+    # None: a drawer without a wing counts to the copy being written.
+    return ProjectCopy(wing, room, frozenset({wing, *names, None}), others)
+
+
 def file_already_mined(
     collection,
     source_file: str,
@@ -202,7 +300,9 @@ def file_already_mined(
 
     When ``wing`` is supplied, only that wing's drawers establish freshness
     and completion. Copies retained in other wings cannot complete a partial
-    destination generation or prevent its legacy upgrade.
+    destination generation or prevent its legacy upgrade. With
+    ``owner="project"`` or ``"format"`` that wing's drawers are its copy of the
+    file, wherever someone moved them since (see :func:`_project_copies`).
 
     A drawer whose metadata carries ``chunk_total`` is only
     counted toward a match once its stored_mtime group has accumulated at
@@ -235,56 +335,40 @@ def file_already_mined(
     # largest chunk_total, whether some drawer has no chunk_total].
     groups: dict = {}
     unprovable = False
-    offset = 0
+    rows = _source_rows(collection, source_file)
+    if wing is not None:
+        if owner in ("project", "format"):
+            copies = _project_copies(rows, wing, owner)
+            rows = [row for name in copies if _same_wing(name, wing) for row in copies[name]]
+        else:
+            rows = [row for row in rows if row[1].get("wing") == wing]
     if owner is not None:
         from ..retention import owns
-    while True:
-        try:
-            results = collection.get(
-                where={"source_file": source_file},
-                limit=1000,
-                offset=offset,
-                include=["metadatas"],
-            )
-        except Exception as exc:
-            raise MinedSetUnavailable(
-                f"could not read whether {source_file} is already mined; stopping "
-                f"rather than filing it again ({exc!r})"
-            ) from exc
-        ids = results.get("ids") or []
-        for meta in results.get("metadatas") or []:
-            meta = coerce_metadata_types(meta or {})
-            if wing is not None and meta.get("wing") != wing:
+    for _, meta in rows:
+        if extract_mode is not None and not _metadata_matches_extract_mode(meta, extract_mode):
+            continue
+        if owner is not None and not owns(owner, meta):
+            continue
+        if not _is_comparable(meta, extract_mode):
+            unprovable = True
+            continue
+        if not _meta_is_current(meta, extract_mode):
+            continue
+        stored_mtime = meta.get("source_mtime")
+        if check_source_fingerprint:
+            if meta.get("source_fingerprint") != current_fingerprint:
                 continue
-            if extract_mode is not None and not _metadata_matches_extract_mode(meta, extract_mode):
-                continue
-            if owner is not None and not owns(owner, meta):
-                continue
-            if not _is_comparable(meta, extract_mode):
-                unprovable = True
-                continue
-            if not _meta_is_current(meta, extract_mode):
-                continue
-            stored_mtime = meta.get("source_mtime")
-            if check_source_fingerprint:
-                if meta.get("source_fingerprint") != current_fingerprint:
-                    continue
-            elif check_mtime and (
-                stored_mtime is None or abs(stored_mtime - current_mtime) >= 0.001
-            ):
-                continue
-            chunk_total = meta.get("chunk_total")
-            state_key = meta.get("source_fingerprint") if check_source_fingerprint else stored_mtime
-            entry = groups.setdefault(state_key, [0, 0, False])
-            entry[0] += 1
-            if chunk_total is None:
-                # No completion marker (legacy rows, sentinels): trusted.
-                entry[2] = True
-            else:
-                entry[1] = max(entry[1], chunk_total)
-        if not ids:
-            break
-        offset += len(ids)
+        elif check_mtime and (stored_mtime is None or abs(stored_mtime - current_mtime) >= 0.001):
+            continue
+        chunk_total = meta.get("chunk_total")
+        state_key = meta.get("source_fingerprint") if check_source_fingerprint else stored_mtime
+        entry = groups.setdefault(state_key, [0, 0, False])
+        entry[0] += 1
+        if chunk_total is None:
+            # No completion marker (legacy rows, sentinels): trusted.
+            entry[2] = True
+        else:
+            entry[1] = max(entry[1], chunk_total)
     if unprovable:
         return False
     return any(untracked or seen >= largest for seen, largest, untracked in groups.values())
@@ -501,6 +585,7 @@ _PROJECT_MINED_KEYS = (
     "type",
     "adapter_name",
     "id_recipe",
+    "wing",
 )
 
 
@@ -520,7 +605,13 @@ def _is_qdrant_collection(inner) -> bool:
     return cls is not None and isinstance(inner, cls)
 
 
-def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tuple]]:
+def prefetch_complete_mtimes(
+    collection,
+    source_files,
+    *,
+    wing: Optional[str] = None,
+    kept_in: Optional[dict] = None,
+) -> Optional[dict[str, tuple]]:
     """``source_file -> stored mtimes of its complete drawer groups``, in one
     sqlite pass, for the project miner's skip check.
 
@@ -536,6 +627,12 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     ``chunk_total``) is left out, since there it returns False. A source
     missing from the result is not "not mined": the caller asks
     ``file_already_mined()`` as before.
+
+    With ``wing`` only the drawers stored in that wing count. The rows carry
+    no drawer id, so a copy that had a drawer moved out of the wing is not
+    proven here. With ``kept_in`` as well, a source stored only in one other
+    wing stays there (see :func:`project_copy`): that wing's drawers count, and
+    ``kept_in`` maps the source to a tuple of its name.
 
     Only ``source_files`` are tracked. Returns ``None`` on backends without
     Chroma's sqlite stream, or when the stream fails, so the caller keeps
@@ -562,10 +659,19 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
     )
     if rows is None:
         return None
-    # Per source_file: stored mtime -> [drawer count, largest chunk_total,
-    # whether some drawer has no chunk_total].
+    # Per source_file and wing: stored mtime -> [drawer count, largest
+    # chunk_total, whether some drawer has no chunk_total].
     groups: dict[str, dict] = {}
     unprovable: set = set()
+    names: dict = {}  # wing name as stored -> the name that stands for its spellings
+
+    def _wing_name(stored):
+        if wing is None:
+            return None
+        if stored not in names:
+            names[stored] = wing if _same_wing(stored, wing) else stored
+        return names[stored]
+
     from ..backends.chroma_sqlite import MetadataRecoveryPending
     from ..retention import owns
 
@@ -585,10 +691,11 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
             version = meta.get("normalize_version", 1)
             stored_mtime = meta.get("source_mtime")
             chunk_total = meta.get("chunk_total")
+            copy = groups.setdefault(src, {}).setdefault(_wing_name(meta.get("wing")), {})
             if version < NORMALIZE_VERSION or stored_mtime is None:
                 # file_already_mined() skips this drawer without counting it.
                 continue
-            entry = groups.setdefault(src, {}).setdefault(stored_mtime, [0, 0, False])
+            entry = copy.setdefault(stored_mtime, [0, 0, False])
             entry[0] += 1
             if chunk_total is None:
                 entry[2] = True
@@ -605,7 +712,13 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
         if close is not None:
             close()
     complete: dict[str, tuple] = {}
-    for src, by_mtime in groups.items():
+    for src, by_wing in groups.items():
+        name = wing
+        if wing is not None and wing not in by_wing:
+            if kept_in is None or len(by_wing) != 1:
+                continue
+            (name,) = by_wing
+        by_mtime = by_wing[name]
         mtimes = tuple(
             float(mtime)
             for mtime, (count, largest, untracked) in by_mtime.items()
@@ -613,4 +726,6 @@ def prefetch_complete_mtimes(collection, source_files) -> Optional[dict[str, tup
         )
         if mtimes:
             complete[src] = mtimes
+            if name != wing:
+                kept_in[src] = (name,)
     return complete
