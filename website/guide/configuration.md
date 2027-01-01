@@ -27,6 +27,7 @@ Located at `~/.mempalace/config.json`:
 | `min_free_disk_mb` | `1024` | Free space (MiB) the palace volume must keep. Below it every ChromaDB add, upsert and update is refused before it reaches Chroma, with an error naming the shortfall; deletes still run. `0` turns the check off. |
 | `entity_tunnels` | `true` | Whether the miner derives cross-wing `kind="entity"` tunnels automatically. Set to `false` to stop deriving new ones; existing tunnels are left untouched (`mempalace tunnels prune --yes` removes only generic, dangling and duplicate ones), and explicit `mempalace tunnels propose --yes` keeps working |
 | `hnsw_max_link_ratio` | `10` | Largest `link_lists.bin` / `data_level0.bin` size ratio a ChromaDB write accepts in any HNSW segment of the palace (only once `link_lists.bin` occupies over 64 MiB on disk). Past it writes are refused, so a runaway index cannot fill the disk; stop MemPalace processes and run `mempalace repair rebuild-index`. `0` turns the check off. |
+| `status_protocol` | built-in text | Extra protocol text appended after the built-in `mempalace_status` protocol, separated by a blank line — it never replaces it. Read by the process that serves the palace, so on a shared hub set it on the hub; changes to `config.json` take effect after a restart. Same setting as `MEMPALACE_STATUS_PROTOCOL`. |
 
 Each setting resolves from its environment variable first, then
 `config.json`, then the default (`backend` is the exception: `config.json`
@@ -349,3 +350,4 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |
 | `MEMPALACE_MCP_WRITER_WAIT_SECONDS` | Seconds a writable HTTP server waits at startup for another process to release the palace writer lease before exiting with status `2` (default `120`; `0` refuses immediately). See [Remote server](/guide/remote-server#operating-notes) |
 | `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |
+| `MEMPALACE_STATUS_PROTOCOL` | Extra protocol text appended after the built-in `mempalace_status` protocol — never replacing it. Read by the process serving the palace, so on a shared hub set it on the hub; blank or unset means the built-in alone. Takes precedence over `status_protocol` in `config.json`. |
