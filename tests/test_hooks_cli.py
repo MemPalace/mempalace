@@ -1142,6 +1142,39 @@ def test_wing_from_transcript_path_windows_backslashes():
     assert _wing_from_transcript_path(path) == "myapp"
 
 
+@pytest.mark.parametrize(
+    ("folder", "wing"),
+    [
+        ("D--Code-foo", "foo"),
+        ("C--Users-me-code-foo", "foo"),
+        ("c--Users-me-customer-portal", "customer_portal"),
+        ("D--Code-foo--claude-worktrees-fix-1", "foo"),
+        ("D--foo--worktrees-fix-1", "foo"),
+        # Filed under the "-Projects-" name before drive letters were decoded;
+        # these must keep their wing.
+        ("D--Projects-app", "app"),
+        ("D--work-Projects-app", "app"),
+        ("C--Users-me-Documents-Projects-app", "app"),
+        # ... including a first word that is also a common parent name.
+        ("D--Projects-dev-tools", "dev_tools"),
+        ("C--Users-me-Projects-code-review", "code_review"),
+        ("D--work-Projects-src-lib", "src_lib"),
+        ("C--Users-Projects-git-hooks", "git_hooks"),
+        # A worktree under Projects belongs to its project.
+        ("D--Projects-dev-tools--claude-worktrees-fix-1", "dev_tools"),
+        # Not a drive letter, or nothing after it.
+        ("DD--foo", "sessions"),
+        ("D--", "sessions"),
+        # POSIX folders keep the case-sensitive parent prefixes.
+        ("-Users-me-Code-foo", "code_foo"),
+    ],
+)
+def test_wing_from_transcript_path_windows_drive_folder(folder, wing):
+    """``D:\\Code\\foo`` is stored as ``D--Code-foo``, without a leading dash (#2304)."""
+    path = f"C:\\Users\\me\\.claude\\projects\\{folder}\\session.jsonl"
+    assert _wing_from_transcript_path(path) == wing
+
+
 def test_wing_from_transcript_path_lowercases():
     path = "/home/jp/.claude/projects/-home-jp-Projects-MyProject/session.jsonl"
     assert _wing_from_transcript_path(path) == "myproject"
