@@ -3,26 +3,74 @@ if __name__ != "mempalace.cli":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.cli")
 
 
+def _normalize_sync_include_ignored(args) -> list[str]:
+    values: list[str] = []
+    for raw in getattr(args, "include_ignored", None) or []:
+        values.extend(part.strip() for part in str(raw).split(",") if part.strip())
+    return values
+
+
+def _parse_sync_manifest_arg(args):
+    """Validate and load ``--manifest`` (and ``--include-ignored``) on ``mempalace sync``."""
+    manifest_path = getattr(args, "manifest", None)
+    include_ignored = _normalize_sync_include_ignored(args)
+    if manifest_path is None:
+        if include_ignored:
+            print("mempalace: sync --include-ignored requires --manifest", file=sys.stderr)
+            sys.exit(2)
+        return None
+    if not str(manifest_path).strip():
+        print("mempalace: invalid changed-set manifest: path must be non-empty", file=sys.stderr)
+        sys.exit(2)
+    if not args.dir:
+        print("mempalace: sync --manifest requires a project root argument", file=sys.stderr)
+        sys.exit(2)
+    if args.root:
+        print(
+            "mempalace: sync --manifest accepts a single project root (do not combine with --root)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    from ..changed_set import load_changed_set_manifest
+
+    try:
+        return load_changed_set_manifest(manifest_path)
+    except (OSError, ValueError) as exc:
+        print(f"mempalace: invalid changed-set manifest: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def _build_daemon_sync_payload(args, changed_set) -> dict:
+    # Resolved here, as sync_palace resolves them on the direct route: the
+    # daemon keeps the cwd it was started in.
+    payload = {
+        "dir": os.path.realpath(os.path.expanduser(args.dir)) if args.dir else None,
+        "root": [os.path.realpath(os.path.expanduser(root)) for root in args.root or []],
+        "wing": args.wing,
+        "dry_run": args.dry_run,
+    }
+    if changed_set is not None:
+        payload["changed_set"] = changed_set
+        payload["agent"] = getattr(args, "agent", "mempalace")
+        include_ignored = _normalize_sync_include_ignored(args)
+        if include_ignored:
+            payload["include_ignored"] = include_ignored
+    return payload
+
+
 def cmd_sync(args):
     """Prune drawers whose source files are gitignored, deleted, or moved."""
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    changed_set = _parse_sync_manifest_arg(args)
 
     routing = _resolve_cli_write_routing_or_exit(
         args,
         "sync",
     )
     if routing.use_daemon:
-        # Resolved here, as sync_palace resolves them on the direct route: the
-        # daemon keeps the cwd it was started in.
-        payload = {
-            "dir": os.path.realpath(os.path.expanduser(args.dir)) if args.dir else None,
-            "root": [os.path.realpath(os.path.expanduser(root)) for root in args.root or []],
-            "wing": args.wing,
-            "dry_run": args.dry_run,
-        }
         _submit_daemon_cli_job(
             "sync",
-            payload,
+            _build_daemon_sync_payload(args, changed_set),
             args,
             background=bool(getattr(args, "background", False)),
             auto_start=routing.decision.auto_start_daemon,
@@ -37,7 +85,12 @@ def cmd_sync(args):
         return
 
     from ..backends import detect_backend_for_path
-    from ..palace import MineAlreadyRunning, _backend_artifact_label, resolve_backend_name
+    from ..palace import (
+        MineAlreadyRunning,
+        MineFileErrors,
+        _backend_artifact_label,
+        resolve_backend_name,
+    )
     from ..sync import sync_palace
     from ..wal import _wal_log
 
@@ -79,6 +132,23 @@ def cmd_sync(args):
     print(f"{'-' * 55}\n")
 
     try:
+        if changed_set is not None:
+            from ..changed_set import format_changed_set_summary, sync_changed_sources
+
+            report = sync_changed_sources(
+                palace_path=palace_path,
+                project_root=project_dirs[0],
+                changed=changed_set["changed"],
+                deleted=changed_set["deleted"],
+                wing=args.wing,
+                agent=getattr(args, "agent", "mempalace"),
+                dry_run=args.dry_run,
+                include_ignored=_normalize_sync_include_ignored(args) or None,
+                wal_log=_wal_log,
+            )
+            print(format_changed_set_summary(report))
+            print(f"\n{'=' * 55}\n")
+            return
         report = sync_palace(
             palace_path=palace_path,
             project_dirs=project_dirs,
@@ -87,6 +157,9 @@ def cmd_sync(args):
             wal_log=_wal_log,
         )
     except MineAlreadyRunning as exc:
+        print(f"mempalace: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except MineFileErrors as exc:
         print(f"mempalace: {exc}", file=sys.stderr)
         sys.exit(1)
     except ValueError as exc:

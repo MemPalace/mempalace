@@ -70,6 +70,8 @@ class FiledDrawers(int):
     unchanged = False
     ids: tuple = ()
     """The id each drawer was filed under, in the order the caller gave them."""
+    removed: int = 0
+    """How many stale drawers the re-file removed."""
 
 
 def _reusable_vector(vector, dimension: int) -> bool:
@@ -462,6 +464,7 @@ def _settling_refile(
     _upsert(collection, to_embed)
     filed = FiledDrawers(len(written))
     filed.ids = tuple(drawer_id for drawer_id, _, _ in drawers)
+    filed.removed = len(stale)
     filed.unchanged = bool(drawers) and not rewritten and not stale
     return filed
 
@@ -874,6 +877,7 @@ def write_file_drawers(
         ) from exc
     journal = [row for row in owned if preserving or row[0] in journaled]
     _purge_stale(collection, source_file, stale, journal, palace_path)
+    filed.removed = len(stale)
     if kept:
         logger.info(
             "kept %d drawers another producer filed under %r while re-filing it as %s",
