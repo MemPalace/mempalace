@@ -27,6 +27,10 @@ ENTITIES_FILENAME = "entities.json"
 MEMPALACE_PROJECT_FILES = PROJECT_CONFIG_FILENAMES + (ENTITIES_FILENAME,)
 
 
+def _configs_in(directory: Path) -> list:
+    return [directory / name for name in PROJECT_CONFIG_FILENAMES if (directory / name).is_file()]
+
+
 def find_project_config(project_dir) -> Optional[Path]:
     """Return the project config file for ``project_dir``, or None.
 
@@ -38,11 +42,7 @@ def find_project_config(project_dir) -> Optional[Path]:
     file does not go silently unread.
     """
     resolved_project_dir = Path(project_dir).expanduser().resolve()
-    found = [
-        resolved_project_dir / name
-        for name in PROJECT_CONFIG_FILENAMES
-        if (resolved_project_dir / name).is_file()
-    ]
+    found = _configs_in(resolved_project_dir)
     if not found:
         return None
     if len(found) > 1:
@@ -53,3 +53,26 @@ def find_project_config(project_dir) -> Optional[Path]:
             file=sys.stderr,
         )
     return found[0]
+
+
+def enclosing_config_dir(folder: Path) -> Path:
+    """The nearest directory with a project config, from ``folder`` (resolved) up, or ``folder``.
+
+    The search ends at the root of the checkout ``folder`` is in: a config above that is another
+    project's. In no checkout it ends below the home directory, where a config would speak for
+    every project, and outside the home directory only ``folder`` itself is looked at.
+    """
+    home = Path.home().resolve()
+    searched = []
+    for directory in (folder, *folder.parents):
+        if directory == home:
+            break
+        searched.append(directory)
+        if (directory / ".git").exists():
+            break
+    else:
+        searched = [folder]
+    for directory in searched:
+        if _configs_in(directory):
+            return directory
+    return folder

@@ -67,6 +67,7 @@ from .palace import (
 from .project_config import (  # noqa: F401
     MEMPALACE_PROJECT_FILES,
     PROJECT_CONFIG_FILENAMES,
+    enclosing_config_dir,
     find_project_config,
 )
 from .source_identity import source_directory_identity
@@ -718,7 +719,11 @@ def is_force_included(path: Path, project_path: Path, include_paths: set) -> boo
 
 
 def _apply_exclude_patterns_to_prescanned_files(
-    files: list, project_path: Path, exclude_patterns: list, include_ignored: list
+    files: list,
+    project_path: Path,
+    exclude_patterns: list,
+    include_ignored: list,
+    exclude_base: Optional[Path] = None,
 ) -> list:
     """Filter a caller-provided (already-scanned) file list by exclude_patterns.
 
@@ -729,7 +734,7 @@ def _apply_exclude_patterns_to_prescanned_files(
     own precedence.
     """
     include_paths = normalize_include_paths(include_ignored)
-    exclude_matcher = GitignoreMatcher.from_patterns(project_path, exclude_patterns)
+    exclude_matcher = GitignoreMatcher.from_patterns(exclude_base or project_path, exclude_patterns)
     if exclude_matcher is None:
         return files
     return [
@@ -2124,8 +2129,12 @@ def scan_project(
     respect_gitignore: bool = True,
     include_ignored: list = None,
     exclude_patterns: list = None,
+    exclude_base: Optional[Path] = None,
 ) -> list:
     """Return list of all readable file paths under ``project_dir``.
+
+    ``exclude_patterns`` are anchored at ``exclude_base``, the directory of the config they come
+    from, when that is a parent of ``project_dir``.
 
     Skips symlinks and oversized files. Each skipped symlink is logged to
     ``sys.stderr`` with a ``  SKIP: <relative-path> (symlink)`` line so the
@@ -2146,7 +2155,9 @@ def scan_project(
     active_matchers = []
     matcher_cache = {}
     include_paths = normalize_include_paths(include_ignored)
-    exclude_matcher = GitignoreMatcher.from_patterns(project_path, exclude_patterns or [])
+    exclude_matcher = GitignoreMatcher.from_patterns(
+        exclude_base or project_path, exclude_patterns or []
+    )
 
     # Honour the repo-level ``.git/info/exclude`` across the whole tree. It is
     # anchored at the project root, so it survives the per-directory pruning
@@ -2363,6 +2374,42 @@ def mine(
         _cleanup_mine_pid_file()
 
 
+def _load_mine_config(project_path: Path) -> tuple[Path, dict]:
+    """The config a mine of ``project_path`` goes by, and the directory it is anchored at.
+
+    A folder inside a project is filed as a mine of the whole project files it, so without a
+    config of its own it goes by the project's. A folder the project's ``exclude_patterns``
+    leave out is not part of it: a monorepo excludes ``packages/foo/`` because ``foo`` is mined
+    on its own.
+    """
+    config_dir = enclosing_config_dir(project_path)
+    if config_dir != project_path:
+        config = load_config(str(config_dir))
+        if not _leaves_out(config_dir, config.get("exclude_patterns") or [], project_path):
+            return config_dir, config
+    return project_path, load_config(str(project_path))
+
+
+def _leaves_out(config_dir: Path, exclude_patterns: list, folder: Path) -> bool:
+    """Whether ``exclude_patterns`` keep a mine of ``config_dir`` from filing any of ``folder``."""
+    matcher = GitignoreMatcher.from_patterns(config_dir, exclude_patterns)
+    if matcher is None:
+        return False
+    above = [d for d in folder.parents if config_dir in d.parents]
+    if any(matcher.matches(directory, is_dir=True) for directory in (folder, *above)):
+        return True
+    # ``docs/*`` does not match ``docs``, but any name in it. A ``!`` pattern can let some in.
+    return bool(matcher.matches(folder / "\0", is_dir=False)) and not scan_project(
+        str(folder), exclude_patterns=exclude_patterns, exclude_base=config_dir
+    )
+
+
+def _print_rooms(rooms: list, config_dir: Path, project_path: Path) -> None:
+    print(f"  Rooms:   {', '.join(r['name'] for r in rooms)}")
+    if config_dir != project_path:
+        print(f"  Config:  {find_project_config(config_dir)}")
+
+
 def _project_wing(raw, project_path: Path) -> str:
     """The wing a project config names, safe to store on drawers and print.
 
@@ -2435,14 +2482,14 @@ def _mine_impl(
 
     writes_at_start = palace_write_serial()
     project_path = Path(project_dir).expanduser().resolve()
-    config = load_config(project_dir)
+    config_dir, config = _load_mine_config(project_path)
     palace_config = MempalaceConfig()
 
     cfg_chunk_size = palace_config.chunk_size
     cfg_chunk_overlap = palace_config.chunk_overlap
     cfg_min_chunk_size = palace_config.min_chunk_size
 
-    wing = wing_override or _project_wing(config.get("wing"), project_path)
+    wing = wing_override or _project_wing(config.get("wing"), config_dir)
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
     exclude_patterns = config.get("exclude_patterns", [])
 
@@ -2452,10 +2499,11 @@ def _mine_impl(
             respect_gitignore=respect_gitignore,
             include_ignored=include_ignored,
             exclude_patterns=exclude_patterns,
+            exclude_base=config_dir,
         )
     elif exclude_patterns:
         files = _apply_exclude_patterns_to_prescanned_files(
-            files, project_path, exclude_patterns, include_ignored
+            files, project_path, exclude_patterns, include_ignored, exclude_base=config_dir
         )
 
     from .embedding import describe_device
@@ -2467,7 +2515,7 @@ def _mine_impl(
     print("  MemPalace Mine")
     print(f"{'=' * 55}")
     print(f"  Wing:    {wing}")
-    print(f"  Rooms:   {', '.join(r['name'] for r in rooms)}")
+    _print_rooms(rooms, config_dir, project_path)
     limit_suffix = f" (limit: {limit} new)" if limit > 0 else ""
     print(f"  Files:   {len(files)}{limit_suffix}")
     print(f"  Palace:  {palace_path}")
@@ -2511,7 +2559,7 @@ def _mine_impl(
             try:
                 drawers, room, skip_reason = process_file(
                     filepath=filepath,
-                    project_path=project_path,
+                    project_path=config_dir,
                     collection=collection,
                     wing=wing,
                     rooms=rooms,

@@ -205,8 +205,9 @@ def main():
         "--wing",
         default=None,
         help=(
-            "Wing name (default: directory name; a conversation file already "
-            "filed in another wing stays there)"
+            "Wing name (default: directory name, or with --mode projects the wing of the "
+            "project's mempalace.yaml; a conversation file already filed in another wing "
+            "stays there)"
         ),
     )
     p_mine.add_argument(
