@@ -2,7 +2,7 @@
 
 The write-ahead log redacts content. This log lives in the palace directory,
 the same privacy domain as the drawers, and keeps the verbatim document
-``update_drawer`` is about to replace, and the conversation and diary text a
+``update_drawer`` is about to replace, and the project, format, conversation and diary text a
 re-mine is about to replace or remove, as well as that of a drawer someone
 moved to another wing or room (``write_file_drawers``). Nothing caps
 the file. Deleting a drawer removes its revisions too, except the re-mine
@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
+from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
@@ -75,11 +77,37 @@ def append_drawer_revisions(palace_path: str, revisions) -> list[str]:
             "recorded_at": recorded_at,
         }
         lines.append(dumps_internal(record, default=str) + "\n")
-    payload = "".join(lines)
+    _append(path, "".join(lines))
+    return revision_ids
+
+
+def mark_superseded(palace_path: str, revision_ids: list[str]) -> bool:
+    """Acknowledge the completed write, never infer success from a pre-write backup.
+
+    The original is already durable. If this optional receipt fails after the
+    write, never ask the caller to repeat the edit or claim the backup is gone.
+    """
+    if not revision_ids:
+        return True
+    try:
+        _append(
+            revisions_path(palace_path),
+            json.dumps({"superseded": revision_ids}) + "\n",
+            create=False,
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not confirm archive status: %s", exc)
+        return False
+    return True
+
+
+def _append(path: Path, payload: str, *, create: bool = True) -> None:
     with _revisions_lock(path):
         if _ends_mid_line(path):
             payload = "\n" + payload  # a crash tore the last append; start a fresh line
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        if create:
+            flags |= os.O_CREAT
         fd = os.open(str(path), flags, 0o600)
         try:
             remaining = memoryview(payload.encode("utf-8"))
@@ -91,7 +119,6 @@ def append_drawer_revisions(palace_path: str, revisions) -> list[str]:
             os.fsync(fd)
         finally:
             os.close(fd)
-    return revision_ids
 
 
 def _revisions_lock(path: Path):
@@ -119,19 +146,83 @@ def load_drawer_revisions(palace_path: str, drawer_id: str | None = None) -> lis
 
     A line torn by a crash mid-append is skipped, not fatal.
     """
-    path = revisions_path(palace_path)
-    if not path.is_file():
-        return []
-    rows: list[dict] = []
-    with path.open(encoding="utf-8", errors="replace") as handle:
+    return [
+        row
+        for row in _journal(palace_path)
+        if "superseded" not in row and (drawer_id is None or row.get("drawer_id") == drawer_id)
+    ]
+
+
+def _journal(palace_path: str):
+    try:
+        handle = revisions_path(palace_path).open(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with handle:
         for line in handle:
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(row, dict) and (drawer_id is None or row.get("drawer_id") == drawer_id):
-                rows.append(row)
-    return rows
+            if isinstance(row, dict):
+                yield row
+
+
+def archived_drawers(
+    palace_path: str,
+    *,
+    query="",
+    drawer_id=None,
+    source_file=None,
+    revision_id=None,
+    limit=20,
+    offset=0,
+):
+    """Read only the local journal. Never put old text into live search.
+
+    Receipts follow their snapshots, possibly interleaved with other writers.
+    Track only the latest requested matches and never assume old rows with
+    no receipt represent successful changes.
+    """
+    if not 1 <= limit <= 100 or offset < 0:
+        raise ValueError("archive limit must be 1-100 and offset must be nonnegative")
+    matches = deque()
+    pending = {}
+    needle = query.casefold()
+    for row in _journal(palace_path):
+        if "superseded" in row:
+            receipt_ids = row["superseded"]
+            if isinstance(receipt_ids, list):
+                for rid in receipt_ids:
+                    if isinstance(rid, str) and rid in pending:
+                        pending[rid]["status"] = "superseded"
+            continue
+        rid, did, text = row.get("revision_id"), row.get("drawer_id"), row.get("content")
+        if not all(isinstance(v, str) for v in (rid, did, text)):
+            continue
+        if drawer_id is not None and did != drawer_id:
+            continue
+        if revision_id is not None and rid != revision_id:
+            continue
+        metadata = row.get("metadata")
+        source = metadata.get("source_file") if isinstance(metadata, dict) else None
+        if source_file is not None and source != source_file:
+            continue
+        if needle and needle not in text.casefold():
+            continue
+        result = dict(
+            status="archived",
+            revision_id=rid,
+            drawer_id=did,
+            source_file=source if isinstance(source, str) else None,
+            recorded_at=row.get("recorded_at"),
+            content=text,
+        )
+        if len(matches) == limit + offset:
+            pending.pop(matches.popleft()["revision_id"], None)
+        matches.append(result)
+        pending[rid] = result
+    return list(reversed(matches))[offset:]
 
 
 REMINE_REASONS = frozenset({"remine_overwrite", "remine_prune"})
@@ -185,6 +276,7 @@ def _purge_locked(path: Path, ids: set, source_file: str | None) -> int:
     except FileNotFoundError:
         return 0
     kept: list[bytes] = []
+    retained_ids: set[str] = set()
     removed = 0
     for line in raw.splitlines():
         try:
@@ -192,6 +284,15 @@ def _purge_locked(path: Path, ids: set, source_file: str | None) -> int:
         except ValueError:
             continue
         if not isinstance(row, dict):
+            continue
+        if "superseded" in row:
+            receipt_ids = row["superseded"]
+            if isinstance(receipt_ids, list):
+                remaining = [
+                    rid for rid in receipt_ids if isinstance(rid, str) and rid in retained_ids
+                ]
+                if remaining:
+                    kept.append(json.dumps({"superseded": remaining}).encode())
             continue
         meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         # A re-mine revision holds text an earlier version of the source kept
@@ -202,6 +303,8 @@ def _purge_locked(path: Path, ids: set, source_file: str | None) -> int:
             removed += 1
         else:
             kept.append(line)
+            if isinstance(row.get("revision_id"), str):
+                retained_ids.add(row["revision_id"])
     if not removed:
         return 0
     if not kept:

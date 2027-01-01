@@ -215,11 +215,19 @@ def test_text_rewritten_before_rewrites_were_stamped_is_journaled(project):
     get_collection(project.palace, create=False).update(
         ids=[drawer_id], documents=[HAND_WRITTEN], metadatas=[{"wing": "decisions"}]
     )
+    before = _rows(project.palace, project.doc)
     project.write("alpha", "bravo", "charlie", "delta", "echo")
     project.mine()
 
     project.assert_whole()
-    (revision,) = load_drawer_revisions(project.palace)
+    after = _rows(project.palace, project.doc)
+    # Every displaced position, including the hand edit, must survive exactly once.
+    expected = sorted(
+        (key, doc) for key, (doc, _) in before.items() if key not in after or after[key][0] != doc
+    )
+    saved = load_drawer_revisions(project.palace)
+    assert sorted((row["drawer_id"], row["content"]) for row in saved) == expected
+    (revision,) = [row for row in saved if row["drawer_id"] == drawer_id]
     assert (revision["drawer_id"], revision["content"]) == (drawer_id, HAND_WRITTEN)
     assert revision["metadata"]["wing"] == "decisions"
 

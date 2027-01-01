@@ -698,3 +698,43 @@ def test_format_emptied_file_sentinel_replaces_drawers_under_the_file_lock(tmp_p
     format_miner._register_file(None, "/src/b.docx", "w", "agent", empty=False)
 
     assert calls == [(["/src/a.docx"], True), (["/src/a.docx"], False)]
+
+
+def test_archive_retains_each_superseded_or_pruned_project_passage(tmp_path):
+    from mempalace.revisions import archived_drawers
+
+    project = _Project(tmp_path)
+    project.write(_paragraphs("dragon", 8))
+    project.mine()
+    before = sorted(doc for doc, _ in project.rows())
+    assert len(before) > 2
+
+    project.write(_paragraphs("moon", 1))
+    _touch(project.doc)
+    project.mine()
+    assert all("dragon" not in doc for doc, _ in project.rows())
+    history = archived_drawers(project.palace, query="dragon", limit=100)
+    assert sorted(item["content"] for item in history) == before
+    assert all(item["status"] == "superseded" for item in history)
+    _touch(project.doc)
+    project.mine()
+    assert archived_drawers(project.palace, limit=100) == history
+
+
+def test_project_refuses_destructive_remine_if_archive_cannot_be_written(tmp_path, monkeypatch):
+    from mempalace import revisions
+
+    project = _Project(tmp_path)
+    project.write(_paragraphs("dragon", 1))
+    project.mine()
+    before = project.rows()
+    project.write(_paragraphs("moon", 1))
+    _touch(project.doc)
+
+    def unavailable(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(revisions, "append_drawer_revisions", unavailable)
+    with pytest.raises(MineFileErrors):
+        project.mine()
+    assert project.rows() == before

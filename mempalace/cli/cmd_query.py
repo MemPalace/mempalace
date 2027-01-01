@@ -3,6 +3,40 @@ if __name__ != "mempalace.cli":
     raise ImportError(f"{__name__} is an implementation fragment; import mempalace.cli")
 
 
+def cmd_archive(args):
+    import json
+
+    from ..revisions import archived_drawers
+
+    if not 1 <= args.limit <= 100 or args.offset < 0:
+        sys.exit("archive: --limit must be 1-100 and --offset must be nonnegative")
+    path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    try:
+        rows = archived_drawers(
+            path,
+            query=args.query,
+            drawer_id=args.drawer,
+            source_file=args.source,
+            revision_id=args.revision,
+            limit=args.limit,
+            offset=args.offset,
+        )
+    except OSError as exc:
+        sys.exit(f"Cannot read archive: {exc}")
+    if args.json:
+        print(json.dumps(rows))
+        return
+    if not rows:
+        print("No archived versions found.")
+    for row in rows:
+        print(
+            f"[{row['status'].upper()}] {row['drawer_id']} · {row['recorded_at']} · {row['revision_id']}"
+        )
+        if row["source_file"]:
+            print("Source:", row["source_file"])
+        print(row["content"])
+
+
 def cmd_search(args):
     from ..query_sanitizer import sanitize_query, sanitizer_report
 

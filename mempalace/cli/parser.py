@@ -334,6 +334,15 @@ def main():
 
     # search
     add_cli_write_routing_flags(p_sync)
+    p_archive = sub.add_parser("archive", help="Read saved prior drawer text (not live search)")
+    p_archive.add_argument("query", nargs="?", default="", help="Literal text, ignoring case")
+    p_archive.add_argument("--source", help="All passages with this exact recorded source path")
+    p_archive.add_argument("--drawer", help="Only this drawer ID")
+    p_archive.add_argument("--revision", help="Only this exact revision ID")
+    p_archive.add_argument("--limit", type=int, default=20, help="Newest matches to show (1-100)")
+    p_archive.add_argument("--offset", type=int, default=0, help="Skip this many newest matches")
+    p_archive.add_argument("--json", action="store_true", help="Return exact text as JSON")
+
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument(
@@ -1256,6 +1265,7 @@ def main():
         "rules": cmd_rules,
         "mine": cmd_mine,
         "split": cmd_split,
+        "archive": cmd_archive,
         "search": cmd_search,
         "sweep": cmd_sweep,
         "sync": cmd_sync,
