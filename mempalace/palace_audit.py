@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import sqlite3
 import textwrap
@@ -37,7 +36,7 @@ from typing import Optional
 
 from . import paths
 from .backends._inproc_sqlite import open_reader as open_palace_reader
-from .config import MempalaceConfig, normalize_wing_name
+from .config import MempalaceConfig, normalize_wing_name, slug_text
 from .hallways import (
     association_groups,
     is_generic_entity,
@@ -78,7 +77,7 @@ def drift_key(name: str) -> str:
     trailing ``s`` so ``concierge-automation`` and ``concierge-automations``
     meet. ``release-3.6.0`` and ``release_3_6_0`` both become ``release360``.
     """
-    key = re.sub(r"[^a-z0-9]", "", str(name).lower())
+    key = slug_text(str(name), "")
     if len(key) > 3 and key.endswith("s"):
         key = key[:-1]
     return key

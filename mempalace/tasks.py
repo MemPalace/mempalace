@@ -3,6 +3,8 @@
 import re
 import secrets
 
+from .config import slug_text
+
 _IMMUTABLE_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
@@ -42,11 +44,17 @@ def validate_task_request(task, *, source: str = "task request") -> dict:
 
 
 def task_slug(value: str, fallback: str = "work") -> str:
-    """Return a short routing-safe label for task ids and project streams."""
+    """Return a short routing-safe label for task ids."""
     if not isinstance(value, str):
         raise ValueError("task labels must be strings")
     slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
     return slug[:40].rstrip("_") or fallback
+
+
+def project_stream(project: str) -> str:
+    """The stream of a project's tasks. Task ids stay ASCII, a project keeps its own letters."""
+    slug = slug_text(project, "_").strip("_")
+    return f"project/{slug[:40].rstrip('_') or 'project'}"
 
 
 def task_handoff(correlation_id: str, agent: str) -> str:
@@ -88,7 +96,7 @@ def create_task(
     )
     event = logstream.append_event(
         type="task.request",
-        stream=f"project/{task_slug(project, fallback='project')}",
+        stream=project_stream(project),
         room="delegation",
         from_agent=from_agent,
         to_agent=to_agent,

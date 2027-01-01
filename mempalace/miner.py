@@ -776,7 +776,7 @@ def _clean_room_names(rooms: list, source: str) -> list:
 
             text = str(raw) if isinstance(raw, (str, int, float)) else ""
             name = _valid_room_name(slugify_room(text)) if text else None
-            outcome = f"using '{name}'" if name else "skipping that room"
+            outcome = f"using {ascii(name)}" if name else "skipping that room"
             shown = ascii(text[:80]) if text else f"of type {type(raw).__name__}"
             print(f"  Invalid room name {shown} in {source}: {outcome}.", file=sys.stderr)
             if name:

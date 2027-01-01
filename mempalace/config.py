@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -65,6 +66,28 @@ def normalize_wing_name(name: str) -> str:
     slug = re.sub(r"[^\w.']+", "_", slug)
     slug = re.sub(r"\.{2,}", ".", slug)
     return slug[:120].strip("_.'")
+
+
+def _has_non_latin_letter(text: str) -> bool:
+    # Everything up to U+02FF is Latin or a mark used with it (``ª``, ``ʻ``).
+    return any(
+        c > "\u02ff" and c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in text
+    )
+
+
+def slug_text(text: str, separator: str, keep: str = "") -> str:
+    """Lower-cased ``text`` with ``separator`` for each run of other characters.
+
+    Only ASCII letters and digits stay (and the characters in ``keep``),
+    because stored rooms and streams carry these slugs. A name in another
+    script keeps all its letters: ``Релизы`` would be empty, and ``База API``
+    and ``Документы API`` would both be ``api``.
+    """
+    text = text.lower()
+    slug = re.sub(rf"[^a-z0-9{keep}]+", separator, text)
+    if slug.strip(separator + keep) and not _has_non_latin_letter(text):
+        return slug
+    return re.sub(rf"(?:[^\w{keep}]|_)+", separator, unicodedata.normalize("NFC", text))
 
 
 def canonical_wing(value: str, field_name: str = "wing") -> str:

@@ -32,6 +32,7 @@ from mempalace.palace_audit import (
         ("release-3.6.0", "release_3_6_0"),
         ("concierge-automation", "concierge-automations"),
         ("PR Reviews", "pr_reviews"),
+        ("База данных", "база-данных"),
     ],
 )
 def test_drift_key_collides_drifted_spellings(a, b):
@@ -41,6 +42,8 @@ def test_drift_key_collides_drifted_spellings(a, b):
 def test_drift_key_keeps_distinct_names_apart():
     assert drift_key("ops") != drift_key("operations")
     assert drift_key("arcade") != drift_key("arcade_game")
+    assert drift_key("дневник") != drift_key("заметки")
+    assert drift_key("API接口") != drift_key("API文档")
 
 
 @pytest.mark.parametrize(

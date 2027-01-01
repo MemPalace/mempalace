@@ -543,6 +543,7 @@ def test_load_config_keeps_valid_room_names_exactly(tmp_path, capsys, name):
         ("notes&ideas", "notes-ideas"),
         ("../../etc", "etc"),
         (2024, "2024"),
+        ("Планы (черновик)", "планы-черновик"),
     ],
 )
 def test_load_config_turns_a_rejected_room_name_into_its_slug(tmp_path, capsys, name, slug):
@@ -550,7 +551,7 @@ def test_load_config_turns_a_rejected_room_name_into_its_slug(tmp_path, capsys, 
     assert load_config(str(tmp_path))["rooms"] == [
         {"name": slug, "keywords": ["k"], "match_name": str(name)}
     ]
-    assert f"using '{slug}'" in capsys.readouterr().err
+    assert f"using {ascii(slug)}" in capsys.readouterr().err
 
 
 def _route(project, rooms, relative, content="hello world"):

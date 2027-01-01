@@ -37,7 +37,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Optional, Protocol
 
-from .config import MempalaceConfig, sanitize_name
+from .config import MempalaceConfig, sanitize_name, slug_text
 from .fsio import atomic_write_json
 from .llm_client import parse_json_reply
 from .maintenance_paths import wing_artifact_path
@@ -144,9 +144,9 @@ def slugify_room(name: str) -> str:
     would undo :func:`snap_to_existing` on the next load and recreate the
     very spelling drift it exists to prevent.
     """
-    slug = re.sub(r"[^a-z0-9.]+", "-", str(name).strip().lower())
+    slug = slug_text(str(name), "-", keep=".")
     slug = re.sub(r"\.{2,}", ".", slug).strip("-.")
-    return slug[:60]
+    return slug[:60].rstrip("-.")
 
 
 def room_set_path(config: MempalaceConfig, wing: str) -> str:
