@@ -2174,6 +2174,72 @@ def test_claude_code_jsonl_tool_only_user_message_not_counted():
     assert "> Do it" in result
 
 
+def _session_with_queued_command(attachment):
+    """A session where ``attachment`` arrives during the first tool call."""
+    tool_use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}
+    tool_result = {"type": "tool_result", "tool_use_id": "t1", "content": "built"}
+    entries = [
+        {"type": "user", "message": {"content": "Deploy the site"}},
+        {"type": "assistant", "message": {"content": [tool_use]}},
+        {"type": "user", "message": {"content": [tool_result]}},
+        {"type": "attachment", "attachment": attachment},
+        {"type": "assistant", "message": {"content": "Deployed to staging."}},
+    ]
+    return "\n".join(json.dumps(entry) for entry in entries)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"prompt": "Use staging, not main", "origin": {"kind": "human"}},
+        # Older versions name no origin.
+        {"prompt": "Use staging, not main"},
+        {
+            "prompt": [
+                {"type": "text", "text": "Use staging, not main"},
+                {"type": "image", "source": {"type": "base64", "data": "aGk="}},
+            ],
+            "origin": {"kind": "human"},
+        },
+    ],
+    ids=["human", "no-origin", "with-image"],
+)
+def test_claude_code_jsonl_keeps_prompt_typed_while_claude_works(fields):
+    """Claude Code writes such a prompt only as a queued_command attachment."""
+    attachment = {"type": "queued_command", "commandMode": "prompt", **fields}
+    result = _try_claude_code_jsonl(_session_with_queued_command(attachment))
+    assert result == (
+        "> Deploy the site\n[Bash] make\n→ built\n\n> Use staging, not main\nDeployed to staging.\n"
+    )
+
+
+def test_claude_code_jsonl_keeps_tool_result_after_a_queued_prompt():
+    """A prompt between a tool call and its result does not part the two."""
+    attachment = {"type": "queued_command", "commandMode": "prompt", "prompt": "Use staging"}
+    entries = _session_with_queued_command(attachment).split("\n")
+    entries[2], entries[3] = entries[3], entries[2]
+    result = _try_claude_code_jsonl("\n".join(entries))
+    assert (
+        result == "> Deploy the site\n[Bash] make\n→ built\n\n> Use staging\nDeployed to staging.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"commandMode": "task-notification"},
+        {"commandMode": "prompt", "origin": {"kind": "peer"}},
+        {"commandMode": "prompt", "isMeta": True},
+        {"type": "edited_text_file", "commandMode": "prompt"},
+    ],
+    ids=["task-notification", "other-agent", "host-app", "other-attachment"],
+)
+def test_claude_code_jsonl_skips_attachments_the_user_did_not_type(fields):
+    attachment = {"type": "queued_command", "prompt": "Background job finished", **fields}
+    result = _try_claude_code_jsonl(_session_with_queued_command(attachment))
+    assert result == "> Deploy the site\n[Bash] make\n→ built\nDeployed to staging.\n"
+
+
 def test_extract_content_text_only_backward_compat():
     """Text-only content blocks still work (backward compat)."""
     content = [
