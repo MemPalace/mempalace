@@ -457,9 +457,17 @@ def _filtered_candidate_rows(
 
 
 def _newest_row_ids(
-    conn, collection_name: str, limit: int, filter_sql: str = "", filter_params: Iterable = ()
+    conn,
+    collection_name: str,
+    limit: Optional[int],
+    filter_sql: str = "",
+    filter_params: Iterable = (),
 ) -> list[int]:
-    """Row ids of the newest ``limit`` rows, by ``created_at`` where the schema has it."""
+    """Row ids of the newest ``limit`` rows, by ``created_at`` where the schema has it.
+
+    ``None`` reads every row.
+    """
+    sql_limit = -1 if limit is None else limit
 
     def newest(order):
         sql = f"""
@@ -472,7 +480,7 @@ def _newest_row_ids(
             ORDER BY {order}
             LIMIT ?
         """
-        return [r[0] for r in conn.execute(sql, (collection_name, *filter_params, limit))]
+        return [r[0] for r in conn.execute(sql, (collection_name, *filter_params, sql_limit))]
 
     try:
         return newest("e.created_at DESC")
