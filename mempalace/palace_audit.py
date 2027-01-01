@@ -225,11 +225,14 @@ def _read_kg(kg_path: str) -> Optional[dict]:
     try:
         entities = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
         triples = conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0]
-        current = conn.execute("SELECT COUNT(*) FROM triples WHERE valid_to IS NULL").fetchone()[0]
+        # An audit only reads, so a blank end from an older release can still be
+        # here; opening the graph for use stores it as NULL.
+        is_open = "COALESCE(valid_to, '') = ''"
+        current = conn.execute(f"SELECT COUNT(*) FROM triples WHERE {is_open}").fetchone()[0]
         # Reuse is judged over open facts only: a normalized (closed) fact
         # keeps its old predicate for history and must not count against it.
         predicate_rows = conn.execute(
-            "SELECT predicate, COUNT(*) FROM triples WHERE valid_to IS NULL "
+            f"SELECT predicate, COUNT(*) FROM triples WHERE {is_open} "
             "GROUP BY predicate ORDER BY 2 DESC, 1"
         ).fetchall()
     except sqlite3.Error:
