@@ -19,7 +19,7 @@ class StaleDrawerPurgeFailed(RuntimeError):
 class PriorTextArchiveFailed(StaleDrawerPurgeFailed):
     """Text a re-file must keep a copy of could not be journaled, so it was not replaced.
 
-    ``write_file_drawers`` records conversation and diary text, and the text of
+    ``write_file_drawers`` records all mined text, including that of
     a moved drawer, before it overwrites or removes it; when that append fails,
     nothing it would have destroyed is touched. Callers count it like a failed purge: the
     file stays unfinished and the next mine retries.
@@ -180,7 +180,7 @@ def _journal_rows(rows: list) -> list:
     ]
 
 
-def _archive_prior_text(palace_path, source_file: str, rows: list, reason: str) -> None:
+def _archive_prior_text(palace_path, source_file: str, rows: list, reason: str) -> list[str]:
     """Journal the text a preserving re-file is about to overwrite or remove.
 
     Raises :class:`PriorTextArchiveFailed` when the journal cannot take it, so
@@ -188,11 +188,11 @@ def _archive_prior_text(palace_path, source_file: str, rows: list, reason: str) 
     """
     rows = _journal_rows(rows)
     if not rows:
-        return
+        return []
     from ..revisions import append_drawer_revisions
 
     try:
-        append_drawer_revisions(
+        return append_drawer_revisions(
             palace_path,
             [
                 (drawer_id, doc, {**meta, "revision_reason": reason})
@@ -318,8 +318,12 @@ def _purge_stale(collection, source_file, stale, journal, palace_path) -> None:
     if not stale:
         return
     try:
-        _archive_prior_text(palace_path, source_file, journal, "remine_prune")
+        revisions = _archive_prior_text(palace_path, source_file, journal, "remine_prune")
         collection.delete(ids=stale)
+        if revisions:
+            from ..revisions import mark_superseded
+
+            mark_superseded(palace_path, revisions)
     except MINE_ABORTS:
         raise
     except PriorTextArchiveFailed:
@@ -417,8 +421,9 @@ def _settling_refile(
                 redated.append((drawer_id, {**old_meta, "authored_at": meta["authored_at"]}))
         reuse = [row for row, _ in moved]
         reuse_vectors = [vector for _, vector in moved]
+        revisions = []
         if preserving:
-            _archive_prior_text(
+            revisions = _archive_prior_text(
                 palace_path,
                 source_file,
                 [
@@ -435,6 +440,10 @@ def _settling_refile(
             )
         _upsert(collection, reuse, embeddings=reuse_vectors)
         _upsert(collection, to_embed)
+        if revisions:
+            from ..revisions import mark_superseded
+
+            mark_superseded(palace_path, revisions)
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     _purge_stale(collection, source_file, stale, owned if preserving else [], palace_path)
@@ -739,7 +748,7 @@ def write_file_drawers(
     ``diary``; see :mod:`mempalace.retention`). A path is not an ownership
     scope: the prune removes only the rows that miner filed, and keeps a
     conversation, diary, manual or other producer's drawer stored under the
-    same ``source_file``. A ``convo`` or ``diary`` re-file preserves memory:
+    same ``source_file``. Every owned re-file preserves prior text:
     before it overwrites a drawer's text or removes a drawer, the prior text
     and metadata are journaled to the palace's ``drawer_revisions.jsonl``
     (``palace_path``), and if that append fails nothing is overwritten or
@@ -830,7 +839,7 @@ def write_file_drawers(
             and any(meta.get("chunk_total") == total + 1 for _, meta in prior.values())
         ):
             unfinished = True
-        _archive_prior_text(
+        revisions = _archive_prior_text(
             palace_path,
             source_file,
             [
@@ -844,6 +853,10 @@ def write_file_drawers(
         )
         _upsert(collection, reuse, embeddings=reuse_vectors)
         _upsert(collection, to_embed)
+        if revisions:
+            from ..revisions import mark_superseded
+
+            mark_superseded(palace_path, revisions)
         written += reuse + to_embed
         rewritten += [drawer_id for drawer_id, _, _ in to_embed]
     filed = FiledDrawers(len(written))

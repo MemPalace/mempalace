@@ -4,6 +4,7 @@ Conversations, diaries and manual entries are memory the palace is the only
 copy of: a re-mine, a sync or another miner must never be the reason their
 text is gone. A file in a mined project folder is the authority for its own
 text; its drawers index the current version and may be replaced or removed.
+Re-mining saves displaced text separately, not as another live drawer.
 
 No drawer records its class, so it is read from the metadata each producer
 already writes. A row no rule recognises is ``None``: a miner's prune treats
@@ -39,7 +40,8 @@ _OWNED = {
     "diary": frozenset({"diary"}),
 }
 OWNERS = frozenset(_OWNED)
-PRESERVING_OWNERS = frozenset({"convo", "diary"})
+# Journal every miner’s displaced text, independently of live sync policy.
+PRESERVING_OWNERS = OWNERS
 
 
 def drawer_producer(meta: Optional[dict]) -> Optional[str]:

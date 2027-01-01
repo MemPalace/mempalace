@@ -1769,6 +1769,12 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
             col.update(**update_kwargs)
             logger.info("Updated drawer: %s", drawer_id)
 
+        if revision_id and new_doc != old_doc:
+            from ..revisions import mark_superseded
+
+            if not mark_superseded(_config.palace_path, [revision_id]):
+                outcome["archive_warning"] = "Prior text saved; superseded status unconfirmed."
+
         # A closet quotes the source file, not the stored drawer, so it only
         # goes stale on a content change; wing/room alone leaves it correct.
         # Purged only after the drawer write commits, so a failed write keeps them.
