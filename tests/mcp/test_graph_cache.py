@@ -80,33 +80,47 @@ def test_graph_refreshes_even_if_post_write_verification_fails(server, monkeypat
     assert _rooms(server) == ["design", "plans"]
 
 
-def test_reconnect_forgets_a_warm_room_graph(server):
-    assert len(server.tool_traverse_graph("design")) == 1
+def _import_plans(server):
     # A direct import bypasses the server's write notifications.
     server._get_collection().add(
         ids=["imported"], documents=["second"], metadatas=[{"wing": "project", "room": "plans"}]
     )
+
+
+def test_reconnect_forgets_a_warm_room_graph(server):
+    assert len(server.tool_traverse_graph("design")) == 1
+    _import_plans(server)
     assert server.tool_reconnect()["success"]
     assert _rooms(server) == ["design", "plans"]
 
 
+@pytest.mark.parametrize("change", ["mcp", "direct", "delayed_snapshot"])
 @pytest.mark.parametrize("client", [False, True], ids=["sqlite", "collection"])
-def test_an_in_flight_scan_cannot_repopulate_the_cache(server, monkeypatch, client):
-    # Interleave a write after the backend returns its snapshot, before
-    # build_graph() publishes it. No timing dependence or sleeping.
+def test_overlapping_scans_do_not_leave_stale_rooms(server, monkeypatch, client, change):
     if client:
         monkeypatch.setattr(server, "_graph_sqlite_reader", lambda: None)
     name = "_iter_all_metadata" if client else "_try_sqlite_nodes_edges"
     read = getattr(palace_graph, name)
 
     def read_then_write(*args):
-        rows = list(read(*args)) if client else read(*args)
         monkeypatch.setattr(palace_graph, name, read)
         assert not palace_graph._graph_cache_lock.locked()
-        assert server.tool_add_drawer("project", "plans", "second")["success"]
-        assert _rooms(server) == ["design", "plans"]
+        if change == "delayed_snapshot":
+            # The first scan starts earlier but reaches storage last.
+            assert _rooms(server) == ["design"]
+            _import_plans(server)
+            return read(*args)
+
+        # This time the first scan already has the old snapshot.
+        rows = list(read(*args)) if client else read(*args)
+        if change == "mcp":
+            assert server.tool_add_drawer("project", "plans", "second")["success"]
+        else:
+            _import_plans(server)
+            # No notification here. Only the second scan sees the new room.
+            assert _rooms(server) == ["design", "plans"]
         return rows
 
     monkeypatch.setattr(palace_graph, name, read_then_write)
-    assert "design" in _rooms(server)
+    assert _rooms(server) == (["design", "plans"] if change == "delayed_snapshot" else ["design"])
     assert _rooms(server) == ["design", "plans"]

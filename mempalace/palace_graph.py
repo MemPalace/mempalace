@@ -179,25 +179,41 @@ def _nodes_edges_from_grouped_rows(rows):
 
 def invalidate_graph_cache():
     """Clear the room graph and keep in-flight scans from repopulating the cache."""
-    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time, _graph_cache_generation
     with _graph_cache_lock:
-        _graph_cache_generation += 1
-        _graph_cache_nodes = None
-        _graph_cache_edges = None
-        _graph_cache_time = 0.0
+        _clear_graph_cache_locked()
+
+
+def _clear_graph_cache_locked():
+    global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time, _graph_cache_generation
+    _graph_cache_generation += 1
+    _graph_cache_nodes = None
+    _graph_cache_edges = None
+    _graph_cache_time = 0.0
 
 
 def _cache_graph(generation: int, nodes: dict, edges: list) -> None:
-    """Keep a non-empty snapshot only if no write invalidated it during the scan."""
+    """Keep the first successful scan unless an overlapping scan disagrees."""
     global _graph_cache_nodes, _graph_cache_edges, _graph_cache_time
-    if not nodes:
-        return
     with _graph_cache_lock:
         if generation != _graph_cache_generation:
             return
-        _graph_cache_nodes = nodes
-        _graph_cache_edges = edges
-        _graph_cache_time = time.time()
+        if not nodes:
+            # Never cache an empty graph or let another scan restore deleted rooms.
+            _clear_graph_cache_locked()
+            return
+        published = _graph_cache_nodes
+        if published is None:
+            _graph_cache_nodes = nodes
+            _graph_cache_edges = edges
+            _graph_cache_time = time.time()
+            return
+
+    # Neither start nor completion order tells us which snapshot is newer.
+    # Compare outside the lock. Equal scans keep the original expiry time.
+    if nodes != published:
+        with _graph_cache_lock:
+            if generation == _graph_cache_generation:
+                _clear_graph_cache_locked()
 
 
 class GraphUnavailable(RuntimeError):
@@ -258,6 +274,8 @@ def build_graph(col=None, config=None):
 
     Returns cached result if fresh (within TTL). Cache is invalidated
     on writes via invalidate_graph_cache(). Thread-safe via _graph_cache_lock.
+    If overlapping scans disagree, the next read rebuilds the graph.
+    External writes can still go unnoticed until expiry or explicit invalidation.
 
     Note: warm cache ignores ``col`` and ``config`` arguments — this is
     intentional for the MCP server's single-palace use case. Callers
@@ -271,8 +289,10 @@ def build_graph(col=None, config=None):
     # NOTE: warm cache ignores col/config args — intentional for the MCP server's
     # single-palace use case. Callers switching collections must invalidate first.
     with _graph_cache_lock:
-        if _graph_cache_nodes is not None and (now - _graph_cache_time) < _GRAPH_CACHE_TTL:
-            return _graph_cache_nodes, _graph_cache_edges
+        if _graph_cache_nodes is not None:
+            if now - _graph_cache_time < _GRAPH_CACHE_TTL:
+                return _graph_cache_nodes, _graph_cache_edges
+            _clear_graph_cache_locked()
         # Scan outside the lock. A concurrent write must be able to invalidate
         # the graph without waiting for a full metadata read.
         generation = _graph_cache_generation
@@ -286,6 +306,7 @@ def build_graph(col=None, config=None):
             return sqlite_graph
         col = _get_collection(config)
     if not col:
+        _cache_graph(generation, {}, [])
         return {}, []
 
     room_data = defaultdict(lambda: {"wings": set(), "halls": set(), "count": 0, "dates": set()})
