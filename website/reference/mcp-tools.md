@@ -68,9 +68,15 @@ Semantic search. Returns verbatim drawer content with similarity scores.
 | `limit` | integer | No | Max results (default: 5) |
 | `wing` | string | No | Filter by wing |
 | `room` | string | No | Filter by room |
+| `source_file` | string | No | Filter to one exact source file: the full stored path, as in a result's `source_path`. No glob or basename matching |
 | `since` | string | No | Include drawers filed on or after this ISO date/datetime |
 | `before` | string | No | Include drawers filed strictly before this ISO date/datetime |
 | `max_distance` | number | No | Distance cutoff on the cosine scale (0 = identical, 2 = opposite), applied the same way whatever metric the palace uses. Default: no cutoff |
+| `candidate_strategy` | string | No | `vector` (default), `union`, which also merges keyword (BM25) candidates before reranking, or `lexical` for keyword candidates only |
+| `cli_compatible` | boolean | No | Keep the standalone CLI's candidate selection, ranking and output. Used by the CLI hub forwarder |
+| `include_media` | boolean | No | Also search local image, audio and video assets. Needs `embedding_model: embeddinggemma2` |
+| `query_task` | string | No | `search` (default) or `code`. `code` needs `embedding_model: embeddinggemma2` |
+| `context` | string | No | Background for the search. Not embedded |
 
 **Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity }] }`
 
@@ -279,10 +285,14 @@ List drawers with pagination. Optional wing/room filter. Returns IDs, wings, roo
 |-----------|------|----------|-------------|
 | `wing` | string | No | Filter by wing |
 | `room` | string | No | Filter by room |
+| `since` | string | No | Only drawers filed on or after this ISO date/datetime |
+| `before` | string | No | Only drawers filed before this ISO date/datetime |
 | `limit` | integer | No | Max results per page (default 20, max 100) |
 | `offset` | integer | No | Offset for pagination (default 0) |
+| `sort` | string | No | `storage` (default) or `recent` (newest `filed_at` first) |
+| `include_content` | boolean | No | Return each drawer's full content, not only a preview (default false) |
 
-**Returns:** `{ drawers: [...], total, limit, offset }`
+**Returns:** `{ drawers: [...], total, count, offset, limit }`. `total` counts every match, `count` the rows on this page.
 
 ---
 
@@ -331,7 +341,10 @@ Add a fact to the knowledge graph.
 | `predicate` | string | **Yes** | Relationship type (e.g. "loves", "works_on") |
 | `object` | string | **Yes** | The entity being connected to |
 | `valid_from` | string | No | When this became true (YYYY-MM-DD) |
+| `valid_to` | string | No | When this stopped being true, for a fact that has already ended |
 | `source_closet` | string | No | Closet ID where this fact appears |
+| `source_file` | string | No | Source file the fact was extracted from |
+| `source_drawer_id` | string | No | Drawer the fact was extracted from |
 
 **Returns:** `{ success, triple_id, fact }`
 
@@ -375,8 +388,10 @@ Chronological timeline of facts.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `entity` | string | No | Entity to get timeline for (omit for full timeline) |
+| `limit` | integer | No | Max facts per page (default 100, max 100) |
+| `offset` | integer | No | Offset for pagination (default 0) |
 
-**Returns:** `{ entity, timeline: [{ subject, predicate, object, valid_from, valid_to, current }], count }`
+**Returns:** `{ entity, timeline: [{ subject, predicate, object, valid_from, valid_to, current }], count, total, offset, limit }`
 
 ---
 
@@ -442,7 +457,7 @@ Create a cross-wing tunnel linking two palace locations. Use when content in one
 | `source_drawer_id` | string | No | Specific source drawer ID |
 | `target_drawer_id` | string | No | Specific target drawer ID |
 
-**Returns:** `{ success, tunnel_id, source, target }`
+**Returns:** the tunnel, `{ id, source: { wing, room }, target: { wing, room }, label, kind, created_at, strength, stability, last_activated, access_count }`, or `{ error }` if a wing or room does not exist
 
 ---
 
@@ -454,7 +469,7 @@ List all explicit cross-wing tunnels. Optionally filter by wing.
 |-----------|------|----------|-------------|
 | `wing` | string | No | Filter tunnels by wing (source or target) |
 
-**Returns:** `{ tunnels: [...], count }`
+**Returns:** an array of tunnels, each in the shape `mempalace_create_tunnel` returns
 
 ---
 
@@ -472,13 +487,15 @@ Delete an explicit tunnel by its ID.
 
 ### `mempalace_list_hallways`
 
-List within-wing hallway records (entity-to-entity co-occurrence links built at mine time). Optionally filter by wing.
+List within-wing hallway records (entity-to-entity co-occurrence links built at mine time). Strongest first, in pages. Optionally filter by wing.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `wing` | string | No | Filter hallways by wing |
+| `limit` | integer | No | Page size (default 100, max 500) |
+| `offset` | integer | No | Offset for pagination (default 0) |
 
-**Returns:** `[ { id, wing, entity_a, entity_b, co_occurrence_count, rooms, ... }, ... ]`
+**Returns:** `{ hallways: [{ id, wing, entity_a, entity_b, co_occurrence_count, rooms, ... }], total, count, offset, limit }`
 
 ---
 
@@ -503,7 +520,7 @@ Follow tunnels from a room to see what it connects to in other wings. Returns co
 | `wing` | string | **Yes** | Wing to start from |
 | `room` | string | **Yes** | Room to follow tunnels from |
 
-**Returns:** `[{ wing, room, label, previews }]`
+**Returns:** `[{ direction, connected_wing, connected_room, label, drawer_id, tunnel_id }]`, with `drawer_preview` when the tunnel names a drawer
 
 ---
 
@@ -518,8 +535,10 @@ Write to your personal agent diary.
 | `agent_name` | string | **Yes** | Your name — each agent gets its own wing |
 | `entry` | string | **Yes** | Diary entry (in AAAK format recommended) |
 | `topic` | string | No | Topic tag (default: "general") |
+| `wing` | string | No | Wing to write to (default: `wing_{agent_name}`) |
+| `content` | string | No | Alias for `entry`; `entry` wins if both are given |
 
-**Returns:** `{ success, entry_id, agent, topic, timestamp }`
+**Returns:** `{ success, entry_id, agent, topic, timestamp, chunks }`
 
 ---
 
@@ -531,6 +550,7 @@ Read recent diary entries.
 |-----------|------|----------|-------------|
 | `agent_name` | string | **Yes** | Your name |
 | `last_n` | integer | No | Number of recent entries (default: 10) |
+| `wing` | string | No | Wing to read from (default: `wing_{agent_name}`) |
 
 **Returns:** `{ agent, entries: [{ date, timestamp, topic, content }], total, showing }`
 
@@ -547,7 +567,7 @@ Get or set auto-save hook behaviour. `silent_save=true` saves directly without M
 | `silent_save` | boolean | No | `true` = silent direct save, `false` = blocking MCP calls |
 | `desktop_toast` | boolean | No | `true` = show desktop toast via `notify-send` |
 
-**Returns:** `{ silent_save, desktop_toast }`
+**Returns:** `{ success, settings: { silent_save, desktop_toast } }`, with `updated` listing what the call changed
 
 ---
 
@@ -557,7 +577,7 @@ Check whether a recent palace checkpoint was saved. Returns message count and ti
 
 **Parameters:** None
 
-**Returns:** `{ filed, message_count, timestamp }`
+**Returns:** `{ status, message, count, timestamp }`. `status` is `ok`, `quiet` (nothing new was saved) or `error`; `count` is the number of messages
 
 ---
 
@@ -651,6 +671,7 @@ List events with structured filters. `writer` filters by who wrote an event. `fr
 | `since_created_at` | string | No | Only events at/after this time (inclusive) |
 | `order` | string | No | `desc` (newest first) when `since_event_id` is omitted; `asc` (oldest first) when resuming from `since_event_id`. Explicit `order` always overrides |
 | `limit` | integer | No | Max events (default 50, cap 500) |
+| `preview` | boolean | No | Cut each event's body to a short excerpt and mark it `body_truncated` (default false) |
 
 **Returns:** `{ events: [...], count }`
 

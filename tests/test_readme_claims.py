@@ -362,6 +362,31 @@ class TestNoUnlistedTools:
             f"{MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)}."
         )
 
+    def test_every_tool_parameter_is_documented(self):
+        """Claim: the MCP tools reference gives the "detailed parameter
+        schemas" of every tool. A parameter a client can pass but the tool's
+        section never names is as invisible as an undocumented tool."""
+        from mempalace import mcp_server
+
+        sections = re.split(
+            r"^### `(mempalace_\w+)`", _read(MCP_TOOLS_DOC_PATH), flags=re.MULTILINE
+        )
+        documented = dict(zip(sections[1::2], sections[2::2]))
+        missing = {
+            name: unnamed
+            for name, tool in mcp_server.TOOLS.items()
+            if (
+                unnamed := sorted(
+                    param
+                    for param in tool["input_schema"].get("properties", {})
+                    if f"`{param}`" not in documented.get(name, "")
+                )
+            )
+        }
+        assert missing == {}, (
+            f"Parameters missing from {MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)}: {missing}"
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. Closets collection exists — palace.py has get_closets_collection()
