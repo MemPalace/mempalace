@@ -155,12 +155,24 @@ def tool_kg_add(
     return _with_kg_notice(outcome)
 
 
-def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = None):
+def tool_kg_invalidate(
+    subject: str,
+    predicate: str,
+    object: str,
+    ended: str = None,
+    source_closet: str = None,
+    source_file: str = None,
+    source_drawer_id: str = None,
+):
     """Mark a fact as no longer true.
 
     Returns the actual ``ended`` date/time that was stored. When the caller
     omits ``ended``, the underlying graph stamps ``date.today()`` and the
     response reflects that resolved value.
+
+    Optional provenance fields (``source_closet``, ``source_file``,
+    ``source_drawer_id``) backfill the ended fact's origin where it is NULL;
+    provenance already stored on the fact is never overwritten.
 
     ``matched`` is the number of active facts that were ended. If no active
     fact matches, the call fails with ``success: False`` and ``matched: 0``
@@ -186,6 +198,9 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
             "predicate": predicate,
             "object": object,
             "ended": resolved_ended,
+            "source_closet": source_closet,
+            "source_file": source_file,
+            "source_drawer_id": source_drawer_id,
         },
     )
 
@@ -194,7 +209,15 @@ def tool_kg_invalidate(subject: str, predicate: str, object: str, ended: str = N
     # that an invalidate matched nothing (or raised) and changed no row.
     try:
         matched = _call_kg(
-            lambda kg: kg.invalidate(subject, predicate, object, ended=resolved_ended)
+            lambda kg: kg.invalidate(
+                subject,
+                predicate,
+                object,
+                ended=resolved_ended,
+                source_closet=source_closet,
+                source_file=source_file,
+                source_drawer_id=source_drawer_id,
+            )
         )
     except Exception as e:
         _wal_result("kg_invalidate", {"success": False, "error": str(e)})
@@ -227,6 +250,9 @@ def tool_kg_supersede(
     old_object: str,
     new_object: str,
     at: str = None,
+    source_closet: str = None,
+    source_file: str = None,
+    source_drawer_id: str = None,
 ):
     """Atomically replace one fact with another at a single shared boundary.
 
@@ -238,6 +264,10 @@ def tool_kg_supersede(
 
     ``at`` accepts ``YYYY-MM-DD`` or a canonical UTC datetime
     (``YYYY-MM-DDTHH:MM:SSZ``) and defaults to the current UTC instant.
+
+    Optional provenance fields (``source_closet``, ``source_file``,
+    ``source_drawer_id``) are stored on the successor fact, matching the
+    fields ``tool_kg_add`` accepts.
     """
     try:
         subject = sanitize_kg_lookup(subject, "subject")
@@ -256,6 +286,9 @@ def tool_kg_supersede(
             "old_object": old_object,
             "new_object": new_object,
             "at": at,
+            "source_closet": source_closet,
+            "source_file": source_file,
+            "source_drawer_id": source_drawer_id,
         },
     )
 
@@ -263,7 +296,18 @@ def tool_kg_supersede(
     # bubble to the dispatcher, matching tool_kg_add / tool_kg_invalidate: the
     # -32000 response carries error_class + message in error.data. Only input
     # sanitization above returns the {success: False} envelope.
-    triple_id = _call_kg(lambda kg: kg.supersede(subject, predicate, old_object, new_object, at=at))
+    triple_id = _call_kg(
+        lambda kg: kg.supersede(
+            subject,
+            predicate,
+            old_object,
+            new_object,
+            at=at,
+            source_closet=source_closet,
+            source_file=source_file,
+            source_drawer_id=source_drawer_id,
+        )
+    )
     return _with_kg_notice(
         {
             "success": True,

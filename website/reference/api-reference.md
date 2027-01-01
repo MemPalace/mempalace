@@ -127,7 +127,7 @@ Default path: `~/.mempalace/knowledge_graph.sqlite3`
 |--------|-----------|---------|-------------|
 | `add_entity(name, entity_type='unknown', properties=None)` | Name, type, props dict | `str` (entity ID) | Add or update entity node |
 | `add_triple(subject, predicate, obj, valid_from, valid_to, confidence, source_closet, source_file)` | See below | `str` (triple ID) | Add relationship triple |
-| `invalidate(subject, predicate, obj, ended=None)` | Entity names, end date | — | Mark relationship as ended |
+| `invalidate(subject, predicate, obj, ended=None, source_closet=None, source_file=None, source_drawer_id=None)` | Entity names, end date, optional provenance | — | Mark relationship as ended; optional provenance backfills NULL source fields |
 | `supersede(...)` | Entity names, replacement value, optional boundary | `str` (new triple ID) | Atomically replace one current relationship with another |
 
 **`add_triple` parameters:**
@@ -178,6 +178,7 @@ supersede(
 Use `supersede` when a single-valued relationship changes, such as a model, employer, address, or primary assignment.
 It closes the old fact and opens the new fact at the same precise boundary, so an as-of query at the handoff returns only the successor.
 Use `invalidate` for facts that simply ended, and `add_triple` for facts that can coexist.
+`invalidate` accepts optional `source_closet` / `source_file` / `source_drawer_id` values that backfill only NULL provenance columns on the ended fact; non-NULL provenance is never overwritten.
 
 #### Query Methods
 

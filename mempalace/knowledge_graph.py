@@ -814,8 +814,23 @@ class KnowledgeGraph:
             return triple_id
 
     @_sqlite_retry()
-    def invalidate(self, subject: str, predicate: str, obj: str, ended: str = None):
+    def invalidate(
+        self,
+        subject: str,
+        predicate: str,
+        obj: str,
+        ended: str = None,
+        source_closet: str = None,
+        source_file: str = None,
+        source_drawer_id: str = None,
+    ):
         """Mark a relationship as no longer valid (set valid_to date/time).
+
+        Optional ``source_closet`` / ``source_file`` / ``source_drawer_id``
+        backfill any of the ended fact's provenance columns that are still
+        NULL. Non-NULL provenance is never overwritten (the same backfill rule
+        ``add_triple`` applies to a duplicate open fact), so closing a fact
+        keeps the origin it was stored with.
 
         Returns the number of active triples that were ended. ``0`` means no
         active fact matched, so nothing changed.
@@ -843,9 +858,20 @@ class KnowledgeGraph:
                     )
 
             cur = conn.execute(
-                "UPDATE triples SET valid_to=? "
+                "UPDATE triples SET valid_to=?, "
+                "source_closet=COALESCE(source_closet, ?), "
+                "source_file=COALESCE(source_file, ?), "
+                "source_drawer_id=COALESCE(source_drawer_id, ?) "
                 "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                (ended, sub_id, pred, obj_id),
+                (
+                    ended,
+                    source_closet,
+                    source_file,
+                    source_drawer_id,
+                    sub_id,
+                    pred,
+                    obj_id,
+                ),
             )
             return int(cur.rowcount or 0)
 
