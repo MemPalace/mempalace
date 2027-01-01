@@ -151,6 +151,25 @@ def _match_sql(equalities, row_id: str, alias: str = "w") -> tuple[str, list]:
     return sql, [part for key, values in equalities for part in (key, *values)]
 
 
+# A filter binding more values than this stays in Python: beside a 500-id chunk
+# it could pass SQLite's 999-variable limit.
+_SCOPE_SQL_MAX_PARAMS = 400
+
+
+def _scope_sql(where: Optional[dict]) -> tuple[str, list]:
+    """``AND`` clauses on ``e.id`` narrowing a read to ``where``, or ``("", [])``.
+
+    Only string equalities (wing, room, source_file) become SQL, compared in
+    stored form. Any other filter narrows nothing here, so callers still test
+    ``where`` on the rows they decode (:func:`_decoded_rows`).
+    """
+    equalities = _string_equalities(encode_where(where)) if where else None
+    if not equalities:
+        return "", []
+    sql, params = _match_sql(equalities, "e.id")
+    return (sql, params) if len(params) <= _SCOPE_SQL_MAX_PARAMS else ("", [])
+
+
 def _equality_sizes(conn, equalities) -> list[int]:
     """Rows matching each ``(key, values)`` string equality, from its index."""
     return [
@@ -553,7 +572,8 @@ def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], lim
     timestamp order (or id order on older schemas), including stable score ties.
     """
     limit_sql = "" if where else "LIMIT ?"
-    params = (collection_name,) + (() if where else (limit,))
+    scope_sql, scope_params = _scope_sql(where)
+    params = (collection_name, *scope_params) + (() if where else (limit,))
 
     def newest(order):
         return conn.execute(
@@ -563,6 +583,7 @@ def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], lim
             JOIN segments s ON e.segment_id = s.id
             JOIN collections c ON s.collection = c.id
             WHERE c.name = ?
+            {scope_sql}
             ORDER BY {order}
             {limit_sql}
             """,
@@ -580,6 +601,53 @@ def _lexical_recency_rows(conn, collection_name: str, where: Optional[dict], lim
         cursor.close()
 
 
+def _lexical_match_ids(
+    conn, collection_name: str, tokens: list[str], where: Optional[dict], limit: int
+) -> list[int]:
+    """Row ids whose text matches ``tokens``, limited to what ``where`` can match.
+
+    The scope is tested in SQL, one primary-key seek per match and key, so a
+    wing's lookup never reads the text and metadata of other wings' matches.
+    A small collection is scoped after its rows are ordered: term rarity is
+    measured over the whole collection, and that order breaks score ties.
+    Raises ``sqlite3.Error`` when the full-text index cannot answer.
+    """
+    scope_sql, scope_params = _scope_sql(where)
+    row_ids = _small_collection_matches(conn, collection_name, tokens, None if where else limit)
+    if row_ids is not None:
+        if not scope_sql:
+            return row_ids
+        in_scope: set[int] = set()
+        for start in range(0, len(row_ids), 500):
+            chunk = row_ids[start : start + 500]
+            in_scope.update(
+                row[0]
+                for row in conn.execute(
+                    f"SELECT e.id FROM embeddings e WHERE e.id IN ({_marks(chunk)}){scope_sql}",
+                    [*chunk, *scope_params],
+                )
+            )
+        return [row_id for row_id in row_ids if row_id in in_scope]
+    order_sql = "rowid" if where else "rank LIMIT ?"
+    return [
+        row[0]
+        for row in conn.execute(
+            f"""
+            SELECT e.id
+            FROM embedding_fulltext_search
+            JOIN embeddings e ON e.id = embedding_fulltext_search.rowid
+            JOIN segments s ON e.segment_id = s.id
+            JOIN collections c ON s.collection = c.id
+            WHERE embedding_fulltext_search MATCH ?
+              AND c.name = ?
+              {scope_sql}
+            ORDER BY embedding_fulltext_search.{order_sql}
+            """,
+            (" OR ".join(tokens), collection_name, *scope_params) + (() if where else (limit,)),
+        )
+    ]
+
+
 @contextlib.contextmanager
 def _sqlite_lexical_stream(
     palace_path: str,
@@ -594,8 +662,9 @@ def _sqlite_lexical_stream(
 
     Preserve the historical candidate population and order. Scoped searches
     must consider every match, but need not keep all documents/metadata in
-    memory. Each pass decodes at most256 rows at a time. The small-collection
-    selector remains bounded by ``_LEXICAL_DIRECT_MAX``.
+    memory: only the matching row ids are held, and each pass decodes at most
+    256 rows at a time. The small-collection selector remains bounded by
+    ``_LEXICAL_DIRECT_MAX``.
     """
     db_path = _db_file(palace_path)
     if db_path is None:
@@ -611,42 +680,22 @@ def _sqlite_lexical_stream(
         raise
     tokens = [t for t in tokenize(query) if len(t) >= 3]
 
+    # Matching row ids, selected once for both passes; ``None`` means recency.
+    selected: list[Optional[list[int]]] = []
+
     def rows():
-        row_ids = None
-        recency = not tokens
-        if tokens:
-            row_ids = _small_collection_matches(
-                conn, collection_name, tokens, None if where else limit
-            )
-        if row_ids is None and tokens:
-            limit_sql = "" if where else "ORDER BY embedding_fulltext_search.rank LIMIT ?"
-            try:
-                cursor = conn.execute(
-                    f"""
-                        SELECT e.id
-                        FROM embedding_fulltext_search
-                        JOIN embeddings e ON e.id = embedding_fulltext_search.rowid
-                        JOIN segments s ON e.segment_id = s.id
-                        JOIN collections c ON s.collection = c.id
-                        WHERE embedding_fulltext_search MATCH ?
-                          AND c.name = ?
-                        {limit_sql}
-                        """,
-                    (" OR ".join(tokens), collection_name) + (() if where else (limit,)),
-                )
-            except sqlite3.Error:
-                recency = True
-            else:
-                try:
-                    while batch := cursor.fetchmany(256):
-                        yield from _decoded_rows(conn, [row[0] for row in batch], where)
-                finally:
-                    cursor.close()
-                return  # A clean FTS miss must not select unrelated recent rows.
-        if recency:
+        if not selected:
+            row_ids = None
+            if tokens:
+                with contextlib.suppress(sqlite3.Error):
+                    row_ids = _lexical_match_ids(conn, collection_name, tokens, where, limit)
+            selected.append(row_ids)
+        row_ids = selected[0]
+        if row_ids is None:
             yield from _lexical_recency_rows(conn, collection_name, where, limit)
             return
-        for start in range(0, len(row_ids or []), 256):
+        # A clean full-text miss stays empty: it must not select recent rows.
+        for start in range(0, len(row_ids), 256):
             yield from _decoded_rows(conn, row_ids[start : start + 256], where)
 
     try:

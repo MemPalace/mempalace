@@ -29,6 +29,21 @@ def _cjk_tokens(run: str) -> list:
     return tokens
 
 
+def _split_cjk(runs: list) -> list:
+    """Word runs with every CJK stretch replaced by its :func:`_cjk_tokens`."""
+    tokens = []
+    for run in runs:
+        pos = 0
+        for cjk in CJK_RUN_RE.finditer(run):
+            if cjk.start() > pos:
+                tokens.append(run[pos : cjk.start()])
+            tokens.extend(_cjk_tokens(cjk.group()))
+            pos = cjk.end()
+        if pos < len(run):
+            tokens.append(run[pos:])
+    return tokens
+
+
 def tokenize(text, stop_words: frozenset = frozenset()) -> list:
     """Lowercased word tokens of two or more characters.
 
@@ -40,17 +55,10 @@ def tokenize(text, stop_words: frozenset = frozenset()) -> list:
     """
     if not text:
         return []
-    tokens = []
-    for match in TOKEN_RE.finditer(text.lower()):
-        run = match.group()
-        pos = 0
-        for cjk in CJK_RUN_RE.finditer(run):
-            if cjk.start() > pos:
-                tokens.append(run[pos : cjk.start()])
-            tokens.extend(_cjk_tokens(cjk.group()))
-            pos = cjk.end()
-        if pos < len(run):
-            tokens.append(run[pos:])
+    lowered = text.lower()
+    tokens = TOKEN_RE.findall(lowered)
+    if CJK_RUN_RE.search(lowered):
+        tokens = _split_cjk(tokens)
     if stop_words:
         return [t for t in tokens if t not in stop_words]
     return tokens
