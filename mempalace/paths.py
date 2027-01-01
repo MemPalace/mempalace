@@ -6,9 +6,13 @@ Two roots, kept apart on purpose:
   back-compat for existing installs:
 
     1. ``$MEMPALACE_CONFIG_DIR`` if set (explicit override, used by tests and CI)
-    2. ``~/.mempalace`` if it already holds a real install
+    2. ``~/.mempalace`` if it holds settings, or if it holds a palace and the
+       XDG directory below holds no settings
     3. ``$XDG_CONFIG_HOME/mempalace`` if ``XDG_CONFIG_HOME`` is set and absolute
     4. ``~/.config/mempalace``
+
+  ``hooks/antigravity/lib/common.sh`` and
+  ``plugins/mempalace/scripts/hook-common.mjs`` resolve it the same way.
 
 * The **state home** is always ``~/.mempalace``: hook state, locks, hub and
   daemon state, watch cursors, the entity registries and the legacy defaults
@@ -26,9 +30,9 @@ from typing import Optional
 
 DIRNAME = ".mempalace"
 
-# Files that mark ~/.mempalace as a real legacy install rather than an
-# empty or leftover directory. Any one is enough.
-_LEGACY_MARKERS = ("config.json", "people_map.json")
+# Files that mark a directory as the one an install keeps its settings in,
+# rather than an empty or leftover directory. Any one is enough.
+_SETTINGS_FILES = ("config.json", "people_map.json")
 
 
 def state_home(home: Optional[str] = None) -> Path:
@@ -150,27 +154,27 @@ def lock_dir() -> str:
     return str(state_path("locks"))
 
 
-def _has_legacy_install(legacy: Path) -> bool:
-    """True if ``legacy`` is a real install, not an empty directory.
+def _holds_settings(directory: Path) -> bool:
+    return any((directory / name).is_file() for name in _SETTINGS_FILES)
+
+
+def _legacy_palace_has_store() -> bool:
+    """True if ``~/.mempalace/palace`` is a palace, not an empty directory.
 
     A bare ``palace`` directory created by another tool must not hijack the
     XDG path, so the palace only counts when it holds a ChromaDB store.
     """
-    if any((legacy / marker).is_file() for marker in _LEGACY_MARKERS):
-        return True
-    return (legacy / "palace" / "chroma.sqlite3").is_file()
+    return state_path("palace", "chroma.sqlite3").is_file()
 
 
-def config_dir() -> Path:
-    """The config directory; see the module docstring for the order."""
+def _config_dir_override() -> Optional[Path]:
     env_dir = os.environ.get("MEMPALACE_CONFIG_DIR")
     if env_dir and env_dir.strip():
         return Path(env_dir).expanduser()
+    return None
 
-    legacy = state_home()
-    if legacy.is_dir() and _has_legacy_install(legacy):
-        return legacy
 
+def _xdg_config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg and xdg.strip():
         xdg_path = Path(xdg).expanduser()
@@ -179,6 +183,36 @@ def config_dir() -> Path:
             return xdg_path / "mempalace"
 
     return Path.home() / ".config" / "mempalace"
+
+
+def config_dir() -> Path:
+    """The config directory; see the module docstring for the order."""
+    override = _config_dir_override()
+    if override is not None:
+        return override
+
+    legacy = state_home()
+    if _holds_settings(legacy):
+        return legacy
+
+    # A store alone does not say whose it is: an install that keeps its
+    # settings in the XDG directory can have its palace here, and its first
+    # write must not switch it to a directory without those settings.
+    xdg = _xdg_config_dir()
+    if _legacy_palace_has_store() and not _holds_settings(xdg):
+        return legacy
+    return xdg
+
+
+def config_palace_path(directory: Path) -> Path:
+    """The palace of an install whose settings, in ``directory``, name none.
+
+    ``<directory>/palace``, except that a store in ``~/.mempalace/palace``
+    makes that one the default whichever directory holds the settings.
+    """
+    if _config_dir_override() is None and _legacy_palace_has_store():
+        return state_path("palace")
+    return directory / "palace"
 
 
 def canonical_palace_path(palace_path: str) -> str:

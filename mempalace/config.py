@@ -558,7 +558,12 @@ class MempalaceConfig:
                          used by CLI operations that received ``--palace``;
                          it takes precedence over environment and file config.
         """
-        self._config_dir = Path(config_dir).expanduser() if config_dir else _default_config_dir()
+        if config_dir:
+            self._config_dir = Path(config_dir).expanduser()
+            self._default_palace = self._config_dir / "palace"
+        else:
+            self._config_dir = _default_config_dir()
+            self._default_palace = paths.config_palace_path(self._config_dir)
         self._config_file = self._config_dir / "config.json"
         self._people_map_file = self._config_dir / "people_map.json"
         self._palace_path_override = (
@@ -752,7 +757,8 @@ class MempalaceConfig:
         """Path to the memory palace data directory.
 
         Defaults to a "palace" sub-directory inside the active config
-        directory, so the palace follows the config wherever XDG places it.
+        directory, so the palace follows the config wherever XDG places it,
+        or to an existing ``~/.mempalace/palace``.
         """
         if self._palace_path_override is not None:
             return self._palace_path_override
@@ -768,9 +774,7 @@ class MempalaceConfig:
             # code path (mcp_server.py:62) and prevent surprise redirection
             # when the env var contains unresolved components.
             return os.path.abspath(os.path.expanduser(env_val))
-        return os.path.expanduser(
-            self._file_config.get("palace_path", str(self._config_dir / "palace"))
-        )
+        return os.path.expanduser(self._file_config.get("palace_path", str(self._default_palace)))
 
     @property
     def tunnel_file(self):
