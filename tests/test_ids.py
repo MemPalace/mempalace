@@ -100,6 +100,14 @@ def test_make_drawer_id_from_content_returns_expected_prefix():
     assert result.startswith("drawer_proj_scratch_")
 
 
+def test_make_drawer_id_from_content_copy_changes_only_the_hash():
+    usual = ids.make_drawer_id_from_content("proj", "scratch", "hello")
+    assert ids.make_drawer_id_from_content("proj", "scratch", "hello", 0) == usual
+    second = ids.make_drawer_id_from_content("proj", "scratch", "hello", 1)
+    assert second != usual
+    assert second.startswith("drawer_proj_scratch_") and len(second) == len(usual)
+
+
 # ── make_convo_drawer_id ──────────────────────────────────────────────
 
 

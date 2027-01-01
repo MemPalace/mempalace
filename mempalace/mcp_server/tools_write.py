@@ -491,6 +491,39 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _slot_for_content(col, wing: str, room: str, content: str, chunk_size: int):
+    """Return ``(drawer_id, held)`` for filing ``content`` in ``wing``/``room``.
+
+    ``held`` is True when that drawer already stores this text. A drawer keeps
+    its id when ``tool_update_drawer`` edits or moves it, so a taken id proves
+    nothing by itself: when the drawer behind it now has other text or another
+    location, the text gets the next free id and that drawer is left alone.
+    """
+    copy = 0
+    while True:
+        drawer_id = make_drawer_id_from_content(wing, room, content, copy)
+        # The id itself covers single-row drawers, including an oversized one
+        # filed before chunking. The last chunk covers a chunked drawer, because
+        # the batched upsert is all-or-nothing. The first chunk covers a drawer
+        # that an edit made longer or shorter than the text it was filed with.
+        probe_ids = [drawer_id, f"{drawer_id}_chunk_{0:06d}"]
+        if len(content) > chunk_size:
+            probe_ids.append(f"{drawer_id}_chunk_{(len(content) - 1) // chunk_size:06d}")
+        if not _get_result_ids(col.get(ids=list(dict.fromkeys(probe_ids)), include=[])):
+            return drawer_id, False
+        record = _collection_logical_drawer_record(col, drawer_id)
+        if record is None or not record["content"]:
+            return drawer_id, True  # taken, and the row gives no text to compare
+        meta = record["metadata"]
+        if (
+            record["content"] == content
+            and meta.get("wing", wing) == wing
+            and meta.get("room", room) == room
+        ):
+            return drawer_id, True
+        copy += 1
+
+
 def tool_add_drawer(
     wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
 ):
@@ -520,7 +553,14 @@ def tool_add_drawer(
     if not col:
         return _collection_error_or_no_palace()
 
-    drawer_id = make_drawer_id_from_content(wing, room, content)
+    chunk_size = _config.chunk_size
+    probe_error = None
+    try:
+        drawer_id, held = _slot_for_content(col, wing, room, content, chunk_size)
+    except Exception as e:
+        logger.warning("Idempotency pre-check failed for %s/%s", wing, room, exc_info=True)
+        drawer_id, held = make_drawer_id_from_content(wing, room, content), False
+        probe_error = e
 
     _wal_log(
         "add_drawer",
@@ -534,7 +574,15 @@ def tool_add_drawer(
         },
     )
 
-    chunk_size = _config.chunk_size
+    if probe_error is not None or held:
+        if held:
+            outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
+        else:
+            error = f"Idempotency check failed before write: {probe_error}"
+            outcome = {"success": False, "error": error}
+        _wal_result("add_drawer", outcome)
+        return outcome
+
     base_meta = {
         "wing": wing,
         "room": room,
@@ -551,32 +599,6 @@ def tool_add_drawer(
         base_meta.update(identity_metadata(source_file))
 
     base_meta["last_modified"] = base_meta["filed_at"]
-    # Idempotency. Three cases to detect a prior committed write:
-    # (a) Single-doc path: drawer_id row exists (the only id used).
-    # (b) Chunked path: probe the LAST chunk id — its presence implies
-    #     every earlier chunk also landed, since the batched upsert
-    #     is all-or-nothing.
-    # (c) Legacy unchunked single-row write of oversized content under
-    #     drawer_id: probe drawer_id alongside the last chunk id so a
-    #     re-call with identical oversized content does not duplicate
-    #     the legacy row by adding fresh chunks under different ids.
-    if len(content) <= chunk_size:
-        idempotency_probe_ids = [drawer_id]
-    else:
-        last_chunk_idx = (len(content) - 1) // chunk_size
-        idempotency_probe_ids = [drawer_id, f"{drawer_id}_chunk_{last_chunk_idx:06d}"]
-    try:
-        existing = col.get(ids=idempotency_probe_ids, include=[])
-        if _get_result_ids(existing):
-            outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
-            _wal_result("add_drawer", outcome)
-            return outcome
-    except Exception as e:
-        logger.warning("Idempotency pre-check failed for %s", idempotency_probe_ids, exc_info=True)
-        outcome = {"success": False, "error": f"Idempotency check failed before write: {e}"}
-        _wal_result("add_drawer", outcome)
-        return outcome
-
     try:
         if len(content) <= chunk_size:
             col.upsert(

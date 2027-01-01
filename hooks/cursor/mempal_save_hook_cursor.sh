@@ -169,8 +169,8 @@ msg = (
     "items=[{wing: " + wing + ", room: <short topic>, content: <verbatim "
     "quote>}, ...] for the key topics, decisions, and verbatim quotes from "
     "this session; and diary={agent_name: cursor-ide, wing: " + wing + ", "
-    "entry: <AAAK-format summary>}. It dedups, files non-duplicates, and "
-    "writes the diary in one call. Then stop."
+    "entry: <AAAK-format summary>}. It files each item, "
+    "skips text already stored in that room, and writes the diary in one call. Then stop."
 )
 print(json.dumps({"followup_message": msg}))
 ' "$WING"

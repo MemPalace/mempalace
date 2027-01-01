@@ -424,7 +424,7 @@ TOOLS = {
         "handler": tool_add_drawer,
     },
     "mempalace_checkpoint": {
-        "description": "Save a whole session in one call: semantic-dedups each item, files non-duplicates as drawers, then writes one diary entry. Use this instead of many separate check_duplicate/add_drawer/diary_write calls — it renders as a single tool-call card in the host UI.",
+        "description": "Save a whole session in one call: files each item as a drawer, then writes one diary entry. An item is skipped (listed in duplicates) only when its wing and room already hold the same text. A filed item lists near-matches in similar: older drawers that the new text may correct or repeat. Use this instead of many separate check_duplicate/add_drawer/diary_write calls — it renders as a single tool-call card in the host UI.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -462,7 +462,7 @@ TOOLS = {
                 },
                 "dedup_threshold": {
                     "type": "number",
-                    "description": "Similarity threshold 0-1 for the per-item dedup check (default 0.9)",
+                    "description": "Similarity 0-1 from which existing drawers are listed in similar (default 0.9). It never decides whether an item is stored.",
                 },
                 "added_by": {
                     "type": "string",

@@ -141,18 +141,20 @@ File verbatim content into the palace. Identical content (same deterministic dra
 
 ### `mempalace_checkpoint`
 
-Save a whole session in one call. Semantic-dedups each item, files the non-duplicates as drawers, then writes one diary entry. Use this instead of many separate `mempalace_check_duplicate` / `mempalace_add_drawer` / `mempalace_diary_write` calls — it renders as a single tool-call card in the host UI (and keeps the spinner up for the whole save). Reuses the same single-item handlers, so dedup, idempotency, and verbatim guarantees are identical.
+Save a whole session in one call. Files each item as a drawer, then writes one diary entry. Use this instead of many separate `mempalace_check_duplicate` / `mempalace_add_drawer` / `mempalace_diary_write` calls — it renders as a single tool-call card in the host UI (and keeps the spinner up for the whole save). Reuses the same single-item handlers, so idempotency and verbatim guarantees are identical.
+
+An item is skipped only when the same wing and room already hold the same text, ignoring line-ending style and trailing whitespace. Text that is merely similar is always filed, because a moved date or a changed port scores as nearly identical. The filed item then lists the near-matches in `similar`: older drawers that the new text may correct or repeat. Saving the same memory again with small edits therefore stores both versions.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `items` | array | **Yes** | Verbatim items to file. Each is `{ wing, room, content }` |
 | `diary` | object | No | Diary entry written after filing: `{ agent_name, entry, topic?, wing? }` (`entry` is AAAK-format) |
-| `dedup_threshold` | number | No | Similarity threshold 0–1 for the per-item dedup check (default 0.9) |
+| `dedup_threshold` | number | No | Similarity 0–1 from which existing drawers are listed in `similar` (default 0.9). It never decides whether an item is stored |
 | `added_by` | string | No | Who is filing these drawers. An explicit value takes precedence; otherwise the diary `agent_name`, else `checkpoint` |
 | `created_by` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 | `from_agent` | string | No | Alias for `added_by`; `added_by` wins if both are given |
 
-**Returns:** `{ added: [...], duplicates: [...], errors: [...], diary? }`
+**Returns:** `{ added: [{ ..., similar? }], duplicates: [{ room, drawer_id, matches }], errors: [...], diary? }`. In `duplicates`, `drawer_id` is the drawer that already holds the text.
 
 ---
 
