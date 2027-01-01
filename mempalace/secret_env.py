@@ -65,7 +65,7 @@ def read_secret_env(name: str) -> Optional[str]:
         return os.environ.get(name)
     if os.environ.get(name, "").strip():
         raise SecretEnvError(f"both {name} and {file_var} are set; set only one")
-    return read_secret_file(path, file_var)
+    return read_secret_file(os.path.expanduser(path), file_var)
 
 
 def read_secret_file(path: str, label: str) -> str:

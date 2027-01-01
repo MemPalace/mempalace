@@ -426,6 +426,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--palace",
+        type=os.path.expanduser,
         default=paths.default_palace_path(),
         help="Path to the palace",
     )

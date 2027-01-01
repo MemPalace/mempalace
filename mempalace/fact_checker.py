@@ -358,6 +358,7 @@ if __name__ == "__main__":
     # every other tool uses it.
     parser.add_argument(
         "--palace",
+        type=os.path.expanduser,
         default=None,
         help=f"Path to the palace directory (default: {_default_palace_path()}).",
     )

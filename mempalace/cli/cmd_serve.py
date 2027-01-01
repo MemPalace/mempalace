@@ -242,7 +242,7 @@ def cmd_compress(args):
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
 
     # Load dialect (with optional entity config)
-    config_path = args.config
+    config_path = os.path.expanduser(args.config) if args.config else None
     if not config_path:
         # ``isfile`` rather than ``exists``: the latter is true for a FIFO,
         # and ``Dialect.from_config`` opens whatever it is handed, which
