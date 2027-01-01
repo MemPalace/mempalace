@@ -9,6 +9,10 @@ Preserves:
   - URLs and file paths
   - Words shorter than 3 chars (common abbreviations, pronouns, etc.)
   - Proper nouns already capitalized in context
+  - Words with letters outside the English alphabet (größe, mañana)
+
+The speller only knows English, so the conversation miner does not use it when
+another language is configured (see ``non_english_languages``).
 
 Corrects:
   - Genuine typos in lowercase, flowing text
@@ -46,6 +50,20 @@ def _get_speller():
     return _speller if _autocorrect_available else None
 
 
+def non_english_languages(config) -> list:
+    """Languages other than English that ``config`` (a ``MempalaceConfig``) names.
+
+    Reads ``lang`` and ``entity_languages``. A regional code such as ``en-US``
+    counts as English.
+    """
+    configured = [config.lang_explicit or "en", *config.entity_languages]
+    return [
+        code
+        for code in dict.fromkeys(configured)
+        if re.split(r"[-_.]", code.strip().lower())[0] != "en"
+    ]
+
+
 def _get_system_words() -> set:
     """Load /usr/share/dict/words once and cache it."""
     global _system_words
@@ -80,6 +98,10 @@ _IS_URL = re.compile(r"https?://|www\.|/Users/|~/|\.[a-z]{2,4}$", re.IGNORECASE)
 # Code fences, markdown, or emoji-heavy
 _IS_CODE_OR_EMOJI = re.compile(r"[`*_#{}[\]\\]")
 
+# Letters outside a-z, or a combining accent: the speller would take the ASCII
+# pieces around them for English words. A curly apostrophe is not a letter.
+_HAS_NON_ENGLISH_LETTER = re.compile(r"[^\W\x00-\x7f]|[\u0300-\u036f]")
+
 # Very short tokens — skip (I, a, ok, my, etc. — also avoids ambiguous 3-char typos
 # like "kno" which autocorrect resolves as "no" rather than "know")
 _MIN_LENGTH = 4
@@ -100,6 +122,8 @@ def _should_skip(token: str, known_names: set) -> bool:
     if _IS_URL.search(token):
         return True
     if _IS_CODE_OR_EMOJI.search(token):
+        return True
+    if _HAS_NON_ENGLISH_LETTER.search(token):
         return True
     # Known proper names (entity registry)
     if token.lower() in known_names:

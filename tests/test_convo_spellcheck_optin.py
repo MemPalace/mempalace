@@ -133,3 +133,67 @@ def test_convo_spellcheck_ignores_a_convo_section_that_is_not_an_object(
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     cfg._file_config = {"convo": section}
     assert cfg.convo_spellcheck is False
+
+
+# English corrections that damage German text the way an English speller does.
+GERMAN_EXPORT = _export(
+    "das ist nicht genau der gleiche weg wie gestern",
+    "Verstanden, wir nehmen den anderen Weg.",
+)
+
+
+class _EnglishSpeller:
+    def __call__(self, word):
+        return {"nicht": "night", "genau": "genus", "gestern": "western"}.get(word, word)
+
+
+@pytest.fixture
+def no_language_env(monkeypatch):
+    for name in ("ENTITY_LANGUAGES", "LANG"):
+        monkeypatch.delenv(f"MEMPALACE_{name}", raising=False)
+        monkeypatch.delenv(f"MEMPAL_{name}", raising=False)
+
+
+@pytest.mark.parametrize(
+    "env, named",
+    [
+        ({"MEMPALACE_ENTITY_LANGUAGES": "de"}, "de"),
+        ({"MEMPALACE_ENTITY_LANGUAGES": "en,de"}, "de"),
+        ({"MEMPALACE_LANG": "de"}, "de"),
+        ({"MEMPALACE_ENTITY_LANGUAGES": "de,pt-br", "MEMPALACE_LANG": "de"}, "de, pt-br"),
+    ],
+)
+def test_a_configured_language_other_than_english_keeps_turns_and_says_so_once(
+    env, named, tmp_path, monkeypatch, speller, no_language_env, capsys
+):
+    monkeypatch.setenv("MEMPALACE_CONVO_SPELLCHECK", "1")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with patch("mempalace.spellcheck._get_speller", return_value=_EnglishSpeller()):
+        docs, metas = _mine(tmp_path, {"a.json": GERMAN_EXPORT, "b.json": EXPORT})
+    assert any("das ist nicht genau der gleiche weg wie gestern" in d for d in docs)
+    assert all("transforms" not in m for m in metas)
+    out = capsys.readouterr().out
+    assert out.count("Spellcheck: off") == 1
+    assert f"({named})" in out
+
+
+@pytest.mark.parametrize("languages", [None, "en", "EN-us", "en_GB,en"])
+def test_english_only_configuration_still_corrects(
+    languages, tmp_path, monkeypatch, speller, no_language_env, capsys
+):
+    monkeypatch.setenv("MEMPALACE_CONVO_SPELLCHECK", "1")
+    if languages:
+        monkeypatch.setenv("MEMPALACE_ENTITY_LANGUAGES", languages)
+    docs, _ = _mine(tmp_path)
+    assert any("i know the question before" in d for d in docs)
+    assert "Spellcheck: off" not in capsys.readouterr().out
+
+
+def test_no_spellcheck_notice_when_it_was_never_turned_on(
+    tmp_path, monkeypatch, speller, no_language_env, capsys
+):
+    monkeypatch.delenv("MEMPALACE_CONVO_SPELLCHECK", raising=False)
+    monkeypatch.setenv("MEMPALACE_ENTITY_LANGUAGES", "de")
+    _mine(tmp_path)
+    assert "Spellcheck" not in capsys.readouterr().out
