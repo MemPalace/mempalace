@@ -475,3 +475,14 @@ def test_drawer_sqlite_fresh_chunk_mutations_preserve_physical_vs_logical_scope(
             chunk_ids=[original_ids[0], original_ids[2]],
         )
     assert server.tool_get_drawer(target) == {"error": f"Drawer not found: {target}"}
+
+
+def test_add_drawer_reports_when_it_creates_a_wing(drawer_palace):
+    server, _collection = drawer_palace
+    first = server.tool_add_drawer("wing_brand_new", "notes", "first drawer in a new wing")
+    assert first["success"] is True
+    assert first["created_wing"] is True
+
+    second = server.tool_add_drawer("wing_brand_new", "notes", "second drawer in the same wing")
+    assert second["success"] is True
+    assert second["created_wing"] is False
