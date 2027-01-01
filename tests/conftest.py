@@ -320,6 +320,17 @@ def _fresh_one_shot_warnings():
 
 
 @pytest.fixture(autouse=True)
+def _reset_reranker_cache():
+    """Clear any cached local ONNX reranker instances between tests."""
+    yield
+    import sys
+
+    rerank_mod = sys.modules.get("mempalace.rerank")
+    if rerank_mod is not None:
+        rerank_mod.reset_reranker_cache()
+
+
+@pytest.fixture(autouse=True)
 def _utc_local_zone(monkeypatch):
     """Read naive legacy timestamps as UTC so results don't depend on the host zone.
 
