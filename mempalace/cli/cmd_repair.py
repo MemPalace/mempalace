@@ -50,10 +50,15 @@ def cmd_palace_set_embedder(args):
     # configured model. If they differ, the next normal open would mismatch —
     # tell the user how to align them.
     configured = config.embedding_model
-    if new.model_name and configured and new.model_name != configured:
+    model_name = new.model_name
+    if model_name.startswith("embeddinggemma2:"):
+        # The recorded identity also names the revision and dimension;
+        # embedding_model only accepts the bare name.
+        model_name = "embeddinggemma2"
+    if model_name and configured and model_name != configured:
         print(
             f"  ⚠ configured model is {configured!r}; set MEMPALACE_EMBEDDING_MODEL="
-            f"{new.model_name} (or embedding_model in config.json) so normal opens of this palace match."
+            f"{model_name} (or embedding_model in config.json) so normal opens of this palace match."
         )
 
 
@@ -107,7 +112,7 @@ def cmd_integrity_check(args):
 
 
 def _finish_legacy_repair(backend, palace_path, collection_name, col, total, args):
-    """Extract, back up, and rebuild. Caller holds the mine lease."""
+    """Extract, back up, and rebuild; exit 1 on a refusal. Caller holds the mine lease."""
     import shutil
 
     from ..backups import copy_palace_dir
@@ -145,7 +150,7 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
         )
     except TruncationDetected as e:
         print(e.message)
-        return None
+        sys.exit(1)
 
     palace_path = os.path.normpath(palace_path)
     backup_path = palace_path + ".backup"
@@ -155,7 +160,7 @@ def _finish_legacy_repair(backend, palace_path, collection_name, col, total, arg
                 "  Backup validation failed: backup path exists but does not contain chroma.sqlite3. "
                 f"Please remove or rename: {backup_path}"
             )
-            return None
+            sys.exit(1)
         shutil.rmtree(backup_path)
     print(f"  Backing up to {backup_path}...")
     copy_palace_dir(palace_path, backup_path, log=print)
@@ -209,7 +214,8 @@ def _legacy_repair_after_prompt(palace_path, collection_name, args):
     The caller closed its client before releasing the lease (holding a live
     client outside the lease is the race that lock exists to close), so this
     path must build a new backend *after* the unbounded prompt and close it
-    before releasing the lease. Returns None if declined.
+    before releasing the lease. Returns None if declined or if there is
+    nothing to repair.
     """
     from ..backends.chroma import ChromaBackend
     from ..migrate import confirm_destructive_action
@@ -230,7 +236,7 @@ def _legacy_repair_after_prompt(palace_path, collection_name, args):
                 except Exception as e:
                     print(f"  Error reading palace: {e}")
                     print(index_read_recovery_guidance())
-                    return None
+                    sys.exit(1)
                 if total == 0:
                     print("  Nothing to repair.")
                     return None
@@ -252,7 +258,7 @@ def _exit_if_writer_active(result) -> None:
 
 
 def _repair_max_seq_id(palace_path, args) -> None:
-    """``repair --mode max-seq-id``."""
+    """``repair --mode max-seq-id``: exit 2 on a held lease, 1 when it could not repair."""
     from ..repair import repair_max_seq_id
 
     result = repair_max_seq_id(
@@ -264,6 +270,8 @@ def _repair_max_seq_id(palace_path, args) -> None:
         assume_yes=getattr(args, "yes", False),
     )
     _exit_if_writer_active(result)
+    if result.get("aborted") and result.get("reason") != "user-aborted":
+        sys.exit(1)
 
 
 def _repair_fts_rebuild(palace_path, args) -> None:
@@ -426,10 +434,10 @@ def _cmd_regular_repair(args):
 
     if not os.path.isdir(palace_path):
         print(f"\n  No palace found at {palace_path}")
-        return
+        sys.exit(1)
     if not contains_palace_database(palace_path):
         print(f"\n No palace database found at {db_path}")
-        return
+        sys.exit(1)
 
     # Run the SQLite integrity preflight before any chromadb client open.
     # ChromaDB's rust binding raises pyo3_runtime.PanicException on a
@@ -504,7 +512,7 @@ def _cmd_regular_repair(args):
             except Exception as e:
                 print(f"  Error reading palace: {e}")
                 print(index_read_recovery_guidance())
-                return
+                sys.exit(1)
 
             if total == 0:
                 print("  Nothing to repair.")
@@ -520,12 +528,9 @@ def _cmd_regular_repair(args):
                 col = None
 
             if col is not None:
-                finished = _finish_legacy_repair(
+                filed, backup_path = _finish_legacy_repair(
                     backend, palace_path, collection_name, col, total, args
                 )
-                if finished is None:
-                    return
-                filed, backup_path = finished
     except MineAlreadyRunning as exc:
         print(f"  Another writer already holds this palace: {exc}")
         print("  Repair stopped before reading or copying anything; nothing changed.")

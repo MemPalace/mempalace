@@ -246,8 +246,7 @@ def tool_diary_read(agent_name: str, last_n: int = 10, wing: str = ""):
 
     Note: ``agent_name`` is normalized to lowercase before filtering so
     that reads are case-insensitive. Entries written under
-    pre-fix mixed-case agent names will not match the lowercase filter;
-    use ``mempalace repair`` to migrate legacy data if needed.
+    pre-fix mixed-case agent names will not match the lowercase filter.
     """
     try:
         agent_name = sanitize_name(agent_name, "agent_name").lower()

@@ -217,5 +217,5 @@ def _open_collection_or_explain(
         # message in the class name; keep the class only when the message
         # is empty.
         emit(f"\n  Error opening palace at {palace_path}: {str(e) or type(e).__name__}")
-        emit("  Try: mempalace repair-status --palace <path>")
+        emit("  Try: mempalace --palace <path> repair-status")
         return None

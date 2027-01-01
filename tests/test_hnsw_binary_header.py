@@ -208,7 +208,7 @@ def test_capacity_status_surfaces_corrupt_header_before_pickle(
     assert result["hnsw_binary_max_elements"] == chroma._HNSW_SANE_ELEMENT_CAP + 1
     assert result["hnsw_binary_cur_element_count"] == 10
     assert "impossible element counts" in result["message"]
-    assert "repair" in result["message"]
+    assert "`mempalace repair --mode from-sqlite --archive-existing`" in result["message"]
 
 
 def test_capacity_cache_invalidates_when_header_changes(

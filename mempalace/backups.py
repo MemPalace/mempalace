@@ -1,6 +1,6 @@
 """Writing and pruning palace backups.
 
-``mempalace migrate`` and ``mempalace repair max-seq-id`` each write a fresh,
+``mempalace migrate`` and ``mempalace repair --mode max-seq-id`` each write a fresh,
 timestamped backup every time they run and historically never deleted the old
 ones. On a machine that mines or repairs on a schedule those full-size copies
 accumulate silently — a real palace was found with hundreds of gigabytes of

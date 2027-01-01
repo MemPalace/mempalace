@@ -58,7 +58,12 @@ def test_real_cli_divergence_never_constructs_backend(tmp_path, patcher, capsys,
     assert not (tmp_path / "palace.backup").exists()
     output = capsys.readouterr().out
     assert "Repair complete" not in output
-    assert ("DRY RUN" if dry_run else "from-sqlite") in output
+    assert repair.index_read_recovery_guidance() in output
+    assert "until `mempalace repair` rebuilds" not in output
+    if dry_run:
+        assert "DRY RUN" in output
+        assert "A real run would stop before opening the index" in output
+        assert "DELETE" not in output
 
 
 def setup_mock_entry(tmp_path, patcher, states):

@@ -1130,10 +1130,11 @@ def _quarantine_segment_dir(
         logger.error(
             "Quarantine of %s leaves %s embedding(s) that Chroma's write-ahead queue "
             "can no longer replay, so the rebuilt index will be incomplete. Vector "
-            "reads are disabled until `mempalace repair` rebuilds it; drawers stay "
+            "reads are disabled until `%s` rebuilds it; drawers stay "
             "intact in SQLite and the old index is kept at %s.",
             seg_dir,
             lost,
+            REBUILD_FROM_SQLITE_COMMAND,
             target,
         )
     return True
@@ -1157,7 +1158,7 @@ def _incomplete_rebuild_message(entry: dict) -> str:
         f"The HNSW segment was quarantined ({entry.get('reason', 'unsafe to open')}) and "
         f"Chroma's write-ahead queue could not replay {lost} into its replacement, so "
         "the vector index is incomplete. Vector reads are disabled until "
-        "`mempalace repair` rebuilds it. Drawers are intact in SQLite; the old index "
+        f"`{REBUILD_FROM_SQLITE_COMMAND}` rebuilds it. Drawers are intact in SQLite; the old index "
         f"is kept at {entry.get('quarantined_to', 'the quarantined directory')}."
     )
 
@@ -1988,7 +1989,7 @@ def _hnsw_capacity_status_uncached(
                         "HNSW header.bin contains impossible element counts "
                         f"(max={binary_header['max_elements']:,}, "
                         f"current={binary_header['cur_element_count']:,}). "
-                        "Vector reads are disabled until `mempalace repair` "
+                        f"Vector reads are disabled until `{REBUILD_FROM_SQLITE_COMMAND}` "
                         "rebuilds the index."
                     ),
                 }
@@ -2060,7 +2061,7 @@ def _hnsw_capacity_status_uncached(
                         f"HNSW payload can hold at most ~{ceiling:,} elements but sqlite "
                         f"has {sqlite_count:,} embeddings, and no metadata pickle was "
                         "written - this is a replacement stub, not flush-lag. "
-                        "Run `mempalace repair` to rebuild."
+                        f"Run `{REBUILD_FROM_SQLITE_COMMAND}` to rebuild."
                     )
                     return out
 
@@ -2109,7 +2110,7 @@ def _hnsw_capacity_status_uncached(
                 f"{sqlite_count:,} embeddings - {divergence:,} drawers "
                 f"({pct:.0f}%) are missing from the flushed HNSW index "
                 f"({reason}). Vector reads are disabled until "
-                "`mempalace repair` rebuilds it."
+                f"`{REBUILD_FROM_SQLITE_COMMAND}` rebuilds it."
             )
         else:
             out["status"] = "ok"
