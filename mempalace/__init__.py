@@ -29,13 +29,16 @@ def _strip_leaked_pythonpath_from_sys_path() -> None:
     import sysconfig
 
     def _norm(path: str) -> str:
-        return os.path.normcase(os.path.normpath(path))
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
     # Preserve this interpreter's package directories, not every
     # descendant of sys.prefix: shared installations and nested venvs can
     # contain packages built for another Python ABI under the same prefix.
     paths = sysconfig.get_paths()
     own_site_packages = {_norm(os.path.realpath(paths[name])) for name in ("purelib", "platlib")}
+    # Also keep the directory this module itself loaded from: a detached
+    # venv's own paths otherwise look foreign to sysconfig.
+    own_site_packages.add(_norm(os.path.realpath(os.path.dirname(os.path.dirname(__file__)))))
 
     def _belongs_to_this_environment(path: str) -> bool:
         try:
@@ -68,6 +71,24 @@ logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICA
 # plugin) that would otherwise inherit ChromaDB's opt-out-by-default. setdefault,
 # so an operator who deliberately exports the variable still wins. (GHSA-8h77)
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
+# ONNX Runtime 1.29+ ships 1DS telemetry in its Linux and macOS wheels: a
+# process that loads it sends events to mobile.events.data.microsoft.com every
+# few seconds. The ONNX-backed embedders (``minilm``, ``embeddinggemma``) run on
+# it, so a palace that never leaves the machine would still phone home;
+# ``embeddinggemma2`` runs on PyTorch and ``openai-compat`` on an endpoint.
+# ``disable_telemetry_events()`` does not stop the 1.32 uploads; this variable
+# does. ONNX Runtime reads it when it initializes, so it only takes effect when
+# ``mempalace`` is imported before ``onnxruntime``: it covers every MemPalace
+# entry point, but cannot undo telemetry a host application already started by
+# loading ONNX Runtime first. setdefault, as above, so an exported value
+# (including ``0``) wins: this is a default opt-out, not a ban.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
+# BLAS/OpenMP thread pools are capped by the long-lived server entry points
+# (``mempalace._blas_threads``), not here: a cap at package import also capped
+# CPU embedding, ``sqlite_exact`` scans and every host application that
+# imports mempalace as a library.
 
 # Don't set ``ORT_DISABLE_COREML`` here for macOS arm64 crashes: ONNX Runtime
 # ignores that variable, and those crashes come from the chromadb 0.x hnswlib

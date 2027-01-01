@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -303,12 +304,24 @@ class HostInfo:
     hostname: str = ""
 
 
+HOST_LABEL_ENV = "MEMPALACE_BENCH_HOST_LABEL"
+
+
+def host_label() -> str:
+    """Label recorded for the test machine in result rows and file names.
+
+    Result files get committed, so this is never the real hostname: it is
+    whatever ``MEMPALACE_BENCH_HOST_LABEL`` says, or ``local``.
+    """
+    return os.environ.get(HOST_LABEL_ENV, "").strip() or "local"
+
+
 def gather_host_info() -> HostInfo:
     """Best-effort introspection of the test machine. Failures degrade
     silently rather than aborting the benchmark."""
     info = HostInfo()
 
-    info.hostname = (_run(["hostname"]) or "").strip()
+    info.hostname = host_label()
 
     cpuinfo = _read_file("/proc/cpuinfo") or ""
     for line in cpuinfo.splitlines():

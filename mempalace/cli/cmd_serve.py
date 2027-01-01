@@ -21,7 +21,13 @@ def cmd_rules(args):
     """Output the shared-brain agent rules block for a given agent identity."""
     from ..instructions_cli import run_rules
 
-    run_rules(host=args.host, harness=args.harness, project=args.project, mcp=args.mcp)
+    run_rules(
+        host=args.host,
+        harness=args.harness,
+        project=args.project,
+        mcp=args.mcp,
+        coordination=args.coordination,
+    )
 
 
 def cmd_mcp(args):
@@ -72,13 +78,14 @@ def _server_is_loopback(host: str) -> bool:
 def cmd_serve(args):
     """Run a secure remote HTTP MCP server for a team to share one palace.
 
-    A turnkey wrapper over ``mempalace-mcp --transport http``: on a network bind
-    it resolves a bearer token (reusing or auto-generating the palace's stored
-    one; a loopback bind needs none unless ``--token`` is given), prints a
+    A turnkey wrapper over ``mempalace-mcp --transport http``: it resolves a
+    bearer token (reusing or auto-generating the palace's stored one, on
+    loopback too unless ``--no-token`` opts out), prints a
     ready-to-paste client config, then execs the real server in the foreground so
-    Docker/systemd own the process lifecycle. The token is passed via the
-    environment, never argv, so it can't leak through ``ps``, and is never
-    printed: a token in a terminal or a service log is a leaked token.
+    Docker/systemd own the process lifecycle. The token reaches the server in
+    the environment or by file path, never on its argv, where ``ps`` would show
+    it, and is never printed: a token in a terminal or a service log is a leaked
+    token.
     """
     from .._env import env_str
     from ..server_registry import load_or_create_server_token, server_token_path
@@ -104,9 +111,10 @@ def cmd_serve(args):
             sys.exit(2)
     scheme = "https" if tls_cert else "http"
 
-    # A loopback bind no proxy publishes (no MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS)
-    # needs no token unless one is given; --no-token is a no-op there. A
-    # reachable hub goes tokenless only through --allow-insecure.
+    # Every bind requires a token by default, loopback included: any process
+    # or OS user on this machine can reach a loopback port. --no-token opts a
+    # loopback bind no proxy publishes (no MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS)
+    # out; a reachable hub goes tokenless only through --allow-insecure.
     local_only = loopback and not env_str("MEMPALACE_MCP_EXTRA_ALLOWED_HOSTS")
     no_token = bool(getattr(args, "no_token", False))
     if no_token and not local_only:
@@ -117,25 +125,56 @@ def cmd_serve(args):
         )
         sys.exit(2)
 
-    # Token resolution. Explicit flag > existing env > the palace's stored token.
-    token = (args.token or env_str("MEMPALACE_MCP_HTTP_TOKEN", "")).strip()
+    # Token resolution. Explicit flag > existing env (the value, or the file
+    # MEMPALACE_MCP_HTTP_TOKEN_FILE names) > the palace's stored token.
+    from ..secret_env import SecretEnvError, read_secret_env, secret_file_env
+
+    token_env = "MEMPALACE_MCP_HTTP_TOKEN"
+    token_file_env = secret_file_env(token_env)
+    token = (args.token or "").strip()
+    # A file holding the token: handed to the server by path, so the value
+    # stays out of the server's environment (/proc/<pid>/environ) as well.
+    token_file = None
+    if not token:
+        try:
+            token = (read_secret_env(token_env) or "").strip()
+        except SecretEnvError as exc:
+            print(f"mempalace: {exc}", file=sys.stderr)
+            sys.exit(2)
+        raw_token_file = os.environ.get(token_file_env, "")
+        if token and raw_token_file.strip():
+            # The exact path read_secret_env opened, untrimmed, so the server
+            # reads the same file.
+            token_file = raw_token_file
     token_created = False
-    tokenless = local_only or args.allow_insecure
+    tokenless = no_token or args.allow_insecure
     if not token and not tokenless:
         token, token_created = load_or_create_server_token(palace_path)
+        token_file = str(server_token_path(palace_path))
     token_path = server_token_path(palace_path)
 
-    # Build the child environment. Token rides in the env (never argv) so it
-    # stays out of the process table.
+    # Build the child environment. The token goes in the env or by file path,
+    # never argv, where ``ps`` would show it. Exactly one form is passed: the
+    # server refuses to start when both are set.
+    from .._blas_threads import cap_server_blas_threads
     from .._proc import safe_child_env, safe_module_argv
 
     env = safe_child_env()
+    # The hub is long-lived and mostly idle: one BLAS/OpenMP thread each.
+    # The child also caps itself when started as a module; this keeps the
+    # cap explicit for the Windows subprocess path.
+    cap_server_blas_threads(env)
     env["MEMPALACE_PALACE_PATH"] = palace_path
     if backend:
         env["MEMPALACE_BACKEND"] = str(backend).strip().lower()
-    if token:
-        env["MEMPALACE_MCP_HTTP_TOKEN"] = token
-    if not token and not local_only and tokenless:
+    env.pop(token_env, None)
+    env.pop(token_file_env, None)
+    if token_file:
+        env[token_file_env] = token_file
+    elif token:
+        env[token_env] = token
+    if not token and tokenless:
+        # The server mints the stored token on every bind unless told not to.
         env["MEMPALACE_MCP_HTTP_ALLOW_INSECURE_NO_TOKEN"] = "1"
 
     # `serve` is run from wherever the operator stands, which may be an
@@ -163,11 +202,13 @@ def cmd_serve(args):
     print(f"  bind     : {host}:{port}  ({'loopback' if loopback else 'network-exposed'})")
     print(f"  tls      : {'on' if tls_cert else 'off (plaintext -- terminate TLS at a proxy)'}")
     print(f"  read-only: {'yes' if args.read_only else 'no'}")
-    if token and not args.token and not os.environ.get("MEMPALACE_MCP_HTTP_TOKEN"):
+    if token and not args.token and os.environ.get(token_file_env, "").strip():
+        print(f"  token    : {token_file}  (from {token_file_env})")
+    elif token and not args.token and not os.environ.get(token_env):
         state = "new, " if token_created else ""
         print(f"  token    : {token_path}  ({state}0600; local mempalace clients read it)")
     elif not token:
-        reason = "loopback bind" if local_only else "--allow-insecure"
+        reason = "--no-token" if no_token else "--allow-insecure"
         print(f"  token    : none ({reason})")
     print("\nConnect a client:")
     if token:

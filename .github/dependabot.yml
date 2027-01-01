@@ -1,12 +1,33 @@
 version: 2
 updates:
-  - package-ecosystem: "pip"
+  # uv, not pip: the pip ecosystem never rewrites uv.lock, which is what CI and
+  # the Docker image install from. Minor and patch bumps arrive as one PR.
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      python-minor-and-patch:
+        update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      rust-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "bun"
+    directory: "/website"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 2
+    groups:
+      website:
+        patterns: ["*"]

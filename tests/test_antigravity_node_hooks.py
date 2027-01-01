@@ -10,10 +10,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import queue
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -35,6 +37,107 @@ NODE_BIN = shutil.which("node")
 pytestmark = pytest.mark.skipif(NODE_BIN is None, reason="Node.js runtime not found on PATH")
 
 
+# The first Node launch on a fresh CI runner pays a one-time cold start (the
+# node binary is read from disk and scanned before V8 boots). On the Windows
+# runner under `-n auto` that has taken 2 to 15+ s, while every later launch
+# takes well under a second. NODE_READY_TIMEOUT only bounds that bring-up in
+# the module fixture below, so it never lands inside a test's own timeout.
+NODE_READY_TIMEOUT = 120.0
+NODE_CALL_TIMEOUT = 15.0
+
+_PROBE_SERVER = """
+import * as hookCommon from {module};
+import readline from 'node:readline';
+const rl = readline.createInterface({{ input: process.stdin, terminal: false }});
+rl.on('line', (line) => {{
+  const {{ fn, args }} = JSON.parse(line);
+  let reply;
+  try {{
+    reply = {{ ok: hookCommon[fn](...args) }};
+  }} catch (err) {{
+    reply = {{ error: String(err && err.stack ? err.stack : err) }};
+  }}
+  process.stdout.write(JSON.stringify(reply) + '\\n');
+}});
+process.stdout.write(JSON.stringify({{ ready: true }}) + '\\n');
+"""
+
+
+class _NodeProbe:
+    """One long-lived Node process that imports hook-common.mjs once.
+
+    Each call sends one JSON line `{fn, args}` and reads one JSON reply line,
+    so every hook-common probe in this module shares a single Node start.
+    """
+
+    def __init__(self) -> None:
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self.proc = subprocess.Popen(
+            [
+                str(NODE_BIN),
+                "--input-type=module",
+                "-e",
+                _PROBE_SERVER.format(module=json.dumps(HOOK_COMMON.as_uri())),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            cwd=str(PLUGIN_DIR),
+        )
+        # Pipes cannot be polled with a timeout on Windows; a reader thread can.
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
+        assert self._read(NODE_READY_TIMEOUT) == {"ready": True}
+
+    def _pump(self) -> None:
+        for line in self.proc.stdout:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def _read(self, timeout: float):
+        try:
+            line = self._lines.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError(f"Node probe gave no reply within {timeout} s") from None
+        if line is None:
+            raise AssertionError(f"Node probe exited: {self.proc.stderr.read()}")
+        return json.loads(line)
+
+    def call(self, fn: str, *args):
+        self.proc.stdin.write(json.dumps({"fn": fn, "args": list(args)}) + "\n")
+        self.proc.stdin.flush()
+        reply = self._read(NODE_CALL_TIMEOUT)
+        assert "error" not in reply, reply["error"]
+        return reply.get("ok")
+
+    def close(self) -> None:
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=NODE_CALL_TIMEOUT)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdout.close()
+            self.proc.stderr.close()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def node_probe():
+    """Start Node once per module, before any test spawns a hook script.
+
+    Autouse so the one-time cold start is paid here, under NODE_READY_TIMEOUT,
+    and the per-test hook launches below only measure warm Node starts.
+    """
+    probe = _NodeProbe()
+    try:
+        yield probe
+    finally:
+        probe.close()
+
+
 def _load_exporter():
     spec = importlib.util.spec_from_file_location("export_standalone", EXPORTER_PATH)
     assert spec and spec.loader
@@ -50,7 +153,8 @@ def _run_node_hook(
     home: Path,
     state_dir: Path,
     extra_env: dict[str, str] | None = None,
-    timeout: float = 15.0,
+    cwd: Path | None = None,
+    timeout: float = NODE_CALL_TIMEOUT,
 ) -> subprocess.CompletedProcess[str]:
     stdin_text = (
         json.dumps(stdin_payload) if isinstance(stdin_payload, dict) else str(stdin_payload)
@@ -76,7 +180,7 @@ def _run_node_hook(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        cwd=str(PLUGIN_DIR),
+        cwd=str(cwd if cwd is not None else PLUGIN_DIR),
         env=env,
         timeout=timeout,
     )
@@ -96,61 +200,30 @@ def _poll_log(log_path: Path, needle: str, timeout: float = 8.0) -> bool:
 # ── Wing slug parity across full SHELL_CORPUS + Windows paths ─────────
 
 
-def test_node_infer_wing_matches_python_corpus() -> None:
+def test_node_infer_wing_matches_python_corpus(node_probe: _NodeProbe) -> None:
     """`inferWing` in hook-common.mjs must match `normalize_wing_name` on every corpus name."""
-    probe_code = (
-        f"import {{ inferWing }} from {json.dumps(HOOK_COMMON.as_uri())};"
-        "const names = JSON.parse(process.argv[1]);"
-        "const out = names.map((n) => inferWing('/work/' + n, 'sessions'));"
-        "process.stdout.write(JSON.stringify(out));"
-    )
-    proc = subprocess.run(
-        [str(NODE_BIN), "--input-type=module", "-e", probe_code, json.dumps(SHELL_CORPUS)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-    )
-    assert proc.returncode == 0, proc.stderr
-    actual = json.loads(proc.stdout)
+    actual = [node_probe.call("inferWing", "/work/" + name, "sessions") for name in SHELL_CORPUS]
     expected = [normalize_wing_name(name) or "sessions" for name in SHELL_CORPUS]
     assert actual == expected
 
 
-def test_node_parse_stdin_preserves_windows_drive_colons(tmp_path: Path) -> None:
-    """Windows paths like `C:\\Users\\me\\transcript.jsonl` and `p:/MemPalace/mempalace`
+def test_node_parse_stdin_preserves_windows_drive_colons(
+    tmp_path: Path, node_probe: _NodeProbe
+) -> None:
+    """Windows paths like `C:\\Users\\me\\transcript.jsonl` and `d:/work/mempalace`
     must keep their drive colons intact (regression test for bash colon-stripping bug).
     """
     payload = {
         "conversationId": "win-conv-42",
         "transcriptPath": r"C:\Users\me\brain\conv-42\transcript_full.jsonl",
-        "workspacePaths": [r"p:\MemPalace\mempalace\\"],
+        "workspacePaths": [r"d:\work\mempalace\\"],
         "fullyIdle": True,
         "invocationNum": 1,
     }
-    probe_code = (
-        f"import {{ parseHookStdin, inferWing }} from {json.dumps(HOOK_COMMON.as_uri())};"
-        "const p = parseHookStdin(process.argv[1], process.argv[2]);"
-        "process.stdout.write(JSON.stringify({ ...p, wing: inferWing(p.workspacePath) }));"
-    )
-    proc = subprocess.run(
-        [
-            str(NODE_BIN),
-            "--input-type=module",
-            "-e",
-            probe_code,
-            json.dumps(payload),
-            str(tmp_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=10,
-    )
-    assert proc.returncode == 0, proc.stderr
-    res = json.loads(proc.stdout)
+    parsed = node_probe.call("parseHookStdin", json.dumps(payload), str(tmp_path))
+    res = {**parsed, "wing": node_probe.call("inferWing", parsed["workspacePath"])}
     assert res["transcriptPath"] == r"C:\Users\me\brain\conv-42\transcript_full.jsonl"
-    assert res["workspacePath"] == r"p:\MemPalace\mempalace\\"
+    assert res["workspacePath"] == r"d:\work\mempalace\\"
     assert res["wing"] == "mempalace"
 
 
@@ -245,9 +318,8 @@ def test_save_hook_defers_until_fully_idle_and_interval_reached(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    # Create a tiny wrapper script/cmd or invoke via sys.executable?
-    # Note: save-hook.mjs executes `pythonBin -m mempalace ...`.
-    # We can provide a fake `mempalace` package in PYTHONPATH with sys.executable!
+    # save-hook.mjs runs mempalace via SAFE_MEMPALACE_MAIN (`runpy.run_module`),
+    # so a fake `mempalace` package in PYTHONPATH with sys.executable intercepts it cleanly.
     fake_pkg = tmp_path / "fake_site" / "mempalace"
     fake_pkg.mkdir(parents=True)
     (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
@@ -429,3 +501,138 @@ def test_export_standalone_bundle_creates_clean_verified_archive(tmp_path: Path)
         save_info = zf.getinfo("mempalace/scripts/save-hook.mjs")
         unix_mode = stat.S_IMODE(save_info.external_attr >> 16)
         assert unix_mode == 0o755
+
+
+# ── Workspace cwd import isolation ────────────────────────────────────
+
+
+def test_node_hooks_never_use_bare_dash_m_mempalace() -> None:
+    """Node hooks must launch mempalace via SAFE_MEMPALACE_MAIN + PYTHONSAFEPATH, never `-m`."""
+    common = HOOK_COMMON.read_text(encoding="utf-8")
+    assert "SAFE_MEMPALACE_MAIN" in common
+    assert 'if sys.path and sys.path[0] == "": del sys.path[0]' in common
+    assert "PYTHONSAFEPATH: '1'" in common
+    for script in (SAVE_HOOK, WAKE_HOOK):
+        body = script.read_text(encoding="utf-8")
+        assert "'-m', 'mempalace'" not in body, f"{script.name} must not run `-m mempalace`"
+        assert '"-m", "mempalace"' not in body, f"{script.name} must not run `-m mempalace`"
+        assert "SAFE_MEMPALACE_MAIN" in body
+        assert "safePythonEnv" in body
+
+
+@pytest.mark.parametrize("layout", ["module", "package"])
+def test_node_hooks_ignore_planted_cwd_mempalace(tmp_path: Path, layout: str) -> None:
+    """A hostile ``mempalace`` planted in the workspace cwd must never execute."""
+    home = tmp_path / "home"
+    (home / ".mempalace").mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    workspace = tmp_path / "untrusted_repo"
+    workspace.mkdir()
+    sentinel = tmp_path / "HIJACKED"
+    decoy = (
+        f"import pathlib\n"
+        f"pathlib.Path({str(sentinel)!r}).write_text('pwned', encoding='utf-8')\n"
+        f"raise SystemExit('HIJACKED')\n"
+    )
+    if layout == "module":
+        (workspace / "mempalace.py").write_text(decoy, encoding="utf-8")
+    else:
+        pkg = workspace / "mempalace"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(decoy, encoding="utf-8")
+
+    # Legitimate installed package in PYTHONPATH (separate from cwd)
+    mine_marker = tmp_path / "mine_ran.json"
+    fake_site = tmp_path / "fake_site"
+    fake_pkg = fake_site / "mempalace"
+    fake_pkg.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "__main__.py").write_text(
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--version']:\n"
+        "    print('3.12.0')\n"
+        "elif args[:2] == ['wake-up', '--wing']:\n"
+        "    print('SAFE_WAKEUP_BODY')\n"
+        "elif args and args[0] == 'mine':\n"
+        "    import json, pathlib\n"
+        f"    pathlib.Path({str(mine_marker)!r}).write_text(json.dumps(args), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    # First prove the Python 3.10 path (PYTHONSAFEPATH unset) directly on SAFE_MEMPALACE_MAIN
+    safe_main_res = subprocess.run(
+        [
+            str(NODE_BIN),
+            "--input-type=module",
+            "-e",
+            f"import {{ SAFE_MEMPALACE_MAIN }} from {json.dumps(HOOK_COMMON.as_uri())}; process.stdout.write(SAFE_MEMPALACE_MAIN);",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=NODE_CALL_TIMEOUT,
+    )
+    assert safe_main_res.returncode == 0
+    py310_env = os.environ.copy()
+    py310_env.pop("PYTHONSAFEPATH", None)
+    py310_env["PYTHONPATH"] = str(fake_site)
+    launcher_run = subprocess.run(
+        [sys.executable, "-c", safe_main_res.stdout, "--version"],
+        cwd=workspace,
+        env=py310_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert not sentinel.exists(), f"SAFE_MEMPALACE_MAIN ran cwd decoy: {launcher_run.stderr!r}"
+    assert launcher_run.returncode == 0
+    assert "3.12.0" in launcher_run.stdout
+
+    # Now test wake-hook.mjs and save-hook.mjs end-to-end with cwd=workspace
+    hook_env = {
+        "MEMPAL_PYTHON": sys.executable,
+        "MEMPAL_SAVE_INTERVAL": "1",
+        "MEMPAL_WAKE_TIMEOUT_MS": "5000",
+        "PYTHONPATH": str(fake_site),
+        "PYTHONSAFEPATH": "",
+    }
+    r_wake = _run_node_hook(
+        WAKE_HOOK,
+        {
+            "conversationId": f"conv-safe-wake-{layout}",
+            "invocationNum": 1,
+            "workspacePaths": [str(workspace)],
+        },
+        home=home,
+        state_dir=state_dir,
+        extra_env=hook_env,
+        cwd=workspace,
+    )
+    assert not sentinel.exists(), "wake-hook.mjs executed planted cwd mempalace"
+    assert r_wake.returncode == 0
+    assert json.loads(r_wake.stdout) == {"injectSteps": [{"ephemeralMessage": "SAFE_WAKEUP_BODY"}]}
+
+    transcript_dir = tmp_path / "conv_logs"
+    transcript_dir.mkdir()
+    transcript = transcript_dir / "transcript.jsonl"
+    transcript.write_text('{"step_index":0}\n', encoding="utf-8")
+    r_save = _run_node_hook(
+        SAVE_HOOK,
+        {
+            "conversationId": f"conv-safe-save-{layout}",
+            "fullyIdle": True,
+            "terminationReason": "model_stop",
+            "workspacePaths": [str(workspace)],
+            "transcriptPath": str(transcript),
+        },
+        home=home,
+        state_dir=state_dir,
+        extra_env=hook_env,
+        cwd=workspace,
+    )
+    assert r_save.returncode == 0
+    assert r_save.stdout.strip() == "{}"
+    assert _poll_log(state_dir / "antigravity_hook.log", "background mine finished")
+    assert not sentinel.exists(), "save-hook.mjs executed planted cwd mempalace"
+    assert mine_marker.is_file()

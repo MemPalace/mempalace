@@ -92,10 +92,10 @@ mempal_log "preCompact" "$MEMPAL_CONV_ID" \
 # right before the irreversible compaction. The pending-save marker
 # below is the backstop: the next `stop` hook re-mines and nudges a
 # verbatim save regardless of whether this mine completed.
-if command -v mempalace >/dev/null 2>&1; then
+if [ -n "${MEMPAL_PYTHON:-}" ] || command -v mempalace >/dev/null 2>&1; then
     if mempal_is_valid_transcript "$MEMPAL_TRANSCRIPT" \
         && [ -f "$MEMPAL_TRANSCRIPT" ]; then
-        mempalace mine "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos \
+        mempal_cursor_mine "$(dirname "$MEMPAL_TRANSCRIPT")" --mode convos \
             >> "$MEMPAL_CURSOR_LOG" 2>&1 || \
             mempal_log "preCompact" "$MEMPAL_CONV_ID" \
                 "WARN: mempalace mine convos returned non-zero"
@@ -104,7 +104,7 @@ if command -v mempalace >/dev/null 2>&1; then
             "skipping invalid transcript path: $MEMPAL_TRANSCRIPT"
     fi
     if [ -n "$MEMPAL_DIR" ] && [ -d "$MEMPAL_DIR" ]; then
-        mempalace mine "$MEMPAL_DIR" --mode projects \
+        mempal_cursor_mine "$MEMPAL_DIR" --mode projects \
             >> "$MEMPAL_CURSOR_LOG" 2>&1 || \
             mempal_log "preCompact" "$MEMPAL_CONV_ID" \
                 "WARN: mempalace mine projects returned non-zero"
@@ -115,19 +115,26 @@ else
 fi
 
 # ── Drop the pending-save marker ──────────────────────────────────
-mempal_set_pending "$MEMPAL_CONV_ID" || \
+MEMPAL_NUDGE_QUEUED=false
+if mempal_set_pending "$MEMPAL_CONV_ID"; then
+    MEMPAL_NUDGE_QUEUED=true
+else
     mempal_log "preCompact" "$MEMPAL_CONV_ID" \
         "WARN: could not write pending-save marker"
+fi
 
-# Surface a short user-visible note that compaction is about to
-# happen and we've already captured the verbatim text. user_message
+# A blocked or skipped mine does not guarantee capture. user_message
 # is the only output field Cursor's preCompact accepts.
 "$MEMPAL_PYTHON_BIN" -c '
+import sys
+if sys.path and sys.path[0] == "": del sys.path[0]
 import json
 print(json.dumps({
     "user_message": (
-        "MemPalace: transcript snapshotted before compaction. "
-        "A diary nudge is queued for the next agent turn."
+        "MemPalace: compaction is starting. "
+        + ("A diary nudge is queued for the next agent turn."
+           if sys.argv[1] == "true"
+           else "The diary reminder could not be queued; save a diary manually if needed.")
     )
 }))
-'
+' "$MEMPAL_NUDGE_QUEUED"

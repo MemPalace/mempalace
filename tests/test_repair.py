@@ -3,7 +3,9 @@
 import errno
 import logging
 import os
+import shutil
 import sqlite3
+import stat
 import sys
 from contextlib import closing
 from unittest.mock import MagicMock, call, patch
@@ -2174,6 +2176,88 @@ def test_sqlite_integrity_errors_reports_unreadable_sqlite_file(tmp_path):
     assert "named pipe" not in errors[0]
 
 
+class _ReadOnlyQuickCheck:
+    """Connection stand-in whose ``PRAGMA quick_check`` hits SQLite's write refusal.
+
+    FTS5 validation can need a write on SQLite builds where the read-only probe
+    cannot give one; the refusal reads ``attempt to write a readonly database``
+    although nothing is wrong with the file (#2627).
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def execute(self, sql, *args):
+        if sql.strip().lower() == "pragma quick_check":
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        return self._real.execute(sql, *args)
+
+    def close(self):
+        self._real.close()
+
+
+def _force_read_only_quick_check_refusal(monkeypatch):
+    real_open = repair.open_palace_reader
+    monkeypatch.setattr(
+        repair,
+        "open_palace_reader",
+        lambda *a, **kw: _ReadOnlyQuickCheck(real_open(*a, **kw)),
+    )
+
+
+def test_sqlite_integrity_errors_retries_a_readonly_refusal_on_a_writable_connection(
+    tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn:
+        conn.execute("CREATE TABLE dummy(id INTEGER PRIMARY KEY)")
+        conn.commit()
+    _force_read_only_quick_check_refusal(monkeypatch)
+
+    assert repair.sqlite_integrity_errors(str(palace)) == []
+
+
+def test_sqlite_integrity_errors_does_not_call_a_readonly_refusal_corruption(tmp_path, monkeypatch):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with closing(sqlite3.connect(palace / "chroma.sqlite3")) as conn:
+        conn.execute("CREATE TABLE dummy(id INTEGER PRIMARY KEY)")
+        conn.commit()
+    _force_read_only_quick_check_refusal(monkeypatch)
+    real_open_writer = repair.open_palace_writer
+
+    def refusing_writer(*a, **kw):
+        conn = real_open_writer(*a, **kw)
+        return _ReadOnlyQuickCheck(conn)
+
+    monkeypatch.setattr(repair, "open_palace_writer", refusing_writer)
+
+    errors = repair.sqlite_integrity_errors(str(palace))
+
+    assert len(errors) == 1
+    assert "could not run" in errors[0]
+    assert "mode=rw" in errors[0]
+    assert f"SQLite {sqlite3.sqlite_version}" in errors[0]
+    assert "quick_check failed" not in errors[0]
+
+
+def test_print_sqlite_integrity_abort_does_not_recommend_recovery_when_the_probe_could_not_run(
+    tmp_path, capsys
+):
+    errors = [
+        f"quick_check could not run (mode=rw, SQLite {sqlite3.sqlite_version}): "
+        "attempt to write a readonly database"
+    ]
+
+    repair.print_sqlite_integrity_abort(str(tmp_path), errors)
+
+    out = capsys.readouterr().out
+    assert "corruption" not in out
+    assert ".recover" not in out
+    assert "could not run" in out
+
+
 def test_sqlite_integrity_status_reports_a_verdict_for_a_healthy_database(tmp_path):
     palace = tmp_path / "palace"
     palace.mkdir()
@@ -2953,6 +3037,36 @@ def test_rebuild_from_sqlite_in_place_archives_when_opted_in(tmp_path):
     assert rebuilt.count() == 15
 
 
+def test_rebuild_from_sqlite_in_place_releases_own_handles_before_archiving(tmp_path, monkeypatch):
+    """The archive rename must not race this process's own open Chroma
+    handles: a mine no longer closes them on its way out, and on
+    Windows an open chroma.sqlite3 makes renaming the palace fail."""
+    from mempalace.palace import _DEFAULT_BACKEND
+
+    palace = tmp_path / "palace"
+    _seed_palace(palace, "mempalace_drawers", [("d1", "body", {"wing": "w", "room": "r"})])
+    _DEFAULT_BACKEND.get_collection(str(palace), "mempalace_drawers").count()
+
+    events = []
+    real_close, real_rename = repair._close_chroma_handles, os.rename
+
+    def close(path, backend=None):
+        events.append(("close", os.path.abspath(path), backend))
+        return real_close(path, backend=backend)
+
+    def rename(src, dst):
+        events.append(("rename", os.path.abspath(src), None))
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(repair, "_close_chroma_handles", close)
+    monkeypatch.setattr(repair.os, "rename", rename)
+    counts = repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+    assert counts["mempalace_drawers"] == 1
+
+    archived = events.index(("rename", str(palace), None))
+    assert ("close", str(palace), _DEFAULT_BACKEND) in events[:archived]
+
+
 def _seed_palace_with_logstream_event(palace):
     from mempalace.logstream import Logstream
 
@@ -3025,6 +3139,25 @@ def test_preserve_logstream_and_replica_folds_open_wal_and_copies_replica(tmp_pa
     with closing(sqlite3.connect(str(dest / "logstream.sqlite3"))) as conn:
         assert conn.execute("SELECT v FROM t").fetchone() == ("only in the wal",)
     assert (dest / "replica.json").read_text(encoding="utf-8") == '{"replica_id": "rep-1"}'
+
+
+def test_rebuild_from_sqlite_in_place_keeps_peers(tmp_path):
+    """peers.json is the sync membership of this replica; a rebuild that keeps
+    the replica id and the logstream must keep it too."""
+    from mempalace.transport import load_peers
+
+    palace = tmp_path / "palace"
+    _seed_palace_with_logstream_event(palace)
+    (palace / "peers.json").write_text(
+        '{"peers": [{"name": "laptop", "url": "https://laptop.example", "token": "t"}]}',
+        encoding="utf-8",
+    )
+
+    repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+
+    assert load_peers(str(palace)) == [
+        {"name": "laptop", "url": "https://laptop.example", "token": "t"}
+    ]
 
 
 def test_preserve_logstream_and_replica_unreadable_fallback_and_symlink_skip(tmp_path):
@@ -4704,3 +4837,78 @@ def test_vacuum_and_rebuild_fts5_strict_check_reads_the_file_cold(tmp_path):
     assert damage, "the VACUUM never ran; the test proved nothing"
     assert "FTS5 integrity-check failed" in str(excinfo.value), str(excinfo.value)
     assert _fts5_check_errors(tmp_path) != [], "the palace really was left malformed"
+
+
+# ── journal + .mempalace/ carried into rebuilt palaces (#3053) ───────────────
+
+
+def _seed_palace_with_journal(palace):
+    rows = [(f"d{i}", f"body {i}", {"wing": "w", "room": "r"}) for i in range(3)]
+    _seed_palace(palace, "mempalace_drawers", rows)
+    journal = palace / "drawer_revisions.jsonl"
+    journal.write_text('{"drawer_id": "d0", "content": "prior text"}\n', encoding="utf-8")
+    journal.chmod(0o600)
+    (palace / ".mempalace").mkdir(exist_ok=True)
+    (palace / ".mempalace" / "origin.json").write_text('{"kind": "x"}', encoding="utf-8")
+    palace.chmod(0o755)
+    return journal
+
+
+def _assert_carried(palace):
+    journal = palace / "drawer_revisions.jsonl"
+    assert "prior text" in journal.read_text(encoding="utf-8")
+    assert (palace / ".mempalace" / "origin.json").read_text(encoding="utf-8") == '{"kind": "x"}'
+    if os.name != "nt":
+        assert stat.S_IMODE(palace.stat().st_mode) == 0o700
+        assert stat.S_IMODE((palace / ".mempalace").stat().st_mode) == 0o700
+        assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+
+
+def test_rebuild_from_sqlite_in_place_carries_journal_and_state_dir(tmp_path):
+    """--archive-existing in place (what ``repair rebuild-index`` runs)."""
+    palace = tmp_path / "palace"
+    _seed_palace_with_journal(palace)
+
+    repair.rebuild_from_sqlite(str(palace), str(palace), archive_existing_dest=True)
+
+    _assert_carried(palace)
+
+
+def test_rebuild_from_sqlite_source_carries_journal_and_state_dir(tmp_path):
+    """--source <palace> into a fresh dest dir."""
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    _seed_palace_with_journal(src)
+
+    repair.rebuild_from_sqlite(str(src), str(dest))
+
+    _assert_carried(dest)
+    assert (src / "drawer_revisions.jsonl").exists()
+
+
+def test_rebuild_from_sqlite_skips_symlinked_journal_and_state_dir(tmp_path):
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    _seed_palace(src, "mempalace_drawers", [("d0", "body", {"wing": "w", "room": "r"})])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("s", encoding="utf-8")
+    journal_link = src / "drawer_revisions.jsonl"
+    if not journal_link.exists() and not journal_link.is_symlink():
+        journal_link.symlink_to(outside / "secret")
+    state_dir = src / ".mempalace"
+    # Seeding writes through Chroma, which leaves write markers in a real
+    # state dir; swap it for the link so the skip is actually exercised.
+    if state_dir.is_dir() and not state_dir.is_symlink():
+        shutil.rmtree(state_dir)
+    if not state_dir.exists() and not state_dir.is_symlink():
+        state_dir.symlink_to(outside, target_is_directory=True)
+    assert state_dir.is_symlink()
+
+    repair.rebuild_from_sqlite(str(src), str(dest))
+
+    assert not (dest / "drawer_revisions.jsonl").exists()
+    # The rebuild's own writes may create a fresh state dir; nothing may be
+    # copied through the link.
+    assert not (dest / ".mempalace").is_symlink()
+    assert not (dest / ".mempalace" / "secret").exists()

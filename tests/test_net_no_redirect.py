@@ -41,6 +41,7 @@ class _Sink(BaseHTTPRequestHandler):
 class _Redirector(BaseHTTPRequestHandler):
     target = ""
     code = 302
+    post_bodies: list[bytes] = []
 
     def do_GET(self):
         self.send_response(self.code)
@@ -48,7 +49,13 @@ class _Redirector(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    do_POST = do_GET
+    def do_POST(self):
+        # Consume the request before closing the HTTP/1.0 connection. Unread
+        # request bytes can reset the connection before the client sees 3xx.
+        length = int(self.headers.get("Content-Length", "0"))
+        self.connection.settimeout(5)
+        self.post_bodies.append(self.rfile.read(length))
+        self.do_GET()
 
     def log_message(self, *_args):
         pass
@@ -74,6 +81,7 @@ def sink():
 def redirector(sink):
     _Redirector.target = sink
     _Redirector.code = 302
+    _Redirector.post_bodies = []
     server, url = _serve(_Redirector)
     yield url
     server.shutdown()
@@ -102,10 +110,37 @@ def test_net_urlopen_refuses_every_redirect(redirector, code):
     assert _Sink.seen == []
 
 
-def test_net_urlopen_refuses_a_redirected_post(redirector):
-    with pytest.raises(HTTPError):
-        _net.urlopen(_request(redirector), data=b'{"k": 1}', timeout=5)
+def _assert_post_redirect_refused(redirector, code):
+    _Redirector.code = code
+    body = b'{"k": 1}'
+    with pytest.raises(HTTPError) as caught:
+        _net.urlopen(_request(redirector), data=body, timeout=5)
+    try:
+        assert caught.value.code == code
+        assert "not followed" in str(caught.value.reason)
+        assert "/landed" in str(caught.value.reason)
+    finally:
+        caught.value.close()
+    assert _Redirector.post_bodies == [body]
     assert _Sink.seen == []
+
+
+def test_net_urlopen_refuses_a_redirected_post(redirector):
+    _assert_post_redirect_refused(redirector, 302)
+
+
+@pytest.mark.parametrize("code", [301, 303, 307, 308])
+def test_net_urlopen_refuses_other_post_redirects(redirector, code):
+    _assert_post_redirect_refused(redirector, code)
+
+
+def test_stdlib_post_redirect_reaches_sink_after_body_is_read(redirector):
+    body = b'{"k": 1}'
+    with urllib.request.urlopen(_request(redirector), data=body, timeout=5) as response:
+        assert response.status == 200
+        assert json.loads(response.read()) == {"ok": True}
+    assert _Redirector.post_bodies == [body]
+    assert _Sink.seen and _Sink.seen[0].get("Authorization") == "Bearer s3cret"
 
 
 def test_net_urlopen_serves_a_direct_reply(sink):

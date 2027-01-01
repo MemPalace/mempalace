@@ -5,10 +5,16 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _chroma_palace_helper import make_minimal_chroma_sqlite
 
 from mempalace.backends import LexicalHit, LexicalResult
 from mempalace.search_util import _cosine_scale_distance
-from mempalace.searcher import _finalize_candidate_hits, _vector_distance, search_memories
+from mempalace.searcher import (
+    _finalize_candidate_hits,
+    _vector_distance,
+    search,
+    search_memories,
+)
 
 _ANGLES = {"near": 0.5, "mid": 1.2, "far": 1.9}
 
@@ -193,3 +199,88 @@ def test_a_failed_lexical_fetch_is_reported_not_silent():
     assert error is None
     assert hits == []
     assert stats["candidate_strategy_fallback"] == "lexical_search_failed"
+
+
+# ── CLI ``mempalace search --max-distance`` ───────────────────────────
+
+
+@pytest.fixture
+def cli_palace(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    make_minimal_chroma_sqlite(palace)
+    return str(palace)
+
+
+def _cli_search(col, palace, **kwargs):
+    with patch("mempalace.searcher.get_collection", return_value=col):
+        return search("document", palace, n_results=5, **kwargs)
+
+
+def test_cli_search_shows_distant_hits_without_a_cutoff(cli_palace, capsys):
+    _cli_search(_vector_col("cosine", [0.2, 1.7]), cli_palace)
+
+    out = capsys.readouterr().out
+    assert "doc0.md" in out
+    assert "doc1.md" in out
+    assert "Max distance" not in out
+
+
+def test_cli_search_cutoff_drops_weak_hits_and_says_how_many(cli_palace, capsys):
+    _cli_search(_vector_col("cosine", [0.2, 1.7]), cli_palace, max_distance=1.0)
+
+    out = capsys.readouterr().out
+    assert "doc0.md" in out
+    assert "doc1.md" not in out
+    assert "Max distance: 1.0 (1 weaker match(es) dropped)" in out
+
+
+def test_cli_search_cutoff_can_return_nothing(cli_palace, capsys):
+    result = _cli_search(_vector_col("cosine", [1.5, 1.7]), cli_palace, max_distance=0.5)
+
+    out = capsys.readouterr().out
+    assert result is None
+    assert "No results within --max-distance 0.5" in out
+    assert "2 weaker match(es) dropped" in out
+    assert "doc0.md" not in out
+
+
+def test_cli_search_cutoff_reads_on_the_cosine_scale(cli_palace, capsys):
+    # l2 distance 1.0 between unit vectors is cosine distance 0.5.
+    _cli_search(_vector_col("l2", [1.0, 3.0]), cli_palace, max_distance=0.6)
+
+    out = capsys.readouterr().out
+    assert "doc0.md" in out
+    assert "doc1.md" not in out
+
+
+def test_cli_search_weak_hit_does_not_take_a_result_slot(cli_palace, capsys):
+    # A BM25-strong but vector-distant drawer would rank first; the cutoff
+    # must remove it before the n_results cut, not after.
+    col = _vector_col("cosine", [0.3, 1.9])
+    col.query.return_value["documents"] = [["unrelated text", "document document document"]]
+    with patch("mempalace.searcher.get_collection", return_value=col):
+        search("document", cli_palace, n_results=1, max_distance=1.0)
+
+    out = capsys.readouterr().out
+    assert "doc0.md" in out
+    assert "doc1.md" not in out
+
+
+def test_cli_media_search_forwards_max_distance(cli_palace, capsys):
+    with patch("mempalace.searcher.search_memories", return_value={"results": []}) as mock_search:
+        search("document", cli_palace, include_media=True, max_distance=0.4)
+
+    assert mock_search.call_args.kwargs["max_distance"] == 0.4
+
+
+def test_cli_bm25_fallback_says_the_cutoff_is_ignored(cli_palace, capsys):
+    bm25_result = {"results": []}
+    with (
+        patch("mempalace.searcher.resolve_backend_name", return_value="chroma"),
+        patch("mempalace.searcher._hnsw_capacity_diverged", return_value=True),
+        patch("mempalace.searcher._bm25_only_via_sqlite", return_value=bm25_result),
+    ):
+        search("document", cli_palace, max_distance=0.4)
+
+    assert "--max-distance is ignored" in capsys.readouterr().out

@@ -102,8 +102,16 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
 
     hallway_calls = []
 
-    def fake_compute(wing, col=None, min_count=2, config=None):
-        hallway_calls.append({"wing": wing, "col": col, "min_count": min_count, "config": config})
+    def fake_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
+        hallway_calls.append(
+            {
+                "wing": wing,
+                "col": col,
+                "min_count": min_count,
+                "config": config,
+                "max_wing_drawers": max_wing_drawers,
+            }
+        )
         return []  # no hallways materialized — that's not what we're testing
 
     # Patch at the call site (mempalace.miner.compute_hallways_for_wing) so
@@ -142,11 +150,13 @@ def test_mine_computes_hallways_for_wing_post_mine(monkeypatch):
             "must pass the live collection so hallways can query drawers"
         )
         assert call["config"].palace_path == str(palace_path)
+        # A mine's recompute is capped by wing size (see test_hallways_auto_cap).
+        assert call["max_wing_drawers"] == call["config"].hallway_auto_max_wing_drawers
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
+def test_mine_hallway_failure_does_not_crash_mine(monkeypatch, capsys):
     """If compute_hallways_for_wing raises, the mine must still complete.
 
     Mirrors the try/except wrap around the existing tunnel-computation block
@@ -155,7 +165,9 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
     """
     from mempalace import miner as miner_mod
 
-    def angry_compute(wing, col=None, min_count=2, config=None):
+    # Takes every argument the miner passes, so the mine meets the simulated
+    # failure rather than a TypeError from a stale stub signature.
+    def angry_compute(wing, col=None, min_count=2, config=None, max_wing_drawers=None):
         raise RuntimeError("simulated hallway-compute explosion")
 
     monkeypatch.setattr(miner_mod, "compute_hallways_for_wing", angry_compute)
@@ -180,6 +192,10 @@ def test_mine_hallway_failure_does_not_crash_mine(monkeypatch):
         palace_path = project_root / "palace"
         # Must NOT raise — the failure has to be caught + logged but not propagated.
         mine(str(project_root), str(palace_path))
+
+        # The mine reported the simulated failure itself.
+        err = capsys.readouterr().err
+        assert "hallway computation skipped — simulated hallway-compute explosion" in err
 
         # Drawer-write side of the mine still committed.
         client = chromadb.PersistentClient(path=str(palace_path))
@@ -282,6 +298,146 @@ def test_mine_entity_tunnel_failure_does_not_crash_mine(monkeypatch):
         assert col.count() > 0
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class TestMinerEntityTunnelsToggle:
+    """The ``entity_tunnels`` knob gates automatic derivation in the miner
+    only (regression for #2950).
+
+    Setup mirrors ``tests/test_palace_graph_tunnels.py``: tunnel storage is
+    redirected to a scratch file, the collection lookup is neutralised, and
+    the hallway store is stubbed with two wings sharing three entities —
+    the shape the real ``entity_strength_records()`` returns.
+    """
+
+    def _use_tmp_tunnel_file(self, monkeypatch, tmp_path):
+        """Redirect tunnel storage to a scratch file; neutralise the
+        collection lookup so endpoint validation takes the allow branch.
+        Mirrors the helper in ``tests/test_palace_graph_tunnels.py``."""
+        import mempalace.palace_graph as palace_graph
+
+        tunnel_file = tmp_path / "tunnels.json"
+        monkeypatch.setattr(palace_graph, "_get_tunnel_file", lambda *a, **kw: str(tunnel_file))
+        monkeypatch.setattr(
+            palace_graph,
+            "_legacy_tunnel_file",
+            lambda: str(tmp_path / "legacy-tunnels.json"),
+        )
+        monkeypatch.setattr(palace_graph, "_get_collection", lambda *a, **kw: None)
+        return tunnel_file
+
+    def _stub_shared_entities(self, monkeypatch):
+        """Two wings sharing three entities; returns a list recording each
+        call so tests can prove the hallway store was (not) read."""
+        from mempalace import hallways as hallways_mod
+
+        calls = []
+        records = [
+            {"wing": wing, "entity_a": name, "co_occurrence_count": 3}
+            for name in ("Ben", "Aya", "Igor")
+            for wing in ("wing_a", "wing_b")
+        ]
+
+        def fake_records(config=None):
+            calls.append(config)
+            return list(records)
+
+        monkeypatch.setattr(hallways_mod, "entity_strength_records", fake_records)
+        return calls
+
+    def _config(self, tmp_path, monkeypatch, value):
+        """A MempalaceConfig reading ``entity_tunnels`` from a scratch
+        config.json, with the env override cleared."""
+        import json
+
+        from mempalace.config import MempalaceConfig
+
+        monkeypatch.delenv("MEMPALACE_ENTITY_TUNNELS", raising=False)
+        cfgdir = tmp_path / "cfg"
+        cfgdir.mkdir(exist_ok=True)
+        (cfgdir / "config.json").write_text(json.dumps({"entity_tunnels": value}), encoding="utf-8")
+        return MempalaceConfig(config_dir=cfgdir)
+
+    def test_disabled_returns_zero_without_reading_hallways(self, tmp_path, monkeypatch):
+        """Disabled: no hallway scan runs, nothing is derived, nothing is
+        written — the gate sits before the scan, not after it."""
+        import mempalace.palace_graph as palace_graph
+        from mempalace.miner import _compute_entity_tunnels_for_wing
+
+        self._use_tmp_tunnel_file(monkeypatch, tmp_path)
+        calls = self._stub_shared_entities(monkeypatch)
+        cfg = self._config(tmp_path, monkeypatch, False)
+
+        assert _compute_entity_tunnels_for_wing("wing_a", config=cfg) == 0
+        assert calls == []
+        assert palace_graph.list_tunnels() == []
+
+    def test_enabled_creates_three_tunnels_for_three_shared_entities(self, tmp_path, monkeypatch):
+        """Enabled (default): two wings sharing three entities produce
+        exactly three ``kind="entity"`` tunnels — the #2950 repro."""
+        import mempalace.palace_graph as palace_graph
+        from mempalace.miner import _compute_entity_tunnels_for_wing
+
+        self._use_tmp_tunnel_file(monkeypatch, tmp_path)
+        self._stub_shared_entities(monkeypatch)
+        cfg = self._config(tmp_path, monkeypatch, True)
+
+        assert _compute_entity_tunnels_for_wing("wing_a", config=cfg) == 3
+        stored = palace_graph.list_tunnels()
+        entity = [t for t in stored if t.get("kind") == "entity"]
+        assert len(entity) == 3
+        assert {t["source"]["room"] for t in entity} == {
+            "entity:Ben",
+            "entity:Aya",
+            "entity:Igor",
+        }
+
+    def test_disabled_leaves_existing_tunnels_untouched(self, tmp_path, monkeypatch):
+        """Disabling stops NEW tunnels only: previously derived tunnels stay
+        readable, and a recompute while disabled adds nothing. No implicit
+        prune — and ``tunnels prune --yes`` would only remove generic,
+        dangling or duplicate tunnels anyway."""
+        import mempalace.palace_graph as palace_graph
+        from mempalace.miner import _compute_entity_tunnels_for_wing
+
+        self._use_tmp_tunnel_file(monkeypatch, tmp_path)
+        self._stub_shared_entities(monkeypatch)
+
+        enabled = self._config(tmp_path, monkeypatch, True)
+        assert _compute_entity_tunnels_for_wing("wing_a", config=enabled) == 3
+        assert len(palace_graph.list_tunnels()) == 3
+
+        disabled = self._config(tmp_path, monkeypatch, False)
+        assert _compute_entity_tunnels_for_wing("wing_a", config=disabled) == 0
+        assert _compute_entity_tunnels_for_wing("wing_a", config=disabled) == 0
+        assert len(palace_graph.list_tunnels()) == 3
+
+    def test_explicit_entity_tunnels_for_wing_ignores_miner_toggle(self, tmp_path, monkeypatch):
+        """The gate is miner-only: explicit ``palace_graph.
+        entity_tunnels_for_wing`` still derives tunnels when the miner knob
+        is off, and so does ``tunnels_tool.apply_proposal`` — the actual
+        ``tunnels propose --yes`` path, which never reads the setting."""
+        import mempalace.palace_graph as palace_graph
+        from mempalace.tunnels_tool import apply_proposal
+
+        self._use_tmp_tunnel_file(monkeypatch, tmp_path)
+        cfg = self._config(tmp_path, monkeypatch, False)
+        records = [
+            {"wing": wing, "entity_a": name, "co_occurrence_count": 3}
+            for name in ("Ben", "Aya", "Igor")
+            for wing in ("wing_a", "wing_b")
+        ]
+
+        created = palace_graph.entity_tunnels_for_wing("wing_a", records, config=cfg)
+        assert len(created) == 3
+
+        plan = {
+            "tunnels": [
+                {"entity": "Zed", "wing_a": "wing_a", "wing_b": "wing_b"},
+            ]
+        }
+        assert apply_proposal(plan, config=cfg) == 1
+        assert any(t["source"]["room"] == "entity:Zed" for t in palace_graph.list_tunnels())
 
 
 def test_load_config_uses_defaults_when_yaml_missing():
@@ -2003,8 +2159,12 @@ def test_process_file_reports_a_failed_stale_drawer_purge(tmp_path, monkeypatch)
             self.update_called = False
 
         def get(self, where=None, offset=0, **kwargs):
+            # One stale drawer the project miner filed earlier for this path.
+            old = {"source_file": str(source), "normalize_version": 1, "chunk_total": 1}
             if where and not offset:
-                return {"ids": ["old"], "metadatas": [{"source_file": where["source_file"]}]}
+                return {"ids": ["old"], "metadatas": [old]}
+            if kwargs.get("ids") == ["old"]:
+                return {"ids": ["old"], "documents": ["old text"], "metadatas": [old]}
             return {"ids": [], "metadatas": []}
 
         def delete(self, *args, **kwargs):
@@ -2785,6 +2945,64 @@ def test_mine_summary_separates_chunk_cap_skips(tmp_path, monkeypatch, capsys):
     assert "Files skipped (already filed or other): 1" in out
     assert "Files skipped (chunk cap" in out
     assert "--max-chunks-per-file" in out
+
+
+def test_process_file_tags_too_short_content(tmp_path):
+    """A file below ``min_chunk_size`` returns the ``"too_short"`` tag so the
+    mine summary can name it."""
+    from unittest.mock import MagicMock
+
+    from mempalace import miner
+
+    source = tmp_path / "tiny.txt"
+    source.write_text("one short line", encoding="utf-8")
+    col = MagicMock()
+    col.get.return_value = {"ids": []}
+
+    drawers, _room, skip_reason = miner.process_file(
+        source,
+        tmp_path,
+        col,
+        "wing",
+        [{"name": "general", "description": "General"}],
+        "agent",
+        True,
+        min_chunk_size=50,
+    )
+
+    assert drawers == 0
+    assert skip_reason == "too_short"
+
+
+def test_mine_summary_names_too_short_files_and_the_minimum(tmp_path, monkeypatch, capsys):
+    """Files too short to file are listed by name with the minimum size,
+    not folded into the residual skip count."""
+    from unittest.mock import patch
+
+    from mempalace import miner
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    _make_minable_project(project_root, n_files=3)
+    palace_path = project_root / "palace"
+    monkeypatch.setattr(miner, "_TOO_SHORT_NAMES_SHOWN", 1)
+
+    seq = iter([(5, "general", None), (0, "general", "too_short"), (0, "general", "too_short")])
+
+    def fake_process_file(*args, **kwargs):
+        return next(seq)
+
+    with patch("mempalace.miner.process_file", side_effect=fake_process_file):
+        mine(str(project_root), str(palace_path))
+
+    out = capsys.readouterr().out
+    assert "Files skipped (already filed or other): 0" in out
+    assert "Files skipped (under 50 chars, the minimum to file): 2" in out
+    assert "min_chunk_size" in out
+    listed = [line for line in out.splitlines() if line.startswith("    - ")]
+    assert len(listed) == 1
+    assert listed[0].strip().removeprefix("- ").endswith(".py")
+    assert "... and 1 more" in out
 
 
 def test_mine_summary_omits_chunk_cap_line_when_zero(tmp_path, monkeypatch, capsys):
@@ -4006,9 +4224,13 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
 
     fast = {name for name, path in paths.items() if _prefetched_as_mined(path, mined_mtimes)}
     per_file = {
-        name for name, path in paths.items() if file_already_mined(col, path, check_mtime=True)
+        name
+        for name, path in paths.items()
+        if file_already_mined(col, path, check_mtime=True, owner="project")
     }
-    assert fast == {"complete", "legacy", "sentinel", "two_groups", "drift"}
+    # The convo miner's registry row ("sentinel") does not prove the project
+    # miner indexed the file.
+    assert fast == {"complete", "legacy", "two_groups", "drift"}
     assert per_file == fast
 
     # Sources outside this mine's file list are not tracked.
@@ -4018,6 +4240,71 @@ def test_prefetch_complete_mtimes_never_skips_a_file_the_per_file_check_would_mi
     os.utime(paths["complete"], (0, os.path.getmtime(paths["complete"]) + 5))
     assert not _prefetched_as_mined(paths["complete"], mined_mtimes)
     assert file_already_mined(col, paths["complete"], check_mtime=True) is False
+
+
+def test_prefetch_complete_mtimes_scopes_qdrant_metadata_scan(monkeypatch):
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+
+    assert prefetch_complete_mtimes(col, ["/p/a", "/p/b"]) == {}
+    assert captured["equals"] == {"source_file": {"/p/a", "/p/b"}}
+
+
+def test_prefetch_complete_mtimes_caps_the_qdrant_scope(monkeypatch):
+    # Past the cap the mine covers so much of the palace that one unscoped
+    # scan beats a scroll per match.any batch.
+    import mempalace.palace as palace_pkg
+    from mempalace.backends.qdrant import QdrantCollection
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = []
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured.append(equals)
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    col = object.__new__(QdrantCollection)
+    cap = palace_pkg._QDRANT_SCOPE_MAX_FILES
+    assert cap <= 50000
+
+    at_cap = [f"/p/f{i}" for i in range(cap)]
+    assert prefetch_complete_mtimes(col, at_cap) == {}
+    assert captured[-1] == {"source_file": set(at_cap)}
+
+    assert prefetch_complete_mtimes(col, at_cap + ["/p/one-more"]) == {}
+    assert captured[-1] is None
+
+
+def test_prefetch_complete_mtimes_does_not_load_the_qdrant_backend(monkeypatch):
+    # A palace on another backend never imports backends.qdrant for the
+    # prefetch: a None entry makes any such import raise ImportError.
+    import sys
+
+    import mempalace.palace as palace_pkg
+    from mempalace.palace import prefetch_complete_mtimes
+
+    captured = {}
+
+    def fake_fast(collection, keys, require_key=None, equals=None):
+        captured["equals"] = equals
+        return iter(())
+
+    monkeypatch.setattr(palace_pkg, "_fast_collection_metadata", fake_fast)
+    monkeypatch.setitem(sys.modules, "mempalace.backends.qdrant", None)
+
+    assert prefetch_complete_mtimes(object(), ["/p/a"]) == {}
+    assert captured["equals"] is None
 
 
 def test_prefetch_complete_mtimes_gives_up_without_a_complete_sqlite_scan(tmp_path, monkeypatch):
@@ -4199,3 +4486,206 @@ def test_file_already_mined_answers_the_same_in_any_row_order(totals):
     # An untracked row next to one whose total cannot be compared proves nothing.
     col = _RowsCollection(_exchange_rows("s.jsonl", *totals))
     assert file_already_mined(col, "s.jsonl", extract_mode="exchange") is False
+
+
+class _Killed(BaseException):
+    """Stands in for the process dying: nothing in the mine catches it."""
+
+
+def test_mine_killed_before_its_closets_rebuilds_them_on_the_next_run(tmp_path, monkeypatch):
+    """A mine killed after a file's drawers are written but before its closet
+    exists must leave the file unfinished, so the next mine builds the closet
+    instead of skipping a file it thinks is done."""
+    import mempalace.miner as miner_mod
+    from mempalace.palace import get_closets_collection, get_collection
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    write_file(
+        project / "notes.md",
+        "# Field notes\n\n" + "The heron waited by the reed bed until the tide turned.\n" * 20,
+    )
+    with open(project / "mempalace.yaml", "w") as f:
+        yaml.dump({"wing": "proj", "rooms": [{"name": "general", "description": "All"}]}, f)
+    palace = str(tmp_path / "palace")
+
+    def killed(*_args):
+        raise _Killed()
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(miner_mod, "purge_file_closets", killed)
+        with pytest.raises(_Killed):
+            mine(str(project), palace)
+        original = get_collection(palace).get(include=["documents"])
+        assert original.ids, "the drawers were written before the kill"
+
+    mine(str(project), palace)
+    after = get_collection(palace).get(include=["documents"])
+    assert sorted(after.ids) == sorted(original.ids)
+    assert get_closets_collection(palace).count() > 0
+
+
+def test_scan_project_mines_content_dirs_named_env_or_venv(tmp_path):
+    # #3163: env/<stage>/ is a common Terraform/Ansible layout and venv/ can be
+    # an ordinary folder. Without a pyvenv.cfg or conda-meta/ they are content.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    write_file(project_root / "env" / "prod" / "README.md", "# prod stage\n" * 20)
+    write_file(project_root / "venv" / "scripts" / "deploy.sh", "echo deploy\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "env/prod/README.md",
+        "venv/scripts/deploy.sh",
+    ]
+
+
+def test_scan_project_skips_python_environments_by_content(tmp_path):
+    # #3163: a virtualenv (PEP 405 pyvenv.cfg) or conda env (conda-meta/) is
+    # skipped whatever its name, including the default env/venv names.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", ".venv", "env2", ".env-py312"):
+        write_file(project_root / name / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(project_root / name / "bin" / "python", "synthetic interpreter\n")
+        (project_root / name / "lib" / "python3.12" / "site-packages").mkdir(
+            parents=True, exist_ok=True
+        )
+        write_file(project_root / name / "lib" / "site.py", "print('site')\n" * 20)
+    write_file(project_root / "condaenv" / "conda-meta" / "history", "==> init <==\n")
+    write_file(project_root / "condaenv" / "lib" / "site.py", "print('site')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_skips_legacy_virtualenvs_without_pyvenv_cfg(tmp_path):
+    # virtualenv < 20 wrote no pyvenv.cfg. Its POSIX (bin/activate +
+    # lib/pythonX.Y/site-packages) and Windows (Scripts/activate +
+    # Lib/site-packages) layouts are still environments, whatever the name.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    for name in ("env", "venv", "py27env"):
+        write_file(project_root / name / "bin" / "activate", "# activate\n")
+        write_file(
+            project_root / name / "lib" / "python2.7" / "site-packages" / "six.py",
+            "print('six')\n" * 20,
+        )
+    write_file(project_root / "winenv" / "Scripts" / "activate", "# activate\n")
+    write_file(
+        project_root / "winenv" / "Lib" / "site-packages" / "six.py",
+        "print('six')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_mines_half_of_a_legacy_virtualenv_layout(tmp_path):
+    # An activate script alone, or a vendored site-packages alone, is project
+    # content: only both together mark a legacy virtualenv.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "env" / "bin" / "activate", "# activate\n")
+    write_file(project_root / "env" / "bin" / "deploy.sh", "echo stage\n" * 20)
+    write_file(
+        project_root / "vendor" / "lib" / "python3.12" / "site-packages" / "patched.py",
+        "print('patched')\n" * 20,
+    )
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "env/bin/deploy.sh",
+        "vendor/lib/python3.12/site-packages/patched.py",
+    ]
+
+
+def test_scan_project_mines_a_folder_holding_an_in_place_virtualenv(tmp_path):
+    # ``virtualenv .`` (old tutorials) or ``python -m venv .`` run inside a
+    # source folder puts the environment next to the user's own files. Only
+    # the environment's internals are pruned; app.py and models.py still mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    legacy = project_root / "backend"
+    write_file(legacy / "bin" / "activate", "# activate\n")
+    write_file(legacy / "lib" / "python2.7" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(legacy / "include" / "python2.7" / "Python.h", "/* h */\n" * 20)
+    write_file(legacy / "app.py", "print('app')\n" * 20)
+    write_file(legacy / "models.py", "print('models')\n" * 20)
+    modern = project_root / "service"
+    write_file(modern / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(modern / "bin" / "python", "synthetic interpreter\n")
+    write_file(modern / "lib" / "python3.12" / "site-packages" / "six.py", "print('six')\n" * 20)
+    write_file(modern / "Scripts" / "activate.ps1", "# activate\n" * 20)
+    write_file(modern / "server.py", "print('server')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == [
+        "README.md",
+        "backend/app.py",
+        "backend/models.py",
+        "service/server.py",
+    ]
+
+
+def test_scan_project_prunes_internals_when_the_project_root_is_a_virtualenv(tmp_path):
+    # The mine root itself can be the in-place environment; its own files mine
+    # and its site-packages does not.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(project_root / "bin" / "python", "synthetic interpreter\n")
+    write_file(project_root / "lib" / "python3.12" / "site-packages" / "six.py", "x = 1\n" * 20)
+    write_file(project_root / "bin" / "activate.sh", "# activate\n" * 20)
+    write_file(project_root / "app.py", "print('app')\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["app.py"]
+
+
+def test_scan_project_skips_dedicated_virtualenv_with_package_data(tmp_path):
+    # share/, etc/ and the uv/virtualenv marker files are written by the
+    # environment itself, so they do not make it look like a source folder.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    env = project_root / "tools-env"
+    write_file(env / "pyvenv.cfg", "home = /usr/bin\n")
+    write_file(env / "bin" / "python", "synthetic interpreter\n")
+    (env / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
+    write_file(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    write_file(env / ".gitignore", "*\n")
+    write_file(env / "share" / "jupyter" / "kernel.json", "{}\n" * 20)
+    write_file(env / "etc" / "jupyter" / "config.json", "{}\n" * 20)
+
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+def test_scan_project_survives_a_directory_it_cannot_inspect(tmp_path, monkeypatch):
+    # Path.is_file raises PermissionError (it only swallows ENOENT-like errors)
+    # for a file inside a folder the user cannot search. The environment probe
+    # must treat that as "not an environment" instead of aborting the scan.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "README.md", "# project\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.parent == locked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert scanned_files(project_root, respect_gitignore=False) == ["README.md"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_scan_project_skips_an_unreadable_directory(tmp_path):
+    # A mode-000 folder (another user's docker volume, lost+found) is walked
+    # past, as os.walk always did, instead of failing the whole mine.
+    project_root = tmp_path.resolve()
+    write_file(project_root / "a.md", "# readable\n" * 20)
+    locked = project_root / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        files = scanned_files(project_root, respect_gitignore=False)
+    finally:
+        locked.chmod(0o700)
+    assert files == ["a.md"]

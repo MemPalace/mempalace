@@ -16,9 +16,13 @@ import os
 import re
 from collections import defaultdict
 from datetime import datetime
+from unicodedata import normalize
+from urllib.parse import quote
 
 from .metadata_types import is_bookkeeping
 from .palace import get_collection
+
+_INDEX_NAME = "index.md"
 
 
 def _safe_path_component(name: str) -> str:
@@ -26,6 +30,18 @@ def _safe_path_component(name: str) -> str:
     name = re.sub(r'[/\\:*?"<>|]', "_", name)
     name = name.strip(". ")
     return name or "unknown"
+
+
+def _claim_export_name(name: str, used: set[str], *, extension: str = "") -> str:
+    """Allocate a name that stays distinct on case-insensitive filesystems."""
+    stem = _safe_path_component(name)
+    candidate = f"{stem}{extension}"
+    suffix = 2
+    while (key := normalize("NFC", candidate.casefold())) in used:
+        candidate = f"{stem}-{suffix}{extension}"
+        suffix += 1
+    used.add(key)
+    return candidate
 
 
 def _reject_symlink(path: str, label: str) -> None:
@@ -97,10 +113,11 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
     except (OSError, NotImplementedError):
         pass
 
-    # Track which room files have been opened (so we can append vs overwrite)
-    opened_rooms: set[tuple[str, str]] = set()
-    # Track which wing directories have been created and chmoded
-    created_wing_dirs: set[str] = set()
+    # Reuse the same assigned paths across every batch.
+    wing_dirs: dict[str, str] = {}
+    used_wing_names = {_INDEX_NAME}
+    room_names: dict[tuple[str, str], str] = {}
+    used_room_names: dict[str, set[str]] = defaultdict(set)
     # Track stats per wing: {wing: {room: count}}
     wing_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     total_drawers = 0
@@ -131,27 +148,30 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
 
         # Write/append each room file
         for wing, rooms in batch_grouped.items():
-            safe_wing = _safe_path_component(wing)
-            wing_dir = os.path.join(output_dir, safe_wing)
-            if wing_dir not in created_wing_dirs:
+            wing_dir = wing_dirs.get(wing)
+            if wing_dir is None:
+                safe_wing = _claim_export_name(wing, used_wing_names)
+                wing_dir = os.path.join(output_dir, safe_wing)
                 _reject_symlink(wing_dir, f"wing directory {safe_wing!r}")
                 os.makedirs(wing_dir, exist_ok=True)
                 try:
                     os.chmod(wing_dir, 0o700)
                 except (OSError, NotImplementedError):
                     pass
-                created_wing_dirs.add(wing_dir)
+                wing_dirs[wing] = wing_dir
 
             for room, drawers in rooms.items():
-                safe_room = _safe_path_component(room)
-                room_path = os.path.join(wing_dir, f"{safe_room}.md")
                 key = (wing, room)
-                is_new = key not in opened_rooms
+                file_name = room_names.get(key)
+                is_new = file_name is None
+                if file_name is None:
+                    file_name = _claim_export_name(room, used_room_names[wing], extension=".md")
+                    room_names[key] = file_name
+                room_path = os.path.join(wing_dir, file_name)
 
                 with _safe_open_for_write(room_path, "a" if not is_new else "w") as f:
                     if is_new:
                         f.write(f"# {wing} / {room}\n\n")
-                        opened_rooms.add(key)
 
                     for drawer in drawers:
                         source = drawer["source"] or "unknown"
@@ -194,10 +214,11 @@ def export_palace(palace_path: str, output_dir: str) -> dict:
         "|------|-------|---------|",
     ]
     for wing, room_count, drawer_count in index_rows:
-        index_lines.append(f"| [{wing}]({wing}/) | {room_count} | {drawer_count} |")
+        link = quote(os.path.basename(wing_dirs[wing]), safe="")
+        index_lines.append(f"| [{wing}]({link}/) | {room_count} | {drawer_count} |")
     index_lines.append("")
 
-    index_path = os.path.join(output_dir, "index.md")
+    index_path = os.path.join(output_dir, _INDEX_NAME)
     with _safe_open_for_write(index_path, "w") as f:
         f.write("\n".join(index_lines))
 

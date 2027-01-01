@@ -86,6 +86,32 @@ class TestReadTools:
         assert "hnsw_capacity" not in result
         assert result.get("vector_disabled") is not True
 
+    def test_status_reports_rust_fallback_without_warming_index(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        from mempalace import mcp_server
+        from mempalace.backends import get_backend, rust_exact
+
+        monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "rust_exact")
+        monkeypatch.setattr(rust_exact, "_NativeVectorIndex", None)
+        backend = get_backend("rust_exact")
+        col = backend.get_collection(palace_path, "mempalace_drawers", create=True)
+        col.add(ids=["d"], documents=["text"], embeddings=[[1, 0]])
+        _patch_mcp_server(monkeypatch, config, kg)
+        result = mcp_server.tool_status()
+        assert result["backend"] == "rust_exact"
+        assert result["exact_cache"] == {
+            "native_available": False,
+            "shared_matrices": 0,
+            "native_indexes": 0,
+            "numpy_matrices": 0,
+            "vector_bytes": 0,
+        }
+        col.query(query_embeddings=[[1, 0]])
+        cache = mcp_server.tool_status()["exact_cache"]
+        assert cache["numpy_matrices"] == 1
+        assert cache["vector_bytes"] == 8
+
     def test_read_only_sqlite_exact_real_read_does_not_mutate_storage(
         self, monkeypatch, config, palace_path, kg
     ):
@@ -632,8 +658,8 @@ with mine_palace_lock(sys.argv[1]):
         assert result["total"] == 1
         assert "keep me" in result["drawers"][0]["content_preview"]
 
-        scans = [s for s in statements if "FROM embeddings" in s and "ORDER BY e.id" in s]
-        assert scans, f"no listing scan observed in {statements}"
+        scans = [s for s in statements if "WITH page AS" in s and "FROM embeddings" in s]
+        assert scans, f"no listing page query observed in {statements}"
         # Initialization can also scan metadata without a wing filter. Locate
         # the filtered listing query, then verify that it excludes the entire
         # reserved namespace (which includes chroma:document).
@@ -1288,10 +1314,13 @@ def test_follow_tunnels_records_without_the_writer_lease(monkeypatch):
 
     captured = {}
 
-    def _fake_follow(wing, room, col=None, record=True):
+    def _fake_follow(wing, room, col=None, config=None, record=True):
         captured["record"] = record
+        captured["config"] = config
         return [{"tunnel_id": "t1"}]
 
+    selected_config = object()
+    monkeypatch.setattr(mcp_server, "_config", selected_config)
     monkeypatch.setattr(mcp_server, "follow_tunnels", _fake_follow)
     monkeypatch.setattr(mcp_server, "_get_collection", lambda create=False: object())
     monkeypatch.setattr(mcp_server, "_READ_ONLY", False)
@@ -1301,6 +1330,7 @@ def test_follow_tunnels_records_without_the_writer_lease(monkeypatch):
         monkeypatch.setattr(mcp_server, "_MCP_WRITER_READ_ONLY", peer_holds_lease)
         assert mcp_server.tool_follow_tunnels("wing_a", "room_a") == [{"tunnel_id": "t1"}]
         assert captured["record"] is True
+        assert captured["config"] is selected_config
 
     mcp_server.tool_follow_tunnels("wing_a", "room_a", record=False)
     assert captured["record"] is False
@@ -1308,3 +1338,44 @@ def test_follow_tunnels_records_without_the_writer_lease(monkeypatch):
     monkeypatch.setattr(mcp_server, "_READ_ONLY", True)
     mcp_server.tool_follow_tunnels("wing_a", "room_a", record=True)
     assert captured["record"] is False
+
+
+def test_follow_tunnels_accepts_entity_and_topic_room_names(monkeypatch):
+    """#3027: tunnel endpoints are stored verbatim by ``create_tunnel``.
+
+    Entity rooms are ``entity:<entity>`` and may carry paths or URLs, and topic
+    tunnels use ``topic:<name>``. Sanitizing the query room rejected the ``:``
+    (and ``/``) in those names, so no entity/topic tunnel could be followed
+    through MCP even though ``list_tunnels`` reported it.
+    """
+    from mempalace import mcp_server
+
+    captured = {}
+
+    def _fake_follow(wing, room, col=None, config=None, record=True):
+        captured["room"] = room
+        captured["config"] = config
+        return [{"tunnel_id": "t1"}]
+
+    selected_config = object()
+    monkeypatch.setattr(mcp_server, "_config", selected_config)
+    monkeypatch.setattr(mcp_server, "follow_tunnels", _fake_follow)
+    monkeypatch.setattr(mcp_server, "_get_collection", lambda create=False: object())
+    monkeypatch.setattr(mcp_server, "_READ_ONLY", True)
+
+    for room in (
+        "entity:pillow-heif",
+        "entity:src/main.zig",
+        "entity:https://github.com/org/repo.git",
+        "topic:Angular",
+    ):
+        assert mcp_server.tool_follow_tunnels("wing_a", room) == [{"tunnel_id": "t1"}]
+        assert captured["room"] == room
+        assert captured["config"] is selected_config
+
+    assert mcp_server.tool_follow_tunnels("wing_a", "   ") == {
+        "error": "room must be a non-empty string"
+    }
+    assert mcp_server.tool_follow_tunnels("wing_a", "room\ninjected") == {
+        "error": "room must not contain control characters"
+    }

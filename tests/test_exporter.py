@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import yaml
 
@@ -134,6 +135,64 @@ def test_export_empty_palace():
         assert stats == {"wings": 0, "rooms": 0, "drawers": 0}
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_export_keeps_distinct_rooms_with_colliding_paths(
+    collection, palace_path, tmp_path, monkeypatch
+):
+    rooms = ["Support", "support", "planning:notes", "planning_notes", "Support"]
+    drawer_ids = [f"drawer_export_{index}" for index in range(len(rooms))]
+    collection.add(
+        ids=drawer_ids,
+        documents=[f"Memory belonging to {room}" for room in rooms],
+        metadatas=[{"wing": "project", "room": room} for room in rooms],
+    )
+    get = collection.get
+
+    def get_small_page(*, limit, **kwargs):
+        return get(limit=min(2, limit), **kwargs)
+
+    monkeypatch.setattr(collection, "get", get_small_page)
+    monkeypatch.setattr("mempalace.exporter.get_collection", lambda _: collection)
+    output_dir = tmp_path / "export"
+
+    stats = export_palace(palace_path, str(output_dir))
+
+    assert stats == {"wings": 1, "rooms": 4, "drawers": 5}
+    files = list((output_dir / "project").glob("*.md"))
+    assert len({file.name.casefold() for file in files}) == 4
+    by_heading = {
+        content.splitlines()[0]: content
+        for file in files
+        if (content := file.read_text(encoding="utf-8"))
+    }
+    for room, drawer_id in zip(rooms, drawer_ids):
+        assert f"## {drawer_id}\n" in by_heading[f"# project / {room}"]
+
+
+def test_export_index_links_to_distinct_wing_directories(collection, palace_path, tmp_path):
+    wings = ["Project Notes", "project notes", "index.md"]
+    collection.add(
+        ids=[f"drawer_wing_{index}" for index in range(len(wings))],
+        documents=[f"Memory belonging to {wing}" for wing in wings],
+        metadatas=[{"wing": wing, "room": "general"} for wing in wings],
+    )
+    output_dir = tmp_path / "export"
+
+    stats = export_palace(palace_path, str(output_dir))
+
+    assert stats == {"wings": 3, "rooms": 3, "drawers": 3}
+    index = (output_dir / "index.md").read_text(encoding="utf-8")
+    destinations = set()
+    for wing in wings:
+        prefix = f"| [{wing}]("
+        entry = next(line for line in index.splitlines() if line.startswith(prefix))
+        target = entry.removeprefix(prefix).split(") |", 1)[0]
+        assert " " not in target
+        destinations.add(unquote(target).casefold())
+        room_file = output_dir / unquote(target) / "general.md"
+        assert room_file.read_text(encoding="utf-8").startswith(f"# {wing} / general\n")
+    assert len(destinations) == len(wings)
 
 
 def _try_symlink_or_skip(target: str, link: str):

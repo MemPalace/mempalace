@@ -42,6 +42,7 @@ import logging
 import os
 import re
 import sqlite3
+from array import array
 from collections import defaultdict
 from itertools import combinations
 from pathlib import Path
@@ -55,7 +56,7 @@ from .fsio import (
     refuse_unparsed as _refuse_unparsed,
 )
 from .metadata_types import is_bookkeeping
-from .timeutil import utc_now_iso
+from .timeutil import recency_key, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "compute_hallways_for_wing",
+    "WingTooLargeForHallways",
     "list_hallways",
     "delete_hallway",
 ]
@@ -199,7 +201,7 @@ def _connect(path: str, *, readonly: bool) -> sqlite3.Connection:
     return conn
 
 
-def _reader(config=None) -> Optional[sqlite3.Connection]:
+def _reader(config=None, *, strict: bool = False) -> Optional[sqlite3.Connection]:
     """A read-only connection to the store once it holds the records, else ``None``.
 
     ``None`` means no write has imported ``hallways.json`` yet, and the caller
@@ -223,6 +225,8 @@ def _reader(config=None) -> Optional[sqlite3.Connection]:
     except sqlite3.Error:
         if conn is not None:
             conn.close()
+        if strict:
+            raise
         logger.warning(
             "hallways: %s could not be read; reading %s", path, _get_hallway_file(config)
         )
@@ -232,6 +236,21 @@ def _reader(config=None) -> Optional[sqlite3.Connection]:
         conn.close()
         return None
     return conn
+
+
+def _has_hallway_input(config=None) -> bool:
+    """Whether JSON or an imported SQLite store holds this palace's input.
+
+    An empty database left by a failed import is not replacement input for
+    JSON that the strict reader quarantined.
+    """
+    if os.path.exists(_get_hallway_file(config)):
+        return True
+    conn = _reader(config)
+    if conn is None:
+        return False
+    conn.close()
+    return True
 
 
 def _import_json_once(conn: sqlite3.Connection, config=None) -> Optional[str]:
@@ -370,16 +389,31 @@ def _load_hallways_json(config=None) -> list[dict]:
     current_hallway_file = _get_hallway_file(config)
     if os.path.exists(current_hallway_file):
         try:
-            with open(current_hallway_file, encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            logger.debug("hallways: load failed, treating as empty", exc_info=True)
+            with open(current_hallway_file, "rb") as f:
+                raw = json.loads(f.read().decode("utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
+            # Decoder exception text can contain private record contents.
+            logger.warning(
+                "hallways: %s could not be read; treating as empty", current_hallway_file
+            )
             return []
-        if isinstance(raw, dict) and "hallways" in raw:
-            return raw.get("hallways") or []
-        if isinstance(raw, list):
-            return raw
-        return []
+        if isinstance(raw, dict) and isinstance(raw.get("hallways"), list):
+            records = raw["hallways"]
+        elif isinstance(raw, list):
+            records = raw
+        else:
+            logger.warning(
+                "hallways: %s is not a hallway document; reading as empty", current_hallway_file
+            )
+            return []
+        # Match the existing SQLite import: preserve partial dicts verbatim.
+        kept = [record for record in records if isinstance(record, dict)]
+        skipped = len(records) - len(kept)
+        if skipped:
+            logger.warning(
+                "hallways: skipped %d non-record entries in %s", skipped, current_hallway_file
+            )
+        return kept
 
     legacy = _legacy_hallway_file()
     if legacy != current_hallway_file and os.path.exists(legacy):
@@ -682,6 +716,12 @@ def _spelling_clusters(entities: list[str]) -> list[list[str]]:
     return clusters
 
 
+def _complete_hallway_identity(record) -> bool:
+    return isinstance(record, dict) and all(
+        isinstance(record.get(key), str) and record[key] for key in ("wing", "entity_a", "entity_b")
+    )
+
+
 def is_self_link(record) -> bool:
     """True when a hallway record joins two spellings of one entity."""
     if not isinstance(record, dict):
@@ -746,6 +786,18 @@ def _parse_entities(value) -> list[str]:
     return result
 
 
+def _hallway_label(entity_a: str, entity_b: str, count: int, rooms: list) -> str:
+    """Human-readable hallway label. Single source of truth so freshly-computed
+    and re-keyed/merged records format identically."""
+    room_summary = ", ".join(rooms[:3]) if rooms else "(no room tags)"
+    if len(rooms) > 3:
+        room_summary += f", +{len(rooms) - 3} more"
+    return (
+        f"{entity_a} \u2194 {entity_b} (co-occur in {count} drawers across "
+        f"{len(rooms) or 'no'} room{'s' if len(rooms) != 1 else ''}: {room_summary})"
+    )
+
+
 def _hallway_id(wing: str, entity_a: str, entity_b: str) -> str:
     """Deterministic id derived from wing + sorted entity pair.
 
@@ -784,11 +836,124 @@ def _wing_file_keys(metadatas) -> dict[str, str]:
     return mapping
 
 
+# Hallway records built and compared with the store per SQL round trip.
+_MATERIALIZE_BATCH = 500
+
 # Every drawer metadata key compute_hallways_for_wing reads.
 _HALLWAY_KEYS = ("wing", "room", "entities", "is_sentinel")
 
 
-def _wing_metadata_from_sqlite(col, wing: str) -> Optional[list]:
+_SHELL_SAFE = re.compile(r"[A-Za-z0-9_./:\\-]+")
+
+
+def _shell_word(value: str) -> str:
+    """``value`` as one shell word: as is when it is plain, else double-quoted."""
+    return value if _SHELL_SAFE.fullmatch(value) else '"' + value.replace('"', '\\"') + '"'
+
+
+def rebuild_command(wing: str, palace_path: Optional[str] = None) -> str:
+    """The CLI command that recomputes ``wing``'s hallways on demand.
+
+    ``palace_path`` adds ``--palace``, so the command rebuilds the palace
+    that was mined whatever the default palace of the shell that runs it.
+    """
+    palace = f"--palace {_shell_word(palace_path)} " if palace_path else ""
+    return f"mempalace {palace}hallways --rebuild --wing {_shell_word(wing)}"
+
+
+def _mined_palace(config) -> Optional[str]:
+    """The absolute path of the palace ``config`` (or the default config) names.
+
+    The rebuild command always carries it. Comparing it with "the default
+    palace" cannot work: the mining process's default is not the default of
+    the shell the command is later run from, because the MCP server's
+    ``--palace``, the daemon and the hub all set ``MEMPALACE_PALACE_PATH`` to
+    the palace they mine.
+    """
+    try:
+        if config is None:
+            from .config import MempalaceConfig
+
+            config = MempalaceConfig()
+        palace_path = getattr(config, "palace_path", None)
+    except Exception:
+        return None
+    if not palace_path:
+        return None
+    return os.path.abspath(os.path.expanduser(str(palace_path)))
+
+
+class WingTooLargeForHallways(Exception):
+    """A capped :func:`compute_hallways_for_wing` met a wing over its cap.
+
+    Raised before anything is written, so the wing's stored hallways are kept
+    as they were. Its message is the one line a mine prints for the skip: it
+    names the wing, the setting that moves the cap and the command that
+    recomputes the wing's hallways, so they never go stale silently.
+    """
+
+    def __init__(self, wing: str, max_drawers: int, palace_path: Optional[str] = None):
+        super().__init__(wing, max_drawers)
+        self.wing = wing
+        self.max_drawers = max_drawers
+        self.palace_path = palace_path
+
+    def __str__(self) -> str:
+        return (
+            f"Hallways not recomputed for wing {self.wing!r}: it has more than "
+            f"{self.max_drawers:,} drawers (cap: hallway_auto_max_wing_drawers in "
+            "config.json or MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS; 0 turns it off). "
+            "Its stored hallways are unchanged until you run: "
+            f"{rebuild_command(self.wing, self.palace_path)}"
+        )
+
+
+def _check_cap(metadatas: list, wing: str, max_drawers: Optional[int]) -> None:
+    if max_drawers and len(metadatas) > max_drawers:
+        raise WingTooLargeForHallways(wing, max_drawers)
+
+
+def _read_wing_capped(rows, wing: str, max_drawers: int) -> list:
+    """Count and collect the wing's drawers from one metadata stream.
+
+    ``rows`` is the wing-scoped stream of :data:`_HALLWAY_KEYS`, every drawer
+    of the wing, with entities or not. Each one counts toward the cap, as the
+    paged read counts them, so the same wing is capped the same way on every
+    backend; the first drawer past the cap raises
+    :class:`WingTooLargeForHallways` and nothing further is read. Only the
+    drawers holding ``entities`` are kept, as the uncapped read keeps them,
+    and a wing none of whose drawers holds any keeps its first drawer so the
+    caller still replaces the wing's old hallways with none.
+
+    One pass reads the wing once. A count pass ahead of the entities pass
+    read it twice, and on backends that cannot project one key in an index
+    (Qdrant scrolls each drawer's whole payload) that doubled the cost of
+    every recompute under the cap.
+    """
+    seen = 0
+    first = None
+    metadatas = []
+    try:
+        for m in rows:
+            if not (isinstance(m, dict) and m.get("wing") == wing):
+                continue
+            seen += 1
+            if seen > max_drawers:
+                raise WingTooLargeForHallways(wing, max_drawers)
+            if first is None:
+                first = m
+            if isinstance(m.get("entities"), str):
+                metadatas.append(m)
+    finally:
+        close = getattr(rows, "close", None)
+        if close is not None:
+            close()
+    if not metadatas and first is not None:
+        metadatas = [first]
+    return metadatas
+
+
+def _wing_metadata_from_sqlite(col, wing: str, max_drawers: Optional[int] = None) -> Optional[list]:
     """The wing's drawer metadata from Chroma's one-pass sqlite stream.
 
     Returns ``None`` when ``col`` has no such stream or reading it failed, and
@@ -804,16 +969,35 @@ def _wing_metadata_from_sqlite(col, wing: str) -> Optional[list]:
     hold any still has to replace its old hallways with none, so a second
     scoped read, stopped at its first row, tells it apart from a wing with no
     drawers at all.
+
+    With ``max_drawers``, the read is not narrowed to drawers holding
+    entities: every drawer of the wing is read once and counted, as the paged
+    read counts them, and a wing past the cap raises
+    :class:`WingTooLargeForHallways` at its first drawer past the cap (see
+    :func:`_read_wing_capped`).
     """
     from .backends.chroma_sqlite import MetadataRecoveryPending
     from .palace import _fast_collection_metadata
 
     scope = {"wing": wing}
     try:
+        if max_drawers:
+            rows = _fast_collection_metadata(col, _HALLWAY_KEYS, equals=scope)
+            if rows is None:
+                return None
+            return _read_wing_capped(rows, wing, max_drawers)
         rows = _fast_collection_metadata(col, _HALLWAY_KEYS, require_key="entities", equals=scope)
         if rows is None:
             return None
-        metadatas = [m for m in rows if isinstance(m, dict) and m.get("wing") == wing]
+        metadatas = []
+        try:
+            for m in rows:
+                if isinstance(m, dict) and m.get("wing") == wing:
+                    metadatas.append(m)
+        finally:
+            close = getattr(rows, "close", None)
+            if close is not None:
+                close()
         if not metadatas:
             probe = _fast_collection_metadata(col, _HALLWAY_KEYS, equals=scope)
             try:
@@ -822,6 +1006,8 @@ def _wing_metadata_from_sqlite(col, wing: str) -> Optional[list]:
                 probe.close()
             if isinstance(first, dict) and first.get("wing") == wing:
                 metadatas = [first]
+    except WingTooLargeForHallways:
+        raise
     except MetadataRecoveryPending:
         logger.debug("compute_hallways_for_wing: metadata recovery pending for %s", wing)
         return None
@@ -835,7 +1021,7 @@ def _wing_metadata_from_sqlite(col, wing: str) -> Optional[list]:
     return metadatas
 
 
-def _wing_metadata_paged(col, wing: str) -> list:
+def _wing_metadata_paged(col, wing: str, max_drawers: Optional[int] = None) -> list:
     """The wing's drawer metadata: scoped to the wing server-side AND paginated.
 
     An unbounded get(where={"wing": wing}) binds one SQL variable per matched
@@ -846,6 +1032,9 @@ def _wing_metadata_paged(col, wing: str) -> list:
     palace pegged the CPU for minutes. The client-side wing check
     stays as a guard for stores that ignore ``where``. The loop ends on a
     short page: count() counts every wing, so it cannot bound a scoped walk.
+    With ``max_drawers``, a page that takes the wing past the cap raises
+    :class:`WingTooLargeForHallways` and no further page is read. Every
+    drawer of the wing counts, with entities or not, as on the sqlite path.
     """
     metadatas: list = []
     batch_size = 5000
@@ -861,6 +1050,7 @@ def _wing_metadata_paged(col, wing: str) -> list:
         if not batch_metas:
             break
         metadatas.extend(m for m in batch_metas if isinstance(m, dict) and m.get("wing") == wing)
+        _check_cap(metadatas, wing, max_drawers)
         offset += len(batch_metas)
         if len(batch_metas) < batch_size:
             break
@@ -872,6 +1062,9 @@ def compute_hallways_for_wing(
     col=None,
     min_count: int | None = None,
     config=None,
+    max_wing_drawers: int | None = None,
+    *,
+    return_records: bool = True,
 ) -> list[dict]:
     """Compute entity-pair hallways for one wing.
 
@@ -918,6 +1111,24 @@ def compute_hallways_for_wing(
             hallway sidecar. Callers using an explicit palace path must pass
             the matching config so derived graph state cannot leak into the
             default palace.
+        max_wing_drawers: if a positive integer, stop reading once the wing
+            holds more than this many drawers (every drawer of the wing,
+            with entities or not, on every backend) and raise
+            :class:`WingTooLargeForHallways` without writing, so the wing's
+            stored hallways are kept. Pairs come from the whole wing, so the
+            cost of a recompute grows with the wing, not with what a mine just
+            filed; the mine callers pass
+            ``MempalaceConfig.hallway_auto_max_wing_drawers`` so a hook
+            filing one session into a very large wing stays cheap. ``None``
+            or ``0`` (the default) reads the whole wing, as
+            ``mempalace hallways --rebuild`` does.
+        return_records: ``False`` returns ``[]`` instead of the wing's
+            records, for callers that only want the store updated: a large
+            wing's records are several hundred MB once parsed.
+
+    Raises:
+        WingTooLargeForHallways: only when ``max_wing_drawers`` is set and
+            the wing exceeds it.
 
     Returns:
         List of hallway dicts created for this wing. Records for other
@@ -944,12 +1155,17 @@ def compute_hallways_for_wing(
         threshold = min_count
     min_count = max(1, int(threshold))
 
-    # 1. Query drawers for this wing. On Chroma, one linear pass over the
-    #    drawers holding entities; elsewhere, wing-scoped pages.
+    # 1. Query drawers for this wing: one wing-scoped pass where the backend
+    #    streams metadata (over the drawers holding entities when uncapped,
+    #    over every drawer, counted, when capped); elsewhere, wing-scoped pages.
+    cap = max(0, int(max_wing_drawers or 0)) or None
     try:
-        metadatas = _wing_metadata_from_sqlite(col, wing)
+        metadatas = _wing_metadata_from_sqlite(col, wing, cap)
         if metadatas is None:
-            metadatas = _wing_metadata_paged(col, wing)
+            metadatas = _wing_metadata_paged(col, wing, cap)
+    except WingTooLargeForHallways as exc:
+        exc.palace_path = _mined_palace(config)
+        raise
     except Exception:
         logger.warning(
             "compute_hallways_for_wing: collection fetch failed for %s", wing, exc_info=True
@@ -959,19 +1175,42 @@ def compute_hallways_for_wing(
     if not metadatas:
         return []
 
+    # This phase only consumes a materialized metadata snapshot: it is safe
+    # to serve queued Hub readers here without permitting another writer.
+    from .palace import mine_yield_readers_point
+
     # 2. Walk drawers, counting entity-pair co-occurrence + tracking rooms.
-    # pair_counts: {(entity_a, entity_b): count} — keys always sorted to
-    # canonicalize the (a, b) vs (b, a) symmetry.
     # Pairs are keyed by the file an entity names, resolved wing-wide by
     # ``_wing_file_keys``: the structural extractor records a file as both
     # path and basename and one drawer may say ``ChatStore.swift`` where the
     # next says ``ChatStore``, so the key is the canonical spelling of that
     # file and the record reads ``ChatStore ↔ RootView``.
-    pair_counts: dict[tuple[str, str], int] = defaultdict(int)
-    pair_rooms: dict[tuple[str, str], set[str]] = defaultdict(set)
+    # Each co-occurrence is one int64 code (pair, room) that numpy counts. A
+    # dict of tuple keys and room sets cost ~1.3 GB on a wing with 4M pairs;
+    # the codes cost 8 bytes per co-occurrence. Entities and rooms are
+    # numbered in name order, so code order is the sorted (entity_a,
+    # entity_b) order the records were always written in.
     file_keys = _wing_file_keys(metadatas)
+    names = sorted(set(file_keys.values()))
+    by_name = {name: i for i, name in enumerate(names)}
+    spelling_index = {spelling: by_name[canonical] for spelling, canonical in file_keys.items()}
+    del by_name
+    room_names = sorted(
+        {
+            meta["room"]
+            for meta in metadatas
+            if isinstance(meta, dict) and isinstance(meta.get("room"), str) and meta["room"].strip()
+        }
+    )
+    room_index = {room: i for i, room in enumerate(room_names)}
+    no_room = len(room_names)
+    stride = no_room + 1
+    width = len(names)
+    codes = array("q")  # an int64 overflow raises here rather than miscounting
 
-    for meta in metadatas:
+    for index, meta in enumerate(metadatas):
+        if index and index % 256 == 0:
+            mine_yield_readers_point()
         if not isinstance(meta, dict):
             continue
         # Sentinel drawers carry no real content — skip them.
@@ -985,131 +1224,188 @@ def compute_hallways_for_wing(
             # the raw names against the whole wing first: a drawer-local
             # canonical name such as Parser could hide its explicit Parser.c
             # when Parser is ambiguous with Parser.h elsewhere in the wing.
-            canonical = file_keys.get(spelling)
-            if canonical is None:
+            index = spelling_index.get(spelling)
+            if index is None:
                 continue  # an ambiguous name: it identifies no single file
-            if canonical not in entities:
-                entities.append(canonical)
+            # One entry per file, so the same entity under two spellings
+            # (``main.zig`` / ``src/main.zig``) never pairs with itself.
+            if index not in entities:
+                entities.append(index)
         if len(entities) < 2:
             # Need at least 2 entities for a pair to exist.
             continue
         room = meta.get("room")
-        room_str = room if isinstance(room, str) and room.strip() else None
+        room_code = room_index[room] if isinstance(room, str) and room.strip() else no_room
 
         # Each unordered pair of distinct entities in this drawer is one
         # co-occurrence. itertools.combinations already gives unordered
         # pairs without repetition.
         for a, b in combinations(entities, 2):
-            # Canonicalize order so (Aya, Lumi) and (Lumi, Aya) are the
-            # same key. Skip self-pairs, including the same entity under two
-            # spellings (``main.zig`` / ``src/main.zig``): the structural
-            # extractor records both the path and the basename, and a
-            # hallway between them is an entity paired with itself.
-            if a == b:
-                continue
-            key = tuple(sorted([a, b]))
-            pair_counts[key] += 1
-            if room_str:
-                pair_rooms[key].add(room_str)
+            low, high = (a, b) if a < b else (b, a)
+            codes.append((low * width + high) * stride + room_code)
+    metadatas = spelling_index = None
 
-    # No early return on an empty ``pair_counts``: the drawers were read, so
+    import numpy as np
+
+    # One row per (pair, room) seen, in code order; a pair's rows are adjacent.
+    if codes:
+        seen, seen_counts = np.unique(np.frombuffer(codes, dtype=np.int64), return_counts=True)
+    else:
+        seen = seen_counts = np.zeros(0, dtype=np.int64)
+    codes = None
+    pair_codes = seen // stride
+    room_codes = seen % stride
+    starts = np.flatnonzero(np.diff(pair_codes, prepend=-1))
+    ends = np.append(starts[1:], len(seen)).astype(np.int64)
+    totals = np.add.reduceat(seen_counts, starts) if len(starts) else seen_counts
+    keep = np.flatnonzero(totals >= min_count)
+
+    # No early return on an empty ``keep``: the drawers were read, so
     # "no pairs" is this wing's real answer and must replace its old records.
     # Returning here left every stale hallway of the wing in place after a
     # rebuild that correctly produced none.
 
-    # 3. Materialize hallway records for pairs above the threshold.
-    #    Read this wing's stored rows first so we can PRESERVE L7 dynamics
-    #    fields (strength, stability, last_activated, access_count) across
-    #    recomputes. Without this preservation, every mine wipes the
-    #    connection weights accumulated through use — defeating the
-    #    living-connection layer entirely. Only this wing's rows are read:
-    #    other wings' records are neither loaded nor rewritten.
+    # 3. Materialize hallway records for pairs above the threshold, in
+    #    batches, without loading the wing's stored records: a recompute
+    #    PRESERVES L7 dynamics fields (strength, stability, last_activated,
+    #    access_count) of the pair's stored record. Without this
+    #    preservation, every mine wipes the connection weights accumulated
+    #    through use — defeating the living-connection layer entirely. Only
+    #    this wing's rows are read: other wings' records are neither loaded
+    #    nor rewritten.
+    # Give queued readers one more chance before starting the SQLite write
+    # transaction; no hallway transaction is open at this boundary.
+    mine_yield_readers_point()
+
     # Read → materialize → write in one transaction under the hallway lock,
     # so a concurrent writer cannot replace the wing from the same snapshot.
     with _hallway_file_lock(config), _writing(config) as conn:
-        stored = conn.execute(
-            "SELECT id, entity_a, entity_b, signature, record FROM hallways"
-            " WHERE wing = ? ORDER BY rowid",
-            (wing,),
-        ).fetchall()
-        stored_by_id = {row[0]: row for row in stored}
-        existing_by_key: dict = {}
-        for row in stored:
-            # Canonicalize the lookup key by sorting the entity pair — must
-            # match the symmetric ID generation in _hallway_id (which also
-            # sorts). Without this, a persisted record with reversed entity
-            # order would silently miss the lookup and lose its accumulated
-            # dynamics on every recompute. The last record of a key wins.
-            key = tuple(
-                sorted(
-                    [
-                        file_keys.get(str(row[1]), str(row[1])),
-                        file_keys.get(str(row[2]), str(row[2])),
-                    ]
-                )
-            )
-            existing_by_key[key] = row[4]
-
-        def preserved_dynamics(key) -> dict:
-            # Only copy the fields the dynamics layer cares about; everything
-            # else is recomputed deterministically from the drawer set.
-            raw = existing_by_key.get(key)
-            if raw is None:
-                return {}
-            h = json.loads(raw)
-            return {
-                k: h[k]
-                for k in ("strength", "stability", "last_activated", "access_count")
-                if k in h
-            }
+        moved, displaced = _moved_rows(conn, wing, file_keys)
+        conn.execute("CREATE TEMP TABLE kept (id TEXT PRIMARY KEY)")
 
         created: list[dict] = []
-        changed: list[dict] = []
         created_at = utc_now_iso()
-        for key in sorted(pair_counts.keys()):
-            count = pair_counts[key]
-            if count < min_count:
-                continue
-            entity_a, entity_b = key
-            rooms = sorted(pair_rooms.get(key, set()))
-            room_summary = ", ".join(rooms[:3]) if rooms else "(no room tags)"
-            if len(rooms) > 3:
-                room_summary += f", +{len(rooms) - 3} more"
-            record = {
-                "id": _hallway_id(wing, entity_a, entity_b),
-                "wing": wing,
-                "entity_a": entity_a,
-                "entity_b": entity_b,
-                "co_occurrence_count": count,
-                "rooms": rooms,
-                "label": f"{entity_a} ↔ {entity_b} (co-occur in {count} drawers across {len(rooms) or 'no'} room{'s' if len(rooms) != 1 else ''}: {room_summary})",
-                "created_at": created_at,
-                "created_by": "auto",
+        stored_columns = "id, signature, rowid" + (", record" if return_records else "")
+        for start in range(0, len(keep), _MATERIALIZE_BATCH):
+            batch = []
+            for k in keep[start : start + _MATERIALIZE_BATCH].tolist():
+                first, last = int(starts[k]), int(ends[k])
+                code = int(pair_codes[first])
+                entity_a, entity_b = names[code // width], names[code % width]
+                count = int(totals[k])
+                rooms = [room_names[r] for r in room_codes[first:last].tolist() if r != no_room]
+                record = {
+                    "id": _hallway_id(wing, entity_a, entity_b),
+                    "wing": wing,
+                    "entity_a": entity_a,
+                    "entity_b": entity_b,
+                    "co_occurrence_count": count,
+                    "rooms": rooms,
+                    "label": _hallway_label(entity_a, entity_b, count, rooms),
+                    "created_at": created_at,
+                    "created_by": "auto",
+                }
+                batch.append(((entity_a, entity_b), record))
+            ids = [record["id"] for _, record in batch]
+            marks = ",".join("?" * len(ids))
+            # ``+wing``: with a long IN list SQLite picks the wing index and
+            # walks the whole wing once per batch, which is quadratic.
+            stored = {
+                row[0]: row
+                for row in conn.execute(
+                    f"SELECT {stored_columns} FROM hallways WHERE +wing = ? AND id IN ({marks})",
+                    (wing, *ids),
+                )
             }
-            # A stored record this recompute would derive unchanged stays as
-            # it is, created_at and dynamics included, and is not rewritten.
-            same = stored_by_id.get(record["id"])
-            if same is not None and same[3] == _signature(record):
-                created.append(json.loads(same[4]))
-                continue
-            # Apply preserved dynamics if this entity pair existed in the
-            # prior wing snapshot. Then initialize any still-missing fields
-            # (the new-pair case + the legacy-record case both land cleanly).
-            record.update(preserved_dynamics(key))
-            initialize_dynamics_fields(record)
-            created.append(record)
-            changed.append(record)
+            conn.executemany("INSERT OR IGNORE INTO kept (id) VALUES (?)", [(i,) for i in ids])
+            changed: list[dict] = []
+            for key, record in batch:
+                same = stored.get(record["id"])
+                if same is not None and same[2] in displaced:
+                    # An imported id can name another pair. The upsert keeps
+                    # its rowid, so save the owner's dynamics before reuse.
+                    displaced[same[2]] = _read_dynamics(conn, same[2])
+                    same = None
+                # A stored record this recompute would derive unchanged stays
+                # as it is, created_at and dynamics included, and is not
+                # rewritten.
+                if same is not None and same[1] == _signature(record):
+                    if return_records:
+                        created.append(json.loads(same[3]))
+                    continue
+                # Apply preserved dynamics if this entity pair existed in the
+                # prior wing snapshot. Then initialize any still-missing
+                # fields (the new-pair case + the legacy-record case both
+                # land cleanly).
+                same_rowid = same[2] if same is not None else None
+                record.update(_prior_dynamics(conn, same_rowid, moved.get(key), displaced))
+                initialize_dynamics_fields(record)
+                if return_records:
+                    created.append(record)
+                changed.append(record)
+            conn.executemany(_UPSERT, [_row(h) for h in changed])
 
-        # 4. Persist — rewrite this wing's changed records and drop the ones
-        #    the drawers no longer produce. Other wings' rows are untouched.
-        kept_ids = {h["id"] for h in created}
-        conn.executemany(
-            "DELETE FROM hallways WHERE id = ?",
-            [(row[0],) for row in stored if row[0] not in kept_ids],
+        # 4. Drop the records the drawers no longer produce. Other wings'
+        #    rows are untouched.
+        conn.execute(
+            "DELETE FROM hallways WHERE wing = ? AND id NOT IN (SELECT id FROM temp.kept)",
+            (wing,),
         )
-        conn.executemany(_UPSERT, [_row(h) for h in changed])
 
     return created
+
+
+def _moved_rows(
+    conn: sqlite3.Connection, wing: str, file_keys: dict[str, str]
+) -> tuple[dict, dict[int, dict | None]]:
+    """Index rows whose stored id differs from their canonical pair's id.
+
+    Keep the last rowid per moved pair, but exclude *every* displaced row
+    from same-id matches. Snapshot only the dynamics of rows whose ids a
+    batch actually reuses; the rest can still be read by rowid.
+    """
+    moved: dict = {}
+    displaced: dict[int, dict | None] = {}
+    for rowid, hallway_id, entity_a, entity_b in conn.execute(
+        "SELECT rowid, id, entity_a, entity_b FROM hallways WHERE wing = ? ORDER BY rowid",
+        (wing,),
+    ):
+        key = tuple(
+            sorted(
+                [
+                    file_keys.get(str(entity_a), str(entity_a)),
+                    file_keys.get(str(entity_b), str(entity_b)),
+                ]
+            )
+        )
+        if hallway_id != _hallway_id(wing, *key):
+            moved[key] = rowid
+            displaced[rowid] = None
+    return moved, displaced
+
+
+def _prior_dynamics(
+    conn: sqlite3.Connection,
+    same_rowid: int | None,
+    moved_rowid: int | None,
+    displaced: dict[int, dict | None],
+) -> dict:
+    """The last row of the pair in the pre-recompute snapshot wins."""
+    if moved_rowid is not None and (same_rowid is None or moved_rowid > same_rowid):
+        saved = displaced[moved_rowid]
+        return saved if saved is not None else _read_dynamics(conn, moved_rowid)
+    return _read_dynamics(conn, same_rowid) if same_rowid is not None else {}
+
+
+def _read_dynamics(conn: sqlite3.Connection, rowid: int) -> dict:
+    (raw,) = conn.execute("SELECT record FROM hallways WHERE rowid = ?", (rowid,)).fetchone()
+    return _preserved_dynamics(raw)
+
+
+def _preserved_dynamics(raw: str) -> dict:
+    """The dynamics fields of a stored record; everything else is recomputed."""
+    h = json.loads(raw)
+    return {k: h[k] for k in ("strength", "stability", "last_activated", "access_count") if k in h}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1133,6 +1429,32 @@ def list_hallways(wing: Optional[str] = None, config=None) -> list[dict]:
         )
 
 
+def hallway_count(record: dict, default: int = 0) -> int:
+    """Read a count like SQLite's INTEGER cast, without changing the record.
+
+    SQLite reads only an ASCII integer prefix from text (``"1e2"`` is 1),
+    truncates real numbers and saturates at signed 64-bit bounds. Null/NaN
+    use the caller's default, matching the store's missing-count handling.
+    Lists/objects are stored as JSON text and therefore cast to zero.
+    """
+    value = record.get("co_occurrence_count")
+    low, high = -(1 << 63), (1 << 63) - 1
+    if value is None or (isinstance(value, float) and value != value):
+        return default
+    if isinstance(value, str):
+        match = re.match(r"[ \t\n\r\f\v]*([+-]?)([0-9]+)", value)
+        if match is None:
+            return 0
+        sign, digits = match.groups()
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 19:
+            return low if sign == "-" else high
+        value = int(digits) * (-1 if sign == "-" else 1)
+    if isinstance(value, (int, float)):
+        return low if value <= low else high if value >= high else int(value)
+    return 0
+
+
 def list_hallways_page(
     wing: Optional[str] = None, limit: int = 100, offset: int = 0, config=None
 ) -> tuple[list[dict], int]:
@@ -1146,7 +1468,7 @@ def list_hallways_page(
     if conn is None:
         rows = sorted(
             list_hallways(wing, config=config),
-            key=lambda h: -int(h.get("co_occurrence_count") or 0),
+            key=lambda h: -hallway_count(h),
         )
         return rows[offset : offset + limit], len(rows)
     where, params = ("WHERE wing = ?", (wing,)) if wing is not None else ("", ())
@@ -1224,10 +1546,13 @@ def association_groups(records: list[dict]) -> list[list[dict]]:
     reports a duplicate the prune would keep.
     """
     by_wing: dict[str, list[dict]] = defaultdict(list)
+    groups: list[list[dict]] = []
     for h in records:
         if isinstance(h, dict):
-            by_wing[str(h.get("wing") or "")].append(h)
-    groups: list[list[dict]] = []
+            if _complete_hallway_identity(h):
+                by_wing[h["wing"]].append(h)
+            else:
+                groups.append([h])
     for members in by_wing.values():
         spellings: dict[str, set[str]] = defaultdict(set)
         for h in members:
@@ -1252,10 +1577,15 @@ def association_groups(records: list[dict]) -> list[list[dict]]:
 
 def _merge_variant_group(members: list[dict], kept: list[dict], duplicates: list[dict]) -> None:
     """Keep the strongest record of one association under its canonical spellings."""
+    # Legacy partial dictionaries are readable records, not permission to
+    # invent an identity or collapse distinct records with missing endpoints.
+    if any(not _complete_hallway_identity(record) for record in members):
+        kept.extend(members)
+        return
     if len(members) == 1:
         kept.append(members[0])
         return
-    members.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
+    members.sort(key=lambda h: -hallway_count(h))
     survivor = dict(members[0])
     # Variants may arrive with reversed endpoints (``a ↔ b`` and ``b.py ↔ a``),
     # so canonicalize per entity across both columns rather than per column,
@@ -1284,8 +1614,9 @@ def _merge_variant_group(members: list[dict], kept: list[dict], duplicates: list
 
 def _prune_spelling_hallways_locked(config, apply: bool) -> dict:
     hallways = _load_hallways_for_write(config) if apply else _load_hallways(config)
-    self_links = [h for h in hallways if is_self_link(h)]
-    candidates = [h for h in hallways if isinstance(h, dict) and not is_self_link(h)]
+    self_links = [h for h in hallways if _complete_hallway_identity(h) and is_self_link(h)]
+    self_link_ids = {id(h) for h in self_links}
+    candidates = [h for h in hallways if isinstance(h, dict) and id(h) not in self_link_ids]
     duplicates: list[dict] = []
     kept: list[dict] = []
     for members in association_groups(candidates):
@@ -1295,8 +1626,8 @@ def _prune_spelling_hallways_locked(config, apply: bool) -> dict:
     for h in self_links + duplicates:
         wing = str(h.get("wing") or "?")
         by_wing[wing] = by_wing.get(wing, 0) + 1
-    self_links.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
-    duplicates.sort(key=lambda h: -int(h.get("co_occurrence_count") or 0))
+    self_links.sort(key=lambda h: -hallway_count(h))
+    duplicates.sort(key=lambda h: -hallway_count(h))
     sample = [f"{h.get('entity_a')} ↔ {h.get('entity_b')}" for h in (self_links + duplicates)[:10]]
     doomed = len(self_links) + len(duplicates)
     removed = 0
@@ -1315,11 +1646,110 @@ def _prune_spelling_hallways_locked(config, apply: bool) -> dict:
 
 def delete_hallway(hallway_id: str, config=None) -> bool:
     """Remove one hallway record by id. Returns True if a record was removed."""
-    with _hallway_file_lock(config), _writing(config) as conn:
-        return conn.execute("DELETE FROM hallways WHERE id = ?", (hallway_id,)).rowcount > 0
+    with _hallway_file_lock(config):
+        # Check under the same writer lock, before opening an import/write.
+        # A missing id must not move JSON aside or create a replacement store.
+        conn = _reader(config, strict=True)
+        if conn is None:
+            path = _get_hallway_file(config)
+            loaded = _read_json_for_update(path)
+            if loaded is None:
+                return False
+            if isinstance(loaded, dict) and isinstance(loaded.get("hallways"), list):
+                records = loaded["hallways"]
+            elif isinstance(loaded, list):
+                records = loaded
+            else:
+                _refuse_unparsed(path, "is not a hallway document")
+            if not any(_row(h)[0] == hallway_id for h in records if isinstance(h, dict)):
+                return False
+        else:
+            with contextlib.closing(conn):
+                if (
+                    conn.execute("SELECT 1 FROM hallways WHERE id = ?", (hallway_id,)).fetchone()
+                    is None
+                ):
+                    return False
+        with _writing(config) as conn:
+            return conn.execute("DELETE FROM hallways WHERE id = ?", (hallway_id,)).rowcount > 0
 
 
 def drop_wing_hallways(wing: str, config=None) -> int:
     """Remove every hallway record of ``wing``. Returns how many were removed."""
     with _hallway_file_lock(config), _writing(config) as conn:
         return conn.execute("DELETE FROM hallways WHERE wing = ?", (wing,)).rowcount
+
+
+def _merge_hallways(dst: dict, src: dict) -> None:
+    """Fold ``src`` into ``dst`` in place when two hallways collapse onto the
+    same (wing, entity-pair). Counts/rooms combine; dynamics keep the stronger
+    and more-recent signal so the learned connection state is not reset."""
+    # Reads tolerate malformed legacy counts, but a merge persists its sum.
+    # Keep the existing invalid-count refusal so the transaction rolls back
+    # instead of silently replacing unparseable source metadata with zero.
+    for record in (dst, src):
+        int(record.get("co_occurrence_count", 0))
+    count = hallway_count(dst) + hallway_count(src)
+    rooms = sorted(set(dst.get("rooms") or []) | set(src.get("rooms") or []))
+    dst["co_occurrence_count"] = count
+    dst["rooms"] = rooms
+    dst["label"] = _hallway_label(dst.get("entity_a"), dst.get("entity_b"), count, rooms)
+    dst["strength"] = max(float(dst.get("strength", 1.0)), float(src.get("strength", 1.0)))
+    dst["stability"] = max(float(dst.get("stability", 1.0)), float(src.get("stability", 1.0)))
+    if recency_key(src.get("last_activated")) > recency_key(dst.get("last_activated")):
+        dst["last_activated"] = src.get("last_activated")
+    dst["access_count"] = int(dst.get("access_count", 0)) + int(src.get("access_count", 0))
+
+
+def rekey_hallway_wings(rename_map: dict, config=None) -> int:
+    """Move hallway wings/IDs without recomputing their learned dynamics.
+
+    Colliding entity pairs sum counts/accesses, union rooms and keep the
+    stronger, more recent dynamics. Returns the number of source rows moved.
+    The one-time legacy JSON import and all row changes share one transaction;
+    unrelated rows (including unrelated duplicate pairs) are never rewritten.
+    """
+    renames = {old: new for old, new in rename_map.items() if old != new}
+    if not renames:
+        return 0
+    with _hallway_file_lock(config):
+        if not os.path.exists(_get_hallway_db(config)) and not os.path.exists(
+            _get_hallway_file(config)
+        ):
+            return 0
+        with _writing(config) as conn:
+            groups = defaultdict(list)
+            # Read only source and destination wings, using the wing index.
+            for wing in sorted(set(renames) | set(renames.values())):
+                for hid, raw in conn.execute(
+                    "SELECT id, record FROM hallways WHERE wing = ? ORDER BY rowid", (wing,)
+                ):
+                    record = json.loads(raw)
+                    moved = record.get("wing") in renames
+                    if moved:
+                        record["wing"] = renames[record["wing"]]
+                        record["id"] = _hallway_id(
+                            record["wing"], record["entity_a"], record["entity_b"]
+                        )
+                    pair = tuple(sorted((record.get("entity_a"), record.get("entity_b"))))
+                    groups[(record.get("wing"), pair)].append((hid, record, moved))
+            deleted, updated = [], []
+            changed = 0
+            for members in groups.values():
+                count = sum(moved for _, _, moved in members)
+                if not count:
+                    continue
+                changed += count
+                # Prefer the existing destination's descriptive fields.
+                members.sort(key=lambda member: member[2])
+                record = members[0][1]
+                record["id"] = _hallway_id(record["wing"], record["entity_a"], record["entity_b"])
+                for _, other, _ in members[1:]:
+                    _merge_hallways(record, other)
+                deleted.extend((hid,) for hid, _, _ in members)
+                updated.append(_row(record))
+            # Delete before inserting so a simultaneous map cannot overwrite
+            # a source row that still needs to move.
+            conn.executemany("DELETE FROM hallways WHERE id = ?", deleted)
+            conn.executemany(_UPSERT, updated)
+    return changed

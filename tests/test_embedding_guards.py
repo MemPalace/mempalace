@@ -40,6 +40,8 @@ def test_minilm_embeds_a_bare_string_as_one_vector(monkeypatch):
         seen.append(list(documents))
         return np.zeros((len(documents), 384), dtype=np.float32)
 
+    # This batch-shape unit test replaces inference, so no model files are needed.
+    monkeypatch.setattr(ONNXMiniLM_L6_V2, "_download_model_if_not_exists", lambda self: None)
     monkeypatch.setattr(ONNXMiniLM_L6_V2, "_forward", fake_forward)
     ef = embedding._build_ef_class()()
 

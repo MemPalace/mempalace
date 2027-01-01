@@ -383,3 +383,53 @@ def test_transforms_compose_into_one_sorted_string():
 def test_custom_names_have_reference_implementations():
     for name in ("conversations.tool_input_summarize", "conversations.content_block_drop"):
         assert getattr(transform_refs, name.replace(".", "_"))("text") == "text"
+
+
+def test_non_object_builtin_arguments_disclose_information_left_out():
+    expected = {
+        "Bash": "[Bash] ",
+        "Read": "[Read ?]",
+        "Grep": "[Grep]  in ",
+        "Glob": "[Glob] ",
+        "Edit": "[Edit ?]",
+        "Write": "[Write ?]",
+    }
+    for name, text in expected.items():
+        for value in ("secret.txt", 42, 0, False, ["argument"]):
+            with recording_transforms() as run:
+                assert _format_tool_use({"name": name, "input": value}) == text
+            assert run.applied == {"conversations.tool_input_summarize"}, (name, value)
+
+
+def test_empty_non_object_arguments_do_not_claim_information_loss():
+    for name in ("Bash", "Read", "Grep", "Glob", "Edit", "Write", "Other"):
+        for value in (None, "", []):
+            with recording_transforms() as run:
+                _format_tool_use({"name": name, "input": value})
+            assert run.applied == set(), (name, value)
+
+
+def test_generic_scalar_arguments_remain_whole_but_discarded_list_is_disclosed():
+    for value in (None, "", "secret.txt", 42, 0, False):
+        with recording_transforms() as run:
+            assert _format_tool_use({"name": "Other", "input": value}) == (
+                "[Other] " + json.dumps(value, separators=(",", ":"))
+            )
+        assert run.applied == set(), value
+    with recording_transforms() as run:
+        assert _format_tool_use({"name": "Other", "input": ["argument"]}) == "[Other] {}"
+    assert run.applied == {"conversations.tool_input_summarize"}
+
+
+def test_scalar_tool_fallback_keeps_transcript_and_records_loss():
+    session = _claude_code(
+        _user("Read the file and tell me what it says."),
+        _assistant([{"type": "tool_use", "id": "r1", "name": "Read", "input": 0}]),
+        _assistant([{"type": "text", "text": "The file could not be read."}]),
+    )
+    with recording_transforms() as run:
+        text = _try_claude_code_jsonl(session)
+    assert "Read the file and tell me what it says." in text
+    assert "[Read ?]" in text
+    assert "The file could not be read." in text
+    assert run.applied == {"conversations.tool_input_summarize"}

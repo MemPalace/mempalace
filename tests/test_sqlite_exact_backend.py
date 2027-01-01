@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 
+import numpy as np
 import pytest
 from _chroma_palace_helper import make_minimal_chroma_sqlite, make_minimal_sqlite_exact_sqlite
 
@@ -2297,3 +2298,271 @@ def test_sqlite_exact_recency_indexes_are_additive_and_skipped_read_only(tmp_pat
             assert col.get_recent(limit=25, where=aliases).ids == expected["wing"]
         finally:
             backend.close_palace(palace)
+
+
+def _legacy_load_all_vectors(col, cur, collection_id, expected):
+    """Pre-streaming reference loader (fetchall + np.stack), kept to pin the streaming one."""
+    from mempalace.backends.sqlite_exact import _decode_array, _json_field_sql, decode_value
+
+    wing, room = (
+        _json_field_sql(k, locus_columns=col._handle.has_locus_columns) for k in ("wing", "room")
+    )
+    sql = (
+        f"SELECT id, embedding, {wing}, {room}, json_extract(metadata_json, '$.source_file') "
+        "FROM documents WHERE collection_id = ? ORDER BY rowid"
+    )
+    ids, vecs, metas = [], [], []
+    for doc_id, blob, w, r, sf in cur.execute(sql, (collection_id,)).fetchall():
+        vec = _decode_array(blob)
+        if vec is None or (expected is not None and vec.size != expected):
+            continue
+        ids.append(doc_id)
+        vecs.append(vec)
+        metas.append(
+            {
+                k: decode_value(v)
+                for k, v in (("wing", w), ("room", r), ("source_file", sf))
+                if v is not None
+            }
+        )
+    if not vecs:
+        return (
+            ids,
+            np.zeros((0, expected or 0), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            metas,
+        )
+    mat = np.stack(vecs)
+    return ids, mat, np.linalg.norm(mat, axis=1), metas
+
+
+def _unpack_vector_facets(compact):
+    """Compare every row of the new representation against the reference loader."""
+    ids, matrix, norms, facets = compact
+    decoded = {key: list(values) for key, values in facets.values.items()}
+    assert all(len(column) == len(ids) for column in facets.codes.values())
+    return (
+        ids,
+        matrix,
+        norms,
+        [
+            {
+                key: decoded[key][column[i]]
+                for key, column in facets.codes.items()
+                if decoded[key][column[i]] is not None
+            }
+            for i in range(len(ids))
+        ],
+    )
+
+
+@pytest.mark.parametrize("rows", [0, 1, 4095, 4096, 4097, 9000])
+@pytest.mark.parametrize("dim", [2, 384])
+def test_load_all_vectors_streaming_matches_legacy(tmp_path, rows, dim):
+    _, col = _collection(tmp_path)
+    rng = np.random.default_rng(7)
+    for start in range(0, rows, 2000):
+        n = min(2000, rows - start)
+        col.add(
+            ids=[f"d{start + i}" for i in range(n)],
+            documents=["x"] * n,
+            metadatas=[
+                {"wing": f"w{i % 3}", "room": "r", "source_file": f"/f{i}"} for i in range(n)
+            ],
+            embeddings=rng.standard_normal((n, dim)).astype("float32").tolist(),
+        )
+    with col._cursor() as cur:
+        cid = col._collection_id(cur)
+        expected = col._collection_dimension(cur, cid)
+        new = _unpack_vector_facets(col._load_all_vectors(cur, cid, expected))
+        old = _legacy_load_all_vectors(col, cur, cid, expected)
+    assert new[0] == old[0] and new[3] == old[3]
+    assert np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
+    assert new[1].shape == (rows, dim if rows else expected or 0)
+
+
+def test_load_all_vectors_streaming_skips_odd_dims_and_rows_added_after_count(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sqlite_exact_module, "_LOAD_CHUNK_ROWS", 3)
+    _, col = _collection(tmp_path)
+    col.add(
+        ids=[f"d{i}" for i in range(10)],
+        documents=["x"] * 10,
+        metadatas=[{"wing": "w"}] * 10,
+        embeddings=[[float(i + 1), 1.0, 0.0, 2.0] for i in range(10)],
+    )
+    odd = np.ones(3, dtype=np.float32).tobytes()
+    col._handle.conn.execute("UPDATE documents SET embedding = ? WHERE id IN ('d2', 'd7')", (odd,))
+    col._handle.conn.commit()
+    with col._cursor() as cur:
+        cid = col._collection_id(cur)
+        old = _legacy_load_all_vectors(col, cur, cid, 4)
+        assert len(old[0]) == 8
+        loaded = _unpack_vector_facets(col._load_all_vectors(cur, cid, 4))
+        assert all(np.array_equal(a, b) for a, b in zip(loaded, old))
+
+        class UndercountingCursor:
+            """COUNT(*) reports 1 row, as if rows were inserted after the count."""
+
+            def execute(self, sql, *args):
+                result = cur.execute(sql, *args)
+                if sql.lstrip().startswith("SELECT COUNT"):
+                    return type("R", (), {"fetchone": staticmethod(lambda: (1,))})
+                return result
+
+        new = _unpack_vector_facets(col._load_all_vectors(UndercountingCursor(), cid, 4))
+    assert new[0] == old[0] and np.array_equal(new[1], old[1]) and np.array_equal(new[2], old[2])
+
+
+def test_exact_facets_filter_aliases_without_reading_matching_documents(tmp_path):
+    backend, col = _collection(tmp_path)
+    try:
+        col.add(
+            ids=["skip", "first", "elsewhere", "second", "missing"],
+            documents=["a", "b", "c", "d", "e"],
+            metadatas=[
+                {"wing": "other", "room": "r"},
+                {"wing": "proj", "room": "r", "source_file": "a\x00b"},
+                {"wing": "proj", "room": "other"},
+                {"wing": "wing_proj", "room": "r", "source_file": "a\x00b"},
+                {},
+            ],
+            embeddings=[[1, 0]] * 5,
+        )
+
+        def query(where):
+            return col.query(query_embeddings=[[1, 0]], where=where, include=["distances"])
+
+        query(None)
+        alias = {"wing": {"$in": ["wing_proj", "proj", "proj"]}}
+        for where, ids in [
+            ({"$and": [alias, {"room": "r"}]}, ["first", "second"]),
+            (
+                {"$and": [alias, {"$and": [{"source_file": "a\x00b"}, {"room": "r"}]}]},
+                ["first", "second"],
+            ),
+            ({"wing": None}, ["missing"]),
+            ({"wing": {"$in": []}}, []),
+            ({"$and": [{"room": "r"}, {"room": "other"}]}, []),
+        ]:
+            result, scans = _doc_select_sql(col, lambda where=where: query(where))
+            assert not scans
+            assert result.ids == [ids]
+        assert query({"wing": {"$in": ["other", None]}}).ids == [["skip", "missing"]]
+        assert query({"$or": [{"room": "other"}, {"wing": "other"}]}).ids == [["skip", "elsewhere"]]
+        assert query({"$and": [alias, {"room": {"$ne": "r"}}]}).ids == [["elsewhere"]]
+    finally:
+        backend.close()
+
+
+def test_exact_filtered_scoring_keeps_global_ties_and_original_embeddings(tmp_path, monkeypatch):
+    backend, col = _collection(tmp_path)
+    try:
+        monkeypatch.setattr(sqlite_exact_module, "_LOAD_CHUNK_ROWS", 2)
+        vecs = [[0, 1], [1, 1], [0, 1], [2, 0], [3, 0], [4, 0], [1, 0]]
+        col.add(
+            ids=list("abcdefg"),
+            documents=list("ABCDEFG"),
+            embeddings=vecs,
+            metadatas=[{"room": "skip" if i in (0, 2) else "keep"} for i in range(len(vecs))],
+        )
+        sizes = []
+        original = sqlite_exact_module._cosine_distances
+
+        def traced(mat, *args):
+            sizes.append(len(mat))
+            return original(mat, *args)
+
+        monkeypatch.setattr(sqlite_exact_module, "_cosine_distances", traced)
+        opts = dict(
+            n_results=3, where={"room": "keep"}, include=["documents", "distances", "embeddings"]
+        )
+        result = col.query(query_embeddings=[[1, 0]], **opts)
+        assert sizes == [2, 2, 1]
+        assert result.ids == [["d", "e", "f"]]
+        assert result.documents == [["D", "E", "F"]]
+        assert result.embeddings == [[vecs[3], vecs[4], vecs[5]]]
+        assert result.distances == [[0.0] * 3]
+        sizes.clear()
+        batch = col.query(query_embeddings=[[1, 0], [0, 1]], **opts)
+        assert sizes == [2, 2, 1] * 2
+        assert batch.ids == [result.ids[0], ["b", "d", "e"]]
+        assert batch.embeddings[0] == result.embeddings[0]
+    finally:
+        backend.close()
+
+
+def test_filtered_fts_hydrates_bounded_batches_until_enough_survivors(tmp_path, monkeypatch):
+    backend, col = _collection(tmp_path)
+    try:
+        if not col._fts_available(col._handle.conn):
+            pytest.skip("SQLite lacks FTS5")
+        ids = [f"id-{i}" for i in range(1100)]
+        col.add(
+            ids=ids,
+            documents=["needle"] * len(ids),
+            embeddings=[[1, 0]] * len(ids),
+            metadatas=[{"wing": "target" if i in (622, 818) else "other"} for i in range(len(ids))],
+        )
+        calls = []
+        read = col._document_rows
+
+        def traced(cur, cid, chunk, **kwargs):
+            assert kwargs["by_rowid"]
+            calls.append(len(chunk))
+            return read(cur, cid, chunk, **kwargs)
+
+        monkeypatch.setattr(col, "_document_rows", traced)
+        first = col.lexical_search(query="needle", where={"wing": "other"}, n_results=1)
+        assert first.hits[0].id == ids[0]
+        assert len(calls) == 1 and sum(calls) < len(ids)
+        calls.clear()
+        late = col.lexical_search(query="needle", where={"wing": "target"}, n_results=2)
+        assert [hit.id for hit in late.hits] == [ids[622], ids[818]]
+        assert calls == [2]
+        calls.clear()
+        late = col.lexical_search(query="needle", where={"wing": {"$contains": "get"}}, n_results=2)
+        assert [hit.id for hit in late.hits] == [ids[622], ids[818]]
+        assert len(calls) > 1 and sum(calls) < len(ids)
+        assert max(calls) <= 256
+        calls.clear()
+        assert not col.lexical_search(query="needle", where={"wing": "absent"}).hits
+        assert not calls
+        assert not col.lexical_search(query="needle", where={"wing": "other"}, n_results=0).hits
+    finally:
+        backend.close()
+
+
+def test_light_wing_probe_matches_visible_drawers_and_preserves_legacy(tmp_path):
+    from mempalace.backends.sqlite_exact import sqlite_has_visible_wing
+
+    def exists(wing, collection="mempalace_drawers"):
+        return sqlite_has_visible_wing(str(tmp_path), collection, wing)
+
+    assert not exists("w") and not (tmp_path / "sqlite_exact.sqlite3").exists()
+    backend = SQLiteExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "mempalace_drawers", create=True)
+        col.add(
+            ids=list("abcdefg"),
+            documents=list("abcdefg"),
+            embeddings=[[1, 0]] * 7,
+            metadatas=[
+                {"wing": "w"},
+                {"wing": "x\x00y"},
+                {"wing": "hidden", "is_sentinel": "true"},
+                {"wing": "hidden", "ingest_mode": "registry"},
+                {"wing": "?"},
+                {"wing": "w", "is_sentinel": 1},
+                {"wing": "hidden", "is_sentinel": True},
+            ],
+        )
+        assert exists("w") and exists("x\x00y")
+        assert not exists("hidden") and not exists("?")
+        assert not exists("W") and not exists("w", "other")
+        with col._cursor(write=True) as cur:
+            cur.execute("DROP INDEX idx_documents_coll_wing_room_hall")
+        assert not exists("w")
+    finally:
+        backend.close()

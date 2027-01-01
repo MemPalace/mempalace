@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 
 import pytest
@@ -133,8 +134,9 @@ class _FakeServer:
         }
 
 
-class _LoadedLocal:
+class _LoadedLocal(mcp_proxy._LocalServer):
     def __init__(self, server):
+        super().__init__()
         self.server = server
         self.load_count = 0
 
@@ -143,10 +145,11 @@ class _LoadedLocal:
         return self.server
 
 
-class _UnimportableLocal:
+class _UnimportableLocal(mcp_proxy._LocalServer):
     """A local server whose import fails, as a broken install makes it."""
 
     def __init__(self, error=None):
+        super().__init__()
         self.error = error or ImportError("chromadb failed to import")
 
     def load(self):
@@ -567,6 +570,70 @@ def test_local_fallback_serves_the_palace_the_proxy_was_started_for(monkeypatch,
     assert mcp_server._resolve_kg_path() == str(palace / "knowledge_graph.sqlite3")
     assert mcp_server._READ_ONLY is True
     assert os.environ["MEMPALACE_BACKEND"] == "sqlite_exact"
+
+
+@pytest.mark.parametrize("request_id", [2, None], ids=["request", "notification"])
+def test_forwarding_after_local_fallback_refreshes_the_idle_watchdog(
+    monkeypatch, tmp_path, request_id
+):
+    """Regression for #3094: the proxy starts the idle-exit watchdog the first
+    time it serves locally, and the watchdog's clock was refreshed only by
+    requests the local server handled. Once the hub was back, a session in
+    constant use looked idle and exited."""
+    from _mcp_server_helpers import _keep_server_command_line_state
+
+    from mempalace import mcp_server
+
+    _keep_server_command_line_state(monkeypatch)
+    monkeypatch.setattr(mcp_server, "_restore_stdout", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_idle_exit_watchdog", lambda: None)
+    monkeypatch.setattr(mcp_server, "_start_write_stall_watchdog", lambda: None)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "argv", ["mempalace-mcp", "--palace", str(tmp_path)])
+    monkeypatch.setattr(mcp_server, "_last_request_time", time.monotonic())
+
+    # The hub is down: this request loads the local server, watchdog included.
+    local = mcp_proxy._LocalServer()
+    _set_hub(monkeypatch, None)
+    first = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    assert mcp_proxy._handle(first, tmp_path, local)["id"] == 1
+
+    # An hour passes with no request at all. Winding the clock back rather than
+    # comparing two readings taken microseconds apart keeps this meaningful on
+    # platforms whose monotonic clock ticks every ~16 ms.
+    an_hour_ago = time.monotonic() - 3600
+    monkeypatch.setattr(mcp_server, "_last_request_time", an_hour_ago)
+
+    # The hub is back and answers the next request; the local server sees nothing.
+    answer = None if request_id is None else {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    _set_hub(monkeypatch, _Hub(lambda *_args: answer))
+    forwarded = {"jsonrpc": "2.0", "method": "ping"}
+    if request_id is not None:
+        forwarded["id"] = request_id
+    before = time.monotonic()
+    assert mcp_proxy._handle(forwarded, tmp_path, local) is answer
+
+    assert mcp_server._last_request_time >= before
+    assert mcp_server._last_request_time - an_hour_ago > 3000
+
+
+def test_forwarding_without_a_loaded_local_server_leaves_the_idle_clock_alone(
+    monkeypatch, tmp_path
+):
+    """A hub-only session has no watchdog: forwarding must not reach for the server."""
+    from mempalace import mcp_server
+
+    untouched = time.monotonic() - 3600
+    monkeypatch.setattr(mcp_server, "_last_request_time", untouched)
+    answer = {"jsonrpc": "2.0", "id": 1, "result": {}}
+    _set_hub(monkeypatch, _Hub(lambda *_args: answer))
+
+    local = mcp_proxy._LocalServer()
+    request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    assert mcp_proxy._handle(request, tmp_path, local) is answer
+
+    assert local._module is None
+    assert mcp_server._last_request_time == untouched
 
 
 def test_local_fallback_restores_stdout_before_a_flag_can_be_refused(monkeypatch):

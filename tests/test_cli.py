@@ -885,7 +885,64 @@ def test_cmd_mine_convos_mode(mock_config_cls):
             dry_run=True,
             extract_mode="general",
             include_subagents=False,
+            keep_wing=False,
         )
+
+
+@pytest.mark.parametrize("mode", ["projects", "extract"])
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_mine_rejects_a_file_in_directory_modes(mock_config_cls, mode, tmp_path, capsys):
+    """projects and extract walk a tree; a file mines nothing, so say so (#3018)."""
+    mock_config_cls.return_value.palace_path = str(tmp_path / "palace")
+    src = tmp_path / "notes.md"
+    src.write_text("# notes\n", encoding="utf-8")
+    args = argparse.Namespace(
+        dir=str(src),
+        palace=None,
+        mode=mode,
+        wing=None,
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+    )
+    with (
+        patch("mempalace.miner.mine") as mock_mine,
+        patch("mempalace.format_miner.mine_formats") as mock_formats,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cmd_mine(args)
+    assert exc_info.value.code == 1
+    mock_mine.assert_not_called()
+    mock_formats.assert_not_called()
+    err = capsys.readouterr().err
+    assert f"{mode} mode mines directories" in err
+    assert "--mode convos" in err
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_mine_convos_mode_accepts_a_single_file(mock_config_cls, tmp_path):
+    mock_config_cls.return_value.palace_path = str(tmp_path / "palace")
+    src = tmp_path / "session.jsonl"
+    src.write_text("{}\n", encoding="utf-8")
+    args = argparse.Namespace(
+        dir=str(src),
+        palace=None,
+        mode="convos",
+        wing=None,
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+        include_subagents=False,
+    )
+    with patch("mempalace.convo_miner.mine_convos") as mock_mine:
+        cmd_mine(args)
+    assert mock_mine.call_args.kwargs["convo_dir"] == str(src)
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -903,11 +960,13 @@ def test_cmd_mine_convos_mode_threads_include_subagents_flag(mock_config_cls):
         include_ignored=[],
         extract="exchange",
         include_subagents=True,
+        keep_wing=True,
     )
     with patch("mempalace.convo_miner.mine_convos") as mock_mine:
         cmd_mine(args)
         kwargs = mock_mine.call_args.kwargs
         assert kwargs["include_subagents"] is True
+        assert kwargs["keep_wing"] is True
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -989,6 +1048,7 @@ def test_cmd_mine_daemon_payload_carries_include_subagents(mock_config_cls):
         max_chunks_per_file=None,
         redetect_origin=False,
         include_subagents=True,
+        keep_wing=True,
     )
     with patch("mempalace.daemon.submit_job", return_value={"id": "job-1"}) as mock_submit:
         with patch("mempalace.convo_miner.mine_convos") as mock_mine:
@@ -998,6 +1058,7 @@ def test_cmd_mine_daemon_payload_carries_include_subagents(mock_config_cls):
     payload = mock_submit.call_args.args[1]
     assert payload["mode"] == "convos"
     assert payload["include_subagents"] is True
+    assert payload["keep_wing"] is True
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -1154,7 +1215,7 @@ def _mismatch_errors():
         EmbedderIdentityMismatchError,
         EmbeddingFunctionMismatchError,
     )
-    from mempalace.embedding import EmbeddingAPIError
+    from mempalace.embedding import EmbeddingAPIError, EmbeddingModelDownloadError
 
     return [
         EmbedderIdentityMismatchError(
@@ -1166,11 +1227,19 @@ def _mismatch_errors():
             "Embedding API request to http://127.0.0.1:9/v1/embeddings failed: "
             "<urlopen error [Errno 111] Connection refused>."
         ),
+        EmbeddingModelDownloadError(
+            "all-MiniLM-L6-v2",
+            "https://example.invalid/onnx.tar.gz",
+            "/fake/cache/all-MiniLM-L6-v2",
+            ConnectionError("[Errno 61] Connection refused"),
+        ),
     ]
 
 
 @pytest.mark.parametrize(
-    "error_index", [0, 1, 2, 3], ids=["identity", "dimension", "chroma-ef", "dead-endpoint"]
+    "error_index",
+    [0, 1, 2, 3, 4],
+    ids=["identity", "dimension", "chroma-ef", "dead-endpoint", "model-download"],
 )
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_mine_prints_model_mismatch_cleanly(mock_config_cls, capsys, error_index):
@@ -1329,6 +1398,34 @@ def test_main_search_dispatches():
     ):
         main()
         mock_cmd.assert_called_once()
+
+
+def test_main_search_parses_max_distance():
+    """``--max-distance`` reaches cmd_search as a float."""
+    with (
+        patch("sys.argv", ["mempalace", "search", "my query", "--max-distance", "0.6"]),
+        patch("mempalace.cli.cmd_search") as mock_cmd,
+    ):
+        main()
+    assert mock_cmd.call_args.args[0].max_distance == 0.6
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_search_passes_max_distance_to_search(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        palace=None,
+        query="q",
+        wing=None,
+        room=None,
+        results=5,
+        since=None,
+        before=None,
+        max_distance=0.5,
+    )
+    with patch("mempalace.searcher.search") as mock_search:
+        cmd_search(args)
+    assert mock_search.call_args.kwargs["max_distance"] == 0.5
 
 
 def test_main_init_dispatches():
@@ -2337,6 +2434,42 @@ def test_cmd_daemon_wait_reads_finished_job_when_stopped(
         cmd_daemon(args)
 
     assert "done" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["status", "wait"])
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_daemon_names_a_running_daemon_an_older_version_started(
+    mock_config_cls, tmp_path, monkeypatch, capsys, action
+):
+    """Not "not running": the process is alive, but clients can no longer verify it."""
+    import json as _json
+    import os as _os
+
+    from mempalace import daemon as _daemon
+
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    monkeypatch.setenv("MEMPALACE_DAEMON_STATE_ROOT", str(tmp_path / "state"))
+    mock_config_cls.return_value.palace_path = str(palace_dir)
+    _daemon.ensure_token(str(palace_dir))
+    record = {"host": "127.0.0.1", "port": 1, "pid": _os.getpid()}
+    _daemon.endpoint_path(str(palace_dir)).write_text(_json.dumps(record), encoding="utf-8")
+    job = _daemon.QueueStore(_daemon.queue_path(str(palace_dir))).enqueue("mine", {"source": "/s"})
+
+    args = argparse.Namespace(
+        palace=None,
+        backend=None,
+        global_backend=None,
+        daemon_action=action,
+        job_id=job.id,
+        limit=20,
+    )
+    with pytest.raises(SystemExit) as exited:
+        cmd_daemon(args)
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    assert "started by an older MemPalace" in captured.err
+    assert "not running" not in captured.out + captured.err
 
 
 @patch("mempalace.cli.MempalaceConfig")

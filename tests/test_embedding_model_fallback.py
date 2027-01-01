@@ -1175,7 +1175,7 @@ def _openai_compat_palace_with_a_dead_endpoint(unknown_model_palace, monkeypatch
 
 @pytest.mark.parametrize("unknown_model_palace", ["minilm"], indirect=True)
 def test_mcp_dead_openai_compat_endpoint_is_a_tool_error(unknown_model_palace, monkeypatch, kg):
-    """Eve's recheck of c9b6814: with the URL set but nothing listening, MCP
+    """A review recheck of c9b6814: with the URL set but nothing listening, MCP
     returned ``success: false`` without ``isError``, while a missing URL set
     ``isError``. Both now refuse as tool errors, and nothing is written."""
     palace = _openai_compat_palace_with_a_dead_endpoint(unknown_model_palace, monkeypatch)
@@ -1224,7 +1224,7 @@ def test_an_unrelated_write_failure_stays_a_plain_error():
 def test_cli_mine_and_search_on_a_dead_endpoint_print_one_line(
     unknown_model_palace, monkeypatch, capfd
 ):
-    """Eve's recheck of c9b6814 (predates the follow-up): CLI mine on a dead
+    """A review recheck of c9b6814 (predates the follow-up): CLI mine on a dead
     openai-compat endpoint printed a full traceback after its "Mine aborted"
     summary. It now prints one ``mempalace:`` line and exits 1."""
     project = unknown_model_palace[0]
