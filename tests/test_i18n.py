@@ -50,6 +50,7 @@ def test_dialect_compress_samples():
     samples = {
         "en": "We decided to migrate from SQLite to PostgreSQL for better concurrent writes. Ben approved the PR yesterday.",
         "fr": "Nous avons décidé de migrer de SQLite vers PostgreSQL pour une meilleure écriture concurrente. Ben a approuvé le PR hier.",
+        "uk": "Вирішили мігрувати з SQLite на PostgreSQL для кращого паралельного запису. Бен схвалив PR вчора.",
         "ko": "더 나은 동시 쓰기를 위해 SQLite에서 PostgreSQL로 마이그레이션하기로 했습니다. 벤이 어제 PR을 승인했습니다.",
         "ja": "同時書き込みの改善のため、SQLiteからPostgreSQLに移行することを決定しました。ベンが昨日PRを承認しました。",
         "es": "Decidimos migrar de SQLite a PostgreSQL para mejor escritura concurrente. Ben aprobó el PR ayer.",
@@ -131,6 +132,159 @@ def test_fr_entity_section_loads():
     assert p["direct_address_patterns"], "fr: empty direct_address_patterns"
     assert p["project_verb_patterns"], "fr: empty project_verb_patterns"
     assert len(p["stopwords"]) > 50, f"fr: stopwords too short ({len(p['stopwords'])})"
+
+
+def test_uk_entity_section_and_detection_patterns():
+    """Ukrainian locale patterns cover apostrophes, hyphens, morphology, bilingual parity, and stopword hygiene."""
+    import re
+
+    from mempalace.entity_detector import classify_entity, extract_candidates, score_entity
+    from mempalace.i18n import _load_entity_section, get_entity_patterns, get_regex, get_stopwords
+
+    raw_entity = _load_entity_section("uk")
+    p = get_entity_patterns(("uk",))
+    assert p["candidate_patterns"], "uk: empty candidate_patterns"
+    assert p["multi_word_patterns"], "uk: empty multi_word_patterns"
+    assert len(p["person_verb_patterns"]) == len(raw_entity["person_verb_patterns"])
+    assert len(p["project_verb_patterns"]) == len(raw_entity["project_verb_patterns"])
+    assert p["pronoun_patterns"], "uk: empty pronoun_patterns"
+    assert p["dialogue_patterns"], "uk: empty dialogue_patterns"
+    assert p["direct_address_patterns"], "uk: empty direct_address_patterns"
+    assert all(" " not in w for w in p["stopwords"]), "uk: multi-word stopword found"
+    for raw_key in ("candidate_pattern", "multi_word_pattern"):
+        assert re.compile(raw_entity[raw_key]).groups == 0, f"uk: capturing group in {raw_key}"
+
+    # All three Ukrainian apostrophes, hyphens, and multi-word names stay intact;
+    # short sentence-openers and greeting words are filtered out.
+    sample = (
+        "На сервері закінчилося місце. Не працює пошук. За планом реліз завтра. До речі, це важливо. "
+        "Від користувача прийшов звіт. Із бази даних витягли логи. Зі сцени оголосили запуск.\n"
+        "На диску є логи. Не видно помилок. За хвилину перевіримо. До вечора зробимо. "
+        "Від ранку тихо. Із кешу зник ключ. Зі списку прибрали дубль.\n"
+        "На тесті все ок. Не падає. За даними моніторингу стабільно. До завтра готово. "
+        "Від колег надійшли правки. Із репо стягнули гілку. Зі стенду зібрали метрики.\n"
+        "Вітаю, Мар'яна Коваль! Доброго ранку, Мар'яна Коваль! Добрий день, Мар'яна Коваль!\n"
+        "Вітаю, колеги. Доброго дня, друзі. Добрий вечір, командо.\n"
+        "Вітаю ще раз. Доброго здоров'я. Добрий настрій.\n"
+        "Мар'яна сказала про реліз. Мар'яна засміялася і написала звіт. Дякую, Мар'яна!\n"
+        "Мар’яна посміхнулася. Мар’яна вирішила задачу. Привіт, Мар’яна!\n"
+        "Марʼяна відповіла вчасно. Марʼяна схвалила PR. Вітаю, Марʼяна!\n"
+        "Д'Артаньян і О'Коннор поїхали в Івано-Франківськ. "
+        "Д'Артаньян і О'Коннор відвідали Івано-Франківськ. "
+        "Д'Артаньян і О'Коннор повернулися з Івано-Франківськ.\n"
+        "Проєкт «Дія» оновили. Ми запускаємо «Дія» сьогодні. Працюємо над проєктом Дія.\n"
+        "Ми розгорнули MemPalace у проді. Задеплоїли MemPalace вчора. Архітектура MemPalace проста.\n"
+    )
+    candidates = extract_candidates(sample, languages=("uk",))
+    for expected in (
+        "Мар'яна",
+        "Мар’яна",
+        "Марʼяна",
+        "Мар'яна Коваль",
+        "Д'Артаньян",
+        "О'Коннор",
+        "Івано-Франківськ",
+        "Дія",
+    ):
+        assert expected in candidates, f"missing candidate: {expected}"
+    for fragment in (
+        "Д'",
+        "О'",
+        "На",
+        "Не",
+        "За",
+        "До",
+        "Від",
+        "Із",
+        "Зі",
+        "Вітаю",
+        "Доброго",
+        "Добрий",
+    ):
+        assert fragment not in candidates, f"unexpected candidate: {fragment}"
+
+    # Bilingual ("en", "uk") must not double-count Latin words or leak English contractions/mixed-script junk.
+    bilingual_sample = (
+        "Kubernetes впав. Kubernetes піднявся.\n"
+        "It's fine. Don't worry. That's Alice's Docker'а.\n"
+        "It's ok. Don't panic. That's Alice's Docker'а.\n"
+        "It's done. Don't stop. That's Alice's Docker'а.\n"
+    )
+    bilingual_candidates = extract_candidates(bilingual_sample, languages=("en", "uk"))
+    assert "Kubernetes" not in bilingual_candidates
+    for junk in ("It's", "Don't", "That's", "Alice's", "Docker'а"):
+        assert junk not in bilingual_candidates
+
+    lines = sample.splitlines()
+    for variant in ("Мар'яна", "Мар’яна", "Марʼяна"):
+        scores = score_entity(variant, sample, lines, languages=("uk",))
+        classified = classify_entity(variant, candidates[variant], scores)
+        assert classified["type"] == "person", f"{variant} classified as {classified}"
+        assert scores["person_score"] >= 6
+
+    # Isolated person cues: masc/fem/plur reflexives, present tense, verb-first/dash dialogue,
+    # prepositional н- pronouns, and consonant-stem masculine vocatives.
+    for entity_name, cue_line in (
+        ("Іван", "Іван засміявся у чаті."),
+        ("Оксана", "Оксана посміхнулася після релізу."),
+        ("Колеги", "Колеги погодилися із планом."),
+        ("Оксана", "Оксана каже про реліз."),
+        ("Оксана", "«Готово», — сказала Оксана."),
+        ("Оксана", "Оксана на мітингу, у неї є оновлення."),
+        ("Тарас", "Привіт, Тарасе!"),
+        ("Іван", "Дякую, Іване!"),
+    ):
+        cue_scores = score_entity(entity_name, cue_line, [cue_line], languages=("uk",))
+        assert cue_scores["person_score"] > 0, f"missed person signal for {entity_name}: {cue_line}"
+
+    # Direct-address pattern must not bleed across sentence boundaries or newlines.
+    for bleed_text in (
+        "Я сказав дякую. MemPalace працює стабільно.",
+        "Дякую!\nMemPalace готовий.",
+        "Сказав привіт! MemPalace вже розгорнули.",
+    ):
+        bleed_scores = score_entity(
+            "MemPalace", bleed_text, bleed_text.splitlines(), languages=("uk",)
+        )
+        assert bleed_scores["person_score"] == 0, f"direct-address bled in: {bleed_text!r}"
+
+    # Ukrainian quoted/inflected project signals and bilingual ("en", "uk") Latin project classification.
+    diia_scores = score_entity("Дія", sample, lines, languages=("uk",))
+    diia_classified = classify_entity("Дія", candidates["Дія"], diia_scores)
+    assert diia_classified["type"] == "project"
+    assert diia_scores["project_score"] >= 6
+
+    bilingual_full = extract_candidates(sample, languages=("en", "uk"))
+    assert bilingual_full.get("MemPalace") == 3
+    mp_scores = score_entity("MemPalace", sample, lines, languages=("en", "uk"))
+    mp_classified = classify_entity("MemPalace", bilingual_full["MemPalace"], mp_scores)
+    assert mp_classified["type"] == "project"
+    assert mp_scores["project_score"] >= 6
+
+    # Regex/dialect and BM25 stopword seams.
+    load_lang("uk")
+    try:
+        regex_cfg = get_regex()
+        topic_rx = re.compile(regex_cfg["topic_pattern"])
+        action_rx = re.compile(regex_cfg["action_pattern"], re.IGNORECASE)
+        quote_rx = re.compile(regex_cfg["quote_pattern"])
+        assert topic_rx.groups == 0
+        assert action_rx.groups == 0
+        assert quote_rx.groups == 2
+        assert "Мар'яна" in topic_rx.findall("Мар'яна оновила MemPalace в Івано-Франківськ")
+        assert "Івано-Франківськ" in topic_rx.findall(
+            "Мар'яна оновила MemPalace в Івано-Франківськ"
+        )
+        assert "MemPalace" in topic_rx.findall("Мар'яна оновила MemPalace в Івано-Франківськ")
+        assert action_rx.search("Оксана оновила пам'ять сервера") is not None
+        assert quote_rx.search("«Це важлива цитата українською мовою»") is not None
+        uk_sw = get_stopwords("uk")
+        for short_word in ("не", "на", "за", "до", "від", "із", "зі", "так", "тут", "там"):
+            assert short_word in uk_sw
+        for content_word in ("брати", "речі"):
+            assert content_word not in uk_sw
+    finally:
+        load_lang("en")
 
 
 def test_direct_address_key_is_singular_string_for_all_locales():
