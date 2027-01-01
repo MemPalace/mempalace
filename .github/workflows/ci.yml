@@ -94,7 +94,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
           python-version: ${{ matrix.python-version }}
-      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv venv --python "${{ matrix.python-version }}"
+      - run: uv pip install -e ".[dev]"
       # The distro sqlite3 lacks a working .recover (no sqlite_dbpage), so the
       # real-CLI salvage tests skipped. Use the official CLI build, pinned by
       # hash, and make those tests fail instead of skip if it is unusable.
@@ -182,7 +183,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
           python-version: "3.13"
-      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv venv --python "3.13"
+      - run: uv pip install -e ".[dev]"
       # ChromaDB's rust HNSW core intermittently fails compaction or reader
       # initialization on Windows ("Failed to apply logs to the hnsw segment
       # writer" / "Error creating hnsw segment reader: Nothing found on disk")
@@ -218,7 +220,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
           python-version: "3.13"
-      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv venv --python "3.13"
+      - run: uv pip install -e ".[dev]"
       # Coverage is already enforced on Linux 3.13 and Windows; keep macOS
       # focused on platform behavior without coverage trace overhead.
       - run: >-
@@ -299,7 +302,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --workspace --locked
       - run: cargo test -p mempalace-core -p mempalace-cli --locked
-      - run: uv venv
+      - run: uv venv --python "3.12"
       - run: uv pip install -e ".[dev]" "maturin>=1.7,<2"
       - name: Build and install native wheel
         env:
