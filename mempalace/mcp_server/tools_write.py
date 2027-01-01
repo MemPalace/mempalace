@@ -1635,8 +1635,8 @@ def tool_list_drawers(
 _SOURCE_READ_KEYS = ("source_encoding", "transforms")
 
 
-def _drop_source_read_stamps(col, meta: dict) -> None:
-    for key in _SOURCE_READ_KEYS:
+def _drop_metadata_keys(col, meta: dict, keys) -> None:
+    for key in keys:
         if key not in meta:
             continue
         if getattr(col, "upsert_merges_metadata", False) is True:
@@ -1646,11 +1646,21 @@ def _drop_source_read_stamps(col, meta: dict) -> None:
             del meta[key]
 
 
-def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, room: str = None):
+def _drop_source_read_stamps(col, meta: dict) -> None:
+    _drop_metadata_keys(col, meta, _SOURCE_READ_KEYS)
+
+
+def tool_update_drawer(
+    drawer_id: str,
+    content: str = None,
+    wing: str = None,
+    room: str = None,
+    updated_by: str = None,
+):
     """Update an existing logical drawer's content and/or metadata."""
     global _metadata_cache
 
-    if content is None and wing is None and room is None:
+    if content is None and wing is None and room is None and updated_by is None:
         return {"success": True, "drawer_id": drawer_id, "noop": True}
 
     col = _get_collection()
@@ -1696,6 +1706,13 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
             if room != str(old_meta.get("room") or ""):
                 new_meta["room"] = room
 
+        if updated_by is not None:
+            updated_by = strip_lone_surrogates(updated_by)
+            new_meta["updated_by"] = updated_by
+        else:
+            # An unnamed edit must not be attributed to a previous editor.
+            _drop_metadata_keys(col, new_meta, ("updated_by",))
+
         new_meta["last_modified"] = utc_now_iso()
         if new_doc != old_doc and is_mined(old_meta):
             new_meta[REWRITTEN_KEY] = new_meta["last_modified"]
@@ -1722,19 +1739,20 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
                     "error": f"could not record prior drawer text: {exc}",
                 }
 
-        _wal_log(
-            "update_drawer",
-            {
-                "drawer_id": drawer_id,
-                "old_wing": old_meta.get("wing", ""),
-                "old_room": old_meta.get("room", ""),
-                "new_wing": new_meta.get("wing", ""),
-                "new_room": new_meta.get("room", ""),
-                "content_changed": content is not None,
-                "content_preview": new_doc[:200] if content is not None else None,
-                "revision_id": revision_id,
-            },
-        )
+        wal_params = {
+            "drawer_id": drawer_id,
+            "old_wing": old_meta.get("wing", ""),
+            "old_room": old_meta.get("room", ""),
+            "new_wing": new_meta.get("wing", ""),
+            "new_room": new_meta.get("room", ""),
+            "content_changed": content is not None,
+            "content_preview": new_doc[:200] if content is not None else None,
+            "revision_id": revision_id,
+        }
+        if updated_by is not None:
+            wal_params["updated_by"] = updated_by
+
+        _wal_log("update_drawer", wal_params)
 
         outcome = {
             "success": True,
