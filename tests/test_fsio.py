@@ -525,6 +525,50 @@ def test_a_link_planted_at_the_old_pid_temp_name_is_never_followed(tmp_path):
     assert victim.read_text(encoding="utf-8") == "untouched"
 
 
+def _refuse_renames(monkeypatch, *, times, winerror=5):
+    real_rename = os.rename
+    calls = []
+
+    def rename(src, dst):
+        calls.append(src)
+        if len(calls) <= times:
+            exc = PermissionError(13, "in use", str(src))
+            exc.winerror = winerror
+            raise exc
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(fsio.os, "rename", rename)
+    monkeypatch.setattr(fsio.time, "sleep", lambda _s: None)
+    return calls
+
+
+def test_rename_with_retry_waits_out_a_brief_sharing_violation(tmp_path, monkeypatch):
+    src, dst = tmp_path / "segment", tmp_path / "aside"
+    src.mkdir()
+    (src / "data").write_bytes(b"x")
+    calls = _refuse_renames(monkeypatch, times=2)
+
+    fsio.rename_with_retry(src, dst)
+
+    assert len(calls) == 3
+    assert (dst / "data").read_bytes() == b"x"
+    assert not src.exists()
+
+
+@pytest.mark.parametrize("winerror, attempts", [(5, 6), (32, 6), (None, 1)])
+def test_rename_with_retry_raises_and_keeps_the_source(tmp_path, monkeypatch, winerror, attempts):
+    src, dst = tmp_path / "segment", tmp_path / "aside"
+    src.mkdir()
+    calls = _refuse_renames(monkeypatch, times=99, winerror=winerror)
+
+    with pytest.raises(PermissionError):
+        fsio.rename_with_retry(src, dst)
+
+    assert len(calls) == attempts
+    assert src.is_dir()
+    assert not dst.exists()
+
+
 def test_remove_tree_with_retry_waits_out_a_brief_sharing_violation(tmp_path, monkeypatch):
     tree = tmp_path / "staging"
     (tree / "palace").mkdir(parents=True)

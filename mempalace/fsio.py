@@ -242,17 +242,31 @@ def _open_publish_temp(path: Path, mode: int):
     return open_new_temp_file(path.parent, prefix=f".{path.name}.", suffix=".tmp", mode=mode)
 
 
-def replace_with_retry(tmp: PathLike, path: PathLike) -> None:
-    """Replace a file, retrying transient Windows sharing violations."""
+def _move_with_retry(move: Callable[[Any, Any], None], src: PathLike, dst: PathLike) -> None:
     for delay in _REPLACE_BACKOFF:
         try:
-            os.replace(tmp, str(path))
+            move(src, dst)
             return
         except OSError as exc:
             if getattr(exc, "winerror", None) not in _SHARING_WINERRORS:
                 raise
         time.sleep(delay)
-    os.replace(tmp, str(path))
+    move(src, dst)
+
+
+def replace_with_retry(tmp: PathLike, path: PathLike) -> None:
+    """Replace a file, retrying transient Windows sharing violations."""
+    _move_with_retry(os.replace, tmp, str(path))
+
+
+def rename_with_retry(src: PathLike, dst: PathLike) -> None:
+    """Rename a file or directory, retrying transient Windows sharing violations.
+
+    Windows refuses to rename a directory while another process has a file
+    inside it open. The retries wait about 0.9 seconds in total; a file held
+    longer than that raises, with ``src`` left in place.
+    """
+    _move_with_retry(os.rename, src, dst)
 
 
 def remove_tree_with_retry(path: PathLike) -> bool:
