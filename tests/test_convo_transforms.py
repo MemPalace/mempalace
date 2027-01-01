@@ -3,6 +3,7 @@
 import json
 
 import chromadb
+import pytest
 
 from mempalace.convo_miner import mine_convos
 from mempalace.normalize import (
@@ -291,6 +292,32 @@ def test_chatgpt_keeps_no_record_from_the_branch_it_fell_back_from():
     with recording_transforms() as run:
         assert "hello" in _try_chatgpt_json(convo)
     assert run.applied == set()
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"contextItems": []}, set()),
+        (
+            {"contextItems": [{"name": "app.py", "content": "print(1)"}]},
+            {"conversations.content_block_drop"},
+        ),
+        (
+            {"contextItems": [], "toolCallStates": [{"toolCallId": "call_1"}]},
+            {"conversations.content_block_drop"},
+        ),
+    ],
+)
+def test_continue_records_context_left_out_of_saved_history_items(extra, expected):
+    session = {
+        "history": [
+            {"message": {"role": "user", "content": "check the build"}, **extra},
+            {"message": {"role": "assistant", "content": "checking"}, "contextItems": []},
+        ]
+    }
+    with recording_transforms() as run:
+        assert "> check the build" in _try_continue_json(session)
+    assert run.applied == expected
 
 
 def test_continue_records_system_messages_tool_markers_and_orphan_output():
