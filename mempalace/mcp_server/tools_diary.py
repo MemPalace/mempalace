@@ -384,14 +384,7 @@ def tool_memories_filed_away():
             "timestamp": None,
         }
 
-    # A syntactically valid JSON root that is not an object -- ``null``, an
-    # array, a string, a number, or a boolean -- must take the same fail-soft
-    # path as malformed JSON. The call ``msgs = data.get("msgs", 0)`` below
-    # assumes a dict, so a non-object root would raise AttributeError *after*
-    # the ack marker has already been consumed: the caller cannot then retry,
-    # and the checkpoint is lost forever. A mid-write kill can leave the file
-    # in any of those shapes, and every one of them is "consumed but
-    # unreadable", so refuse the payload rather than crash after the unlink.
+    # Valid JSON that is not an object is as unreadable as malformed JSON.
     if not isinstance(data, dict):
         ack_file.unlink(missing_ok=True)
         return {
