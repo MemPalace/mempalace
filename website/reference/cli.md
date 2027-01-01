@@ -27,12 +27,14 @@ mempalace init <dir>                 # <dir> is required
 mempalace init <dir> --yes           # non-interactive mode
 mempalace init ~/projects/myapp      # example
 mempalace init .                     # initialize from the current directory
+mempalace init . --empty             # empty palace; no project scan, no mempalace.yaml/entities.json/.gitignore
 ```
 
 | Option  | Description                                                                  |
 |---------|------------------------------------------------------------------------------|
 | `<dir>` | **Required.** Project directory to scan. Pass `.` for the current directory. |
 | `--yes` | Auto-accept all detected entities                                            |
+| `--empty` | Create an empty palace without scanning `<dir>`: no entity or room detection, no `mempalace.yaml`, `entities.json` or `.gitignore` entry written to `<dir>`, no mine prompt. Cannot be combined with `--auto-mine` |
 | `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
 
 What it does:
@@ -41,6 +43,22 @@ What it does:
 2. Detects rooms from `<dir>`'s folder structure
 3. Saves detected entities to `<dir>/entities.json`
 4. Ensures the global `~/.mempalace/` config directory exists
+
+With `--empty`, init skips steps 1–3 and the mine prompt. It writes no
+project files into `<dir>`: no `mempalace.yaml`, no `entities.json`, no
+`.gitignore` entry, and an existing `mempalace.yaml` is left as it is. (A
+palace you put inside `<dir>` with `--palace` still lives there.) It still
+checks that `<dir>` is a directory, applies `--palace`, `--lang`,
+`--embedding-model` and `--backend`, and creates the palace's drawer
+collection, so `mempalace status` and the MCP tools work right away on an empty
+palace; search needs the embedding model, which is downloaded on first use. If
+the palace refuses the requested backend or embedding model, init exits with an
+error and leaves `config.json` unchanged. Use it when agents write memories
+through MCP (drawers, diary, knowledge graph) and the project files should not
+be mined. An existing palace keeps its drawers; it is opened, never cleared.
+The backend may tighten the palace directory's permissions (to `0700`), so
+pointing `--palace` at `<dir>` itself can change the project root's
+permissions. You can still run `mempalace mine <dir>` later.
 
 Running `mempalace init` with no argument will exit with
 `error: the following arguments are required: dir`.
