@@ -44,6 +44,7 @@ def _make_mini_repo(tmp_path: Path) -> Path:
     _write(tmp_path, "tests/test_no_pr_history.py", "def test_clean(): pass\n")
     _write(tmp_path, "tests/test_readme_claims.py", "def test_readme(): pass\n")
     _write(tmp_path, "tests/test_version_guard.py", "def test_ver(): pass\n")
+    _write(tmp_path, "tests/test_claude_plugin_hook_config.py", "def test_claude(): pass\n")
     _write(tmp_path, "tests/test_hooks_shell.py", "def test_hooks(): pass\n")
     _write(
         tmp_path,
@@ -330,6 +331,49 @@ def test_facade_hub_does_not_broadcast_leaf_edits_but_runs_on_hub_fragment(tmp_p
     assert frag_plan.python_scope == "impacted"
     for n in range(4):
         assert f"tests/test_facade_{n}.py" in frag_plan.impacted_tests
+
+
+def test_dotfile_paths_keep_leading_dot_and_ci_yml_triggers_outer_loop(tmp_path):
+    from scripts.ci_select import _norm
+
+    assert _norm(".github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert _norm("./.claude-plugin/plugin.json") == ".claude-plugin/plugin.json"
+    assert _norm(".\\docs\\guide.md") == "docs/guide.md"
+
+    repo = _make_mini_repo(tmp_path)
+    # Editing ci.yml or ci_select.py validates the full outer-loop matrix.
+    ci_plan = build_ci_plan(
+        repo_root=repo,
+        event="pull_request",
+        base_ref="develop",
+        changed_files=[ChangedFile(_norm(".github/workflows/ci.yml"))],
+    )
+    assert ci_plan.mode == "full"
+    assert ci_plan.run_windows is True
+    assert ci_plan.run_macos is True
+    assert ci_plan.run_rust is True
+    assert ci_plan.run_milvus is True
+
+    # Dotdir plugin assets still route to their plugin tests.
+    plugin_plan = build_ci_plan(
+        repo_root=repo,
+        event="pull_request",
+        base_ref="develop",
+        changed_files=[ChangedFile(_norm(".claude-plugin/hooks/hooks.json"))],
+    )
+    assert plugin_plan.mode == "fast"
+    assert plugin_plan.python_scope == "impacted"
+    assert plugin_plan.run_windows is True
+    assert "tests/test_claude_plugin_hook_config.py" in plugin_plan.impacted_tests
+
+    # Unrelated workflow file (docker-publish.yml) stays pure skip in Tests workflow.
+    docker_plan = build_ci_plan(
+        repo_root=repo,
+        event="pull_request",
+        base_ref="develop",
+        changed_files=[ChangedFile(_norm(".github/workflows/docker-publish.yml"))],
+    )
+    assert docker_plan.mode == "skip"
 
 
 def test_cli_writes_github_output_and_summary(tmp_path):

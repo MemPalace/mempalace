@@ -49,16 +49,23 @@ FULL_CI_LABELS = frozenset({"full-ci", "ci:full", "ci-full"})
 HUB_REVERSE_IMPORTER_THRESHOLD = 35
 MAX_REVERSE_WALK_DEPTH = 2
 
+# Files whose changes modify the CI pipeline itself: always validate the full
+# outer-loop matrix (all OSes, Python versions, Rust, and Milvus).
+OUTER_LOOP_FILES = frozenset(
+    {
+        ".github/workflows/ci.yml",
+        "scripts/ci_select.py",
+    }
+)
+
 # Files whose edits can affect almost every test or the CI harness itself.
 FULL_PYTHON_ESCALATION_FILES = frozenset(
     {
         "pyproject.toml",
         "uv.lock",
-        ".github/workflows/ci.yml",
         ".pre-commit-config.yaml",
         "tests/conftest.py",
         "tests/coverage_gate.py",
-        "scripts/ci_select.py",
         "mempalace/__init__.py",
         "mempalace/config.py",
         "mempalace/version.py",
@@ -223,7 +230,10 @@ def _bool_str(value: bool) -> str:
 
 
 def _norm(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 
 def _full_plan(reason: str, changed_files: Optional[list[str]] = None) -> CIPlan:
@@ -599,6 +609,9 @@ def _outer_loop_reason(
         return f"PR label requested full CI ({matched})"
     if changed_files is None:
         return "unable to determine changed files; failing safe to full matrix"
+    for cf in changed_files:
+        if cf.path in OUTER_LOOP_FILES:
+            return f"CI workflow/planner file changed ({cf.path})"
     return None
 
 
