@@ -74,11 +74,22 @@ kg.supersede(
 facts = kg.query_entity("Kai", as_of="2026-01-15", direction="both")
 relationships = kg.query_relationship("works_on")
 timeline = kg.timeline("Orion")
+changes = kg.diff(since="2026-07-20", before="2026-07-21")
+for change in changes["updated"]:
+    print(change["old_object"], "→", change["new_object"])  # gpt-4.1 → gpt-5.6
 stats = kg.stats()
 ```
 
 Use `supersede()` when a single-valued fact changes.
 It writes the old fact's `valid_to` and the new fact's `valid_from` at the same boundary, avoiding overlapping values at the handoff.
+
+Here `changes["updated"]` includes Kai's model change. See
+[`mempalace_kg_diff`](./mcp-tools.md#mempalace-kg-diff) for the time window,
+extraction fallback and pagination rules.
+
+To inspect a graph file without creating it or upgrading its schema, call
+`diff_graph(path, since, before=None, limit=100, offset=0)` from the same
+module. A missing graph returns an empty page.
 
 ## Palace Graph
 

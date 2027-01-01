@@ -2,7 +2,7 @@
 """
 MemPalace Lightweight MCP Server
 ================================
-Consolidates 47 MemPalace tools into a high-performance 3-tool interface
+Consolidates 48 MemPalace tools into a high-performance 3-tool interface
 (`palace_query`, `palace_exec`, `palace_coordinate`) powered by Palace Query
 Language (PQL) and Command DSL, while retaining 100% of underlying features,
 guarantees, and safety checks.
@@ -475,7 +475,8 @@ LIGHT_TOOLS = {
                     "type": "string",
                     "description": (
                         "Target domain: search, taxonomy, wings, rooms, drawer, drawers, check_duplicate, "
-                        "aaak_spec, kg_query, kg_timeline, kg_stats, traverse, find_tunnels, list_tunnels, "
+                        "aaak_spec, kg_query, kg_timeline, kg_diff (requires since), kg_stats, "
+                        "traverse, find_tunnels, list_tunnels, "
                         "follow_tunnels, list_hallways, graph_stats, diary_read, status, filed, settings"
                     ),
                 },
@@ -763,6 +764,7 @@ _QUERY_TARGET_TO_TOOL = {
     "kg": "mempalace_kg_query",
     "kg_timeline": "mempalace_kg_timeline",
     "timeline": "mempalace_kg_timeline",
+    "kg_diff": "mempalace_kg_diff",
     "kg_stats": "mempalace_kg_stats",
     "kg_statistics": "mempalace_kg_stats",
     "rooms": "mempalace_list_rooms",

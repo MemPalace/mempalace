@@ -1,6 +1,6 @@
 # Lightweight MCP Integration & Palace Query Language (PQL)
 
-The **MemPalace Lightweight MCP Server** reduces the MCP tool surface from **47 separate tools down to 3 high-density tools** (`palace_query`, `palace_exec`, `palace_coordinate`). This saves **>80–90% of schema context tokens** on every AI interaction while retaining 100% of underlying features, guarantees, and security checks.
+The **MemPalace Lightweight MCP Server** reduces the MCP tool surface from **48 separate tools down to 3 high-density tools** (`palace_query`, `palace_exec`, `palace_coordinate`). This saves **>80–90% of schema context tokens** on every AI interaction while retaining 100% of underlying features, guarantees, and security checks.
 
 ---
 
@@ -12,7 +12,7 @@ claude mcp add mempalace-light -- mempalace-light-mcp
 codex mcp add mempalace-light -- mempalace-light-mcp
 ```
 
-Side-by-side with the existing 47-tool server: keep `mempalace` pointing at `mempalace-mcp`, and register the 3-tool server as `mempalace-light`.
+Side-by-side with the existing 48-tool server: keep `mempalace` pointing at `mempalace-mcp`, and register the 3-tool server as `mempalace-light`.
 
 ### Connect directly to a running hub
 
@@ -79,6 +79,13 @@ Both string DSL format (for fast natural-language generation) and structured JSO
 - `KG TIMELINE [<entity>]`
 - `KG STATS`
 - Example: `KG Arthur AS OF 2026-04-01 DIRECTION outgoing`
+
+To read [fact changes](../reference/mcp-tools.md#mempalace-kg-diff) across
+sessions, pass a structured request to `palace_query`.
+
+```json
+{"target": "kg_diff", "since": "2026-04-15", "before": "2026-04-17"}
+```
 
 #### Graph Navigation & Tunnels
 - `TRAVERSE <room> [HOPS <n>]` — Graph walk from a room.

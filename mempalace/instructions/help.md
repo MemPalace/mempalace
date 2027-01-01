@@ -16,7 +16,7 @@ AI memory system. Store everything, find anything. Local, free, no API key.
 
 ---
 
-## MCP Tools (19)
+## Selected MCP Tools
 
 ### Palace (read)
 - mempalace_status -- Palace status and stats
@@ -37,6 +37,7 @@ AI memory system. Store everything, find anything. Local, free, no API key.
 - mempalace_kg_add -- Add a knowledge graph entry
 - mempalace_kg_invalidate -- Invalidate a knowledge graph entry
 - mempalace_kg_timeline -- View knowledge graph timeline
+- mempalace_kg_diff -- Show fact changes since a date or diary timestamp
 - mempalace_kg_stats -- Knowledge graph statistics
 
 ### Navigation

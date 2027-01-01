@@ -45,14 +45,14 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
 from . import paths
 from .config import sanitize_iso_temporal
 from .ids import make_triple_id
-from .timeutil import utc_now_iso, utc_now_z
+from .timeutil import utc_now, utc_now_iso, utc_now_z
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +440,148 @@ def _temporal_filter_sql(as_of: str) -> tuple[str, list[str]]:
         f"AND (t.valid_to IS NULL OR {valid_to_expr} > ?)",
         [as_of_key, as_of_key],
     )
+
+
+def _diff_rows(
+    conn: sqlite3.Connection, since: str, before: str, limit: int, offset: int
+) -> list[sqlite3.Row]:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(triples)")}
+    if not columns:
+        return []
+    # Older graphs can supply the validity boundaries without extraction metadata.
+    extracted = "extracted_at" if "extracted_at" in columns else "NULL"
+    # First narrow by date prefix. SQLite's CURRENT_TIMESTAMP is UTC with a
+    # space separator, so it cannot be compared directly to a KG instant.
+    # Group by entity IDs before paging. An unresolvable edge in an
+    # incomplete replica makes a handover ambiguous even though we cannot
+    # show that edge. Only explicit UTC timestamps can prove a boundary.
+    return conn.execute(
+        f"""
+        WITH facts AS (
+            SELECT id, subject, predicate, object, valid_from, valid_to,
+                   strftime('%Y-%m-%dT%H:%M:%SZ',
+                            coalesce(nullif(valid_from, ''), {extracted})) AS starts,
+                   strftime('%Y-%m-%dT%H:%M:%SZ',
+                            {_sql_temporal_end_expr("valid_to")}) AS ends
+            FROM triples
+            WHERE (valid_from >= :day AND valid_from < :before)
+               OR (valid_to >= :day AND valid_to < :before)
+               OR (nullif(valid_from, '') IS NULL
+                   AND {extracted} >= :day AND {extracted} < :before)
+        ), events AS (
+            SELECT id, subject, predicate, object, starts AS at, 'added' AS kind, valid_from AS raw
+            FROM facts
+            WHERE starts >= :since AND starts < :before
+              AND (nullif(valid_to, '') IS NULL OR starts < ends)
+            UNION ALL
+            SELECT id, subject, predicate, object, ends, 'invalidated', valid_to
+            FROM facts
+            WHERE ends >= :since AND ends < :before
+              AND (nullif(valid_from, '') IS NULL OR starts < ends)
+        ), resolved AS (
+            SELECT e.*, replace(raw, '+00:00', 'Z') = at AS precise,
+                   e.id IS NOT NULL AND s.id IS NOT NULL AND o.id IS NOT NULL AS visible
+            FROM events e
+            LEFT JOIN entities s ON s.id = e.subject
+            LEFT JOIN entities o ON o.id = e.object
+        ), grouped AS (
+            SELECT id, at, kind, visible,
+                   CASE WHEN count(*) OVER w = 2 AND min(visible) OVER w
+                        AND min(object) OVER w <> max(object) OVER w
+                        AND max(CASE WHEN kind = 'added' AND precise THEN id END) OVER w IS NOT NULL
+                        THEN max(CASE WHEN kind = 'invalidated' AND precise THEN id END) OVER w
+                   END AS old_id
+            FROM resolved
+            WINDOW w AS (PARTITION BY subject, predicate, at)
+        ), page AS (
+            SELECT * FROM grouped WHERE visible AND (old_id IS NULL OR kind = 'added')
+            ORDER BY at, id LIMIT :limit OFFSET :offset
+        )
+        SELECT page.*, t.predicate, t.valid_from, t.valid_to,
+               s.name AS subject, o.name AS object, previous.name AS old_object
+        FROM page
+        JOIN triples t ON t.id = page.id
+        JOIN entities s ON s.id = t.subject
+        JOIN entities o ON o.id = t.object
+        LEFT JOIN triples old ON old.id = page.old_id
+        LEFT JOIN entities previous ON previous.id = old.object
+        ORDER BY page.at, page.id
+        """,
+        {"day": since[:10], "since": since, "before": before, "limit": limit + 1, "offset": offset},
+    ).fetchall()
+
+
+def _diff(
+    conn: Optional[sqlite3.Connection], since: str, before: Optional[str], limit: int, offset: int
+) -> dict:
+    # Diary timestamps can contain microseconds. The KG clock is in whole
+    # seconds, so include the entire starting second rather than miss a fact.
+    if isinstance(since, str):
+        since = re.sub(r"(?<=T\d\d:\d\d:\d\d)\.\d{1,6}(?=Z$|\+00:00$)", "", since.strip())
+    start = _temporal_start_key(sanitize_iso_temporal(since, "since"))
+    if not start:
+        raise ValueError("since is required")
+    if before is None:
+        before = (utc_now() + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    before = _temporal_start_key(sanitize_iso_temporal(before, "before"))
+    if not before or start >= before:
+        raise ValueError("since must be earlier than before")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100")
+    if type(offset) is not int or not 0 <= offset < 2**63:
+        raise ValueError("offset must be a non-negative SQLite integer")
+
+    rows = _diff_rows(conn, start, before, limit, offset) if conn is not None else []
+    page: dict = {
+        "since": start,
+        "before": before,
+        "limit": limit,
+        "offset": offset,
+        "count": min(len(rows), limit),
+        "has_more": len(rows) > limit,
+        "added": [],
+        "invalidated": [],
+        "updated": [],
+    }
+    for row in rows[:limit]:
+        change = {"at": row["at"], "subject": row["subject"], "predicate": row["predicate"]}
+        if row["old_id"] is not None:
+            change.update(
+                basis="shared_boundary",
+                old_object=row["old_object"],
+                new_object=row["object"],
+                old_triple_id=row["old_id"],
+                new_triple_id=row["id"],
+            )
+            page["updated"].append(change)
+        elif row["kind"] == "added":
+            change.update(
+                basis="valid_from" if row["valid_from"] else "extracted_at",
+                triple_id=row["id"],
+                object=row["object"],
+                valid_from=row["valid_from"],
+            )
+            page["added"].append(change)
+        else:
+            change.update(
+                basis="valid_to",
+                triple_id=row["id"],
+                old_object=row["object"],
+                valid_to=row["valid_to"],
+            )
+            page["invalidated"].append(change)
+    return page
+
+
+@_sqlite_retry()
+def diff_graph(
+    path: str, since: str, before: Optional[str] = None, limit: int = 100, offset: int = 0
+) -> dict:
+    """Read a diff without creating the palace's graph or migrating a legacy file."""
+    if not Path(path).is_file():
+        return _diff(None, since, before, limit, offset)
+    with contextlib.closing(_read_only(path)) as conn:
+        return _diff(conn, since, before, limit, offset)
 
 
 class KnowledgeGraph:
@@ -1346,6 +1488,22 @@ class KnowledgeGraph:
             else:
                 row = conn.execute("SELECT COUNT(*) FROM triples").fetchone()
         return row[0]
+
+    @_sqlite_retry()
+    def diff(
+        self, since: str, before: Optional[str] = None, limit: int = 100, offset: int = 0
+    ) -> dict:
+        """Page fact boundaries in [since, before), through this UTC second by default.
+
+        An undated fact is first reported at extraction if still valid then.
+        A shared boundary describes a one-to-one change of values. The stored
+        intervals cannot identify the operation that produced it.
+        """
+        with self._lock:
+            # _conn() would reopen a closed handle in create/write mode.
+            if self._connection is not None or self.db_path == ":memory:":
+                return _diff(self._connection, since, before, limit, offset)
+        return diff_graph(self.db_path, since, before, limit, offset)
 
     # ── Stats ─────────────────────────────────────────────────────────────
 

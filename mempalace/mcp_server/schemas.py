@@ -156,6 +156,46 @@ TOOLS = {
         },
         "handler": tool_kg_timeline,
     },
+    "mempalace_kg_diff": {
+        "description": (
+            "Page added, invalidated and updated facts across the graph in [since, before). "
+            "Uses validity dates, falling back to extraction for undated starts. "
+            "Updates identify one-to-one shared boundaries. The graph cannot reconstruct write order. "
+            "Reuse the returned before and advance offset while has_more is true."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": (
+                        "Inclusive UTC start (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ). "
+                        "A diary timestamp is rounded down to its whole UTC second."
+                    ),
+                },
+                "before": {
+                    "type": "string",
+                    "description": (
+                        "Exclusive UTC end (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ). "
+                        "Defaults to the start of the next second."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max changes across all three groups (default 100)",
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Changes to skip in chronological order (default 0)",
+                    "minimum": 0,
+                },
+            },
+            "required": ["since"],
+        },
+        "handler": tool_kg_diff,
+    },
     "mempalace_kg_stats": {
         "description": "Knowledge graph overview: entities, triples, current vs expired facts, relationship types.",
         "input_schema": {"type": "object", "properties": {}},

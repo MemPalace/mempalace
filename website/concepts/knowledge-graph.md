@@ -83,6 +83,7 @@ Through the MCP server, the knowledge graph is available as tools:
 | `mempalace_kg_invalidate` | Mark facts as ended |
 | `mempalace_kg_supersede` | Atomically replace one current fact with another |
 | `mempalace_kg_timeline` | Chronological entity story |
+| [`mempalace_kg_diff`](../reference/mcp-tools.md#mempalace-kg-diff) | Changes across the graph since a date or diary timestamp |
 | `mempalace_kg_stats` | Graph overview |
 
 ## Storage

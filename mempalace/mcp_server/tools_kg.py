@@ -307,6 +307,17 @@ def tool_kg_timeline(entity: str = None, limit: int = 100, offset: int = 0):
     )
 
 
+def tool_kg_diff(since: str, before: Optional[str] = None, limit: int = 100, offset: int = 0):
+    """Read changes in fact validity across the palace, without opening a writable graph."""
+    from ..knowledge_graph import diff_graph
+
+    try:
+        page = diff_graph(_resolve_kg_path(), since, before=before, limit=limit, offset=offset)
+    except ValueError as e:
+        return {"error": str(e)}
+    return _with_kg_notice(page)
+
+
 def tool_kg_stats():
     """Knowledge graph overview: entities, triples, relationship types."""
     return _with_kg_notice(_call_kg(lambda kg: kg.stats(), read=True))
