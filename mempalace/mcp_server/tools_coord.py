@@ -180,6 +180,22 @@ def tool_event_list(
     return result
 
 
+def tool_event_checkpoint(requests: list):
+    """Commit to ordered event prefixes for one coherent set of scopes."""
+    try:
+        return _call_logstream(lambda ls: ls.checkpoint_events(requests))
+    except ValueError as e:
+        return {"error": str(e)}
+
+
+def tool_event_checkpoint_rebuild(requests: list):
+    """Rebuild dirty prefix commitments without losing intervening mutations."""
+    try:
+        return _call_logstream(lambda ls: ls.rebuild_checkpoint_events(requests))
+    except ValueError as e:
+        return {"error": str(e)}
+
+
 def tool_event_wait(
     stream: str = None,
     room: str = None,
