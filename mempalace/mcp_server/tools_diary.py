@@ -375,15 +375,7 @@ def tool_memories_filed_away():
         }
     try:
         data = json.loads(ack_file.read_text(encoding="utf-8"))
-        ack_file.unlink(missing_ok=True)
-        msgs = data.get("msgs", 0)
-        return {
-            "status": "ok",
-            "message": f"\u2726 {msgs} messages tucked into drawers",
-            "count": msgs,
-            "timestamp": data.get("ts", None),
-        }
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         ack_file.unlink(missing_ok=True)
         return {
             "status": "error",
@@ -391,6 +383,25 @@ def tool_memories_filed_away():
             "count": 0,
             "timestamp": None,
         }
+
+    # Valid JSON that is not an object is as unreadable as malformed JSON.
+    if not isinstance(data, dict):
+        ack_file.unlink(missing_ok=True)
+        return {
+            "status": "error",
+            "message": "\u2726 Journal entry filed in the palace",
+            "count": 0,
+            "timestamp": None,
+        }
+
+    ack_file.unlink(missing_ok=True)
+    msgs = data.get("msgs", 0)
+    return {
+        "status": "ok",
+        "message": f"\u2726 {msgs} messages tucked into drawers",
+        "count": msgs,
+        "timestamp": data.get("ts", None),
+    }
 
 
 # ==================== SETTINGS TOOLS ====================
