@@ -25,7 +25,7 @@ from ..secret_env import read_secret_env
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ..version import __version__
-from ._filters import matches_where, matches_where_document, validate_where
+from ._filters import matches_where, matches_where_document, require_delete_selector, validate_where
 from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -1182,6 +1182,7 @@ class QdrantCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
+        require_delete_selector(ids, where)
         validate_where(where)
         if not self._remote_exists():
             if self._marker_exists():

@@ -25,6 +25,7 @@ from ..config import (
 )
 from ..secret_env import read_secret_env
 from ..stored_text import decode_record, encode_filter, prepare_stored_write
+from ._filters import require_delete_selector
 from ._remote_common import (
     RemoteMarkerMixin,
     as_vector_array,
@@ -709,9 +710,8 @@ class MilvusCollection(BaseCollection):
         return [self._record(row)[1] for row in rows]
 
     def delete(self, *, ids=None, where=None):
+        require_delete_selector(ids, where)
         filter_expr = translate_where(where)
-        if ids is None and where is None:
-            raise ValueError("delete requires either ids= or where=")
         if not self._remote_exists():
             if self._marker_exists():
                 raise CollectionNotInitializedError(self._collection_name)

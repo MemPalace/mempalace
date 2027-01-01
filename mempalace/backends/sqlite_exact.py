@@ -33,7 +33,7 @@ from ..stored_text import (
     prepare_stored_write,
 )
 from ..timeutil import recency_floor, recency_key, utc_now_iso as _utcnow
-from ._filters import matches_where, matches_where_document, validate_where
+from ._filters import matches_where, matches_where_document, require_delete_selector, validate_where
 from ._magic import has_sqlite_magic, read_header_fields
 from ._numpy import np
 from .base import (
@@ -2723,6 +2723,7 @@ class SQLiteExactCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
+        require_delete_selector(ids, where)
         with self._cursor(write=True) as cur:
             collection_id = self._collection_id(cur)
             if ids is None:
