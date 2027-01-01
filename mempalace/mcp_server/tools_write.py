@@ -491,6 +491,27 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _drawer_id_for_content(col, base_id: str, content: str):
+    """Return ``(drawer_id, already_filed)`` for ``content``.
+
+    Walks ``base_id``, ``base_id_2``, ... up to the first id that is free or
+    already holds this content, so an edited drawer is never written over.
+    """
+    drawer_id, n = base_id, 1
+    while True:
+        # A drawer is either one row or a chunk group, whichever it was filed
+        # or last updated as, so probe both shapes.
+        probe = col.get(ids=[drawer_id, f"{drawer_id}_chunk_000000"], include=[])
+        if not _get_result_ids(probe):
+            return drawer_id, False
+        record = _logical_drawer_record(col, drawer_id)
+        # No readable text means nothing to compare: keep the row untouched.
+        if record is None or record["content"] in ("", content):
+            return drawer_id, True
+        n += 1
+        drawer_id = f"{base_id}_{n}"
+
+
 def tool_add_drawer(
     wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
 ):
@@ -551,28 +572,18 @@ def tool_add_drawer(
         base_meta.update(identity_metadata(source_file))
 
     base_meta["last_modified"] = base_meta["filed_at"]
-    # Idempotency. Three cases to detect a prior committed write:
-    # (a) Single-doc path: drawer_id row exists (the only id used).
-    # (b) Chunked path: probe the LAST chunk id — its presence implies
-    #     every earlier chunk also landed, since the batched upsert
-    #     is all-or-nothing.
-    # (c) Legacy unchunked single-row write of oversized content under
-    #     drawer_id: probe drawer_id alongside the last chunk id so a
-    #     re-call with identical oversized content does not duplicate
-    #     the legacy row by adding fresh chunks under different ids.
-    if len(content) <= chunk_size:
-        idempotency_probe_ids = [drawer_id]
-    else:
-        last_chunk_idx = (len(content) - 1) // chunk_size
-        idempotency_probe_ids = [drawer_id, f"{drawer_id}_chunk_{last_chunk_idx:06d}"]
+    # Idempotency. The id comes from the content a drawer was first filed
+    # with, and ``update_drawer`` keeps it while replacing the content, so an
+    # existing id proves nothing: compare what is stored (single row or chunk
+    # group; the batched upsert is all-or-nothing).
     try:
-        existing = col.get(ids=idempotency_probe_ids, include=[])
-        if _get_result_ids(existing):
+        drawer_id, already_filed = _drawer_id_for_content(col, drawer_id, content)
+        if already_filed:
             outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
             _wal_result("add_drawer", outcome)
             return outcome
     except Exception as e:
-        logger.warning("Idempotency pre-check failed for %s", idempotency_probe_ids, exc_info=True)
+        logger.warning("Idempotency pre-check failed for %s", drawer_id, exc_info=True)
         outcome = {"success": False, "error": f"Idempotency check failed before write: {e}"}
         _wal_result("add_drawer", outcome)
         return outcome
