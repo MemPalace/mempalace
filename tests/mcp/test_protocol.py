@@ -712,12 +712,14 @@ class TestHandleRequest:
 
         mempalace_memories_filed_away unlinks the checkpoint ack file, so it
         must not advertise the hint (omitted means the MCP default, false).
-        The same rule covers every tool --read-only refuses.
+        The same rule covers every tool --read-only refuses, and
+        mempalace_follow_tunnels, which rewrites the use counts in tunnels.json.
         """
         from mempalace.mcp_server import _READ_ONLY_REFUSED_TOOLS, TOOLS, handle_request
         from mempalace.service import classify_tool
 
         expected = {name for name in TOOLS if classify_tool(name) == "read"}
+        expected.remove("mempalace_follow_tunnels")
         resp = handle_request({"method": "tools/list", "id": 2, "params": {}})
         tools = resp["result"]["tools"]
         hinted = {t["name"] for t in tools if t.get("annotations", {}).get("readOnlyHint") is True}

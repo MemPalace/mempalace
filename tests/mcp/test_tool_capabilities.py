@@ -8,6 +8,8 @@ read-only server or the peer-writer lease lets through.
 import subprocess
 import sys
 
+import pytest
+
 from mempalace import mcp_server, service, tool_capabilities
 
 READ_ONLY_REFUSED = {
@@ -53,8 +55,13 @@ def test_every_tool_has_a_capability():
     assert service.classify_tool("not_a_tool") == "unknown"
 
 
-def test_reads_advertise_read_only_hint_and_nothing_else_does():
+@pytest.mark.parametrize("read_only", [False, True])
+def test_reads_that_write_nothing_advertise_read_only_hint(monkeypatch, read_only):
+    monkeypatch.setattr(mcp_server, "_READ_ONLY", read_only)
     reads = {n for n in mcp_server.TOOLS if service.classify_tool(n) == "read"}
+    if not read_only:
+        # Following a tunnel bumps its use counts, except on a read-only server.
+        reads.remove("mempalace_follow_tunnels")
     hinted = {
         n
         for n, tool in mcp_server.TOOLS.items()
