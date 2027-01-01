@@ -45,7 +45,6 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -813,15 +812,41 @@ class KnowledgeGraph:
             )
             return triple_id
 
-    @_sqlite_retry()
     def invalidate(self, subject: str, predicate: str, obj: str, ended: str = None):
         """Mark a relationship as no longer valid (set valid_to date/time).
 
         Returns the number of active triples that were ended. ``0`` means no
         active fact matched, so nothing changed.
         """
+        return self._invalidate_with_ended(subject, predicate, obj, ended=ended)[0]
+
+    def invalidate_with_ended(
+        self,
+        subject: str,
+        predicate: str,
+        obj: str,
+        ended: str = None,
+        now: str = None,
+    ):
+        """Invalidate and return ``(matched, stored_ended)`` atomically.
+
+        ``now`` lets tool adapters reuse the UTC instant they already read for
+        an omitted end instead of consulting a second clock.
+        """
+        return self._invalidate_with_ended(subject, predicate, obj, ended=ended, now=now)
+
+    @_sqlite_retry()
+    def _invalidate_with_ended(
+        self,
+        subject: str,
+        predicate: str,
+        obj: str,
+        ended: str = None,
+        now: str = None,
+    ):
+        implicit_end = ended is None
         pred = predicate.lower().replace(" ", "_")
-        ended = sanitize_iso_temporal(ended or date.today().isoformat(), "ended")
+        ended = sanitize_iso_temporal(ended or now or utc_now_z(), "ended")
 
         with self._lock, self._write_txn() as conn:
             sub_id = self._resolve_entity_id(conn, subject)
@@ -831,6 +856,19 @@ class KnowledgeGraph:
                 "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
                 (sub_id, pred, obj_id),
             ).fetchall()
+
+            if implicit_end:
+                # A caller's local "today" can start later than the current UTC
+                # instant. Prefer an empty interval over rejecting that fact or
+                # silently moving its end back to the local date.
+                future_starts = [
+                    start_key
+                    for row in rows
+                    if (start_key := _temporal_start_key(row["valid_from"]))
+                    and start_key > _temporal_end_key(ended)
+                ]
+                if future_starts:
+                    ended = max(future_starts)
 
             for row in rows:
                 valid_from = row["valid_from"]
@@ -847,7 +885,7 @@ class KnowledgeGraph:
                 "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
                 (ended, sub_id, pred, obj_id),
             )
-            return int(cur.rowcount or 0)
+            return int(cur.rowcount or 0), ended
 
     @_sqlite_retry()
     def supersede(

@@ -346,7 +346,7 @@ Mark a fact as no longer true.
 | `subject` | string | **Yes** | Entity |
 | `predicate` | string | **Yes** | Relationship |
 | `object` | string | **Yes** | Connected entity |
-| `ended` | string | No | When it stopped being true (default: today) |
+| `ended` | string | No | When it stopped being true (defaults to now UTC) |
 
 **Returns:** `{ success, fact, ended }`
 

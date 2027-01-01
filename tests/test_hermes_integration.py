@@ -1028,6 +1028,31 @@ def test_kg_tools_all_use_the_provider_palace_kg(initialized_provider, palace_pa
     assert not (Path(palace_path).parent / "knowledge_graph.sqlite3").exists()
 
 
+def test_kg_invalidate_defaults_to_current_utc_instant(
+    initialized_provider, integration_module, monkeypatch
+):
+    monkeypatch.setattr(
+        integration_module, "utc_now_z", lambda: "2026-06-02T12:00:00Z", raising=False
+    )
+    add = json.loads(
+        initialized_provider.handle_tool_call(
+            "mempalace_kg_add",
+            {"subject": "user", "predicate": "works_at", "object": "Acme"},
+        )
+    )
+    assert add["status"] == "ok"
+
+    result = json.loads(
+        initialized_provider.handle_tool_call(
+            "mempalace_kg_invalidate",
+            {"subject": "user", "predicate": "works_at", "object": "Acme"},
+        )
+    )
+
+    assert result["success"] is True
+    assert result["ended"] == "2026-06-02T12:00:00Z"
+
+
 def test_kg_invalidate_fails_when_no_active_fact_matches(initialized_provider):
     def invalidate(obj):
         return json.loads(
