@@ -391,6 +391,12 @@ connection, and starts the runner without a shell. Broadcast tasks require a
 concrete `--agent`. It does not add permission-bypass flags or weaken the
 runner's sandbox and approval policy.
 
+With `--runner codex`, `-m`/`--model` picks the model, `-c`/`--config KEY=VALUE`
+(repeatable) passes a configuration override to `codex exec`, and `--codex-path`
+names the Codex executable when it is not on `PATH`. On Windows this must be the
+real `codex.exe`: a `.cmd` or `.bat` wrapper is refused, because `cmd.exe` would
+parse the task text again. With another runner these options are an error.
+
 | Subcommand | Description |
 |------------|-------------|
 | `create` | Append a canonical task request and print a pasteable handoff (`--project`, `--from-agent`, `--to-agent`, `--goal`/`--goal-file`, `--branch`, `--base-commit`, and `--done`/`--done-file`) |
