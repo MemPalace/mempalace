@@ -9,6 +9,7 @@ native segments. The Python backend also works without the extension.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -261,6 +262,59 @@ def _build_native_view(
     )
 
 
+# Cap the expected payload as well as the row count for wide embeddings.
+_NATIVE_PAGE_BYTES = 4 * 1024 * 1024
+
+
+def _native_vector_pages(collection, cur, collection_id: int, count: int, dim: int):
+    """Keep sqlite3_step (and its GIL hand-off) per page, not per vector.
+
+    fetchmany() still steps once per input row. Aggregate an ordered keyset
+    page on the existing Python connection instead. Both aggregates consume
+    the same rows. Keep the embeddings binary, not hex or JSON, and frame
+    them by their actual byte lengths so a bad row cannot shift its peers.
+    """
+    locus = collection._handle.has_locus_columns
+    wing = _sqlite_exact._json_field_sql("wing", locus_columns=locus)
+    room = _sqlite_exact._json_field_sql("room", locus_columns=locus)
+    page_size = min(_sqlite_exact._LOAD_CHUNK_ROWS, max(1, _NATIVE_PAGE_BYTES // max(1, dim * 4)))
+    last = None
+    remaining = count
+    while remaining:
+        size = min(remaining, page_size)
+        seek = "" if last is None else "AND rowid > ?"
+        args = (collection_id, size) if last is None else (collection_id, last, size)
+        frame, payload = cur.execute(
+            f"""
+            SELECT json_group_array(json_array(
+                       rid, id, CASE WHEN typeof(embedding)='blob' THEN length(embedding) END, w, r, src
+                   )), CAST(group_concat(embedding, '') AS BLOB)
+            FROM (
+                SELECT rowid AS rid, id, embedding, {wing} AS w, {room} AS r,
+                       json_extract(metadata_json, '$.source_file') AS src
+                FROM documents WHERE collection_id = ? {seek}
+                ORDER BY rowid LIMIT ?
+            )
+            """,
+            args,
+        ).fetchone()
+        headers = json.loads(frame)
+        if (
+            len(headers) != size
+            or payload is None
+            or any(row[2] is None for row in headers)
+            or sum(row[2] for row in headers) != len(payload)
+        ):
+            raise ValueError("invalid native vector page")
+        offset = 0
+        for rid, key, length, w, r, src in headers:
+            yield rid, key, payload[offset : offset + length], w, r, src
+            offset += length
+        last = headers[-1][0]
+        remaining -= size
+        del payload, headers, frame
+
+
 def _load_native_index(collection, cur, collection_id: int) -> Any:
     """Stream one snapshot from the handle that also validates and hydrates it.
 
@@ -287,8 +341,11 @@ def _load_native_index(collection, cur, collection_id: int) -> Any:
                 (collection_id,),
             ).fetchone()
             dim = row[0] if row else 0
-        count, stream = collection._vector_rows(cur, collection_id)
-        return _NativeVectorIndex.load_from_rows(map(tuple, stream), count, dim, watermark)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+        ).fetchone()[0]
+        rows = _native_vector_pages(collection, cur, collection_id, count, dim)
+        return _NativeVectorIndex.load_from_rows(rows, count, dim, watermark)
     finally:
         if started_tx and conn.in_transaction:
             conn.commit()

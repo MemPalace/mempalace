@@ -468,6 +468,31 @@ def test_sqlite_exact_read_only_open_skips_schema_init_and_refuses_writes(tmp_pa
     assert db_path.read_bytes() == before
 
 
+def test_read_only_analyze_rejects_before_locking(tmp_path):
+    from unittest.mock import patch
+
+    from mempalace.backends.base import BackendClosedError
+
+    backend, writer = _collection(tmp_path)
+    try:
+        reader = backend.get_collection(
+            str(tmp_path), "mempalace_drawers", options={"read_only": True}
+        )
+        # Fail immediately instead of racing a refresh that holds the registry
+        # lock and waits for this handle while ANALYZE takes them in reverse.
+        with patch.object(reader._handle, "lock") as lock:
+            lock.__enter__.side_effect = AssertionError("read-only ANALYZE took the handle lock")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                reader.run_maintenance("analyze")
+
+        reader.close()
+        with pytest.raises(BackendClosedError):
+            reader.run_maintenance("analyze")
+        assert writer.run_maintenance("analyze").status == "ran"
+    finally:
+        backend.close()
+
+
 def test_sqlite_exact_read_only_open_sees_active_writer_wal(tmp_path):
     writer_backend, writer = _collection(tmp_path)
     palace = PalaceRef(id=str(tmp_path), local_path=str(tmp_path))

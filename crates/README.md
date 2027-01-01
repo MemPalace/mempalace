@@ -24,7 +24,10 @@ buffer with the same reduction order as `sqlite_exact`.
 
 - `mempalace-core`: safe little-endian SQLite decoding, collection-scoped loading,
   deterministic top-k ranking, and Rayon parallel scans.
-- `mempalace-py`: PyO3 bindings that release the GIL while loading and scanning.
+- `mempalace-py`: PyO3 bindings for loading and scanning. The backend reads
+  bounded pages on the same Python SQLite snapshot as the query. SQLite can
+  run the page query without the GIL, but unpacking it and building the native
+  index from Python rows still hold the GIL. Native scans release it.
 - `mempalace-cli`: standalone executable for vector search, stats, and benchmarks.
   It needs no Python, but platform runtime libraries may be required; the Linux
   GNU build is not a static executable suitable for a scratch container.

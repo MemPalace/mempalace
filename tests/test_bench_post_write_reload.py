@@ -82,7 +82,18 @@ def test_post_write_reload_benchmark_end_to_end(tmp_path, backend):
     assert report["all_parity_passed"] is True
     assert report["dataset"]["rows"] == 32
     assert report["dataset"]["dim"] == 16
-    assert report["phase_a_baseline"]["parity"]["passed"] is True
+    baseline = report["phase_a_baseline"]
+    assert baseline["parity"]["passed"] is True
+
+    cold = baseline["initial_vector_load"]
+    cache = cold["cache_after"]
+    assert cache["detailed"]["full_reloads"] == 1
+    assert cold["reloads"]["native_full_loads"] == cache["native_indexes"]
+    assert cold["reloads"]["total_full_reloads"] == cache["detailed"]["full_reloads"]
+    warm = baseline["warm_search"]["global_vector"]
+    assert warm["cache"]["detailed"]["full_reloads"] == 1
+    assert warm["reloads"]["total_full_reloads"] == 0
+
     assert report["phase_c_consecutive_writes"]["parity"]["passed"] is True
     assert report["phase_c_consecutive_writes"]["total_reloads"]["total_full_reloads"] == 0
 
@@ -118,6 +129,56 @@ def test_post_write_reload_benchmark_end_to_end(tmp_path, backend):
         >= 1
     )
     assert pb["concurrent_readers_during_writes"]["parity"]["passed"] is True
+
+
+@pytest.mark.parametrize("loader", ["load_from_rows", "load_from_sqlite"])
+def test_reload_tracker_counts_only_completed_native_loads(monkeypatch, loader):
+    from mempalace.backends import rust_exact, sqlite_exact
+
+    bench = _load_bench_module()
+
+    class Index:
+        pass
+
+    def load(*, fail=False):
+        if fail:
+            raise RuntimeError("load failed")
+        return Index()
+
+    setattr(Index, loader, staticmethod(load))
+    monkeypatch.setattr(rust_exact, "_NativeVectorIndex", Index)
+    original_python = sqlite_exact.SQLiteExactCollection._load_all_vectors
+    with bench.ReloadTracker() as tracker:
+        proxy = rust_exact._NativeVectorIndex
+        assert hasattr(proxy, "load_from_rows") == (loader == "load_from_rows")
+        with pytest.raises(RuntimeError, match="load failed"):
+            getattr(proxy, loader)(fail=True)
+        assert tracker.snapshot() == bench.ReloadCounts()
+        assert isinstance(getattr(proxy, loader)(), proxy)
+        assert tracker.snapshot() == bench.ReloadCounts(native_full_loads=1)
+        assert hasattr(proxy, "load_from_sqlite") == (loader == "load_from_sqlite")
+
+    assert rust_exact._NativeVectorIndex is Index
+    assert sqlite_exact.SQLiteExactCollection._load_all_vectors is original_python
+
+
+def test_reload_tracker_restores_loaders_after_python_error(monkeypatch):
+    from mempalace.backends import rust_exact, sqlite_exact
+
+    bench = _load_bench_module()
+    native = rust_exact._NativeVectorIndex
+    collection = sqlite_exact.SQLiteExactCollection
+
+    def fail(*args):
+        raise RuntimeError("no matrix")
+
+    monkeypatch.setattr(collection, "_load_all_vectors", fail)
+    with pytest.raises(RuntimeError, match="no matrix"), bench.ReloadTracker() as tracker:
+        collection._load_all_vectors(None)
+
+    assert tracker.snapshot() == bench.ReloadCounts()
+    assert collection._load_all_vectors is fail
+    assert rust_exact._NativeVectorIndex is native
 
 
 def test_post_write_reload_cli_palace_backup_mode(tmp_path):

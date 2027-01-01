@@ -686,12 +686,12 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
     )
     files = []
     for root, dirs, filenames in scan_entries:
-        dirs[:] = [
+        dirs[:] = sorted(
             d
             for d in dirs
             if d not in CONVO_SKIP_DIRS and (include_subagents or d.lower() != "subagents")
-        ]
-        for filename in filenames:
+        )
+        for filename in sorted(filenames):
             if filename.endswith(".meta.json"):
                 continue
             # Claude Code session artifacts, not conversations (workflow state, classifier dumps)

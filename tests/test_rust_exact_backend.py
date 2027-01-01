@@ -880,3 +880,85 @@ def test_shared_cache_for_empty_collection_and_peer_commit(native_backend):
         assert backend.exact_cache_status(palace.local_path)["vector_bytes"] == 8
     finally:
         peer.close()
+
+
+def test_cold_native_stream_crosses_sqlite_boundary_in_pages(tmp_path, monkeypatch):
+    """A fetchmany loop over the old SQL still does sqlite3_step per vector.
+
+    Count actual SQLite result rows, not wall time under a synthetic GIL load.
+    Check exact order, embedded zeroes, typed filters and a rowid gap as well.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    from mempalace.backends import rust_exact, sqlite_exact
+
+    class CountRows(sqlite3.Cursor):
+        seen = 0
+
+        def __next__(self):
+            row = super().__next__()
+            self.seen += 1
+            return row
+
+        def fetchone(self):
+            row = super().fetchone()
+            self.seen += int(row is not None)
+            return row
+
+        def fetchmany(self, *args):
+            rows = super().fetchmany(*args)
+            self.seen += len(rows)
+            return rows
+
+        def fetchall(self):
+            rows = super().fetchall()
+            self.seen += len(rows)
+            return rows
+
+    class Capture:
+        @staticmethod
+        def load_from_rows(rows, count, dim, watermark):
+            assert count == 95 and dim == 4
+            first = next(rows)
+            # A separate WAL writer changes the last page after page one.
+            # The loader must stay on the snapshot that supplied the count.
+            with closing(sqlite3.connect(database, timeout=2)) as peer, peer:
+                peer.execute("UPDATE documents SET embedding=zeroblob(16) WHERE id='page-95'")
+            return [first, *rows]
+
+    monkeypatch.setattr(rust_exact, "_NativeVectorIndex", Capture)
+    monkeypatch.setattr(sqlite_exact, "_LOAD_CHUNK_ROWS", 16)
+    backend = RustExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "drawers", create=True)
+        col.add(
+            ids=[f"page-{i}" for i in range(96)],
+            documents=["text"] * 96,
+            embeddings=[[i, -3.5, 0, 1 / 7] for i in range(96)],
+            metadatas=[
+                {"wing": "w\x00x" if i % 2 else 5, "room": f"r-{i}", "source_file": "雪/🦋"}
+                for i in range(96)
+            ],
+        )
+        col.delete(ids=["page-18"])
+        with col._cursor(write=True) as cur:
+            cur.execute("UPDATE documents SET rowid = -1 WHERE id = 'page-90'")
+        with col._cursor() as cur:
+            database = cur.execute("PRAGMA database_list").fetchone()[2]
+            cid = col._collection_id(cur)
+            _, stream = col._vector_rows(cur, cid)
+            expected = list(map(tuple, stream))
+            counted = cur.connection.cursor(factory=CountRows)
+            try:
+                rows = rust_exact._load_native_index(col, counted, cid)
+                assert rows == expected
+                assert counted.seen < 32
+                assert not cur.connection.in_transaction
+                assert cur.execute("SELECT embedding FROM documents WHERE id='page-95'").fetchone()[
+                    0
+                ] == bytes(16)
+            finally:
+                counted.close()
+    finally:
+        backend.close()

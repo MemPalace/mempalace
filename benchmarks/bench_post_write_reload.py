@@ -435,10 +435,17 @@ class ReloadTracker:
     def __enter__(self) -> ReloadTracker:
         from mempalace.backends import rust_exact, sqlite_exact
 
+        def counted(loader, increment):
+            def load(*args, **kwargs):
+                result = loader(*args, **kwargs)
+                increment()  # A failed native attempt can fall back to a single Python load.
+                return result
+
+            return load
+
         orig_native = rust_exact._NativeVectorIndex
         self._orig_native_cls = orig_native
         if orig_native is not None:
-            tracker = self
 
             class _ProxyMeta(type):
                 def __getattr__(cls, name: str):
@@ -447,13 +454,11 @@ class ReloadTracker:
                 def __instancecheck__(cls, instance: Any) -> bool:
                     return isinstance(instance, orig_native)
 
+            # Wrap only supported loaders: the backend probes capabilities with hasattr.
             namespace: dict[str, Any] = {
-                "load_from_sqlite": staticmethod(
-                    lambda *args, **kwargs: (
-                        tracker._inc_native(),
-                        orig_native.load_from_sqlite(*args, **kwargs),
-                    )[1]
-                ),
+                name: staticmethod(counted(getattr(orig_native, name), self._inc_native))
+                for name in ("load_from_rows", "load_from_sqlite")
+                if hasattr(orig_native, name)
             }
             if hasattr(orig_native, "__array_interface__"):
                 namespace["__array_interface__"] = orig_native.__array_interface__
@@ -464,11 +469,7 @@ class ReloadTracker:
         orig_py = sqlite_exact.SQLiteExactCollection._load_all_vectors
         self._orig_py_load = orig_py
 
-        def _counted_py_load(col_self, *args, **kwargs):
-            self._inc_python()
-            return orig_py(col_self, *args, **kwargs)
-
-        sqlite_exact.SQLiteExactCollection._load_all_vectors = _counted_py_load
+        sqlite_exact.SQLiteExactCollection._load_all_vectors = counted(orig_py, self._inc_python)
         return self
 
     def __exit__(self, *_exc) -> None:
