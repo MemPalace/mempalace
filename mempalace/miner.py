@@ -162,6 +162,9 @@ READABLE_EXTENSIONS = {
     ".cc",
     ".cxx",
     ".inl",
+    # Objective-C / Objective-C++
+    ".m",
+    ".mm",
     # C# / .NET
     ".cs",
     ".csproj",
