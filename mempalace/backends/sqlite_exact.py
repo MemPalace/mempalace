@@ -406,6 +406,8 @@ class _SegmentedVectors:
     version: Optional[tuple] = None
     base_ptr: Optional[int] = None
     base_filter_gen: Optional[tuple[int, int, int]] = None
+    schema_version: Optional[int] = None
+    collection_name: Optional[str] = None
 
     @property
     def dim(self) -> int:
@@ -995,7 +997,15 @@ class SQLiteExactCollection(BaseCollection):
             "SELECT id FROM collections WHERE name = ?",
             (self._collection_name,),
         ).fetchone()
+        # A peer can delete and recreate a name with a new AUTOINCREMENT id.
+        # Retire only that name's old matrix, before allocating its replacement.
+        cache = self._handle._vector_cache
+        if cache and (row is None or row[0] not in cache):
+            for cid, entry in list(cache.items()):
+                if entry.collection_name == self._collection_name:
+                    del cache[cid]
         if row is None:
+            self._handle._native_cache.pop(self._collection_name, None)
             raise CollectionNotInitializedError(self._collection_name)
         return int(row[0])
 
@@ -1070,6 +1080,13 @@ class SQLiteExactCollection(BaseCollection):
                 (self._embedder_meta_key(), str(identity.model_name)),
             )
 
+    @contextlib.contextmanager
+    def _document_write(self):
+        with self._cursor(write=True) as cur:
+            collection_id = self._collection_id(cur)
+            with SQLiteExactBackend._indexed_write(cur.connection):
+                yield cur, collection_id
+
     def _replace_fts(
         self,
         cur,
@@ -1118,8 +1135,7 @@ class SQLiteExactCollection(BaseCollection):
             documents, ids, metadatas or [{} for _ in ids]
         )
         now = _utcnow()
-        with self._cursor(write=True) as cur:
-            collection_id = self._collection_id(cur)
+        with self._document_write() as (cur, collection_id):
             prepared = []
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
@@ -1162,8 +1178,7 @@ class SQLiteExactCollection(BaseCollection):
             documents, ids, metadatas or [{} for _ in ids]
         )
         now = _utcnow()
-        with self._cursor(write=True) as cur:
-            collection_id = self._collection_id(cur)
+        with self._document_write() as (cur, collection_id):
             prepared = []
             for doc_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
                 arr = _as_vector_array(emb)
@@ -1241,8 +1256,7 @@ class SQLiteExactCollection(BaseCollection):
             if value is not None and len(value) != n:
                 raise ValueError(f"{label} length {len(value)} does not match ids length {n}")
         documents, ids, metadatas = prepare_stored_write(documents, ids, metadatas)
-        with self._cursor(write=True) as cur:
-            collection_id = self._collection_id(cur)
+        with self._document_write() as (cur, collection_id):
             if documents is None and embeddings is None:
                 # Metadata-only update (a wing or room move): merge the JSON
                 # and leave the document, its embedding and its FTS row alone.
@@ -1926,6 +1940,7 @@ class SQLiteExactCollection(BaseCollection):
         cur,
         collection_id: int,
         watermark: tuple[str, int, int, int],
+        schema_version: Optional[int],
     ) -> tuple[str, Any, Optional[tuple], bool]:
         """Atomically probe and coalesce changelog mutations in one short read txn."""
         conn = self._handle.conn
@@ -1936,7 +1951,15 @@ class SQLiteExactCollection(BaseCollection):
         status = "full_reload"
         payload: Any = None
         try:
-            if not self._is_changelog_ready(cur):
+            # SQLite backup into an existing DB changes its schema cookie,
+            # as does dropping/reinstalling a trigger. Even an identical log
+            # cursor can now describe different vectors. Compare *this* base's
+            # cookie inside the read transaction, not the last handle probe.
+            if (
+                not self._is_changelog_ready(cur)
+                or schema_version is None
+                or schema_version != self._handle._changelog_schema_version
+            ):
                 return "full_reload", None, None, False
             # Execute the probe query FIRST so SQLite acquires the WAL read
             # snapshot before we capture tx_snapshot inside that same snapshot.
@@ -2303,7 +2326,7 @@ class SQLiteExactCollection(BaseCollection):
     ) -> Optional[_SegmentedVectors]:
         assert cached.watermark is not None
         status, payload, tx_snapshot, post_ok = self._read_delta_from_sqlite(
-            cur, collection_id, cached.watermark
+            cur, collection_id, cached.watermark, cached.schema_version
         )
         if status == "full_reload":
             return None
@@ -2336,6 +2359,8 @@ class SQLiteExactCollection(BaseCollection):
                 self._record_cache_stat("compactions")
                 return None
 
+        updated.schema_version = cached.schema_version
+        updated.collection_name = self._collection_name
         self._handle._vector_cache[collection_id] = updated
         self._record_cache_stat("incremental_syncs")
         if not upserts and not delete_rowids and meta_updates:
@@ -2383,7 +2408,13 @@ class SQLiteExactCollection(BaseCollection):
             )
 
         base = _Segment(rowids=rowids, ids=ids, matrix=matrix, norms=norms, facets=facets)
-        seg_vec = _SegmentedVectors(base=base, delta=None, watermark=watermark, version=stamped)
+        seg_vec = _SegmentedVectors(
+            base=base,
+            watermark=watermark,
+            version=stamped,
+            schema_version=self._handle._changelog_schema_version,
+            collection_name=self._collection_name,
+        )
         self._handle._vector_cache[collection_id] = seg_vec
         self._record_cache_stat("full_reloads")
         return seg_vec
@@ -2483,9 +2514,8 @@ class SQLiteExactCollection(BaseCollection):
             delta_pos = None if delta_idx.size == len(delta.rowids) else delta_idx
         return seg_vec, base_pos, delta_pos
 
-    def _load_all_vectors(
-        self, cur, collection_id: int, expected: Optional[int]
-    ) -> tuple[list[str], np.ndarray, np.ndarray, _VectorFacets]:
+    def _vector_rows(self, cur, collection_id: int):
+        """Count and stream the Python matrix in the same order as native pages."""
         wing_expr = _json_field_sql("wing", locus_columns=self._handle.has_locus_columns)
         room_expr = _json_field_sql("room", locus_columns=self._handle.has_locus_columns)
         # Stream rows into one preallocated matrix. ``fetchall()`` plus a list of
@@ -2503,6 +2533,12 @@ class SQLiteExactCollection(BaseCollection):
             """,
             (collection_id,),
         )
+        return total, stream
+
+    def _load_all_vectors(
+        self, cur, collection_id: int, expected: Optional[int]
+    ) -> tuple[list[str], np.ndarray, np.ndarray, _VectorFacets]:
+        total, stream = self._vector_rows(cur, collection_id)
         ids: list[str] = []
         facets = _VectorFacets()
         rowids_buffer = np.empty(total, dtype=np.int64)
@@ -2723,8 +2759,7 @@ class SQLiteExactCollection(BaseCollection):
         )
 
     def delete(self, *, ids=None, where=None):
-        with self._cursor(write=True) as cur:
-            collection_id = self._collection_id(cur)
+        with self._document_write() as (cur, collection_id):
             if ids is None:
                 rows = self._rows(cur, where=where)
                 ids = [row["id"] for row in rows]
@@ -2948,6 +2983,12 @@ class SQLiteExactCollection(BaseCollection):
     def _lexical_search_fts(self, cur, *, query: str, n_results: int, where: Optional[dict]):
         if not self._fts_available(cur):
             return None
+        # A physical move preserves the words, but a raw edit, DELETE or
+        # REPLACE invalidates the corpus itself. An ID join would hydrate
+        # stale words and a LIMIT could hide a valid match behind duplicates.
+        guard = cur.execute("SELECT value FROM meta WHERE key='fts5_guard'").fetchone()
+        if not guard or guard[0] not in ("clean", "moved"):
+            return None  # scan live documents in this same snapshot
         tokens = [t for t in tokenize(query) if len(t) >= 2]
         if not tokens:
             return None
@@ -2958,7 +2999,7 @@ class SQLiteExactCollection(BaseCollection):
         # A read-only palace may predate rowid sync or the supporting indexes.
         # In that case keep using the original FTS columns and BM25 scores.
         synced = cur.execute("SELECT value FROM meta WHERE key = 'fts5_rowid_synced'").fetchone()
-        if synced and synced[0] == "1":
+        if guard[0] == "clean" and synced and synced[0] == "1":
             try:
                 return self._ranked_hits(
                     cur, collection_id, fts_query, where, n_results, by_rowid=True
@@ -3105,9 +3146,28 @@ class SQLiteExactCollection(BaseCollection):
                 f"sqlite_exact does not support maintenance kind {kind!r}"
             )
         if kind == "analyze":
+            # A reader's _cursor would take _clients_lock under the handle
+            # lock, reversing _connect's order. Reject before locking.
+            if self._handle.read_only:
+                if self._handle.retired:
+                    self._refresh_read_handle()
+                self._ensure_open()
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+
             # Refresh planner stats. Concurrent runs serialize on the handle lock.
-            with self._cursor(write=True) as cur:
-                cur.execute("ANALYZE")
+            # The first ANALYZE may create sqlite_stat1. Carry forward only
+            # snapshots current at the start of this known, isolated DDL.
+            with self._handle.lock:
+                with self._cursor(write=True) as cur:
+                    cur.execute("BEGIN IMMEDIATE")
+                    before = cur.execute("PRAGMA schema_version").fetchone()[0]
+                    cur.execute("ANALYZE")
+                    after = cur.execute("PRAGMA schema_version").fetchone()[0]
+                if before != after:
+                    for cache in (self._handle._vector_cache, self._handle._native_cache):
+                        for entry in cache.values():
+                            if entry.schema_version == before:
+                                entry.schema_version = after
             return MaintenanceResult(kind="analyze", status="ran")
 
         # compact → VACUUM. It cannot run inside a transaction, so flip the
@@ -3590,7 +3650,29 @@ class SQLiteExactBackend(BaseBackend):
                 f"ON documents(collection_id, json_extract(metadata_json, '$.{key}'))"
             )
         self._ensure_vector_changelog(conn)
+        # No trigger references the virtual table. Writers without FTS5
+        # must still be able to edit the underlying document store. An
+        # INSERT trigger runs for REPLACE even with recursive triggers off.
+        for name, event in (
+            ("insert", "INSERT"),
+            ("delete", "DELETE"),
+            ("change", "UPDATE OF collection_id, id, document"),
+        ):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS trg_documents_fts_{name}
+                AFTER {event} ON documents BEGIN
+                    UPDATE meta SET value='dirty' WHERE key='fts5_guard' AND value!='dirty';
+                END
+            """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_documents_fts_guard_move
+            AFTER UPDATE ON documents WHEN OLD.rowid != NEW.rowid BEGIN
+                UPDATE meta SET value='moved' WHERE key='fts5_guard' AND value='clean';
+            END
+        """)
         try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='docs_fts'").fetchone():
+                conn.execute("UPDATE meta SET value='dirty' WHERE key='fts5_guard'")
             conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts
@@ -3604,8 +3686,19 @@ class SQLiteExactBackend(BaseBackend):
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """
             )
+            # Keep raw SQLite writers independent of FTS5. A physical move
+            # invalidates the write shortcut; readers can still rank by ID.
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_documents_fts_rowid_moved
+                AFTER UPDATE ON documents WHEN OLD.rowid != NEW.rowid BEGIN
+                    UPDATE meta SET value = '0' WHERE key = 'fts5_rowid_synced';
+                END
+                """
+            )
             self._ensure_fts_rowid_sync(conn)
         except sqlite3.OperationalError:
+            conn.execute("UPDATE meta SET value='dirty' WHERE key='fts5_guard'")
             conn.execute(
                 """
                 INSERT INTO meta(key, value)
@@ -3729,64 +3822,92 @@ class SQLiteExactBackend(BaseBackend):
         )
 
     @staticmethod
-    def _ensure_fts_rowid_sync(conn: sqlite3.Connection) -> None:
-        """Ensure ``docs_fts.rowid`` matches ``documents.rowid`` for O(log N) updates.
+    @contextlib.contextmanager
+    def _indexed_write(conn: sqlite3.Connection):
+        """Fence validation, document changes and their FTS maintenance together.
 
-        Prior to v3.11.1, ``_replace_fts`` inserted into ``docs_fts`` without an
-        explicit ``rowid`` and deleted by ``UNINDEXED`` ``(collection_id, doc_id)``
-        columns, causing a full-table FTS5 scan on every write. Synchronizing
-        ``docs_fts.rowid = documents.rowid`` allows ``DELETE FROM docs_fts WHERE
-        rowid = ?`` to use the FTS5 B-tree primary key directly.
+        Only backend writes that also update FTS may clear the trigger's
+        invalidation. Raw SQL via a generic write cursor must leave it set.
         """
-        synced = conn.execute("SELECT value FROM meta WHERE key = 'fts5_rowid_synced'").fetchone()
-        if synced is not None and synced[0] == "1":
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN IMMEDIATE")
+        changes = conn.total_changes
+        enabled = (
+            conn.execute("SELECT 1 FROM meta WHERE key='fts5_available' AND value='1'").fetchone()
+            is not None
+        )
+        if enabled:
+            try:
+                # Validate the virtual table even with a previously clean
+                # marker. A peer can remove it without moving any document.
+                conn.execute("SELECT rowid FROM docs_fts LIMIT 0")
+                SQLiteExactBackend._ensure_fts_rowid_sync(conn)
+            except sqlite3.OperationalError as exc:
+                if not any(
+                    msg in str(exc).lower()
+                    for msg in ("no such table: docs_fts", "no such module: fts5")
+                ):
+                    raise
+                # A peer may have removed FTS since we opened this handle.
+                # Do not swallow unrelated errors (disk, locks, permissions).
+                enabled = False
+                conn.execute("UPDATE meta SET value='0' WHERE key='fts5_available'")
+                conn.execute("UPDATE meta SET value='dirty' WHERE key='fts5_guard'")
+        yield enabled
+        if enabled and conn.total_changes != changes:
+            conn.execute("UPDATE meta SET value='clean' WHERE key='fts5_guard' AND value!='clean'")
+        if started and conn.total_changes == changes:
+            # Avoid advancing the vector generation on an empty delete.
+            conn.rollback()
+
+    @staticmethod
+    def _ensure_fts_rowid_sync(conn: sqlite3.Connection) -> None:
+        """Repair untrusted FTS contents before any rowid-based writes.
+
+        The caller holds the SQLite write transaction. Check an old database
+        once on upgrade, without rewriting an already correct corpus. A raw
+        REPLACE can preserve both the ID and rowid while changing the text.
+        """
+        state = dict(
+            conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('fts5_guard','fts5_rowid_synced')"
+            )
+        )
+        if state.get("fts5_guard") == "clean" and state.get("fts5_rowid_synced") == "1":
             return
-        doc_count = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-        if doc_count > 0:
-            fts_count = int(conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0])
-            mismatch = doc_count != fts_count
+        mismatch = state.get("fts5_guard") in ("dirty", "moved")
+        if not mismatch:
+            counts = conn.execute(
+                "SELECT (SELECT COUNT(*) FROM documents), (SELECT COUNT(*) FROM docs_fts)"
+            ).fetchone()
+            mismatch = counts[0] != counts[1]
             if not mismatch:
-                mismatch_row = conn.execute(
-                    """
-                    SELECT 1
-                    FROM documents d
-                    LEFT JOIN docs_fts f ON f.rowid = d.rowid
-                    WHERE f.rowid IS NULL
-                       OR CAST(f.collection_id AS INTEGER) != d.collection_id
-                       OR f.doc_id != d.id
-                    LIMIT 1
-                    """
-                ).fetchone()
-                mismatch = mismatch_row is not None
-            if mismatch:
-                conn.execute(
-                    """
-                    DELETE FROM docs_fts
-                    WHERE rowid IN (
-                        SELECT f.rowid
-                        FROM docs_fts f
-                        LEFT JOIN documents d ON d.rowid = f.rowid
-                        WHERE d.rowid IS NULL
-                           OR CAST(f.collection_id AS INTEGER) != d.collection_id
-                           OR f.doc_id != d.id
+                with contextlib.closing(
+                    conn.execute("""
+                    SELECT d.collection_id, d.id, d.document, f.collection_id, f.doc_id, f.document
+                    FROM documents d LEFT JOIN docs_fts f ON f.rowid=d.rowid
+                """)
+                ) as rows:
+                    mismatch = any(
+                        (cid, key, index_text(doc)) != (fcid, fkey, text)
+                        for cid, key, doc, fcid, fkey, text in rows
                     )
-                    """
+        if mismatch:
+            # Rebuild even when no documents remain: orphan rowids block
+            # inserts. Stream rows and use exactly the normal index encoding.
+            conn.execute("DELETE FROM docs_fts")
+            with contextlib.closing(
+                conn.execute("SELECT rowid, collection_id, id, document FROM documents")
+            ) as rows:
+                conn.executemany(
+                    "INSERT INTO docs_fts(rowid, collection_id, doc_id, document) VALUES(?,?,?,?)",
+                    ((rid, cid, key, index_text(doc)) for rid, cid, key, doc in rows),
                 )
-                conn.execute(
-                    """
-                    INSERT INTO docs_fts(rowid, collection_id, doc_id, document)
-                    SELECT d.rowid, d.collection_id, d.id, d.document
-                    FROM documents d
-                    LEFT JOIN docs_fts f ON f.rowid = d.rowid
-                    WHERE f.rowid IS NULL
-                    """
-                )
-        conn.execute(
-            """
-            INSERT INTO meta(key, value)
-            VALUES ('fts5_rowid_synced', '1')
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """
+        conn.executemany(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [("fts5_guard", "clean"), ("fts5_rowid_synced", "1")],
         )
 
     @staticmethod
@@ -3988,28 +4109,29 @@ class SQLiteExactBackend(BaseBackend):
 
     def delete_collection(self, palace_path: str, collection_name: str) -> None:
         handle = self._connect(palace_path, create=False)
-        with handle.lock:
-            row = handle.conn.execute(
-                "SELECT id FROM collections WHERE name = ?",
-                (collection_name,),
-            ).fetchone()
-            if row is None:
-                raise CollectionNotInitializedError(collection_name)
-            collection_id = int(row[0])
-            try:
-                handle.conn.execute(
-                    """
-                    DELETE FROM docs_fts
-                    WHERE rowid IN (
-                        SELECT rowid FROM documents WHERE collection_id = ?
+        with handle.lock, handle.conn:
+            with self._indexed_write(handle.conn) as enabled:
+                row = handle.conn.execute(
+                    "SELECT id FROM collections WHERE name = ?",
+                    (collection_name,),
+                ).fetchone()
+                if row is None:
+                    raise CollectionNotInitializedError(collection_name)
+                collection_id = int(row[0])
+                if enabled:
+                    handle.conn.execute(
+                        """
+                        DELETE FROM docs_fts
+                        WHERE rowid IN (
+                            SELECT rowid FROM documents WHERE collection_id = ?
+                        )
+                        """,
+                        (collection_id,),
                     )
-                    """,
-                    (collection_id,),
+                handle.conn.execute(
+                    "DELETE FROM documents WHERE collection_id = ?", (collection_id,)
                 )
-            except sqlite3.OperationalError:
-                pass
-            handle.conn.execute("DELETE FROM documents WHERE collection_id = ?", (collection_id,))
-            handle.conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+                handle.conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
             _bump_write_generation(handle.conn)
             handle.conn.commit()
             handle._vector_cache.pop(collection_id, None)

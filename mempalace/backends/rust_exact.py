@@ -9,8 +9,8 @@ native segments. The Python backend also works without the extension.
 
 from __future__ import annotations
 
+import json
 import logging
-import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -25,7 +25,6 @@ from .base import (
     _IncludeSpec,
 )
 from .sqlite_exact import (
-    _DB_FILENAME,
     SQLiteExactBackend,
     SQLiteExactCollection,
     _as_vector_array,
@@ -47,6 +46,13 @@ except (ImportError, ValueError):
         from mempalace_core_rs import NativeVectorIndex as _NativeVectorIndex
     except (ImportError, ValueError):
         _NativeVectorIndex = None
+
+
+# A path-only wheel must not open the live database via a second SQLite.
+# Keep the Python exact backend available until the matching wheel is installed.
+if _NativeVectorIndex is not None and not hasattr(_NativeVectorIndex, "load_from_rows"):
+    logger.warning("Native wheel lacks load_from_rows; using SQLite exact search")
+    _NativeVectorIndex = None
 
 
 class _NativeIds:
@@ -94,6 +100,7 @@ class _NativeSnapshot:
     index: Any
     view: Optional[_SegmentedVectors] = None
     collection_id: Optional[int] = None
+    schema_version: Optional[int] = None
 
 
 def _compute_norms(matrix: np.ndarray, scratch_bytes: Optional[int] = None) -> np.ndarray:
@@ -255,14 +262,93 @@ def _build_native_view(
     )
 
 
-def _load_native_index(db_file: str, collection_name: str, immutable: bool) -> Any:
-    """Call NativeVectorIndex.load_from_sqlite with graceful legacy fallback."""
-    if immutable:
-        try:
-            return _NativeVectorIndex.load_from_sqlite(db_file, collection_name, True)
-        except TypeError:
-            return _NativeVectorIndex.load_from_sqlite(db_file, collection_name)
-    return _NativeVectorIndex.load_from_sqlite(db_file, collection_name)
+# Cap the expected payload as well as the row count for wide embeddings.
+_NATIVE_PAGE_BYTES = 4 * 1024 * 1024
+
+
+def _native_vector_pages(collection, cur, collection_id: int, count: int, dim: int):
+    """Keep sqlite3_step (and its GIL hand-off) per page, not per vector.
+
+    fetchmany() still steps once per input row. Aggregate an ordered keyset
+    page on the existing Python connection instead. Both aggregates consume
+    the same rows. Keep the embeddings binary, not hex or JSON, and frame
+    them by their actual byte lengths so a bad row cannot shift its peers.
+    """
+    locus = collection._handle.has_locus_columns
+    wing = _sqlite_exact._json_field_sql("wing", locus_columns=locus)
+    room = _sqlite_exact._json_field_sql("room", locus_columns=locus)
+    page_size = min(_sqlite_exact._LOAD_CHUNK_ROWS, max(1, _NATIVE_PAGE_BYTES // max(1, dim * 4)))
+    last = None
+    remaining = count
+    while remaining:
+        size = min(remaining, page_size)
+        seek = "" if last is None else "AND rowid > ?"
+        args = (collection_id, size) if last is None else (collection_id, last, size)
+        frame, payload = cur.execute(
+            f"""
+            SELECT json_group_array(json_array(
+                       rid, id, CASE WHEN typeof(embedding)='blob' THEN length(embedding) END, w, r, src
+                   )), CAST(group_concat(embedding, '') AS BLOB)
+            FROM (
+                SELECT rowid AS rid, id, embedding, {wing} AS w, {room} AS r,
+                       json_extract(metadata_json, '$.source_file') AS src
+                FROM documents WHERE collection_id = ? {seek}
+                ORDER BY rowid LIMIT ?
+            )
+            """,
+            args,
+        ).fetchone()
+        headers = json.loads(frame)
+        if (
+            len(headers) != size
+            or payload is None
+            or any(row[2] is None for row in headers)
+            or sum(row[2] for row in headers) != len(payload)
+        ):
+            raise ValueError("invalid native vector page")
+        offset = 0
+        for rid, key, length, w, r, src in headers:
+            yield rid, key, payload[offset : offset + length], w, r, src
+            offset += length
+        last = headers[-1][0]
+        remaining -= size
+        del payload, headers, frame
+
+
+def _load_native_index(collection, cur, collection_id: int) -> Any:
+    """Stream one snapshot from the handle that also validates and hydrates it.
+
+    The extension bundles its own SQLite. A second runtime opening the same
+    live WAL in this process does not share Python's SQLite lock registry.
+    """
+    conn = cur.connection
+    started_tx = not conn.in_transaction
+    if started_tx:
+        cur.execute("BEGIN")
+    try:
+        watermark = None
+        if collection._is_changelog_ready(cur):
+            probe = collection._probe_changelog(cur, collection_id)
+            if probe is not None:
+                epoch, _, seq, _, first, last = probe
+                watermark = (epoch, seq, first, last)
+        dim = collection._collection_dimension(cur, collection_id)
+        if dim is None:
+            # Pre-dimension migrations leave a nullable collections.dimension.
+            row = cur.execute(
+                "SELECT length(embedding) / 4 FROM documents "
+                "WHERE collection_id = ? ORDER BY rowid LIMIT 1",
+                (collection_id,),
+            ).fetchone()
+            dim = row[0] if row else 0
+        count = cur.execute(
+            "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+        ).fetchone()[0]
+        rows = _native_vector_pages(collection, cur, collection_id, count, dim)
+        return _NativeVectorIndex.load_from_rows(rows, count, dim, watermark)
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.commit()
 
 
 class _NativeUnavailable(Exception):
@@ -303,7 +389,7 @@ class RustExactCollection(SQLiteExactCollection):
         if watermark is None:
             return None
         status, payload, tx_snapshot, post_ok = self._read_delta_from_sqlite(
-            cur, collection_id, watermark
+            cur, collection_id, watermark, cached.schema_version
         )
         if status == "full_reload":
             return None
@@ -315,7 +401,7 @@ class RustExactCollection(SQLiteExactCollection):
                 _build_native_view(updated, cached.view) if _can_export_view(updated) else None
             )
             cache[self._collection_name] = _NativeSnapshot(
-                stamped, updated, new_view, collection_id=collection_id
+                stamped, updated, new_view, collection_id, cached.schema_version
             )
             self._record_cache_stat("noop_syncs")
             return updated
@@ -358,19 +444,18 @@ class RustExactCollection(SQLiteExactCollection):
             return None
 
         cache[self._collection_name] = _NativeSnapshot(
-            stamped, updated, new_view, collection_id=collection_id
+            stamped, updated, new_view, collection_id, cached.schema_version
         )
         self._record_cache_stat("incremental_syncs")
         if not upserts and not delete_rowids and meta_updates:
             self._record_cache_stat("metadata_only_syncs")
         return updated
 
-    def _full_reload_native(
-        self, cur, db_file: str, collection_id: int, snapshot: tuple
-    ) -> Optional[Any]:
+    def _full_reload_native(self, cur, collection_id: int, snapshot: tuple) -> Optional[Any]:
         cache = self._handle._native_cache
         try:
-            index = _load_native_index(db_file, self._collection_name, self._handle.immutable)
+            index = _load_native_index(self, cur, collection_id)
+            schema_version = self._handle._changelog_schema_version
             view = _build_native_view(index, None) if _can_export_view(index) else None
         except Exception as e:
             logger.warning("Failed to load Rust native vector index: %s", e)
@@ -387,16 +472,13 @@ class RustExactCollection(SQLiteExactCollection):
         except _SnapshotChanged:
             stamped = None
         cache[self._collection_name] = _NativeSnapshot(
-            stamped, index, view, collection_id=collection_id
+            stamped, index, view, collection_id, schema_version
         )
         self._record_cache_stat("full_reloads")
         return index
 
     def _ensure_native_index(self, cur):
-        if _NativeVectorIndex is None:
-            return None
-        db_file = os.path.join(self._handle.palace_path, _DB_FILENAME)
-        if not os.path.isfile(db_file):
+        if not hasattr(_NativeVectorIndex, "load_from_rows"):
             return None
         version = self._index_version(cur)
         collection_id = self._collection_id(cur)
@@ -424,7 +506,7 @@ class RustExactCollection(SQLiteExactCollection):
         cache.pop(self._collection_name, None)
         del cached
         self._handle._vector_cache.pop(collection_id, None)
-        return self._full_reload_native(cur, db_file, collection_id, version)
+        return self._full_reload_native(cur, collection_id, version)
 
     def _vector_snapshot(self, cur, collection_id):
         # A room filter or include=embeddings can be the very first query.

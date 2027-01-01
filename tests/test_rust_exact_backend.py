@@ -99,6 +99,28 @@ def native_backend(tmp_path):
         backend.close()
 
 
+def test_native_stream_checks_count_order_layout_and_cursor(native_backend):
+    from mempalace.backends.rust_exact import _NativeVectorIndex
+
+    def row(i):
+        return (i, str(i), bytes(8), None, 1, "source")
+
+    load = _NativeVectorIndex.load_from_rows
+    index = load(iter([row(1), row(2)]), 2, 2, ("e", 2, 1, 2))
+    assert index.watermark() == ("e", 2, 1, 2)
+    assert index.base_len() == 2
+    with pytest.raises(ValueError, match="fewer"):
+        load([row(1)], 2, 2)
+    with pytest.raises(ValueError, match="more"):
+        load([row(1)], 0, 2)
+    with pytest.raises(ValueError, match="ascending"):
+        load([row(2), row(1)], 2, 2)
+    with pytest.raises(ValueError, match="length"):
+        load([row(1)], 1, 3)
+    with pytest.raises(ValueError, match="bounds"):
+        load([row(1)], 1, 2, ("e", 1, 1, 3))
+
+
 def test_native_mutations_invalidate_all_wrappers(native_backend):
     backend, palace = native_backend
     col = backend.get_collection(palace=palace, collection_name="test", create=True)
@@ -137,7 +159,7 @@ def test_native_wing_set_merges_each_wings_hits(tmp_path, monkeypatch):
 
     class FakeIndex:
         @staticmethod
-        def load_from_sqlite(*_args):
+        def load_from_rows(*_args):
             return FakeIndex()
 
         def is_empty(self):
@@ -406,9 +428,9 @@ def test_native_index_is_shared_across_fresh_wrappers(native_backend, monkeypatc
 
     class CountingIndex:
         @staticmethod
-        def load_from_sqlite(*args):
+        def load_from_rows(*args):
             loads.append(args)
-            return original.load_from_sqlite(*args)
+            return original.load_from_rows(*args)
 
     monkeypatch.setattr(rust_module, "_NativeVectorIndex", CountingIndex)
 
@@ -477,7 +499,7 @@ def test_native_load_failure_after_commit_falls_back_after_cursor_exit(native_ba
 
     class FailingLoader:
         @staticmethod
-        def load_from_sqlite(*args):
+        def load_from_rows(*args):
             peer = SQLiteExactBackend()
             try:
                 changed = peer.get_collection(palace=palace, collection_name="test")
@@ -713,7 +735,7 @@ def test_legacy_extension_mixed_queries_hold_one_matrix(tmp_path, monkeypatch):
 
     class LegacyIndex:
         @classmethod
-        def load_from_sqlite(cls, *_args):
+        def load_from_rows(cls, *_args):
             return cls()
 
         def is_empty(self):
@@ -746,7 +768,7 @@ def test_legacy_extension_darwin_skips_accelerate_without_len(tmp_path, monkeypa
 
     class LegacyIndex:
         @classmethod
-        def load_from_sqlite(cls, *_args):
+        def load_from_rows(cls, *_args):
             return cls()
 
         def is_empty(self):
@@ -858,3 +880,85 @@ def test_shared_cache_for_empty_collection_and_peer_commit(native_backend):
         assert backend.exact_cache_status(palace.local_path)["vector_bytes"] == 8
     finally:
         peer.close()
+
+
+def test_cold_native_stream_crosses_sqlite_boundary_in_pages(tmp_path, monkeypatch):
+    """A fetchmany loop over the old SQL still does sqlite3_step per vector.
+
+    Count actual SQLite result rows, not wall time under a synthetic GIL load.
+    Check exact order, embedded zeroes, typed filters and a rowid gap as well.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    from mempalace.backends import rust_exact, sqlite_exact
+
+    class CountRows(sqlite3.Cursor):
+        seen = 0
+
+        def __next__(self):
+            row = super().__next__()
+            self.seen += 1
+            return row
+
+        def fetchone(self):
+            row = super().fetchone()
+            self.seen += int(row is not None)
+            return row
+
+        def fetchmany(self, *args):
+            rows = super().fetchmany(*args)
+            self.seen += len(rows)
+            return rows
+
+        def fetchall(self):
+            rows = super().fetchall()
+            self.seen += len(rows)
+            return rows
+
+    class Capture:
+        @staticmethod
+        def load_from_rows(rows, count, dim, watermark):
+            assert count == 95 and dim == 4
+            first = next(rows)
+            # A separate WAL writer changes the last page after page one.
+            # The loader must stay on the snapshot that supplied the count.
+            with closing(sqlite3.connect(database, timeout=2)) as peer, peer:
+                peer.execute("UPDATE documents SET embedding=zeroblob(16) WHERE id='page-95'")
+            return [first, *rows]
+
+    monkeypatch.setattr(rust_exact, "_NativeVectorIndex", Capture)
+    monkeypatch.setattr(sqlite_exact, "_LOAD_CHUNK_ROWS", 16)
+    backend = RustExactBackend()
+    try:
+        col = backend.get_collection(str(tmp_path), "drawers", create=True)
+        col.add(
+            ids=[f"page-{i}" for i in range(96)],
+            documents=["text"] * 96,
+            embeddings=[[i, -3.5, 0, 1 / 7] for i in range(96)],
+            metadatas=[
+                {"wing": "w\x00x" if i % 2 else 5, "room": f"r-{i}", "source_file": "雪/🦋"}
+                for i in range(96)
+            ],
+        )
+        col.delete(ids=["page-18"])
+        with col._cursor(write=True) as cur:
+            cur.execute("UPDATE documents SET rowid = -1 WHERE id = 'page-90'")
+        with col._cursor() as cur:
+            database = cur.execute("PRAGMA database_list").fetchone()[2]
+            cid = col._collection_id(cur)
+            _, stream = col._vector_rows(cur, cid)
+            expected = list(map(tuple, stream))
+            counted = cur.connection.cursor(factory=CountRows)
+            try:
+                rows = rust_exact._load_native_index(col, counted, cid)
+                assert rows == expected
+                assert counted.seen < 32
+                assert not cur.connection.in_transaction
+                assert cur.execute("SELECT embedding FROM documents WHERE id='page-95'").fetchone()[
+                    0
+                ] == bytes(16)
+            finally:
+                counted.close()
+    finally:
+        backend.close()

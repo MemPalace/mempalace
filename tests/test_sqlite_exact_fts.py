@@ -149,3 +149,209 @@ def test_fts_ranking_and_hydration_share_snapshot_on_rowid_reuse(palace, tmp_pat
         assert not reader._handle.conn.in_transaction
     finally:
         backend.close()
+
+
+def test_moved_rowids_use_fts_identity_before_scope_and_limit(palace):
+    drawers, closets = palace
+    add(drawers, "same", "needle drawer", "west")
+    add(drawers, "other", "haystack", "east")
+    add(closets, "same", "needle closet", "north")
+    with drawers._cursor(write=True) as cur:
+        # Move the matching drawer outside its former range, give its old
+        # address to a non-match, and move a different collection into range.
+        cur.execute("UPDATE documents SET rowid = 100 WHERE rowid = 1")
+        cur.execute("UPDATE documents SET rowid = 1 WHERE rowid = 2")
+        cur.execute("UPDATE documents SET rowid = 2 WHERE rowid = 3")
+        # Simulate an older database whose stale sync flag was never cleared.
+        cur.execute("UPDATE meta SET value='1' WHERE key='fts5_rowid_synced'")
+
+    for col, wing in [(drawers, "west"), (closets, "north")]:
+        assert checked(col, "needle", k=1) == ["same"]
+        assert checked(col, "needle", {"wing": wing}, k=1) == ["same"]
+        assert not checked(col, "needle", {"wing": "east"}, k=1)
+    assert checked(drawers, "haystack", {"wing": "east"}, k=1) == ["other"]
+
+
+@pytest.mark.parametrize("operation", ["delete", "update", "delete_collection"])
+def test_moved_rowids_preserve_other_collection_on_write(palace, operation, tmp_path):
+    drawers, closets = palace
+    add(drawers, "a", "needle drawer", "west")
+    add(closets, "b", "needle closet", "north")
+    with drawers._cursor(write=True) as cur:
+        cur.execute("UPDATE documents SET rowid = 100 WHERE rowid = 1")
+        cur.execute("UPDATE documents SET rowid = 1 WHERE rowid = 2")
+        cur.execute("UPDATE documents SET rowid = 2 WHERE rowid = 100")
+    if operation == "delete":
+        drawers.delete(ids=["a"])
+    elif operation == "update":
+        drawers.update(ids=["a"], documents=["replacement"])
+    else:
+        backend = SQLiteExactBackend()
+        try:
+            backend.delete_collection(str(tmp_path), "drawers")
+        finally:
+            backend.close()
+    assert checked(closets, "needle") == ["b"]
+
+
+@pytest.mark.parametrize("keep_rowid", [False, True])
+def test_peer_replace_before_edit_never_hydrates_a_stale_word(palace, keep_rowid, monkeypatch):
+    col, _ = palace
+    add(col, "a", "oldword common", "w")
+    add(col, "z", "common unaffected", "w")
+    with col._cursor(write=True) as cur:
+        rowid = "rowid" if keep_rowid else "NULL"
+        cur.execute(f"""
+            INSERT OR REPLACE INTO documents
+            (rowid, collection_id, id, document, metadata_json, embedding, dim, created_at, updated_at)
+            SELECT {rowid}, collection_id, id, 'peerword common', metadata_json, embedding, dim, created_at, updated_at
+            FROM documents WHERE id = 'a'
+        """)
+    from mempalace.lexical import bm25_scores
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite_exact, "bm25_scores", bm25_scores)
+        assert not col.lexical_search(query="oldword").hits
+        assert [hit.id for hit in col.lexical_search(query="peerword").hits] == ["a"]
+    col.update(ids=["a"], documents=["newword common"])
+    assert not col.lexical_search(query="oldword").hits
+    assert not col.lexical_search(query="peerword").hits
+    assert sorted(checked(col, "common")) == ["a", "z"]
+    assert checked(col, "newword") == ["a"]
+
+
+def test_peer_delete_and_reinsert_repair_before_limit(palace):
+    col, _ = palace
+    add(col, "a", "dragon common", "w")
+    with col._cursor(write=True) as cur:
+        cur.execute("DELETE FROM documents")
+    add(col, "a", "moon common", "w")
+    assert not col.lexical_search(query="dragon").hits
+    assert checked(col, "moon", k=1) == ["a"]
+
+
+def test_unavailable_fts_does_not_prevent_dirty_write(palace):
+    col, _ = palace
+    add(col, "before", "existing", "w")
+    with col._cursor(write=True) as cur:
+        cur.execute("UPDATE meta SET value='0' WHERE key IN ('fts5_available','fts5_rowid_synced')")
+        cur.execute("DROP TABLE docs_fts")
+    add(col, "a", "newword", "w")
+    assert col.count() == 2
+
+
+def test_external_replace_then_update_no_intervening_read(palace):
+    import sqlite3
+    from contextlib import closing
+
+    col, _ = palace
+    add(col, "a", "oldword common", "w")
+    add(col, "z", "common unaffected", "w")
+    path = col._handle.conn.execute("PRAGMA database_list").fetchone()[2]
+    with closing(sqlite3.connect(path)) as peer, peer:
+        peer.execute("""
+            INSERT OR REPLACE INTO documents
+            (collection_id, id, document, metadata_json, embedding, dim, created_at, updated_at)
+            SELECT collection_id, id, 'peerword common', metadata_json, embedding, dim, created_at, updated_at
+            FROM documents WHERE id = 'a'
+        """)
+    col.update(ids=["a"], documents=["newword common"])
+    assert checked(col, "common") == ["z", "a"]
+    assert not col.lexical_search(query="oldword").hits
+    assert not col.lexical_search(query="peerword").hits
+    assert checked(col, "newword") == ["a"]
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_fts_becomes_unavailable_during_repair(palace, moved):
+    col, _ = palace
+    add(col, "a", "needle", "w")
+    with col._cursor(write=True) as cur:
+        if moved:
+            cur.execute("UPDATE documents SET rowid=100 WHERE id='a'")
+        cur.execute("DROP TABLE docs_fts")
+    add(col, "b", "newword", "w")
+    assert col.count() == 2
+    assert not col._fts_available(col._handle.conn)
+
+
+def test_fts_repair_rollback_keeps_peer_change_dirty(palace, monkeypatch):
+    import sqlite3
+
+    from mempalace.lexical import bm25_scores
+
+    col, _ = palace
+    add(col, "a", "stale", "w")
+    with col._cursor(write=True) as cur:
+        cur.execute("UPDATE documents SET document='newword' WHERE id='a'")
+    with pytest.raises(sqlite3.IntegrityError):
+        add(col, "a", "duplicate", "w")
+    with monkeypatch.context() as m:
+        m.setattr(sqlite_exact, "bm25_scores", bm25_scores)
+        assert not col.lexical_search(query="stale").hits
+        assert [h.id for h in col.lexical_search(query="newword").hits] == ["a"]
+    add(col, "b", "other", "w")
+    assert checked(col, "newword") == ["a"]
+    assert not checked(col, "stale")
+
+
+@pytest.mark.parametrize("damage", ["legacy", "dropped", "dirty"])
+def test_writable_reopen_repairs_unchanged_identity(palace, tmp_path, damage):
+    col, _ = palace
+    add(col, "a", "stale", "w")
+    with col._cursor(write=True) as cur:
+        if damage == "dropped":
+            cur.execute("DROP TABLE docs_fts")
+        else:
+            cur.execute("UPDATE documents SET document='newword' WHERE id='a'")
+            if damage == "legacy":
+                cur.execute("DELETE FROM meta WHERE key='fts5_guard'")
+    backend = SQLiteExactBackend()
+    try:
+        fresh = backend.get_collection(str(tmp_path), "drawers", create=False)
+        assert checked(fresh, "stale") == (["a"] if damage == "dropped" else [])
+        assert checked(fresh, "newword") == ([] if damage == "dropped" else ["a"])
+    finally:
+        backend.close()
+
+
+def test_delete_collection_after_peer_replace(palace, tmp_path):
+    col, other = palace
+    add(col, "a", "oldword", "w")
+    add(other, "a", "stillhere", "w")
+    with col._cursor(write=True) as cur:
+        cur.execute("DELETE FROM documents WHERE document='oldword'")
+    backend = SQLiteExactBackend()
+    try:
+        backend.delete_collection(str(tmp_path), "drawers")
+    finally:
+        backend.close()
+    assert checked(other, "stillhere") == ["a"]
+    assert other._handle.conn.execute("SELECT count(*) FROM docs_fts").fetchone()[0] == 1
+
+
+def test_read_only_peer_scans_live_words_without_repair(palace, tmp_path, monkeypatch):
+    from mempalace.lexical import bm25_scores
+
+    writer, _ = palace
+    add(writer, "a", "dragon", "w")
+    reader = SQLiteExactBackend()
+    try:
+        col = reader.get_collection(str(tmp_path), "drawers", options={"read_only": True})
+        assert checked(col, "dragon") == ["a"]
+        with writer._cursor(write=True) as cur:
+            cur.execute("UPDATE documents SET document='moon' WHERE id='a'")
+        with monkeypatch.context() as m:
+            m.setattr(sqlite_exact, "bm25_scores", bm25_scores)
+            assert not col.lexical_search(query="dragon").hits
+            assert [h.id for h in col.lexical_search(query="moon", where={"wing": "w"}).hits] == [
+                "a"
+            ]
+        assert (
+            writer._handle.conn.execute("SELECT document FROM docs_fts").fetchone()[0] == "dragon"
+        )
+        writer.update(ids=["a"], documents=["lighthouse"])
+        assert not checked(col, "dragon")
+        assert checked(col, "lighthouse") == ["a"]
+    finally:
+        reader.close()

@@ -7,7 +7,7 @@ mod storage;
 mod tests;
 
 pub use filter::{FilterColumn, FilterValue, OwnedFilterValue};
-pub use sqlite::{ChangelogWatermark, CHANGELOG_TRIGGER_NAMES};
+pub use sqlite::{ChangelogWatermark, SnapshotBuilder, CHANGELOG_TRIGGER_NAMES};
 pub use storage::{BaseSegment, DeltaSegment, StorageRef};
 
 use filter::TombstoneBits;

@@ -627,6 +627,55 @@ def test_dropped_trigger_detected_via_schema_version_forces_full_reload(
 
     assert col.query(query_embeddings=[[1, 0]], n_results=5).ids == [["b", "a"]]
     assert backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads0 + 1
+    if isinstance(backend, RustExactBackend):
+        assert col._native_index is not None
+        assert col._native_index.watermark() is None
+
+
+def test_restore_and_catch_up_before_reader_polls(exact_backend):
+    """An equal or higher log head does not prove we are on the same timeline."""
+    kind, backend, palace = exact_backend
+    col = backend.get_collection(palace=palace, collection_name="drawers", create=True)
+    col.add(ids=["a", "b"], documents=["a", "b"], metadatas=[{}, {}], embeddings=[[1, 0], [0, 1]])
+    db = os.path.join(palace.local_path, _DB_FILENAME)
+    with (
+        contextlib.closing(sqlite3.connect(db)) as peer,
+        contextlib.closing(sqlite3.connect(":memory:")) as backup,
+    ):
+        peer.backup(backup)
+        col.update(ids=["a", "b"], embeddings=[[0, 1], [1, 0]])
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["b", "a"]]
+        backup.backup(peer)
+        peer.execute("""UPDATE documents SET metadata_json = '{"wing":"restored"}'""")
+        peer.commit()
+        assert peer.execute("SELECT max(seq) FROM vector_changelog").fetchone()[0] == 4
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a", "b"]]
+        if kind == "rust_exact":
+            assert col._native_index is not None
+
+
+def test_repaired_log_does_not_hide_missed_updates(exact_backend):
+    """A probe of one collection must not bless another's stale watermark."""
+    kind, backend, palace = exact_backend
+    warm = []
+    for name in ("drawers", "closets"):
+        col = backend.get_collection(palace=palace, collection_name=name, create=True)
+        col.add(
+            ids=["a", "b"], documents=["a", "b"], metadatas=[{}, {}], embeddings=[[1, 0], [0, 1]]
+        )
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["a", "b"]]
+        warm.append(col)
+    db = os.path.join(palace.local_path, _DB_FILENAME)
+    with contextlib.closing(sqlite3.connect(db)) as peer:
+        peer.execute("DROP TRIGGER trg_documents_clog_au_vec")
+        peer.execute("UPDATE documents SET embedding=? WHERE id='a'", (_blob([-1, 0]),))
+        peer.commit()
+    with contextlib.closing(SQLiteExactBackend()) as writer:
+        writer.get_collection(palace=palace, collection_name="drawers", create=False)
+    for col in warm:
+        assert col.query(query_embeddings=[[1, 0]]).ids == [["b", "a"]]
+        if kind == "rust_exact":
+            assert col._native_index is not None
 
 
 def test_vacuum_maintenance_bumps_epoch_and_forces_safe_reload(exact_backend):
@@ -781,9 +830,10 @@ def test_consolidation_large_base_drops_before_full_reload(exact_backend, monkey
     else:
         orig_loader = rust_exact_mod._load_native_index
 
-        def spy_native_load(db_file, collection_name, immutable):
-            cache_empty_at_reload.append(collection_name not in col._handle._native_cache)
-            return orig_loader(db_file, collection_name, immutable)
+        def spy_native_load(collection, cur, cid):
+            name = collection._collection_name
+            cache_empty_at_reload.append(name not in col._handle._native_cache)
+            return orig_loader(collection, cur, cid)
 
         monkeypatch.setattr(rust_exact_mod, "_load_native_index", spy_native_load)
 
@@ -1116,42 +1166,17 @@ class _ContractMockNativeIndex:
         self._watermark = watermark
 
     @classmethod
-    def load_from_sqlite(cls, db_path, collection_name=None, immutable=False):
-        cls.load_calls.append((db_path, collection_name, immutable))
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
-            col_name = collection_name or "mempalace_drawers"
-            cid, dim = conn.execute(
-                "SELECT id, dimension FROM collections WHERE name = ?", (col_name,)
-            ).fetchone()
-            rows = conn.execute(
-                """
-                SELECT rowid, id, embedding,
-                       json_extract(metadata_json, '$.wing'),
-                       json_extract(metadata_json, '$.room'),
-                       json_extract(metadata_json, '$.source_file')
-                FROM documents WHERE collection_id = ? ORDER BY rowid
-                """,
-                (cid,),
-            ).fetchall()
-            epoch = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_EPOCH_KEY,)
-            ).fetchone()
-            floor = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (_CHANGELOG_FLOOR_KEY,)
-            ).fetchone()
-            max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM vector_changelog").fetchone()[
-                0
-            ]
+    def load_from_rows(cls, rows, count, dim, watermark=None):
+        cls.load_calls.append((count, dim, watermark))
+        rows = list(rows)
+        assert len(rows) == count
         rowids = [int(r[0]) for r in rows]
         ids = [str(r[1]) for r in rows]
         vecs = [np.frombuffer(r[2], dtype=np.float32) for r in rows]
         d = int(dim or (vecs[0].size if vecs else 0))
         mat = np.stack(vecs) if vecs else np.zeros((0, d), dtype=np.float32)
         meta = [(r[3], r[4], r[5]) for r in rows]
-        wm = None
-        if epoch and floor:
-            seq = max(int(floor[0]), int(max_seq))
-            wm = (str(epoch[0]), seq, rowids[0] if rowids else 0, rowids[-1] if rowids else 0)
+        wm = watermark
         return cls(
             dim=d,
             base_rowids=rowids,
@@ -1502,7 +1527,7 @@ def test_rust_exact_incremental_contract_view_reuse_and_macos_dispatch(tmp_path,
         assert len(_ContractMockNativeIndex.load_calls) == 1
         assert backend.exact_cache_stats(palace.local_path)["compactions"] == 1
 
-        # 6. Immutable read-only open passes immutable=True to load_from_sqlite!
+        # 6. The native loader consumes the existing immutable reader's stream.
         with col._handle.lock:
             col._handle.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             col._handle.conn.commit()
@@ -1512,7 +1537,8 @@ def test_rust_exact_incremental_contract_view_reuse_and_macos_dispatch(tmp_path,
         )
         assert ro._handle.immutable is True
         assert len(ro.query(query_embeddings=[[1.0, 0.0]], n_results=10).ids[0]) == 6
-        assert _ContractMockNativeIndex.load_calls[-1][2] is True
+        assert _ContractMockNativeIndex.load_calls[-1][0] == 6
+        assert not os.path.exists(os.path.join(palace.local_path, _DB_FILENAME + "-wal"))
     finally:
         backend.close()
 
@@ -1625,14 +1651,14 @@ def test_rust_exact_contract_fallbacks_large_base_and_legacy_wheel(tmp_path, mon
 
         # Exceed _MAX_DELTA_ROWS=2 with base_bytes (32) > limit (8): drop-before-reload!
         empty_on_reload: list[bool] = []
-        orig_load = _ContractMockNativeIndex.load_from_sqlite
+        orig_load = _ContractMockNativeIndex.load_from_rows
 
         @classmethod
-        def spy_load(cls, db_path, collection_name=None, immutable=False):
-            empty_on_reload.append(collection_name not in col._handle._native_cache)
-            return orig_load.__func__(cls, db_path, collection_name, immutable)
+        def spy_load(cls, *args):
+            empty_on_reload.append("drawers" not in col._handle._native_cache)
+            return orig_load.__func__(cls, *args)
 
-        monkeypatch.setattr(_ContractMockNativeIndex, "load_from_sqlite", spy_load)
+        monkeypatch.setattr(_ContractMockNativeIndex, "load_from_rows", spy_load)
         for i in range(3):
             col.add(
                 ids=[f"x{i}"],
@@ -1645,7 +1671,7 @@ def test_rust_exact_contract_fallbacks_large_base_and_legacy_wheel(tmp_path, mon
         assert _ContractMockNativeIndex.compact_calls == 0
         assert backend.exact_cache_stats(palace.local_path)["compactions"] == 1
 
-        # Older wheel without apply_delta falls back safely to full reload.
+        # A path-only wheel must never open a live WAL through a second SQLite.
         class _OlderWheelIndex:
             loads = 0
 
@@ -1672,7 +1698,10 @@ def test_rust_exact_contract_fallbacks_large_base_and_legacy_wheel(tmp_path, mon
         assert col2.query(query_embeddings=[[1.0, 0.0]], n_results=1).ids == [["a"]]
         col2.add(ids=["legacy"], documents=["l"], metadatas=[{}], embeddings=[[0.0, 1.0]])
         assert col2.query(query_embeddings=[[1.0, 0.0]], n_results=1).ids == [["a"]]
-        assert _OlderWheelIndex.loads == 2
+        assert _OlderWheelIndex.loads == 0
+        assert col2._native_index is None
+        # Both vectors match exactly; rowid breaks the tie in favor of c.
+        assert col2.query(query_embeddings=[[0.0, 1.0]], n_results=2).ids == [["c", "legacy"]]
     finally:
         backend.close()
 
@@ -1859,6 +1888,9 @@ def test_delete_and_recreate_same_collection_name_has_no_ghost_rows(exact_backen
             query_embeddings=[[1.0, 0.0]], where={"wing": "w_new"}, n_results=5
         ).ids == [["fresh1"]]
         assert peer_backend.exact_cache_stats(palace.local_path)["full_reloads"] == reloads0 + 1
+        status = peer_backend.exact_cache_status(palace.local_path)
+        assert status["numpy_matrices"] == 1
+        assert status["vector_bytes"] == 8
     finally:
         peer_backend.close()
 
