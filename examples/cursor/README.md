@@ -22,10 +22,9 @@ Three hooks wired:
   `MEMPAL_SAVE_INTERVAL` (default 15) telling the agent to file the
   session into the palace and write a diary entry. `loop_limit: 1` is
   defense-in-depth on top of our own loop-count check.
-- **`preCompact`** — calls `mempal_precompact_hook_cursor.sh`. Runs
-  `mempalace mine` synchronously on the transcript before compaction
-  summarises it, then drops a marker so the next `stop` forces a save
-  followup.
+- **`preCompact`** — calls `mempal_precompact_hook_cursor.sh`. Starts
+  `mempalace mine` on the transcript in the background, then drops a
+  marker so the next `stop` forces a save followup.
 
 ### `hooks.minimal.json` — `stop` only
 
