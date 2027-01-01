@@ -4,7 +4,6 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-
 from _mcp_server_helpers import (
     _get_collection,
     _patch_mcp_server,
@@ -493,6 +492,24 @@ def test_filed_away_non_object_root_is_error(monkeypatch, tmp_path, body_text):
 
     _patch_home(monkeypatch, tmp_path)
     ack = _write_checkpoint(tmp_path, body_text)
+
+    result = mcp_server.tool_memories_filed_away()
+
+    assert result["status"] == "error"
+    assert result["count"] == 0
+    assert result["timestamp"] is None
+    assert not ack.exists()
+
+
+def test_filed_away_invalid_utf8_is_error(monkeypatch, tmp_path):
+    """Invalid UTF-8 bytes take the same fail-soft path (UnicodeDecodeError)."""
+    from mempalace import mcp_server
+
+    _patch_home(monkeypatch, tmp_path)
+    state_dir = Path(tmp_path) / ".mempalace" / "hook_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    ack = state_dir / "last_checkpoint"
+    ack.write_bytes(b"\xff\xfe")
 
     result = mcp_server.tool_memories_filed_away()
 

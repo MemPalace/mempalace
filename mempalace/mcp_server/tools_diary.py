@@ -375,7 +375,7 @@ def tool_memories_filed_away():
         }
     try:
         data = json.loads(ack_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         ack_file.unlink(missing_ok=True)
         return {
             "status": "error",
