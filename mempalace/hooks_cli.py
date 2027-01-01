@@ -42,6 +42,11 @@ from mempalace.write_routing import (
 )
 
 SAVE_INTERVAL = 15
+# Stop waits only this long for the daemon to file its checkpoint, so a busy
+# daemon does not hold up the conversation. SessionEnd keeps the full wait.
+_DIARY_WAIT_SECS = 30.0
+_STOP_DIARY_WAIT_DEFAULT_SECS = 2.0
+_STOP_DIARY_WAIT_ENV = "MEMPALACE_HOOK_DIARY_WAIT_SECS"
 STATE_DIR = paths.state_path("hook_state")
 PALACE_ROOT = paths.state_home()
 
@@ -1417,6 +1422,96 @@ def _apply_diary_checkpoint(payload: dict) -> bool:
     return True
 
 
+def _stop_diary_wait_secs() -> float:
+    """Short Stop budget. Unset, blank, or non-positive values stay at 2s."""
+    value = env_float(_STOP_DIARY_WAIT_ENV, _STOP_DIARY_WAIT_DEFAULT_SECS)
+    return value if value > 0 else _STOP_DIARY_WAIT_DEFAULT_SECS
+
+
+def _held_checkpoint_path(session_id: str) -> Path:
+    return STATE_DIR / f"{session_id}_held_checkpoint"
+
+
+def _acknowledge_checkpoint(messages_folded: int) -> None:
+    """Write the ack that ``mempalace_memories_filed_away`` reads."""
+    try:
+        (STATE_DIR / "last_checkpoint").write_text(
+            json.dumps({"msgs": messages_folded, "ts": utc_now_iso()}), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _remember_held_checkpoint(
+    session_id: str, job_id: str, exchange_count: int, messages_folded: int, toast: bool
+) -> None:
+    """Note the diary job a Stop stopped waiting for, so the next Stop can look it up."""
+    record = {
+        "job_id": job_id,
+        "exchange_count": exchange_count,
+        "messages_folded": messages_folded,
+        "toast": bool(toast),
+        "palace_path": MempalaceConfig().palace_path,
+    }
+    try:
+        _held_checkpoint_path(session_id).write_text(json.dumps(record), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _held_checkpoint_exchange(session_id: str) -> int:
+    """Exchange count of the checkpoint the daemon still holds or has filed, else 0.
+
+    0 means this Stop must file one itself: nothing was left with the daemon, the
+    job failed, or it belongs to another palace. A daemon that does not answer
+    counts as still holding the job, because its queue survives a restart; the
+    next save interval files a fresh checkpoint either way.
+    """
+    path = _held_checkpoint_path(session_id)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        job_id, exchange_count = str(record["job_id"]), int(record["exchange_count"])
+        messages_folded, toast = int(record["messages_folded"]), record["toast"]
+        palace_path = record["palace_path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    if palace_path != MempalaceConfig().palace_path:
+        return 0
+
+    from .daemon import HOOK_PROBE_TIMEOUT, DaemonError, get_client_if_running
+
+    client = get_client_if_running(palace_path, health_timeout=HOOK_PROBE_TIMEOUT)
+    if client is None:
+        return exchange_count
+    try:
+        job = client.get_job(job_id)
+    except DaemonError as exc:
+        return 0 if getattr(exc, "status", None) == 404 else exchange_count
+    if job.get("state") in ("queued", "running"):
+        return exchange_count
+    path.unlink(missing_ok=True)
+    result = job.get("result")
+    if (
+        job.get("state") == "succeeded"
+        and isinstance(result, dict)
+        and result.get("success") is True
+    ):
+        _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
+        try:
+            (STATE_DIR / f"{session_id}_last_save").write_text(
+                str(exchange_count), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        _acknowledge_checkpoint(messages_folded)
+        if toast:
+            _desktop_toast(f"Checkpoint saved - {messages_folded} messages archived")
+        return exchange_count
+    error = result.get("error") if isinstance(result, dict) else None
+    _log(f"Daemon diary checkpoint failed: {error or job.get('error') or 'invalid result'}")
+    return 0
+
+
 def _save_diary_direct(
     transcript_path: str,
     session_id: str,
@@ -1425,6 +1520,7 @@ def _save_diary_direct(
     *,
     agent_name: str,
     exchange_count: Optional[int] = None,
+    diary_wait_secs: float = _DIARY_WAIT_SECS,
 ) -> dict:
     """Queue a diary checkpoint without importing ``mempalace.mcp_server``.
 
@@ -1492,7 +1588,7 @@ def _save_diary_direct(
                     },
                     priority=10,
                     wait=True,
-                    timeout=30,
+                    timeout=diary_wait_secs,
                 )
             except DaemonWaitTimeout as exc:
                 # The daemon runs one job at a time, so a checkpoint submitted
@@ -1500,7 +1596,12 @@ def _save_diary_direct(
                 # it. It is filed once that mine ends: not a failure, and not a
                 # reason to write it here as well.
                 _log(f"Daemon diary checkpoint still {exc.state}: job {exc.job_id}")
-                return {"drawers_filed": 0, "messages_folded": 0}
+                return {
+                    "drawers_filed": 0,
+                    "messages_folded": len(messages),
+                    "themes": themes,
+                    "held_job": exc.job_id,
+                }
             except Exception as exc:
                 # Daemon accepted context — don't fall back (would double-write).
                 _log(f"Daemon diary checkpoint failed: {exc}")
@@ -1512,14 +1613,7 @@ def _save_diary_direct(
                 and result.get("success") is True
             ):
                 _log(f"Diary checkpoint saved: {result.get('entry_id', '?')}")
-                try:
-                    ack_file = STATE_DIR / "last_checkpoint"
-                    ack_file.write_text(
-                        json.dumps({"msgs": len(messages), "ts": utc_now_iso()}),
-                        encoding="utf-8",
-                    )
-                except OSError:
-                    pass
+                _acknowledge_checkpoint(len(messages))
                 if toast:
                     _desktop_toast(f"Checkpoint saved - {len(messages)} messages archived")
                 return {"drawers_filed": 1, "messages_folded": len(messages), "themes": themes}
@@ -1971,6 +2065,10 @@ def hook_stop(data: dict, harness: str):
             last_save = 0
 
     since_last = exchange_count - last_save
+    if since_last >= SAVE_INTERVAL:
+        # One checkpoint per interval: one the daemon already has is not sent again.
+        last_save = max(last_save, _held_checkpoint_exchange(session_id))
+        since_last = exchange_count - last_save
 
     _log(f"Session {session_id}: {exchange_count} exchanges, {since_last} since last save")
 
@@ -2005,6 +2103,12 @@ def hook_stop(data: dict, harness: str):
                         toast=toast,
                         agent_name=_diary_agent_for_harness(harness),
                         exchange_count=exchange_count,
+                        diary_wait_secs=_stop_diary_wait_secs(),
+                    )
+                held_job = result.get("held_job")
+                if held_job:
+                    _remember_held_checkpoint(
+                        session_id, held_job, exchange_count, result["messages_folded"], toast
                     )
                 queued = result.get("checkpoint_queued", False)
                 if result.get("checkpoint_in_flight"):
@@ -2037,7 +2141,7 @@ def hook_stop(data: dict, harness: str):
                             "systemMessage": f"\u2726 {drawers_filed} checkpoint saved \u2014 {messages_folded} messages woven into the palace{tag}",
                         }
                     )
-                elif queued:
+                elif queued or held_job:
                     _output(
                         {
                             "systemMessage": f"\u2726 checkpoint queued \u2014 {messages_folded} messages being woven into the palace{tag}",
@@ -2097,10 +2201,11 @@ def _clear_session_last_save(session_id: str) -> None:
     ``FileNotFoundError`` is an ``OSError``) are swallowed — this is best-effort
     cleanup, never a reason to fail the hook.
     """
-    try:
-        (STATE_DIR / f"{session_id}_last_save").unlink()
-    except OSError:
-        pass
+    for marker in (STATE_DIR / f"{session_id}_last_save", _held_checkpoint_path(session_id)):
+        try:
+            marker.unlink()
+        except OSError:
+            pass
 
 
 def hook_session_end(data: dict, harness: str):

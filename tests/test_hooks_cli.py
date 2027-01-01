@@ -589,6 +589,7 @@ def test_stop_hook_saves_silently_at_interval(tmp_path):
         toast=False,
         agent_name="claude",
         exchange_count=SAVE_INTERVAL,
+        diary_wait_secs=2.0,
     )
 
 
@@ -615,6 +616,7 @@ def test_stop_hook_derives_wing_from_transcript_path(tmp_path):
         toast=False,
         agent_name="claude",
         exchange_count=SAVE_INTERVAL,
+        diary_wait_secs=2.0,
     )
 
 
