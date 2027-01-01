@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Entity tunnels can now be switched off: set `entity_tunnels: false` in
+  `config.json` or `MEMPALACE_ENTITY_TUNNELS=0` to stop the miner deriving
+  new cross-wing `kind="entity"` tunnels. Existing tunnels are left
+  untouched, and explicit `mempalace tunnels propose --yes` keeps working.
+  (#2950)
+
 ### Bug Fixes
 
 - **`hooks.mine_transcript` now turns off the hooks' transcript mine.** A config file could set the key, but nothing read it, so the only way to stop archiving every session verbatim was to turn off `hooks.auto_save` and lose the diary checkpoints with it. The Stop, SessionEnd and PreCompact hooks now skip the transcript mine when it is false and keep filing checkpoints; PreCompact files a checkpoint in place of the mine. (#2403)

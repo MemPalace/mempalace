@@ -28,7 +28,7 @@ from typing import Optional
 
 from mempalace import paths, transcript_cursor
 from mempalace._env import env_float, env_str, parse_bool
-from mempalace._proc import pid_alive as _pid_alive
+from mempalace._proc import pid_alive as _pid_alive, safe_child_env as _safe_child_env
 from mempalace.config import MempalaceConfig, normalize_wing_name
 from mempalace.fsio import decode_source
 from mempalace.normalize import codex_response_message
@@ -615,7 +615,7 @@ def _spawn_mine(cmd: list) -> bool:
     if pid_file is None:
         _log(f"Skipping mine: target already running ({' '.join(cmd[-3:])})")
         return False
-    child_env = os.environ.copy()
+    child_env = _safe_child_env()
     child_env[_MINE_PID_FILE_ENV] = str(pid_file)
     with open(log_path, "a") as log_f:
         popen_kwargs = _detached_popen_kwargs()
@@ -1038,6 +1038,7 @@ def _mine_sync():
                     _mempalace_command("mine", mine_dir, "--mode", mode),
                     stdout=log_f,
                     stderr=log_f,
+                    env=_safe_child_env(),
                     timeout=60,
                     # Windows: hide the conhost window this sync mine would
                     # otherwise flash on every fire. Mirrors the async paths
@@ -1220,13 +1221,24 @@ def _diary_checkpoint_path(session_id: str) -> Path:
     return STATE_DIR / f"diary_checkpoint_{_sanitize_session_id(session_id)}.json"
 
 
+# Same cwd-isolation guard as ``_SAFE_MAIN``: ``-c`` puts ``''`` (the open
+# project directory) first on ``sys.path`` on Python 3.10 and whenever
+# ``PYTHONSAFEPATH`` is unset, so a ``mempalace/`` package or ``mempalace.py``
+# planted in the workspace would run instead of the installed package.
+_SAFE_DIARY_CHECKPOINT = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '': del sys.path[0]\n"
+    "from mempalace.hooks_cli import run_detached_diary_checkpoint\n"
+    "run_detached_diary_checkpoint(sys.argv[1])\n"
+)
+
+
 def _diary_checkpoint_argv(payload_path: Path) -> list[str]:
     # The entry stays in the payload file. It must not appear on argv.
     return [
         _mempalace_python(),
         "-c",
-        "import sys; from mempalace.hooks_cli import run_detached_diary_checkpoint; "
-        "run_detached_diary_checkpoint(sys.argv[1])",
+        _SAFE_DIARY_CHECKPOINT,
         str(payload_path),
     ]
 

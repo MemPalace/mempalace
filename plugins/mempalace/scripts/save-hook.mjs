@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  SAFE_MEMPALACE_MAIN,
   emitStopPass,
   ensureStateDir,
   gcStaleState,
@@ -28,6 +29,7 @@ import {
   resolvePythonBin,
   resolveSaveInterval,
   resolveStateDir,
+  safePythonEnv,
   writeCounterAtomic,
 } from './hook-common.mjs';
 
@@ -36,11 +38,13 @@ const SELF_PATH = fileURLToPath(import.meta.url);
 function runBackgroundWorker(args) {
   const [pythonBin, transcriptDir, wing, pendingFile, stateDir, convId] = args;
   const logFile = path.join(stateDir, 'antigravity_hook.log');
+  const childEnv = safePythonEnv();
   try {
-    const probe = spawnSync(pythonBin, ['-m', 'mempalace', '--version'], {
+    const probe = spawnSync(pythonBin, ['-c', SAFE_MEMPALACE_MAIN, '--version'], {
       stdio: 'ignore',
       timeout: 15_000,
       windowsHide: true,
+      env: childEnv,
     });
     if (probe.status === 0) {
       let logFd = null;
@@ -51,11 +55,12 @@ function runBackgroundWorker(args) {
       }
       spawnSync(
         pythonBin,
-        ['-m', 'mempalace', 'mine', transcriptDir, '--mode', 'convos', '--wing', wing],
+        ['-c', SAFE_MEMPALACE_MAIN, 'mine', transcriptDir, '--mode', 'convos', '--wing', wing],
         {
           stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
           timeout: 300_000,
           windowsHide: true,
+          env: childEnv,
         }
       );
       if (logFd !== null) {
@@ -71,7 +76,7 @@ function runBackgroundWorker(args) {
         stateDir,
         'stop',
         convId,
-        `ERROR: mempalace is not runnable via ${pythonBin} -m mempalace; install mempalace or set MEMPAL_PYTHON`
+        `ERROR: mempalace is not runnable via ${pythonBin}; install mempalace or set MEMPAL_PYTHON`
       );
     }
   } catch (err) {

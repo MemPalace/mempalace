@@ -100,7 +100,9 @@ export async function runCli(ctx, settings, args, options = {}) {
       graceMs: GRACE_MS,
       signal: combined,
       // Windows pipes default to the ANSI code page; stored words are UTF-8.
-      env: { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...settings.env },
+      // PYTHONSAFEPATH keeps the session's workspace off sys.path (Python 3.11+)
+      // when the CLI or any child interpreter starts in an untrusted repo.
+      env: { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONSAFEPATH: '1', ...settings.env },
     })
     const outcome = await handle.done
     const stdout = handle.collected.stdout?.readFrom(0).text ?? ''

@@ -10,6 +10,58 @@ cd mempalace
 uv sync --extra dev   # or: pip install -e ".[dev]"
 ```
 
+## Exact search memory and latency
+
+Run each backend in a fresh process against the same local SQLite snapshot.
+Use a wing and room with matching drawers. For a live WAL database, use
+SQLite's backup API to make a consistent snapshot. Copying the main file
+alone can miss committed changes.
+
+```bash
+python -m benchmarks.profile_exact --palace /path/to/snapshot --backend sqlite_exact --wing projects --room notes
+python -m benchmarks.profile_exact --palace /path/to/snapshot --backend rust_exact --wing projects --room notes --require-shared
+python -m benchmarks.profile_exact --palace /path/to/snapshot --backend rust_exact --wing projects --room notes --require-shared --room-first --return-embeddings
+python -m benchmarks.profile_exact --palace /path/to/snapshot --backend rust_exact --collection mempalace_closets --wing projects --room notes --lexical-only --lexical-file queries.txt --repeat 96
+```
+
+To isolate SQLite text search, use `--lexical-only` with a single
+`--lexical` query or a UTF-8 `--lexical-file` containing one query per line.
+The profiler cycles through nonblank lines in order. Repeat the run on
+`mempalace_drawers` to cover both collections. Compare `records_sha256`
+for identical runs. It covers the ordered IDs, documents, metadata and
+scores, including the first call. Hashing happens outside the timed section.
+The report omits the query text and stored records. A text-only run should
+show zero cached vector bytes in every scope.
+
+The profiler opens the collection read-only. It uses the server's BLAS
+thread defaults, seeded vectors of the collection's dimension and optional
+`--lexical` terms. It measures the backend including top-k hydration.
+Embedding, MCP transport and reranking are outside these timings.
+The first call in each stage is reported separately from the warm median
+and p95. Run both query orders in separate processes to catch a second
+allocation on the first switch of engines. `--return-embeddings` also
+exercises unfiltered NumPy ranking and discards the returned embeddings.
+`--require-shared` checks every stage for a single native index and one
+NumPy view over exactly `rows × dimension × 4` bytes. It fails if the
+extension is absent, the data has invalid vectors, or the engines load
+distinct matrices.
+Compare the ordered ID fingerprints with identical inputs and check that
+the hit counts are nonzero. Matching fingerprints show agreement on these
+probes only. For labeled recall, use the [private palace benchmark](PRIVATE_PALACE.md).
+
+RSS is the resident set at each sample. On macOS the report also shows
+peak RSS and physical footprint, which accounts for compressed memory.
+The `cache` counters also appear under `exact_cache` in MCP status. They
+describe the current process and palace, across both read and write handles.
+
+- `native_available` on `rust_exact` indicates whether the Rust extension imported.
+- `native_indexes` and `numpy_matrices` count loaded indexes, including fallbacks.
+- `shared_matrices` on `rust_exact` counts Rust allocations also exposed as
+  NumPy views. These appear in both counts above.
+- `vector_bytes` counts each float32 vector payload once. IDs, norms, filter metadata,
+  model weights, allocated spare capacity and temporary buffers add overhead.
+- `partial: true` means a busy cache was skipped. Check again after the query.
+
 ## Benchmark 1: LongMemEval (500 questions)
 
 Tests retrieval across ~53 conversation sessions per question. The standard benchmark for AI memory.

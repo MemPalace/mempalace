@@ -452,6 +452,30 @@ export function readStdinSync() {
   }
 }
 
+/**
+ * Python launcher that runs ``mempalace`` without importing from the cwd.
+ *
+ * ``python -m mempalace`` puts the working directory first on ``sys.path``
+ * (and ``-c`` adds an empty entry that means the same), so a ``mempalace/``
+ * package or ``mempalace.py`` planted in an untrusted workspace would execute
+ * instead of the installed package. ``PYTHONSAFEPATH=1`` prevents that on
+ * Python 3.11+; stripping ``sys.path[0] == ""`` before ``runpy`` covers 3.10.
+ */
+export const SAFE_MEMPALACE_MAIN = [
+  'import sys',
+  'if sys.path and sys.path[0] == "": del sys.path[0]',
+  'import runpy',
+  'runpy.run_module("mempalace", run_name="__main__", alter_sys=True)',
+].join('\n');
+
+/**
+ * Environment for child Python interpreters spawned from a hook.
+ * Keeps the working directory off ``sys.path`` on Python 3.11+ and forces UTF-8.
+ */
+export function safePythonEnv(extra = {}) {
+  return { ...process.env, ...extra, PYTHONSAFEPATH: '1', PYTHONUTF8: '1' };
+}
+
 export function emitStopPass() {
   process.stdout.write('{}\n');
 }

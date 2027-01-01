@@ -508,6 +508,9 @@ def test_scan_formats_decides_python_environments_by_contents(tmp_path: Path):
     (tmp_path / "env" / "prod" / "runbook.pdf").write_bytes(b"pdf")
     (tmp_path / "env2").mkdir()
     (tmp_path / "env2" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (tmp_path / "env2" / "bin").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "env2" / "bin" / "python").write_text("synthetic interpreter\n")
+    (tmp_path / "env2" / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
     (tmp_path / "env2" / "share" / "doc").mkdir(parents=True)
     (tmp_path / "env2" / "share" / "doc" / "vendored.pdf").write_bytes(b"pdf")
     found = {f.name for f in scan_formats(tmp_path)}

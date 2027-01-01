@@ -18,22 +18,25 @@ const logoSvg = fs.existsSync(logoPath) ? fs.readFileSync(logoPath, 'utf-8') : '
 
 const isWindows = process.platform === 'win32';
 
+const SAFE_VERSION_PROBE = [
+  'import sys',
+  'if sys.path and sys.path[0] == "": del sys.path[0]',
+  'import mempalace.version',
+  'print(mempalace.version.__version__)',
+].join('\n');
+
 /**
  * Check whether a candidate Python interpreter can import `mempalace`.
  */
 function canImportMempalace(pythonBin, extraEnv = {}) {
   if (!pythonBin) return false;
   try {
-    const res = spawnSync(
-      pythonBin,
-      ['-c', 'import mempalace.version; print(mempalace.version.__version__)'],
-      {
-        encoding: 'utf-8',
-        timeout: 4000,
-        windowsHide: true,
-        env: { ...process.env, ...extraEnv, PYTHONUTF8: '1' },
-      }
-    );
+    const res = spawnSync(pythonBin, ['-c', SAFE_VERSION_PROBE], {
+      encoding: 'utf-8',
+      timeout: 4000,
+      windowsHide: true,
+      env: { ...process.env, ...extraEnv, PYTHONSAFEPATH: '1', PYTHONUTF8: '1' },
+    });
     return res.status === 0 && Boolean((res.stdout || '').trim());
   } catch {
     return false;
@@ -226,6 +229,7 @@ class PalaceBridge {
         env: {
           ...process.env,
           ...this.extraEnv,
+          PYTHONSAFEPATH: '1',
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
         },

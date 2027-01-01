@@ -686,12 +686,12 @@ def scan_convos(convo_dir: str, include_subagents: bool = False) -> list:
     )
     files = []
     for root, dirs, filenames in scan_entries:
-        dirs[:] = [
+        dirs[:] = sorted(
             d
             for d in dirs
             if d not in CONVO_SKIP_DIRS and (include_subagents or d.lower() != "subagents")
-        ]
-        for filename in filenames:
+        )
+        for filename in sorted(filenames):
             if filename.endswith(".meta.json"):
                 continue
             # Claude Code session artifacts, not conversations (workflow state, classifier dumps)
@@ -1186,6 +1186,7 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
             col=collection,
             config=config,
             max_wing_drawers=(config or MempalaceConfig()).hallway_auto_max_wing_drawers,
+            return_records=False,
         )
     except WingTooLargeForHallways as exc:
         # One line per mine: the wing, the cap setting and the rebuild command.

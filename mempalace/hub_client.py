@@ -8,15 +8,22 @@ import json
 import logging
 import os
 import urllib.error
+from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
 
 from ._env import env_bool, env_str
 from .stored_text import EXACT_WIRE_HEADER, dumps_internal
+from .tool_capabilities import (
+    READ_ONLY_ALLOWED_TOOLS,
+    READ_ONLY_REFUSED_TOOLS,
+    read_only_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
 HUB_FORWARD_ENV = "MEMPALACE_HUB_FORWARD"
+MCP_READ_ONLY_ENV = "MEMPALACE_MCP_READ_ONLY"
 HUB_PROXY_TIMEOUT_S = 600.0
 HUB_HEALTH_TIMEOUT_S = 0.75
 # Upper bound for the listener check that opens every forwarded request; the
@@ -26,6 +33,9 @@ HUB_VERIFY_TIMEOUT_S = 30.0
 # queues behind whatever the hub is already running, so this is long enough
 # that a slow-but-live hub is not mistaken for a dead one.
 HUB_TOOL_TIMEOUT_S = 120.0
+
+# The tools that take a path on this machine, and the argument that holds it.
+PATH_ARGUMENTS = {"mempalace_mine": "source", "mempalace_sync": "project_dir"}
 
 # Every setting that changes what a hub search returns, as
 # (MempalaceConfig attribute, env vars that override it, scope). The CLI keeps
@@ -150,6 +160,67 @@ def forwarding_disabled() -> bool:
     return not env_bool(HUB_FORWARD_ENV, True)
 
 
+def mcp_read_only_env() -> bool:
+    """Whether ``MEMPALACE_MCP_READ_ONLY`` enables read-only MCP mode."""
+    return env_bool(MCP_READ_ONLY_ENV, False)
+
+
+def _rpc_error(req_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def read_only_forward_refusal(request) -> dict | None:
+    """JSON-RPC error owed locally before forwarding a request in read-only mode.
+
+    Call only when read-only mode is active for this session. A live hub
+    enforces its own mode, not this client's, so non-object requests,
+    malformed ``tools/call`` envelopes, tools in ``READ_ONLY_REFUSED_TOOLS``,
+    and unknown tools outside ``READ_ONLY_ALLOWED_TOOLS`` must be refused
+    before anything is sent to the hub.
+    """
+    if not isinstance(request, Mapping):
+        return _rpc_error(None, -32600, "Invalid Request")
+    if request.get("method") != "tools/call":
+        return None
+    req_id = request.get("id")
+    params = request.get("params")
+    if not isinstance(params, Mapping) or "name" not in params:
+        return _rpc_error(req_id, -32602, "Invalid params: 'name' is required for tools/call")
+    name = params.get("name")
+    arguments = params.get("arguments")
+    if not isinstance(name, str) or not isinstance(arguments, (dict, type(None))):
+        return _rpc_error(
+            req_id,
+            -32602,
+            "Invalid params: 'name' must be a string and 'arguments' an object",
+        )
+    if name in READ_ONLY_REFUSED_TOOLS:
+        return read_only_refusal(req_id, name)
+    if name not in READ_ONLY_ALLOWED_TOOLS:
+        return _rpc_error(req_id, -32601, f"Unknown tool: {name}")
+    return None
+
+
+def filter_read_only_tools_list(request, response):
+    """Keep only ``READ_ONLY_ALLOWED_TOOLS`` in a forwarded ``tools/list`` reply."""
+    if not isinstance(request, Mapping) or request.get("method") != "tools/list":
+        return response
+    if not isinstance(response, dict):
+        return response
+    result = response.get("result")
+    if not isinstance(result, dict):
+        return response
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        return response
+    filtered = [
+        tool
+        for tool in tools
+        if isinstance(tool, Mapping) and tool.get("name") in READ_ONLY_ALLOWED_TOOLS
+    ]
+    return {**response, "result": {**result, "tools": filtered}}
+
+
 def hub_request_headers() -> dict[str, str]:
     """Headers for a MemPalace process calling a hub's MCP endpoint.
 
@@ -173,6 +244,26 @@ FORWARD_ERRORS = (
 def sent_nothing(exc: BaseException) -> bool:
     """Whether the request was refused before any byte of it was sent."""
     return isinstance(exc, HubIdentityError)
+
+
+def _with_callers_path(request):
+    """``request`` with a relative path made absolute from this process's directory.
+
+    The hub would resolve it in the directory it was started in. ``..`` stays in
+    the path, so that the tool resolves it after a link as it does without a hub.
+    """
+    params = request.get("params") if isinstance(request, Mapping) else None
+    if not isinstance(params, Mapping) or request.get("method") != "tools/call":
+        return request
+    name, arguments = params.get("name"), params.get("arguments")
+    key = PATH_ARGUMENTS.get(name) if isinstance(name, str) else None
+    value = arguments.get(key) if key and isinstance(arguments, Mapping) else None
+    if not isinstance(value, str) or not value.strip():
+        return request
+    path = os.path.expanduser(value)
+    if not os.path.isabs(path):
+        path = str(Path.cwd() / path)
+    return {**request, "params": {**params, "arguments": {**arguments, key: path}}}
 
 
 def proxy_error_response(request: Mapping, base_url: str, exc: BaseException):
@@ -338,7 +429,7 @@ class HubClient:
 
     def post(self, request: Mapping, *, timeout: float = HUB_PROXY_TIMEOUT_S):
         """POST one JSON-RPC request to ``/mcp``; None for an empty body (a notification)."""
-        body = dumps_internal(request).encode("utf-8")
+        body = dumps_internal(_with_callers_path(request)).encode("utf-8")
         with self._open(f"{self.base_url}/mcp", body, timeout) as response:
             raw = response.read()
         if not raw:

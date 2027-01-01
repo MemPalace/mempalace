@@ -80,6 +80,13 @@ def test_main_mjs_defers_bridge_spawn_unless_warmup_opted_in() -> None:
     assert "if (isEnvTruthy(" in tail
 
 
+def test_main_mjs_isolates_python_children_from_cwd() -> None:
+    """main.mjs must drop cwd from sys.path in its probe and set PYTHONSAFEPATH."""
+    body = MAIN_MJS_PATH.read_text(encoding="utf-8")
+    assert 'if sys.path and sys.path[0] == "": del sys.path[0]' in body
+    assert body.count("PYTHONSAFEPATH: '1'") >= 2
+
+
 def test_hub_first_routes_all_actions_without_loading_mcp_server(tmp_path, monkeypatch) -> None:
     """When a hub is reachable, all bridge handlers proxy to it and never import mcp_server."""
     mod = _load_bridge("test_agy_bridge_hub_all")

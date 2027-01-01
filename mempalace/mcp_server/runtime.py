@@ -58,7 +58,7 @@ def _hub_proxy_target():
 
 
 def _request_is_mutating(request: dict) -> bool:
-    if request.get("method") != "tools/call":
+    if not isinstance(request, dict) or request.get("method") != "tools/call":
         return False
     # This decides whether a mid-flight failure may be replayed locally, so it
     # must return a verdict rather than raise: the same `or {}` trap made a
@@ -76,22 +76,43 @@ def _dispatch_stdio_request(request: dict):
 
     The hub check runs per request (a tiny local JSON read), so a hub that
     starts, restarts on a new port, or dies mid-session is picked up without
-    restarting this process. Fallback to local handling is allowed only when
-    the failure provably happened before the hub accepted the request — a
-    mutating call that failed mid-flight must NOT be replayed locally (the
-    hub may still be executing it), so it surfaces as a JSON-RPC error.
+    restarting this process. Read-only mode is enforced here before any
+    request is forwarded because the hub applies its own mode, not this
+    session's. Fallback to local handling is allowed only when the failure
+    provably happened before the hub accepted the request — a mutating call
+    that failed mid-flight must NOT be replayed locally (the hub may still be
+    executing it), so it surfaces as a JSON-RPC error.
     """
     import urllib.error
 
-    from ..hub_client import FORWARD_ERRORS, proxy_error_response, sent_nothing
+    from ..hub_client import (
+        FORWARD_ERRORS,
+        filter_read_only_tools_list,
+        proxy_error_response,
+        read_only_forward_refusal,
+        sent_nothing,
+    )
+
+    if not isinstance(request, dict):
+        return handle_request(request)
 
     hub = _hub_proxy_target()
     if hub is None:
         return handle_request(request)
+
+    read_only = _is_read_only()
+    if read_only:
+        refusal = read_only_forward_refusal(request)
+        if refusal is not None:
+            return refusal
+
     try:
         from ..mcp_proxy import _annotate_forwarded_update_status
 
-        return _annotate_forwarded_update_status(request, hub.post(request))
+        response = _annotate_forwarded_update_status(request, hub.post(request))
+        if read_only:
+            response = filter_read_only_tools_list(request, response)
+        return response
     except FORWARD_ERRORS as exc:
         reached_hub = isinstance(exc, urllib.error.HTTPError)
         if sent_nothing(exc) or (not reached_hub and not _request_is_mutating(request)):
@@ -290,7 +311,7 @@ def _run_http_loop() -> None:
     # A peer holding the lease is waited out for a bounded time first.
     # Explicit read-only HTTP remains safe to run beside the one writer owner.
     owns_writer_lease = False
-    if not _READ_ONLY:
+    if not _is_read_only():
         writer_ok, writer_reason = _acquire_writer_lease_for_http_startup()
         if not writer_ok:
             logger.error("Writable MCP HTTP startup refused: %s", writer_reason)

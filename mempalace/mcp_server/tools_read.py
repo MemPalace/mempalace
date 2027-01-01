@@ -52,7 +52,7 @@ def _tool_status_via_sqlite() -> dict:
     return result
 
 
-def _sqlite_taxonomy():
+def _sqlite_taxonomy(*, cache_only=False):
     """Fast wing→room tally from the backend's sqlite metadata.
 
     Returns ``(total, {wing: {room: count}})`` or ``None`` to signal the
@@ -82,6 +82,8 @@ def _sqlite_taxonomy():
         and (fingerprint_matches or ttl_fresh)
     ):
         return _taxonomy_cache[1]
+    if cache_only:
+        return None
     counts = None
     try:
         if _is_chroma_backend():
@@ -321,6 +323,16 @@ def _tally_wings_rooms(all_meta, wings=None, rooms=None, taxonomy=None) -> int:
     return total
 
 
+def _status_backend_fields() -> dict:
+    name = _selected_backend_name()
+    fields = {"backend": name, "embedding_device": _describe_device_safe()}
+    if name in {"sqlite_exact", "rust_exact"}:
+        from ..backends import get_backend
+
+        fields["exact_cache"] = get_backend(name).exact_cache_status(_config.palace_path)
+    return fields
+
+
 def tool_status():
     _ensure_sqlite_integrity_status()
     if _sqlite_integrity_errors:
@@ -362,8 +374,7 @@ def tool_status():
             "rooms": rooms,
             "protocol": PALACE_PROTOCOL,
             "aaak_dialect": AAAK_SPEC,
-            "backend": _selected_backend_name(),
-            "embedding_device": _describe_device_safe(),
+            **_status_backend_fields(),
         }
 
     # Use create=True only when a palace DB already exists on disk -- this
@@ -381,8 +392,7 @@ def tool_status():
         "rooms": rooms,
         "protocol": PALACE_PROTOCOL,
         "aaak_dialect": AAAK_SPEC,
-        "backend": _selected_backend_name(),
-        "embedding_device": _describe_device_safe(),
+        **_status_backend_fields(),
     }
     try:
         if _supports_metadata_facets(col):
@@ -460,6 +470,18 @@ EXAMPLE:
 
 Read AAAK naturally — expand codes mentally, treat *markers* as emotional context.
 When WRITING AAAK: use entity codes, mark emotions, keep structure tight."""
+
+
+def _known_exact_wing(wing: str) -> bool:
+    """Use a fresh tally or an indexed existence check for Light routing."""
+    if _selected_backend_name() not in {"sqlite_exact", "rust_exact"}:
+        return False
+    cached = _sqlite_taxonomy(cache_only=True)
+    if cached is not None:
+        return wing in cached[1]
+    from ..backends.sqlite_exact import sqlite_has_visible_wing
+
+    return sqlite_has_visible_wing(_config.palace_path, _config.collection_name, wing)
 
 
 def tool_list_wings():
@@ -1026,5 +1048,5 @@ def tool_follow_tunnels(wing: str, room: str, record: bool = True):
     if not col:
         return _collection_error_or_no_palace()
     return follow_tunnels(
-        wing, room, col=col, config=_config, record=bool(record) and not _READ_ONLY
+        wing, room, col=col, config=_config, record=bool(record) and not _is_read_only()
     )

@@ -30,6 +30,7 @@ from typing import Optional, Tuple
 from ._source_state import SourceChangedDuringReadError
 from .fsio import read_source_text
 from .timeutil import later_timestamp
+from .tool_capabilities import TOOL_CAPABILITIES
 
 
 class UnparsedCodexTranscriptError(ValueError):
@@ -856,9 +857,13 @@ def _try_claude_ai_json_split(data) -> Optional[list]:
     if not isinstance(data, list):
         return None
 
-    # Privacy export: array of conversation objects, each containing its own
-    # message list under "chat_messages" or "messages" (both variants seen in the wild).
-    if data and isinstance(data[0], dict) and ("chat_messages" in data[0] or "messages" in data[0]):
+    # Skip empty entries when distinguishing a privacy export from a flat
+    # message list. Once we see a message, later fields can't change the format.
+    fields = {"chat_messages", "messages", "role", "sender"}
+    first = next(
+        (item for item in data if isinstance(item, dict) and not fields.isdisjoint(item)), {}
+    )
+    if "chat_messages" in first or "messages" in first:
         transcripts = []
         for convo in data:
             if not isinstance(convo, dict):
@@ -1029,8 +1034,8 @@ def _try_chatgpt_export_json_split(data) -> Optional[list]:
     Runs after ``_try_gemini_json`` and ``_try_claude_ai_json_split`` and before
     the ``_try_chatgpt_json``/``_try_continue_json``/``_try_slack_json`` loop.
     That position is safe in both directions: Gemini requires a ``role="model"``
-    entry and Claude.ai requires ``chat_messages``/``messages`` on the first
-    element, neither of which a ChatGPT conversation object has, while Slack
+    entry and Claude.ai requires a ``chat_messages``/``messages`` wrapper,
+    neither of which a ChatGPT conversation object has, while Slack
     entries carry no ``mapping`` and Continue.dev sessions are not arrays at
     all, so this parser declines them and they fall through unchanged.
     """
@@ -1198,9 +1203,20 @@ def _extract_content(content, tool_use_map: dict = None) -> str:
 def _format_tool_use(block: dict) -> str:
     """Format a tool_use block into a human-readable one-liner."""
     name = block.get("name", "Unknown")
-    inp = block.get("input", {})
-    if isinstance(inp, list):
-        inp = {}
+    raw_input = block.get("input", {})
+    if (
+        not isinstance(raw_input, dict)
+        and raw_input not in (None, "", [])
+        and (
+            isinstance(raw_input, list) or name in ("Bash", "Read", "Grep", "Glob", "Edit", "Write")
+        )
+    ):
+        # These fallbacks discard arguments, including meaningful false/zero scalars.
+        _record("conversations.tool_input_summarize")
+    if isinstance(raw_input, list):
+        raw_input = {}
+    # Built-in tools read named fields. Keep scalar inputs for the generic formatter.
+    inp = raw_input if isinstance(raw_input, dict) else {}
 
     if name == "Bash":
         cmd = inp.get("command", "")
@@ -1240,7 +1256,7 @@ def _format_tool_use(block: dict) -> str:
         return f"[{name} {path}]"
 
     # Unknown tool — serialize input, truncate
-    summary = json.dumps(inp, separators=(",", ":"))
+    summary = json.dumps(raw_input, separators=(",", ":"))
     if len(summary) > 200:
         _record("conversations.tool_input_summarize")
         summary = summary[:200] + "..."
@@ -1262,6 +1278,29 @@ def _record_truncation() -> None:
     """A tool result was cut, with a marker string where the rest was."""
     _record("tool_result_truncate")
     _record("synthesized_marker")
+
+
+def _is_mempalace_read_tool(tool_name: str) -> bool:
+    """True for MemPalace's own read-only MCP tools, however namespaced.
+
+    Transcripts carry names like ``mcp__mempalace__mempalace_search`` or
+    ``mcp__plugin_mempalace_mempalace__mempalace_search``; the bare tool
+    name is the segment after the last ``__``, and the server segment(s)
+    before it must identify MemPalace (``mempalace`` as a whole
+    underscore-delimited token, covering plugin aliases). A bare name
+    with no server segment is MemPalace's own name as recorded. Another
+    server's tool sharing the bare name (``mcp__other__mempalace_search``)
+    is not matched. Write/maintenance tools are not matched either.
+    """
+    segments = tool_name.split("__")
+    bare = segments[-1]
+    if len(segments) > 1:
+        server = segments[1:-1] if segments[0] == "mcp" else segments[:-1]
+        server_tokens = {token for part in server for token in part.split("_")}
+        if "mempalace" not in server_tokens:
+            return False
+    capability = TOOL_CAPABILITIES.get(bare)
+    return capability is not None and capability[0] == "read"
 
 
 def _format_tool_result(content, tool_name: str) -> str:
@@ -1293,8 +1332,12 @@ def _format_tool_result(content, tool_name: str) -> str:
     if not text:
         return ""
 
-    # Read/Edit/Write — omit result (content is in palace or git)
-    if tool_name in ("Read", "Edit", "Write"):
+    # Read/Edit/Write — omit result (content is in palace or git).
+    # MemPalace's own read tools — omit too: their results are palace
+    # content, and mining them back files copies as new drawers, so a
+    # deleted drawer stays searchable through the copy. The
+    # tool_use line still shows the call happened.
+    if tool_name in ("Read", "Edit", "Write") or _is_mempalace_read_tool(tool_name):
         _record("tool_result_omitted")
         return ""
 

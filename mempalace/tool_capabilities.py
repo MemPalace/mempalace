@@ -132,14 +132,29 @@ WRITE_TOOLS = _tools(capability="write")
 MUTATING_TOOLS = _tools(flag="mutating")
 PEER_WRITER_EXEMPT_TOOLS = _tools(flag="peer_exempt")
 VECTOR_WRITE_TOOLS = _tools(flag="vector_write")
-READ_ONLY_REFUSED_TOOLS = (
-    frozenset(TOOL_CAPABILITIES) - READ_TOOLS - _tools(flag="read_only_allowed")
-)
+READ_ONLY_ALLOWED_TOOLS = READ_TOOLS | _tools(flag="read_only_allowed")
+READ_ONLY_REFUSED_TOOLS = frozenset(TOOL_CAPABILITIES) - READ_ONLY_ALLOWED_TOOLS
 SQLITE_INTEGRITY_ALLOWED_TOOLS = _tools(flag="integrity_allowed")
 HTTP_LOCK_FREE_TOOLS = _tools(flag="lock_free")
 HTTP_EMBEDDING_RELEASE_TOOLS = _tools(flag="embedding_release")
 HTTP_YIELDING_TOOLS = _tools(flag="yielding")
 ADDITIVE_TOOLS = _tools(flag="additive")
+
+READ_ONLY_ERROR_CODE = -32003
+READ_ONLY_ERROR_MESSAGE = "Server is in read-only mode; this tool is disabled"
+
+
+def read_only_refusal(req_id, tool_name: str) -> dict:
+    """Canonical JSON-RPC refusal for a tool disabled in read-only mode."""
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": READ_ONLY_ERROR_CODE,
+            "message": READ_ONLY_ERROR_MESSAGE,
+            "data": {"tool": tool_name},
+        },
+    }
 
 
 def classify_tool(name: str) -> str:

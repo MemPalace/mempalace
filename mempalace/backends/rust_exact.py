@@ -2,17 +2,23 @@
 
 High-performance native backend powered by crates/mempalace-core and PyO3.
 Stores data in the same sqlite_exact.sqlite3 database as SQLiteExactBackend,
-but uses a native contiguous vector index in Rust. Complex filters, requests for
-returned embeddings, and installs without the native extension use the Python
-backend.
+with an immutable Rust-owned base matrix plus an incremental delta segment.
+Complex filters and embedding returns use read-only NumPy views over the
+native segments. The Python backend also works without the extension.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Optional
 
+from ..stored_text import encode_filter
+from . import sqlite_exact as _sqlite_exact
+from ._numpy import np
 from .base import (
     DimensionMismatchError,
     QueryResult,
@@ -23,10 +29,16 @@ from .sqlite_exact import (
     SQLiteExactBackend,
     SQLiteExactCollection,
     _as_vector_array,
+    _cosine_distances,
+    _Segment,
+    _SegmentedVectors,
     _SnapshotChanged,
+    _VectorFacets,
 )
 
 logger = logging.getLogger(__name__)
+
+_NORM_SCRATCH_BYTES = 512 * 1024
 
 try:
     from ..mempalace_core_rs import NativeVectorIndex as _NativeVectorIndex
@@ -37,6 +49,222 @@ except (ImportError, ValueError):
         _NativeVectorIndex = None
 
 
+class _NativeIds:
+    """Resolve just the selected IDs without copying all the Rust strings."""
+
+    def __init__(self, index):
+        self.index = index
+
+    def __len__(self):
+        return self.index.len()
+
+    def __getitem__(self, row):
+        return self.index.id_at(int(row))
+
+
+class _NativeBaseIds:
+    """Resolve base-segment IDs on a two-segment native index."""
+
+    def __init__(self, index):
+        self.index = index
+
+    def __len__(self):
+        return self.index.base_len()
+
+    def __getitem__(self, row):
+        return self.index.base_id_at(int(row))
+
+
+class _NativeDeltaIds:
+    """Resolve delta-segment IDs on a two-segment native index."""
+
+    def __init__(self, index):
+        self.index = index
+
+    def __len__(self):
+        return self.index.delta_len()
+
+    def __getitem__(self, row):
+        return self.index.delta_id_at(int(row))
+
+
+@dataclass
+class _NativeSnapshot:
+    version: Optional[tuple]
+    index: Any
+    view: Optional[_SegmentedVectors] = None
+    collection_id: Optional[int] = None
+
+
+def _compute_norms(matrix: np.ndarray, scratch_bytes: Optional[int] = None) -> np.ndarray:
+    """Match linalg.norm(axis=1) on float32 rows using one bounded scratch buffer."""
+    norms = np.empty(len(matrix), dtype=np.float32)
+    if len(matrix) == 0:
+        return norms
+    budget = _NORM_SCRATCH_BYTES if scratch_bytes is None else scratch_bytes
+    row_bytes = matrix.shape[1] * matrix.itemsize
+    rows = max(1, budget // max(1, row_bytes))
+    scratch = np.empty_like(matrix[: min(rows, len(matrix))])
+    with np.errstate(over="ignore", under="ignore"):
+        for start in range(0, len(matrix), rows):
+            batch = matrix[start : start + rows]
+            squares = scratch[: len(batch)]
+            out = norms[start : start + len(batch)]
+            np.multiply(batch, batch, out=squares)
+            np.add.reduce(squares, axis=1, out=out)
+            np.sqrt(out, out=out)
+    return norms
+
+
+def _numpy_view(index):
+    matrix = np.asarray(index)
+    if (
+        matrix.base is not index
+        or matrix.flags.writeable
+        or not matrix.flags.c_contiguous
+        or matrix.dtype != np.float32
+        or matrix.shape != (index.len(), index.dim())
+    ):
+        raise ValueError("expected a read-only float32 view of the native index")
+    # Match linalg.norm(axis=1) on real float32 rows. Reuse one bounded
+    # scratch array even for the last, partial batch. Otherwise the changing
+    # tail size can leave a new large malloc allocation behind after writes.
+    norms = _compute_norms(matrix, _NORM_SCRATCH_BYTES)
+    return _NativeIds(index), matrix, norms, _VectorFacets.from_columns(index.filter_columns())
+
+
+def _supports_incremental(index: Any) -> bool:
+    return (
+        hasattr(index, "apply_delta")
+        and hasattr(index, "watermark")
+        and hasattr(index, "with_watermark")
+    )
+
+
+def _supports_segmented_view(index: Any) -> bool:
+    return (
+        hasattr(index, "base_view")
+        and hasattr(index, "delta_view")
+        and hasattr(index, "base_rowids_bytes")
+        and hasattr(index, "base_ptr")
+    )
+
+
+def _can_export_view(index: Any) -> bool:
+    # Inspect the class descriptor rather than calling hasattr(index, "__array_interface__")
+    # on an instance: __array_interface__ raises ValueError when has_delta() is True.
+    return _supports_segmented_view(index) or hasattr(type(index), "__array_interface__")
+
+
+def _build_native_view(
+    index: Any, prev_view: Optional[_SegmentedVectors] = None
+) -> _SegmentedVectors:
+    """Wrap native base/delta storage in a zero-copy ``_SegmentedVectors``."""
+    if not _supports_segmented_view(index):
+        ids, matrix, norms, facets = _numpy_view(index)
+        base = _Segment(
+            rowids=np.arange(len(matrix), dtype=np.int64),
+            ids=ids,
+            matrix=matrix,
+            norms=norms,
+            facets=facets,
+        )
+        return _SegmentedVectors(base=base, delta=None)
+
+    has_delta = bool(index.has_delta())
+    base_ptr = int(index.base_ptr())
+    base_filter_gen = tuple(int(v) for v in index.base_filter_gen())
+    tombstone_count = int(index.tombstone_count())
+    reuse_base = prev_view is not None and prev_view.base_ptr == base_ptr
+
+    if not has_delta and not reuse_base:
+        base_ids, base_matrix, base_norms, base_facets = _numpy_view(index)
+        base_rowids = np.frombuffer(index.base_rowids_bytes(), dtype="<i8")
+    else:
+        if not has_delta:
+            base_owner = index
+            base_ids_seq: Sequence[str] = _NativeIds(index)
+        else:
+            base_owner = index.base_view()
+            base_ids_seq = _NativeBaseIds(index)
+        base_ids = base_ids_seq
+        base_matrix = np.asarray(base_owner)
+        if (
+            base_matrix.base is not base_owner
+            or base_matrix.flags.writeable
+            or not base_matrix.flags.c_contiguous
+            or base_matrix.dtype != np.float32
+            or base_matrix.shape != (index.base_len(), index.dim())
+        ):
+            raise ValueError("expected a read-only float32 view of the native base segment")
+        if reuse_base and prev_view is not None:
+            base_norms = prev_view.base.norms
+            base_rowids = prev_view.base.rowids
+            if prev_view.base_filter_gen == base_filter_gen:
+                base_facets = prev_view.base.facets
+            else:
+                base_facets = _VectorFacets.from_columns(index.base_filter_columns())
+        else:
+            base_norms = _compute_norms(base_matrix, _NORM_SCRATCH_BYTES)
+            base_rowids = np.frombuffer(index.base_rowids_bytes(), dtype="<i8")
+            base_facets = _VectorFacets.from_columns(index.base_filter_columns())
+
+    tb_bytes = index.base_tombstones_bytes()
+    base_tombstones = np.frombuffer(tb_bytes, dtype=np.bool_) if tb_bytes is not None else None
+    base_seg = _Segment(
+        rowids=base_rowids,
+        ids=base_ids,
+        matrix=base_matrix,
+        norms=base_norms,
+        facets=base_facets,
+        tombstones=base_tombstones,
+        tombstone_count=tombstone_count,
+    )
+
+    delta_len = int(index.delta_len())
+    if delta_len > 0:
+        delta_owner = index.delta_view()
+        delta_matrix = np.asarray(delta_owner)
+        if (
+            delta_matrix.base is not delta_owner
+            or delta_matrix.flags.writeable
+            or not delta_matrix.flags.c_contiguous
+            or delta_matrix.dtype != np.float32
+            or delta_matrix.shape != (delta_len, index.dim())
+        ):
+            raise ValueError("expected a read-only float32 view of the native delta segment")
+        delta_norms = _compute_norms(delta_matrix, _NORM_SCRATCH_BYTES)
+        delta_rowids = np.frombuffer(index.delta_rowids_bytes(), dtype="<i8")
+        delta_facets = _VectorFacets.from_columns(index.delta_filter_columns())
+        delta_seg: Optional[_Segment] = _Segment(
+            rowids=delta_rowids,
+            ids=_NativeDeltaIds(index),
+            matrix=delta_matrix,
+            norms=delta_norms,
+            facets=delta_facets,
+        )
+    else:
+        delta_seg = None
+
+    return _SegmentedVectors(
+        base=base_seg,
+        delta=delta_seg,
+        watermark=index.watermark(),
+        base_ptr=base_ptr,
+        base_filter_gen=base_filter_gen,
+    )
+
+
+def _load_native_index(db_file: str, collection_name: str, immutable: bool) -> Any:
+    """Call NativeVectorIndex.load_from_sqlite with graceful legacy fallback."""
+    if immutable:
+        try:
+            return _NativeVectorIndex.load_from_sqlite(db_file, collection_name, True)
+        except TypeError:
+            return _NativeVectorIndex.load_from_sqlite(db_file, collection_name)
+    return _NativeVectorIndex.load_from_sqlite(db_file, collection_name)
+
+
 class _NativeUnavailable(Exception):
     """Leave the native cursor before entering the Python fallback."""
 
@@ -44,8 +272,7 @@ class _NativeUnavailable(Exception):
 def _native_wings(where) -> Optional[tuple]:
     """The wings a native query keeps: ``()`` for all, ``None`` when it cannot.
 
-    The native index filters on one ``wing`` at a time, so it takes no
-    filter, ``{"wing": w}``, or ``{"wing": {"$in": [w, ...]}}``.
+    The native index takes no filter, ``{"wing": w}``, or ``{"wing": {"$in": [w, ...]}}``.
     """
     if not where:
         return ()
@@ -53,11 +280,11 @@ def _native_wings(where) -> Optional[tuple]:
         return None
     value = where["wing"]
     if isinstance(value, str):
-        return (value,)
+        return (encode_filter(value),)
     if isinstance(value, dict) and set(value) == {"$in"}:
         wings = value["$in"]
         if isinstance(wings, list) and wings and all(isinstance(w, str) for w in wings):
-            return tuple(dict.fromkeys(wings))
+            return tuple(dict.fromkeys(encode_filter(w) for w in wings))
     return None
 
 
@@ -67,7 +294,103 @@ class RustExactCollection(SQLiteExactCollection):
     @property
     def _native_index(self) -> Optional[Any]:
         cached = self._handle._native_cache.get(self._collection_name)
-        return cached[1] if cached is not None else None
+        return cached.index if cached is not None else None
+
+    def _try_incremental_native_sync(
+        self, cur, collection_id: int, cached: _NativeSnapshot
+    ) -> Optional[Any]:
+        watermark = cached.index.watermark()
+        if watermark is None:
+            return None
+        status, payload, tx_snapshot, post_ok = self._read_delta_from_sqlite(
+            cur, collection_id, watermark
+        )
+        if status == "full_reload":
+            return None
+        stamped = tx_snapshot if post_ok else None
+        cache = self._handle._native_cache
+        if status == "noop":
+            updated = cached.index.with_watermark(*payload)
+            new_view = (
+                _build_native_view(updated, cached.view) if _can_export_view(updated) else None
+            )
+            cache[self._collection_name] = _NativeSnapshot(
+                stamped, updated, new_view, collection_id=collection_id
+            )
+            self._record_cache_stat("noop_syncs")
+            return updated
+
+        upserts, meta_updates, delete_rowids, new_watermark = payload
+        try:
+            updated = cached.index.apply_delta(upserts, meta_updates, delete_rowids, new_watermark)
+        except Exception as e:
+            logger.warning("Failed to apply incremental delta to Rust vector index: %s", e)
+            return None
+        if updated is None:
+            return None
+
+        base_len = int(updated.base_len())
+        delta_rows = int(updated.delta_len())
+        dim = int(updated.dim())
+        delta_bytes = delta_rows * dim * 4
+        tombstones = int(updated.tombstone_count())
+        if _sqlite_exact._needs_consolidation(base_len, delta_rows, delta_bytes, tombstones):
+            base_bytes = base_len * dim * 4
+            if base_bytes <= _sqlite_exact._COMPACT_BASE_BYTES_LIMIT:
+                try:
+                    updated = updated.compact()
+                except Exception as e:
+                    logger.warning("Failed to compact Rust vector index: %s", e)
+                    return None
+                self._record_cache_stat("compactions")
+            else:
+                # Strictly 1x full-matrix RAM: drop before full reload.
+                del updated
+                self._record_cache_stat("compactions")
+                return None
+
+        try:
+            new_view = (
+                _build_native_view(updated, cached.view) if _can_export_view(updated) else None
+            )
+        except Exception as e:
+            logger.warning("Failed to build NumPy view after incremental sync: %s", e)
+            return None
+
+        cache[self._collection_name] = _NativeSnapshot(
+            stamped, updated, new_view, collection_id=collection_id
+        )
+        self._record_cache_stat("incremental_syncs")
+        if not upserts and not delete_rowids and meta_updates:
+            self._record_cache_stat("metadata_only_syncs")
+        return updated
+
+    def _full_reload_native(
+        self, cur, db_file: str, collection_id: int, snapshot: tuple
+    ) -> Optional[Any]:
+        cache = self._handle._native_cache
+        try:
+            index = _load_native_index(db_file, self._collection_name, self._handle.immutable)
+            view = _build_native_view(index, None) if _can_export_view(index) else None
+        except Exception as e:
+            logger.warning("Failed to load Rust native vector index: %s", e)
+            try:
+                stamped = snapshot if self._index_version(cur) == snapshot else None
+            except _SnapshotChanged:
+                stamped = None
+            cache[self._collection_name] = _NativeSnapshot(
+                stamped, None, collection_id=collection_id
+            )
+            return None
+        try:
+            stamped = snapshot if self._index_version(cur) == snapshot else None
+        except _SnapshotChanged:
+            stamped = None
+        cache[self._collection_name] = _NativeSnapshot(
+            stamped, index, view, collection_id=collection_id
+        )
+        self._record_cache_stat("full_reloads")
+        return index
 
     def _ensure_native_index(self, cur):
         if _NativeVectorIndex is None:
@@ -76,15 +399,45 @@ class RustExactCollection(SQLiteExactCollection):
         if not os.path.isfile(db_file):
             return None
         version = self._index_version(cur)
+        collection_id = self._collection_id(cur)
+        cache = self._handle._native_cache
+        cached = cache.get(self._collection_name)
+        if (
+            cached is not None
+            and cached.collection_id == collection_id
+            and cached.version == version
+        ):
+            return cached.index
+
+        if (
+            cached is not None
+            and cached.collection_id == collection_id
+            and cached.index is not None
+            and _supports_incremental(cached.index)
+            and cached.index.watermark() is not None
+        ):
+            synced = self._try_incremental_native_sync(cur, collection_id, cached)
+            if synced is not None:
+                return synced
+
+        # Release the previous allocation before loading its replacement (1x RAM).
+        cache.pop(self._collection_name, None)
+        del cached
+        self._handle._vector_cache.pop(collection_id, None)
+        return self._full_reload_native(cur, db_file, collection_id, version)
+
+    def _vector_snapshot(self, cur, collection_id):
+        # A room filter or include=embeddings can be the very first query.
+        if hasattr(_NativeVectorIndex, "__array_interface__"):
+            self._ensure_native_index(cur)
         cached = self._handle._native_cache.get(self._collection_name)
-        if cached is None or cached[0] != version:
-            self._handle._native_cache.pop(self._collection_name, None)
-            try:
-                index = _NativeVectorIndex.load_from_sqlite(db_file, self._collection_name)
-                self._handle._native_cache[self._collection_name] = (version, index)
-            except Exception as e:
-                logger.warning("Failed to load Rust native vector index: %s", e)
-        return self._native_index
+        if cached is not None and cached.collection_id == collection_id and cached.view is not None:
+            return cached.view
+        if cached is not None and cached.index is not None:
+            # Older extensions cannot export their storage. Keep just the
+            # Python matrix for mixed queries until this snapshot changes.
+            cached.index = None
+        return super()._vector_snapshot(cur, collection_id)
 
     def _query_once(
         self,
@@ -133,6 +486,48 @@ class RustExactCollection(SQLiteExactCollection):
                 include=include,
             )
 
+    def _native_hits(self, native, q, k, wings):
+        if not wings and sys.platform == "darwin":
+            has_delta = bool(hasattr(native, "has_delta") and native.has_delta())
+            can_rank_segments = has_delta and hasattr(native, "rank_segment_distances")
+            can_rank_single = (not has_delta) and hasattr(native, "rank_distances")
+            cached_entry = self._handle._native_cache.get(self._collection_name)
+            view = cached_entry.view if cached_entry is not None else None
+            if (
+                view is not None
+                and (can_rank_segments or can_rank_single)
+                and hasattr(native, "len")
+                and native.len() >= 10_000
+            ):
+                # On macOS, let NumPy use Accelerate for large dense scans while
+                # Rust selects stable top-k. Only a float per row crosses back.
+                if q.size != native.dim():
+                    raise DimensionMismatchError(
+                        f"rust_exact expects embedding dimension {native.dim()}, got {q.size}"
+                    )
+                if not np.isfinite(q).all():
+                    raise ValueError("query must contain finite floats")
+                base_dists = _cosine_distances(view.base.matrix, q, view.base.norms)
+                if can_rank_segments:
+                    delta_dists = (
+                        _cosine_distances(view.delta.matrix, q, view.delta.norms)
+                        if view.delta is not None
+                        else np.zeros((0,), dtype=np.float32)
+                    )
+                    return native.rank_segment_distances(
+                        base_dists.tobytes(), delta_dists.tobytes(), k
+                    )
+                return native.rank_distances(base_dists.tobytes(), k)
+        if len(wings) <= 1:
+            return native.query_parallel(q.tolist(), k, wings[0] if wings else None)
+        if hasattr(native, "query_wings"):
+            return native.query_wings(q.tolist(), k, wings)
+        # Old wheels accept just one wing. Merge their per-wing candidates.
+        return sorted(
+            (hit for wing in wings for hit in native.query_parallel(q.tolist(), k, wing)),
+            key=lambda hit: float(hit[1]),
+        )[:k]
+
     def _query_native(self, query_embeddings, n_results, where, spec) -> QueryResult:
         outer_ids: list[list[str]] = []
         outer_docs: list[list[str]] = []
@@ -162,15 +557,7 @@ class RustExactCollection(SQLiteExactCollection):
                     outer_metas.append([])
                     outer_dists.append([])
                     continue
-                if len(wings) <= 1:
-                    hits = native.query_parallel(q.tolist(), n_results, wings[0] if wings else None)
-                else:
-                    # The index filters on one wing: the top n of a union is
-                    # the top n of each wing's top n.
-                    hits = sorted(
-                        (h for w in wings for h in native.query_parallel(q.tolist(), n_results, w)),
-                        key=lambda h: float(h[1]),
-                    )[:n_results]
+                hits = self._native_hits(native, q, n_results, wings)
                 top_ids = [h[0] for h in hits]
                 top_dists = [float(h[1]) for h in hits]
                 docs_by_id: dict[str, str] = {}
@@ -205,6 +592,13 @@ class RustExactBackend(SQLiteExactBackend):
     """Backend factory for rust_exact."""
 
     name = "rust_exact"
+
+    def exact_cache_status(self, palace_path: str, *, detailed: bool = False) -> dict:
+        return {
+            "native_available": _NativeVectorIndex is not None,
+            "shared_matrices": 0,
+            **super().exact_cache_status(palace_path, detailed=detailed),
+        }
 
     def get_collection(self, *args, **kwargs) -> RustExactCollection:
         collection = super().get_collection(*args, **kwargs)
