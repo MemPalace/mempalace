@@ -9,6 +9,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from mempalace.palace_graph import (
+    _fuzzy_match,
+    build_graph,
+    find_tunnels,
+    graph_stats,
+    invalidate_graph_cache,
+    traverse,
+)
+
 
 def _make_fake_collection(metadatas, ids=None):
     """Create a mock collection that returns the given metadata in batches."""
@@ -25,18 +34,6 @@ def _make_fake_collection(metadatas, ids=None):
 
     col.get.side_effect = fake_get
     return col
-
-
-# Patch chromadb at import time so palace_graph can be imported
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace.palace_graph import (
-        _fuzzy_match,
-        build_graph,
-        find_tunnels,
-        graph_stats,
-        invalidate_graph_cache,
-        traverse,
-    )
 
 
 # --- build_graph ---

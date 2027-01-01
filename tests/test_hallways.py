@@ -11,15 +11,11 @@ This file is RED-first. The corresponding implementation lives in
 
 import itertools
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-# Mock chromadb at import time so the hallways module can be loaded even
-# in environments where chromadb isn't installed. Mirrors the pattern in
-# ``tests/test_palace_graph_tunnels.py``.
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace import hallways as hallways_mod
+from mempalace import hallways as hallways_mod
 
 
 def _use_tmp_hallway_file(monkeypatch, tmp_path):

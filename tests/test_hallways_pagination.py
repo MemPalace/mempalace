@@ -16,10 +16,9 @@ since Chroma pages with SQL ``OFFSET`` (#2684); the tests at the bottom
 check that it builds the same hallways as paging.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace import hallways as hallways_mod
+from mempalace import hallways as hallways_mod
 
 
 def _use_tmp_hallway_file(monkeypatch, tmp_path):

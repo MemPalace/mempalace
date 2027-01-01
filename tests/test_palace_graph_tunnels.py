@@ -4,12 +4,11 @@ import logging
 import os
 import stat
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    import mempalace.palace_graph as palace_graph
+import mempalace.palace_graph as palace_graph
 
 
 def _use_tmp_tunnel_file(monkeypatch, tmp_path):

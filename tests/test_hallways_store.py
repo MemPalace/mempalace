@@ -14,14 +14,13 @@ import os
 import sqlite3
 import sys
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-with patch.dict("sys.modules", {"chromadb": MagicMock()}):
-    from mempalace import hallways as hallways_mod
-    from mempalace.palace_graph import entity_tunnel_candidates
+from mempalace import hallways as hallways_mod
+from mempalace.palace_graph import entity_tunnel_candidates
 
 
 @pytest.fixture
