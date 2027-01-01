@@ -79,6 +79,7 @@ import hashlib  # noqa: E402
 import hmac  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
+import logging.handlers  # noqa: E402
 import re  # noqa: E402
 import sqlite3  # noqa: E402
 import threading  # noqa: E402
