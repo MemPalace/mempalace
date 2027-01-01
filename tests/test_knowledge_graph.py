@@ -377,6 +377,69 @@ class TestInvalidation:
         assert results[0]["valid_to"] == "2020-01-01"
         assert results[0]["current"] is False
 
+    def test_invalidate_backfills_null_provenance(self, kg):
+        """Issue #2267: provenance passed to invalidate fills NULL origin fields."""
+        tid = kg.add_triple("Alice", "works_at", "Acme", valid_from="2026-01-01")
+
+        assert (
+            kg.invalidate(
+                "Alice",
+                "works_at",
+                "Acme",
+                ended="2026-06-01",
+                source_closet="projects/acme.md",
+                source_file="projects/acme.md",
+                source_drawer_id="d_abc123",
+            )
+            == 1
+        )
+
+        row = (
+            kg._conn()
+            .execute(
+                "SELECT source_closet, source_file, source_drawer_id FROM triples WHERE id = ?",
+                (tid,),
+            )
+            .fetchone()
+        )
+        assert row["source_closet"] == "projects/acme.md"
+        assert row["source_file"] == "projects/acme.md"
+        assert row["source_drawer_id"] == "d_abc123"
+
+    def test_invalidate_does_not_overwrite_existing_provenance(self, kg):
+        """Issue #2267: closing a fact keeps the origin it was stored with."""
+        tid = kg.add_triple(
+            "Alice",
+            "works_at",
+            "Acme",
+            valid_from="2026-01-01",
+            source_closet="closet-original",
+            source_file="notes/original.md",
+            source_drawer_id="d_original",
+        )
+
+        kg.invalidate(
+            "Alice",
+            "works_at",
+            "Acme",
+            ended="2026-06-01",
+            source_closet="closet-later",
+            source_file="notes/later.md",
+            source_drawer_id="d_later",
+        )
+
+        row = (
+            kg._conn()
+            .execute(
+                "SELECT source_closet, source_file, source_drawer_id FROM triples WHERE id = ?",
+                (tid,),
+            )
+            .fetchone()
+        )
+        assert row["source_closet"] == "closet-original"
+        assert row["source_file"] == "notes/original.md"
+        assert row["source_drawer_id"] == "d_original"
+
 
 class TestInvalidateMatchCount:
     def test_returns_one_when_a_fact_is_ended(self, seeded_kg):
@@ -849,6 +912,35 @@ class TestSupersessionBoundary:
         tid = kg.supersede("Bot", "uses_model", "missing", "B", at="2026-01-01")
         assert tid.startswith("t_bot_uses_model_b_")
         assert self._models(kg, "2099-01-01") == ["B"]
+
+    def test_supersede_stores_provenance_on_successor(self, kg):
+        """Issue #2267: provenance passed to supersede lands on the new triple."""
+        old_id = kg.add_triple(
+            "Bot", "uses_model", "A", valid_from="2026-05-01", source_closet="closet-old"
+        )
+        new_id = kg.supersede(
+            "Bot",
+            "uses_model",
+            "A",
+            "B",
+            at="2026-06-02",
+            source_closet="closet-new",
+            source_file="docs/decisions.md",
+            source_drawer_id="drawer_abc123",
+        )
+        conn = kg._conn()
+        new_row = conn.execute(
+            "SELECT source_closet, source_file, source_drawer_id FROM triples WHERE id = ?",
+            (new_id,),
+        ).fetchone()
+        old_row = conn.execute(
+            "SELECT source_closet, source_file FROM triples WHERE id = ?", (old_id,)
+        ).fetchone()
+        assert new_row["source_closet"] == "closet-new"
+        assert new_row["source_file"] == "docs/decisions.md"
+        assert new_row["source_drawer_id"] == "drawer_abc123"
+        assert old_row["source_closet"] == "closet-old"
+        assert old_row["source_file"] is None
 
     def test_supersede_rejects_boundary_before_valid_from(self, kg):
         kg.add_triple("Bot", "uses_model", "A", valid_from="2026-06-01")

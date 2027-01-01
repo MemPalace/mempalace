@@ -118,6 +118,91 @@ class TestKGTools:
         assert row["source_file"] == "docs/decisions.md"
         assert row["source_drawer_id"] == "drawer_abc123"
 
+    def test_kg_supersede_forwards_source_provenance(self, monkeypatch, config, palace_path, kg):
+        """Issue #2267: provenance arguments reach the successor triple."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_supersede
+
+        old_id = kg.add_triple(
+            "Bot",
+            "uses_model",
+            "old",
+            valid_from="2026-05-01",
+            source_closet="closet-old",
+        )
+        result = tool_kg_supersede(
+            subject="Bot",
+            predicate="uses_model",
+            old_object="old",
+            new_object="new",
+            at="2026-06-02",
+            source_closet="closet-new",
+            source_file="docs/decisions.md",
+            source_drawer_id="drawer_abc123",
+        )
+        assert result["success"] is True, result
+
+        with kg._lock:
+            conn = kg._conn()
+            new_row = conn.execute(
+                "SELECT source_closet, source_file, source_drawer_id FROM triples WHERE id = ?",
+                (result["triple_id"],),
+            ).fetchone()
+            old_row = conn.execute(
+                "SELECT source_closet, source_file, source_drawer_id FROM triples WHERE id = ?",
+                (old_id,),
+            ).fetchone()
+        assert new_row is not None
+        assert new_row["source_closet"] == "closet-new"
+        assert new_row["source_file"] == "docs/decisions.md"
+        assert new_row["source_drawer_id"] == "drawer_abc123"
+        # The closed original keeps the provenance it was stored with.
+        assert old_row is not None
+        assert old_row["source_closet"] == "closet-old"
+        assert old_row["source_file"] is None
+
+    def test_kg_invalidate_backfills_source_provenance(self, monkeypatch, config, palace_path, kg):
+        """Issue #2267: provenance arguments reach the ended triple."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_kg_invalidate
+
+        triple_id = kg.add_triple("Bot", "uses_model", "old", valid_from="2026-05-01")
+        result = tool_kg_invalidate(
+            subject="Bot",
+            predicate="uses_model",
+            object="old",
+            ended="2026-06-02",
+            source_closet="closet-42",
+            source_file="docs/decisions.md",
+            source_drawer_id="drawer_abc123",
+        )
+        assert result["success"] is True, result
+
+        with kg._lock:
+            row = (
+                kg._conn()
+                .execute(
+                    "SELECT source_closet, source_file, source_drawer_id, valid_to "
+                    "FROM triples WHERE id = ?",
+                    (triple_id,),
+                )
+                .fetchone()
+            )
+        assert row is not None
+        assert row["valid_to"] == "2026-06-02"
+        assert row["source_closet"] == "closet-42"
+        assert row["source_file"] == "docs/decisions.md"
+        assert row["source_drawer_id"] == "drawer_abc123"
+
+    def test_kg_provenance_schemas_expose_transition_parameters(self):
+        """Issue #2267: the MCP schemas declare the new provenance kwargs."""
+        from mempalace.mcp_server import TOOLS
+
+        for tool_name in ("mempalace_kg_invalidate", "mempalace_kg_supersede"):
+            props = TOOLS[tool_name]["input_schema"]["properties"]
+            for param in ("source_closet", "source_file", "source_drawer_id"):
+                assert props[param]["type"] == "string", (tool_name, param)
+
     def test_kg_invalidate_returns_actual_ended_date(
         self, monkeypatch, config, palace_path, seeded_kg
     ):

@@ -347,6 +347,9 @@ Mark a fact as no longer true.
 | `predicate` | string | **Yes** | Relationship |
 | `object` | string | **Yes** | Connected entity |
 | `ended` | string | No | When it stopped being true (default: today) |
+| `source_closet` | string | No | Closet ID where the ending was recorded (optional; backfills the fact's provenance) |
+| `source_file` | string | No | Source file path the ending came from (optional; backfills the fact's provenance) |
+| `source_drawer_id` | string | No | Drawer ID the ending came from (optional; backfills the fact's provenance) |
 
 **Returns:** `{ success, fact, ended }`
 
@@ -363,6 +366,9 @@ Atomically replace a fact with its successor at a single shared boundary. Use wh
 | `old_object` | string | **Yes** | Value being replaced |
 | `new_object` | string | **Yes** | New value |
 | `at` | string | No | Boundary instant (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; default: now UTC) |
+| `source_closet` | string | No | Closet ID where the replacement was recorded (optional) |
+| `source_file` | string | No | Source file path the replacement came from (optional) |
+| `source_drawer_id` | string | No | Drawer ID the replacement came from (optional, RFC 002 provenance) |
 
 **Returns:** `{ success, triple_id, fact, superseded }`
 
