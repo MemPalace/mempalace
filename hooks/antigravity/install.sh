@@ -135,7 +135,7 @@ INSTALL_DIR="$(mempal_absolutize "$INSTALL_DIR")"
 # os.path.normpath; falls back to the raw value if Python is missing
 # (which would be very unusual on macOS / Linux).
 if command -v python3 >/dev/null 2>&1; then
-    INSTALL_DIR="$(python3 -c 'import os,sys; print(os.path.normpath(sys.argv[1]))' "$INSTALL_DIR")"
+    INSTALL_DIR="$(PYTHONSAFEPATH=1 python3 -c 'import sys; sys.path and sys.path[0] == "" and sys.path.pop(0); import os; print(os.path.normpath(sys.argv[1]))' "$INSTALL_DIR")"
 fi
 
 # ── Logging ──────────────────────────────────────────────────────────
@@ -192,8 +192,9 @@ render_template() {
     # characters (spaces, colons) that would require careful escaping
     # in a sed s/// replacement. Python read+replace handles all of
     # them uniformly.
-    python3 -c "
+    PYTHONSAFEPATH=1 python3 -c "
 import sys
+if sys.path and sys.path[0] == '': del sys.path[0]
 src, dst, install_dir = sys.argv[1:4]
 with open(src, 'r') as f:
     body = f.read()

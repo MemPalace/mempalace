@@ -230,7 +230,7 @@ test('a hung CLI is cut off at the timeout', async () => {
   assert.match(host.warnings[0], /timed out after 30ms/)
 })
 
-test('the spawn spec is fully explicit, and Python is told to speak UTF-8', async () => {
+test('the spawn spec is fully explicit, and Python is told to speak UTF-8 with safe sys.path', async () => {
   const host = createHost({ reply: wakeUp(WAKEUP) })
   recall.apply(host.ctx, { command: 'python', commandArgs: ['-m', 'mempalace'], env: { MEMPALACE_PALACE_PATH: '/p' } })
   const workspace = await mkdtemp(path.join(tmpdir(), 'mempalace-dsh-'))
@@ -247,7 +247,12 @@ test('the spawn spec is fully explicit, and Python is told to speak UTF-8', asyn
     assert.deepEqual(spec.stdio, { stdin: 'ignore', stdout: { maxBytes: 1048576 }, stderr: { maxBytes: 65536 } })
     assert.equal(spec.graceMs, 2000)
     assert.ok(spec.signal instanceof AbortSignal)
-    assert.deepEqual(spec.env, { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', MEMPALACE_PALACE_PATH: '/p' })
+    assert.deepEqual(spec.env, {
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+      PYTHONSAFEPATH: '1',
+      MEMPALACE_PALACE_PATH: '/p',
+    })
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }

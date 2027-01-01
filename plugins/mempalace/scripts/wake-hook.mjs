@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  SAFE_MEMPALACE_MAIN,
   emitStopPass,
   ensureStateDir,
   hookLog,
@@ -22,6 +23,7 @@ import {
   resolveHome,
   resolvePythonBin,
   resolveStateDir,
+  safePythonEnv,
 } from './hook-common.mjs';
 
 function main() {
@@ -78,12 +80,15 @@ function main() {
     `WAKE injection wing=${wing} invocationNum=${invocationNum}`
   );
 
+  const rawTimeout = Number.parseInt(String(process.env.MEMPAL_WAKE_TIMEOUT_MS ?? '500').trim(), 10);
+  const wakeTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 1 ? rawTimeout : 500;
+
   try {
-    const res = spawnSync(pythonBin, ['-m', 'mempalace', 'wake-up', '--wing', wing], {
+    const res = spawnSync(pythonBin, ['-c', SAFE_MEMPALACE_MAIN, 'wake-up', '--wing', wing], {
       encoding: 'utf-8',
-      timeout: 500,
+      timeout: wakeTimeoutMs,
       windowsHide: true,
-      env: { ...process.env, PYTHONUTF8: '1' },
+      env: safePythonEnv(),
     });
 
     if (res.error || res.status !== 0) {

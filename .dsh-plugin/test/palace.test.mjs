@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 
-import { projectWing, yamlWing } from '../lib/palace.js'
+import { projectWing, resolveSettings, runCli, yamlWing } from '../lib/palace.js'
+import { createHost } from './host.mjs'
 
 let root
 beforeEach(async () => {
@@ -49,4 +50,21 @@ test('only a regular file is read as the project config', async () => {
   const bare = path.join(root, 'Bare-Dir')
   await mkdir(path.join(bare, 'mempalace.yaml'), { recursive: true })
   assert.equal(await projectWing(bare), 'bare_dir')
+})
+
+test('runCli sets PYTHONSAFEPATH=1 in child env to isolate from workspace cwd', async () => {
+  const host = createHost({ reply: () => ({ exitCode: 0, stdout: '{}' }) })
+  const workspace = path.join(root, 'untrusted-repo')
+  await mkdir(workspace)
+
+  const res = await runCli(host.ctx, resolveSettings({}), ['hook', 'run', '--hook', 'stop', '--harness', 'dsh'], {
+    cwd: workspace,
+    stdin: '{}',
+  })
+  assert.equal(res.ok, true)
+  assert.equal(host.spawns.length, 1)
+  assert.equal(host.spawns[0].cwd, workspace)
+  assert.equal(host.spawns[0].env.PYTHONSAFEPATH, '1')
+  assert.equal(host.spawns[0].env.PYTHONUTF8, '1')
+  assert.equal(host.spawns[0].env.PYTHONIOENCODING, 'utf-8')
 })
