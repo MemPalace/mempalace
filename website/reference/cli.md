@@ -37,7 +37,7 @@ mempalace init .                     # initialize from the current directory
 
 What it does:
 
-1. Scans `<dir>` for people and projects in file content
+1. Scans `<dir>` for people and projects in file content. Without an LLM, languages, libraries your `package.json`, `Cargo.toml` or `pyproject.toml` declares, and types that only code uses are left out
 2. Detects rooms from `<dir>`'s folder structure
 3. Saves detected entities to `<dir>/entities.json`
 4. Ensures the global `~/.mempalace/` config directory exists
