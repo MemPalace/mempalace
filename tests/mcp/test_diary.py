@@ -3,6 +3,8 @@
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from _mcp_server_helpers import (
     _get_collection,
     _patch_mcp_server,
@@ -481,67 +483,16 @@ def _patch_home(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(paths_mod, "Path", _Home)
 
 
-def test_filed_away_null_root_is_error(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "body_text",
+    ["null", "[]", '"hello"', "42", "true"],
+)
+def test_filed_away_non_object_root_is_error(monkeypatch, tmp_path, body_text):
+    """Any valid-JSON root that is not an object takes the fail-soft path."""
     from mempalace import mcp_server
 
     _patch_home(monkeypatch, tmp_path)
-    ack = _write_checkpoint(tmp_path, "null")
-
-    result = mcp_server.tool_memories_filed_away()
-
-    assert result["status"] == "error"
-    assert result["count"] == 0
-    assert result["timestamp"] is None
-    assert not ack.exists()
-
-
-def test_filed_away_array_root_is_error(monkeypatch, tmp_path):
-    from mempalace import mcp_server
-
-    _patch_home(monkeypatch, tmp_path)
-    ack = _write_checkpoint(tmp_path, "[]")
-
-    result = mcp_server.tool_memories_filed_away()
-
-    assert result["status"] == "error"
-    assert result["count"] == 0
-    assert result["timestamp"] is None
-    assert not ack.exists()
-
-
-def test_filed_away_string_root_is_error(monkeypatch, tmp_path):
-    from mempalace import mcp_server
-
-    _patch_home(monkeypatch, tmp_path)
-    ack = _write_checkpoint(tmp_path, '"hello"')
-
-    result = mcp_server.tool_memories_filed_away()
-
-    assert result["status"] == "error"
-    assert result["count"] == 0
-    assert result["timestamp"] is None
-    assert not ack.exists()
-
-
-def test_filed_away_number_root_is_error(monkeypatch, tmp_path):
-    from mempalace import mcp_server
-
-    _patch_home(monkeypatch, tmp_path)
-    ack = _write_checkpoint(tmp_path, "42")
-
-    result = mcp_server.tool_memories_filed_away()
-
-    assert result["status"] == "error"
-    assert result["count"] == 0
-    assert result["timestamp"] is None
-    assert not ack.exists()
-
-
-def test_filed_away_bool_root_is_error(monkeypatch, tmp_path):
-    from mempalace import mcp_server
-
-    _patch_home(monkeypatch, tmp_path)
-    ack = _write_checkpoint(tmp_path, "true")
+    ack = _write_checkpoint(tmp_path, body_text)
 
     result = mcp_server.tool_memories_filed_away()
 
