@@ -48,6 +48,8 @@ MemPalace registers three hooks that run automatically:
 - **SessionEnd** -- Runs one final save in the background on a clean exit, so short sessions that never hit the Stop interval or a compaction are still captured.
 - **PreCompact** -- Preserves important memories before context compaction.
 
+On Windows without Git for Windows, Claude Code runs these hooks through PowerShell. They then need the `mempalace` command on `PATH`; `MEMPAL_PYTHON` is not used there.
+
 Set the `MEMPAL_DIR` environment variable to a directory path to automatically run `mempalace mine` on that directory during each save trigger.
 
 ## MCP Server

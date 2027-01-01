@@ -1,0 +1,4 @@
+# This file holds only comments, on purpose. Every command in hooks.json starts
+# with `. ".../mempal-hook$true"`. In sh and bash $true is unset, so they read
+# this file, do nothing, and go on to the .sh wrapper. In PowerShell $true is
+# "True", so the same text runs mempal-hookTrue.ps1 instead.

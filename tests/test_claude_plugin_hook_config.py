@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,15 @@ WRAPPER_SCRIPTS = {
     "SessionEnd": "mempal-session-end-hook.sh",
     "PreCompact": "mempal-precompact-hook.sh",
 }
+
+# The name each event passes to `mempalace hook run --hook`.
+HOOK_NAMES = {
+    "Stop": "stop",
+    "SessionEnd": "session-end",
+    "PreCompact": "precompact",
+}
+
+HOOK_PAYLOAD = '{"session_id":"s1","cwd":"C:\\\\Users\\\\Zoë 日本"}'.encode("utf-8")
 
 
 @pytest.fixture(scope="module")
@@ -124,19 +134,30 @@ def test_session_end_hook_uses_background_wrapper(hook_config: dict) -> None:
 
 
 @pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
-def test_plugin_hooks_call_wrapper_with_plain_bash(
+def test_plugin_hook_command_serves_both_host_shells(
     hook_config: dict, event: str, wrapper: str
 ) -> None:
-    """Each hook runs its wrapper as ``bash "<path>"``, with no nested quoting.
+    """One command starts the .sh wrapper from sh or bash, and the .ps1 from PowerShell.
 
-    Claude Code runs a hook command through Git Bash on Windows when it finds
-    it, and through PowerShell when it does not. A ``bash -c '...'`` wrapper
-    survives the first and not the second: PowerShell splits the nested quotes
-    and the path reaches bash with every separator stripped (#3167).
+    Claude Code runs a hook command through sh on macOS and Linux and through
+    Git Bash on Windows when it finds it. Without Git Bash it uses PowerShell,
+    where ``bash`` is missing or is the WSL launcher (#1660). ``$true`` is empty
+    in sh and bash and "True" in PowerShell. No nested quoting: PowerShell
+    splits it and strips the path separators (#3167).
     """
     command = hook_config["hooks"][event][0]["hooks"][0]["command"]
 
-    assert command == f'bash "${{CLAUDE_PLUGIN_ROOT}}/hooks/{wrapper}"'
+    assert command == (
+        f'. "${{CLAUDE_PLUGIN_ROOT}}/hooks/mempal-hook$true" {HOOK_NAMES[event]}; '
+        f'exec bash "${{CLAUDE_PLUGIN_ROOT}}/hooks/{wrapper}"'
+    )
+
+
+def test_file_sourced_by_sh_holds_only_comments() -> None:
+    """sh and bash source this file on every hook, so it must stay a no-op."""
+    lines = (HOOK_CONFIG.parent / "mempal-hook").read_text(encoding="utf-8").splitlines()
+
+    assert lines and all(line.startswith("#") for line in lines)
 
 
 def _windows_bash() -> str | None:
@@ -152,13 +173,13 @@ def _windows_bash() -> str | None:
 
 
 def _fake_plugin_root(tmp_path: Path) -> Path:
-    """A plugin root with a space in its path whose wrappers leave a marker."""
+    """The plugin's hooks under a path with a space, with wrappers that leave a marker."""
     root = tmp_path / "plugin cache" / "mempalace" / "9.9.9"
     hooks = root / "hooks"
-    hooks.mkdir(parents=True)
+    shutil.copytree(HOOK_CONFIG.parent, hooks)
     for wrapper in WRAPPER_SCRIPTS.values():
         (hooks / wrapper).write_text(
-            '#!/bin/bash\nhere="${BASH_SOURCE[0]%/*}"\nprintf ran > "$here/' + wrapper + '.ran"\n',
+            '#!/bin/bash\nhere="${BASH_SOURCE[0]%/*}"\ncat > "$here/' + wrapper + '.ran"\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -172,64 +193,159 @@ def _host_command(hook_config: dict, event: str, plugin_root: str) -> str:
     return command.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
 
 
+@pytest.mark.parametrize("host", ["bash", "sh"])
 @pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
 def test_plugin_hook_command_runs_under_bash_host(
-    hook_config: dict, event: str, wrapper: str, tmp_path: Path
+    hook_config: dict, event: str, wrapper: str, host: str, tmp_path: Path
 ) -> None:
-    """The command reaches the wrapper when the host shell is bash.
+    """The command hands stdin to the wrapper, and adds no output, under sh and bash.
 
     Under Git Bash Claude Code substitutes forward-slash paths, so the root is
     passed in POSIX form, as it is on macOS and Linux.
     """
-    bash = _windows_bash() if sys.platform == "win32" else shutil.which("bash")
-    if bash is None:
-        pytest.skip("no bash available")
+    if sys.platform == "win32":
+        shell = _windows_bash() if host == "bash" else None
+    else:
+        shell = shutil.which(host)
+    if shell is None:
+        pytest.skip(f"no {host} available")
     root = _fake_plugin_root(tmp_path)
 
     result = subprocess.run(
-        [bash, "-c", _host_command(hook_config, event, root.as_posix())],
+        [shell, "-c", _host_command(hook_config, event, root.as_posix())],
+        input=HOOK_PAYLOAD,
         capture_output=True,
-        text=True,
         timeout=60,
     )
+
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert (root / "hooks" / f"{wrapper}.ran").read_bytes() == HOOK_PAYLOAD
+
+
+class PowerShellHost:
+    """Runs hook commands the way Claude Code does on Windows without Git Bash.
+
+    PATH holds a recording ``mempalace`` and a ``bash`` that fails like the WSL
+    launcher, and nothing else.
+    """
+
+    def __init__(self, executable: str, hook_config: dict, tmp_path: Path) -> None:
+        self.executable = executable
+        self.hook_config = hook_config
+        self.root = _fake_plugin_root(tmp_path)
+        self.bin = tmp_path / "bin dir"
+        self.temp = tmp_path / "temp"
+        self.calls = tmp_path / "calls.jsonl"
+        self.release = tmp_path / "release"
+        self.bin.mkdir()
+        self.temp.mkdir()
+        recorder = tmp_path / "recorder.py"
+        recorder.write_text(
+            "import json, os, sys, time\n"
+            "stdin = sys.stdin.buffer.read().decode('utf-8')\n"
+            "if 'session-end' in sys.argv:\n"
+            "    deadline = time.monotonic() + 60\n"
+            f"    while not os.path.exists({str(self.release)!r}) and time.monotonic() < deadline:\n"
+            "        time.sleep(0.05)\n"
+            "call = {'argv': sys.argv[1:], 'stdin': stdin, 'safe': os.environ.get('PYTHONSAFEPATH')}\n"
+            f"with open({str(self.calls)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(call) + '\\n')\n"
+            'print(\'{"from": "mempalace"}\')\n'
+            "sys.exit(int(os.environ.get('RECORDER_EXIT', '0')))\n",
+            encoding="utf-8",
+        )
+        (self.bin / "mempalace.cmd").write_text(
+            f'@"{sys.executable}" "{recorder}" %*\n', encoding="utf-8"
+        )
+        (self.bin / "bash.cmd").write_text("@exit /b 127\n", encoding="utf-8")
+
+    def run(self, event: str, **env: str) -> subprocess.CompletedProcess:
+        # Claude Code rewrites the placeholder to an environment reference here.
+        command = _host_command(self.hook_config, event, "${env:CLAUDE_PLUGIN_ROOT}")
+        return subprocess.run(
+            [self.executable, "-NoProfile", "-NonInteractive"]
+            + ["-ExecutionPolicy", "Bypass", "-Command", command],
+            input=HOOK_PAYLOAD,
+            capture_output=True,
+            env={
+                **os.environ,
+                "CLAUDE_PLUGIN_ROOT": str(self.root),
+                "PATH": str(self.bin),
+                "TEMP": str(self.temp),
+                "TMP": str(self.temp),
+                **env,
+            },
+            timeout=60,
+        )
+
+    def recorded(self) -> list[dict]:
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture(params=["powershell", "pwsh"])
+def powershell_host(request, hook_config: dict, tmp_path: Path) -> PowerShellHost:
+    if sys.platform != "win32":
+        pytest.skip("Claude Code uses PowerShell for hooks only on Windows")
+    executable = shutil.which(request.param)
+    if executable is None:
+        pytest.skip(f"no {request.param} available")
+    return PowerShellHost(executable, hook_config, tmp_path)
+
+
+def _expected_call(event: str) -> dict:
+    hook = HOOK_NAMES[event]
+    return {
+        "argv": ["hook", "run", "--hook", hook, "--harness", "claude-code"],
+        "stdin": HOOK_PAYLOAD.decode("utf-8"),
+        "safe": "1",
+    }
+
+
+@pytest.mark.parametrize("event", ["Stop", "PreCompact"])
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_plugin_hook_runs_mempalace_under_powershell(
+    powershell_host: PowerShellHost, event: str, exit_code: int
+) -> None:
+    """Without Git Bash the hook still runs, and its reply and exit code come back (#1660)."""
+    result = powershell_host.run(event, RECORDER_EXIT=str(exit_code))
+
+    assert result.returncode == exit_code, result.stderr
+    assert json.loads(result.stdout) == {"from": "mempalace"}
+    assert powershell_host.recorded() == [_expected_call(event)]
+
+
+def test_session_end_returns_before_the_save_under_powershell(
+    powershell_host: PowerShellHost,
+) -> None:
+    """SessionEnd has a 1.5s budget, so the save must outlive the hook process."""
+    result = powershell_host.run("SessionEnd")
 
     assert result.returncode == 0, result.stderr
-    assert (root / "hooks" / f"{wrapper}.ran").read_text() == "ran"
+    assert json.loads(result.stdout) == {}
+    # The recorder is still waiting for the release file: the hook did not wait
+    # for it.
+    assert powershell_host.recorded() == []
+
+    powershell_host.release.touch()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if powershell_host.recorded() and not list(powershell_host.temp.glob("tmp*.tmp")):
+            break
+        time.sleep(0.05)
+    assert powershell_host.recorded() == [_expected_call("SessionEnd")]
+    assert not list(powershell_host.temp.glob("tmp*.tmp")), "payload file left behind"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell host is the Windows fallback")
-@pytest.mark.parametrize("event, wrapper", sorted(WRAPPER_SCRIPTS.items()))
-def test_plugin_hook_command_runs_under_powershell_host(
-    hook_config: dict, event: str, wrapper: str, tmp_path: Path
+@pytest.mark.parametrize("event", sorted(WRAPPER_SCRIPTS))
+def test_missing_mempalace_fails_visibly_under_powershell(
+    powershell_host: PowerShellHost, event: str
 ) -> None:
-    """The command reaches the wrapper when the host shell is PowerShell (#3167).
+    (powershell_host.bin / "mempalace.cmd").unlink()
 
-    Claude Code falls back to PowerShell when it does not find Git Bash, and
-    substitutes the root with native backslashes there. ``bash`` must still
-    resolve to a Windows bash for any bash wrapper to work, so the test puts
-    one first on PATH, as on the machine in the report.
-    """
-    powershell = shutil.which("powershell") or shutil.which("pwsh")
-    bash = _windows_bash()
-    if powershell is None or bash is None:
-        pytest.skip("needs PowerShell and a Windows bash")
-    root = _fake_plugin_root(tmp_path)
-    env = dict(os.environ)
-    env["PATH"] = str(Path(bash).parent) + os.pathsep + env.get("PATH", "")
+    result = powershell_host.run(event)
 
-    result = subprocess.run(
-        [
-            powershell,
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            _host_command(hook_config, event, str(root)),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (root / "hooks" / f"{wrapper}.ran").read_text() == "ran"
+    assert result.returncode == 1
+    assert result.stdout == b""
+    assert b"could not find the mempalace command on PATH" in result.stderr
