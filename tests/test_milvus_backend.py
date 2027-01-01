@@ -117,6 +117,30 @@ def test_milvus_lite_add_query_filter_lexical_and_marker(tmp_path):
         backend.close()
 
 
+def test_milvus_get_filters_ids_before_paging(tmp_path):
+    backend, _, drawers = _new_lite_collection(tmp_path)
+    try:
+        drawers.add(
+            ids=["a", "b", "c", "d"],
+            documents=["match one", "match two", "other", "match four"],
+            metadatas=[{"wing": w} for w in ("work", "home", "work", "work")],
+            embeddings=[[1, 0]] * 4,
+        )
+        result = drawers.get(
+            ids=["b", "d", "c", "missing", "a", "d", "a"],
+            where={"wing": "work"},
+            where_document={"$contains": "match"},
+            offset=1,
+            limit=2,
+            include=[],
+        )
+        assert result.ids == ["a", "d"]
+        assert result.documents == result.metadatas == []
+        assert drawers.get(ids=["a", "b"], limit=0).ids == []
+    finally:
+        backend.close()
+
+
 def test_milvus_lite_upsert_update_delete_get_order_and_multi_collection(tmp_path):
     backend, palace, drawers = _new_lite_collection(tmp_path, "drawers")
     closets = backend.get_collection(palace=palace, collection_name="closets", create=True)
