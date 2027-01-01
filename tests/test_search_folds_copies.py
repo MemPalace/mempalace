@@ -4,6 +4,8 @@ Backups, autosaves, and re-exports put the same drawer text under different
 source files. Each copy used to take a result slot of its own.
 """
 
+import pytest
+
 from mempalace.searcher import _fold_copies_across_sources, search_memories
 
 
@@ -119,6 +121,20 @@ def test_cli_search_prints_the_other_copies(palace_path, collection, capsys):
     assert "Also in: migrations.md" in out
 
 
+@pytest.fixture
+def small_pool(monkeypatch):
+    """Lower the rerank-pool floor so 25 copies fill the first pool.
+
+    The widening under test starts from a full pool of copies. Filling the
+    real 50-row floor needs more than 50 identical vectors, and an HNSW
+    index holding that many did not return the one distinct row even when
+    asked for more rows than it stores.
+    """
+    import mempalace.searcher as searcher_pkg
+
+    monkeypatch.setattr(searcher_pkg, "_MIN_RERANK_POOL", 2)
+
+
 def _copies_then_one_distinct(collection, copies=25):
     ids, docs, metas = [], [], []
     for i in range(copies):
@@ -133,7 +149,7 @@ def _copies_then_one_distinct(collection, copies=25):
     return distinct
 
 
-def test_search_widens_the_pool_when_copies_fill_it(palace_path, collection):
+def test_search_widens_the_pool_when_copies_fill_it(palace_path, collection, small_pool):
     """The first pool (8 for n_results=2) holds only copies of one passage;
     the search widens until the next distinct passage is reached."""
     distinct = _copies_then_one_distinct(collection)
@@ -144,7 +160,7 @@ def test_search_widens_the_pool_when_copies_fill_it(palace_path, collection):
     assert not out.get("distinct_results_truncated")
 
 
-def test_search_says_when_copies_left_it_short(palace_path, collection, monkeypatch):
+def test_search_says_when_copies_left_it_short(palace_path, collection, monkeypatch, small_pool):
     import mempalace.searcher as searcher_pkg
 
     _copies_then_one_distinct(collection)
@@ -154,7 +170,9 @@ def test_search_says_when_copies_left_it_short(palace_path, collection, monkeypa
     assert out["distinct_results_truncated"] is True
 
 
-def test_cli_search_widens_the_pool_when_copies_fill_it(palace_path, collection, capsys):
+def test_cli_search_widens_the_pool_when_copies_fill_it(
+    palace_path, collection, capsys, small_pool
+):
     from mempalace.searcher import search
 
     distinct = _copies_then_one_distinct(collection)

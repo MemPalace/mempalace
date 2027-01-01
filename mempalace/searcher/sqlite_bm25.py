@@ -359,7 +359,7 @@ def _merge_bm25_union_candidates(
     try:
         lexical = drawers_col.lexical_search(
             query=query,
-            n_results=n_results * 3,
+            n_results=max(n_results * 3, _MIN_RERANK_POOL),
             where=where or None,
         )
     except UnsupportedCapabilityError:
