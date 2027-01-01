@@ -416,6 +416,10 @@ def _reset_mcp_cache(monkeypatch):
 
             ChromaBackend._quarantined_paths.clear()
             reset_hnsw_capacity_cache()
+
+            from mempalace.backends import _chroma_tally
+
+            _chroma_tally._tallies.clear()
         except (ImportError, AttributeError):
             pass
 

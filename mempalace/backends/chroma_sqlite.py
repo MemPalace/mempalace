@@ -13,7 +13,7 @@ import contextlib
 import math
 import os
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Iterable, Iterator, Optional
 
 from ..lexical import tokenize
@@ -1089,6 +1089,45 @@ def sqlite_wing_names(palace_path: str, limit: int = 10_000) -> Optional[list[st
     return _read_db(palace_path, read)
 
 
+# A drawer's wing and room as the tallies below bucket them; "?" when unset.
+_WING_ROOM_SELECT = """
+    SELECT COALESCE(wm.string_value, CAST(wm.int_value AS TEXT),
+                    CAST(wm.float_value AS TEXT), '?') AS wing,
+           COALESCE(rm.string_value, CAST(rm.int_value AS TEXT),
+                    CAST(rm.float_value AS TEXT), '?') AS room,
+           COUNT(*) AS n
+"""
+_WING_ROOM_JOINS = """
+    LEFT JOIN embedding_metadata wm ON wm.id = e.id AND wm.key = 'wing'
+    LEFT JOIN embedding_metadata rm ON rm.id = e.id AND rm.key = 'room'
+"""
+
+
+def wing_rooms_of_ids(conn, segment_id: str, ids: list[str]) -> Counter:
+    """``{(wing, room): n}`` of the drawers among ``ids``, by index lookups.
+
+    Buckets like :func:`_sqlite_wing_room_counts`; ids that are not stored, and
+    bookkeeping rows, count nowhere.
+    """
+    counts: Counter = Counter()
+    unique = list(dict.fromkeys(ids))
+    for start in range(0, len(unique), 500):
+        chunk = unique[start : start + 500]
+        for wing, room, n in conn.execute(
+            f"""
+            {_WING_ROOM_SELECT}
+            FROM embeddings e
+            {_WING_ROOM_JOINS}
+            WHERE e.segment_id = ? AND e.embedding_id IN ({_marks(chunk)})
+              AND {not_bookkeeping_sql(conn)}
+            GROUP BY wing, room
+            """,
+            (segment_id, *chunk),
+        ):
+            counts[decode_value(wing), decode_value(room)] += int(n)
+    return counts
+
+
 def _sqlite_wing_room_counts(
     palace_path: str, collection_name: str
 ) -> Optional[tuple[int, dict[str, dict[str, int]]]]:
@@ -1136,14 +1175,9 @@ def _sqlite_wing_room_counts(
         # Registry rows and sentinels track sources; they are not drawers.
         rows = conn.execute(
             f"""
-            SELECT COALESCE(wm.string_value, CAST(wm.int_value AS TEXT),
-                            CAST(wm.float_value AS TEXT), '?') AS wing,
-                   COALESCE(rm.string_value, CAST(rm.int_value AS TEXT),
-                            CAST(rm.float_value AS TEXT), '?') AS room,
-                   COUNT(*) AS n
+            {_WING_ROOM_SELECT}
             {_DRAWERS_SQL}
-            LEFT JOIN embedding_metadata wm ON wm.id = e.id AND wm.key = 'wing'
-            LEFT JOIN embedding_metadata rm ON rm.id = e.id AND rm.key = 'room'
+            {_WING_ROOM_JOINS}
             WHERE c.name = ? AND {not_bookkeeping_sql(conn)}
             GROUP BY wing, room
             """,
