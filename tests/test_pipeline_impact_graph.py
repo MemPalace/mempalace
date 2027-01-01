@@ -69,23 +69,28 @@ def test_pipeline_implementation_is_indexed(tmp_path):
     ]
 
 
+@pytest.fixture(scope="module")
+def real_repo_index() -> RepoASTIndex:
+    """Build the real repository AST index once for the module's read-only checks."""
+    return RepoASTIndex(Path(__file__).resolve().parents[1]).build()
+
+
 @pytest.mark.parametrize("package", ["searcher", "palace", "cli", "mcp_server"])
-def test_real_palace_fragment_reaches_every_package_consumer(package):
-    root = Path(__file__).resolve().parents[1]
-    idx = RepoASTIndex(root).build()
+def test_real_palace_fragment_reaches_every_package_consumer(real_repo_index, package):
     init = f"mempalace/{package}/__init__.py"
     fragments = sorted(
-        f for f in idx.imports[init] if f.startswith(f"mempalace/{package}/") and f != init
+        f
+        for f in real_repo_index.imports[init]
+        if f.startswith(f"mempalace/{package}/") and f != init
     )
     assert fragments, f"No registered {package} fragment dependencies"
-    expected = set(idx.impacted_tests_for_files([init]))
+    expected = set(real_repo_index.impacted_tests_for_files([init]))
     assert expected
     for fragment in fragments:
-        assert expected <= set(idx.impacted_tests_for_files([fragment]))
+        assert expected <= set(real_repo_index.impacted_tests_for_files([fragment]))
 
 
-def test_real_shared_file_helper_keeps_its_own_tests():
-    idx = RepoASTIndex(Path(__file__).resolve().parents[1]).build()
-    tests = idx.impacted_tests_for_files(["mempalace/fsio.py"])
+def test_real_shared_file_helper_keeps_its_own_tests(real_repo_index):
+    tests = real_repo_index.impacted_tests_for_files(["mempalace/fsio.py"])
     assert "tests/test_fsio.py" in tests
     assert "tests/test_fsio_writers.py" in tests

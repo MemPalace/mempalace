@@ -9,10 +9,27 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, develop]
+    paths:
+      - "Dockerfile"
+      - "Dockerfile.gpu"
+      - ".dockerignore"
+      - "docker-compose*.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "scripts/docker-smoke.sh"
+      - ".github/workflows/docker-publish.yml"
+      - "mempalace/cli/**"
+      - "mempalace/mcp_server/**"
+      - "mempalace/mcp_proxy.py"
+      - "mempalace/version.py"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
@@ -21,10 +38,10 @@ env:
 jobs:
   # Run the image before anyone can publish it. A green `build` only proves the
   # Dockerfile compiles — it never started a container, so defects that break
-  # the first documented command shipped anyway (#2187, #2188). This builds
-  # amd64 natively, loads it into the local daemon, and exercises the README
-  # paths: CLI mine + verbatim search across two containers, a real MCP stdio
-  # handshake, and `compose config` on both shipped Compose files.
+  # the first documented command shipped anyway. This builds amd64 natively,
+  # loads it into the local daemon, and exercises the README paths: CLI mine +
+  # verbatim search across two containers, a real MCP stdio handshake, and
+  # `compose config` on both shipped Compose files.
   smoke:
     runs-on: ubuntu-latest
     steps:
@@ -126,17 +143,47 @@ jobs:
   # tag drift, cross-stage interpreter/venv copy paths, the `gpu` extra). The
   # runner has no GPU, so this only proves the image *compiles*; it is never
   # published (users build it themselves, per the README).
+  # On pull requests, skip the CUDA image rebuild unless GPU Docker/dependency
+  # inputs changed; always validate on pushes, tags, and manual runs.
   build-gpu:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Check whether GPU image inputs changed
+        id: gpu
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$BASE_REF" = "main" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only HEAD^1 HEAD -- \
+              Dockerfile.gpu .dockerignore docker-compose.gpu.yml \
+              pyproject.toml uv.lock .github/workflows/docker-publish.yml | grep -q .; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping CUDA image validation: no GPU Docker or dependency files changed." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Set up Docker Buildx
+        if: steps.gpu.outputs.needed == 'true'
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
 
       - name: Build GPU image (validation only — not published)
+        if: steps.gpu.outputs.needed == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .

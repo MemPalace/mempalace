@@ -199,18 +199,29 @@ class RepoASTIndex:
                 py_files.append(p)
 
         # First pass: map module names <-> relative paths
+        test_short_aliases: list[tuple[str, str]] = []
         for p in py_files:
             rel = p.relative_to(self.repo_root).as_posix()
             mod = self._path_to_module(rel)
             if mod:
                 self.module_to_file[mod] = rel
                 self.file_to_module[rel] = mod
+                if rel.startswith("tests/") and mod.startswith("tests."):
+                    short_mod = mod[len("tests.") :]
+                    if short_mod and short_mod != "conftest":
+                        test_short_aliases.append((short_mod, rel))
             if (
                 rel.startswith("tests/")
                 and not rel.startswith("tests/benchmarks/")
                 and Path(rel).name.startswith("test_")
             ):
                 self.test_files.append(rel)
+
+        # pytest puts tests/ on sys.path, so sibling tests import helpers as
+        # `from test_foo import ...` or `from coverage_gate import ...`.
+        # Never shadow a real top-level package module.
+        for short_mod, rel in test_short_aliases:
+            self.module_to_file.setdefault(short_mod, rel)
 
         # Second pass: parse AST for symbols and imports
         for p in py_files:
@@ -397,6 +408,18 @@ class RepoASTIndex:
             if f.startswith("tests/") and Path(f).name.startswith("test_") and f.endswith(".py"):
                 if (self.repo_root / f).is_file():
                     selected.add(f)
+                # Still walk reverse_importers so sibling tests importing
+                # helpers from this test module are included.
+                pending = [f]
+                visited = {f}
+                while pending:
+                    for imp in self.reverse_importers.get(pending.pop(), set()):
+                        if imp in visited or imp.startswith("tests/benchmarks/"):
+                            continue
+                        visited.add(imp)
+                        if imp in self.test_files:
+                            selected.add(imp)
+                        pending.append(imp)
                 continue
 
             pending = [f]

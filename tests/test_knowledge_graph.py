@@ -582,7 +582,7 @@ class TestWALMode:
         facts = kg.query_entity("Max")
         assert [f["current"] for f in facts] == [True]
 
-    def test_failed_commit_does_not_leave_the_transaction_open(self, kg):
+    def test_failed_commit_does_not_leave_the_transaction_open(self, kg, monkeypatch):
         """A COMMIT that raises must still close the transaction.
 
         COMMIT can fail in its own right — SQLITE_BUSY during a WAL
@@ -593,6 +593,9 @@ class TestWALMode:
         Assert on ``in_transaction`` rather than on a message, so the guard
         survives a reworded error.
         """
+        import mempalace.knowledge_graph as kg_module
+
+        monkeypatch.setattr(kg_module.time, "sleep", lambda _s: None)
         real = kg._conn()
 
         class CommitFails:
