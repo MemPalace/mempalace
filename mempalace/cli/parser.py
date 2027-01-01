@@ -599,7 +599,12 @@ def main():
     # repair-status — read-only HNSW capacity health check
     sub.add_parser(
         "repair-status",
-        help="Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client)",
+        help="Compare sqlite vs HNSW element counts (database read-only; never opens a chromadb client)",
+        description=(
+            "Compare sqlite vs HNSW element counts. Also saves private count-only observations "
+            "in <palace>/.mempalace/status_counts.json and warns on significant decreases "
+            "on stderr. Database contents are read-only; count changes alone do not diagnose corruption."
+        ),
     )
 
     p_integrity = sub.add_parser(
@@ -868,7 +873,15 @@ def main():
         "unless --yes)",
     )
     p_tunnels_prune.add_argument("--yes", action="store_true", help="Apply the prune")
-    p_status = sub.add_parser("status", help="Show what's been filed")
+    p_status = sub.add_parser(
+        "status",
+        help="Show what's been filed",
+        description=(
+            "Show what's been filed. For Chroma, also saves private count-only observations "
+            "in <palace>/.mempalace/status_counts.json and warns on significant decreases "
+            "on stderr. Count changes alone do not diagnose corruption."
+        ),
+    )
     p_status.add_argument(
         "--backend",
         default=None,
