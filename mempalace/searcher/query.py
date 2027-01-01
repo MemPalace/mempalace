@@ -282,6 +282,64 @@ def _lexical_only_search(
     return envelope
 
 
+def _search_memories_probe_fallback(
+    *,
+    query: str,
+    palace_path: str,
+    wing: str,
+    room: str,
+    n_results: int,
+    collection_name: str,
+    source_file: str,
+    since: str,
+    before: str,
+    since_dt,
+    before_dt,
+    stop_words: frozenset,
+    candidate_strategy: str,
+) -> Optional[dict]:
+    """Return a BM25-only fallback envelope if probing Chroma HNSW crashes or times out."""
+    if candidate_strategy == "lexical":
+        return None
+    try:
+        backend_name = resolve_backend_name(palace_path)
+    except (BackendMismatchError, KeyError):
+        return None
+    if backend_name != "chroma":
+        return None
+    from ..config import get_configured_collection_name
+
+    probe_col = collection_name or get_configured_collection_name()
+    probe_status = _chromadb_open_status(palace_path, probe_col)
+    if probe_status == "ok":
+        return None
+    reason = (
+        "ChromaDB HNSW health probe timed out; falling back to BM25-only search"
+        if probe_status == "timeout"
+        else "ChromaDB crashed while probing the HNSW vector index"
+    )
+    logger.warning("%s at %s; answering from keywords", reason, palace_path)
+    result = _vector_disabled_with_window(
+        query=query,
+        palace_path=palace_path,
+        wing=wing,
+        room=room,
+        n_results=n_results,
+        collection_name=probe_col,
+        source_file=source_file,
+        since=since,
+        before=before,
+        since_dt=since_dt,
+        before_dt=before_dt,
+        stop_words=stop_words,
+    )
+    result["vector_disabled"] = True
+    result["vector_disabled_reason"] = reason
+    if probe_status != "timeout":
+        result.setdefault("hint", f"Rebuild the vector index: {REBUILD_FROM_SQLITE_COMMAND}")
+    return result
+
+
 def search_memories(
     query: str,
     palace_path: str,
@@ -413,6 +471,24 @@ def search_memories(
     )
     if short_circuit is not None:
         return short_circuit
+
+    probe_fallback = _search_memories_probe_fallback(
+        query=query,
+        palace_path=palace_path,
+        wing=wing,
+        room=room,
+        n_results=n_results,
+        collection_name=collection_name,
+        source_file=source_file,
+        since=since,
+        before=before,
+        since_dt=since_dt,
+        before_dt=before_dt,
+        stop_words=stop_words,
+        candidate_strategy=candidate_strategy,
+    )
+    if probe_fallback is not None:
+        return probe_fallback
 
     try:
         drawers_col, open_error = _open_search_collection(

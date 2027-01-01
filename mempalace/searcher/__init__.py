@@ -15,11 +15,17 @@ hide drawers the direct path would have found.
 # this package's globals (the same namespace as the historical module).
 
 import functools
+import hashlib
+import json
 import logging
 import math
 import os
 import re
 import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Optional
