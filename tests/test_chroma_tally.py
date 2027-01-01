@@ -176,6 +176,16 @@ def test_writes_to_another_collection_keep_the_counts(
     assert full_counts == []
 
 
+def test_no_match_delete_after_a_closet_write_keeps_the_counts(
+    taxonomy, drawers, open_collection, full_counts
+):
+    closets = open_collection(_CLOSETS)
+    _add(closets, {"k1": ("alpha", "x")})
+    drawers.delete(where={"wing": "no-such-wing"})
+    assert taxonomy() == {"alpha": {"x": 1, "y": 1}, "beta": {"x": 1}}
+    assert full_counts == []
+
+
 def test_random_writes_agree_with_a_full_count(taxonomy, drawers, full_counts):
     rng = random.Random(3060)
 
@@ -306,6 +316,18 @@ def test_reconnect_forgets_the_counts(monkeypatch, taxonomy, palace_path, full_c
     mcp_server.tool_reconnect()
     assert set(taxonomy()) == {"moved"}
     assert len(full_counts) == 1
+
+
+def test_forget_drops_only_the_palaces_counts(taxonomy, palace_path, full_counts):
+    from mempalace.backends import _chroma_tally
+
+    key = _chroma_tally._tally_key(palace_path, _DRAWERS)
+    other = _chroma_tally._tally_key(palace_path + "-other", _DRAWERS)
+    assert key in _chroma_tally._tallies
+    _chroma_tally._tallies[other] = _chroma_tally._tallies[key]
+    _chroma_tally.forget(palace_path)
+    assert key not in _chroma_tally._tallies
+    assert other in _chroma_tally._tallies
 
 
 def test_blob_seq_ids_fall_back_to_counting(taxonomy, palace_path, full_counts):

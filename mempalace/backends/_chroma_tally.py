@@ -125,8 +125,9 @@ def forget(palace_path: str) -> None:
     """Drop the palace's counts, so the next read of each collection recounts."""
     db_key = _key(_db_path(palace_path))
     with palace_db_lock(_db_path(palace_path)):
-        for key in [key for key in _tallies if key[0] == db_key]:
-            del _tallies[key]
+        for key in list(_tallies):
+            if key[0] == db_key:
+                del _tallies[key]
 
 
 def _snapshot(palace_path: str, collection_name: str, ids: list[str]):
@@ -186,8 +187,13 @@ def track_write(
         start, old = before
         end, new = after
         # Exactly our records were logged. More means that someone else wrote
-        # too, or that Chroma applied a backlog along with this write.
-        ours = end[:2] == start[:2] and end.seq == start.log_seq + len(ids)
+        # too, or that Chroma applied a backlog along with this write. An empty
+        # id list logs nothing here, so another collection advancing the shared
+        # log does not disturb this collection's position.
+        if ids:
+            ours = end[:2] == start[:2] and end.seq == start.log_seq + len(ids)
+        else:
+            ours = _same_place(start, end)
         counts = Counter(tally.counts)
         counts.update(new)
         counts.subtract(old)
