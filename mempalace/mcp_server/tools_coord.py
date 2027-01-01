@@ -113,6 +113,19 @@ _FROM_AGENT_NOTE = (
 )
 
 
+def _more_events(ls, events: list, limit: int, order: str, **filters) -> bool:
+    """Whether events matching the same filters exist beyond this page.
+
+    Only a full page can have a successor, so the extra one-row read runs
+    only then. It pages exactly as a caller would: past the last event
+    returned, in the page's own direction.
+    """
+    if len(events) < min(limit, MAX_LIST_LIMIT):
+        return False
+    cursor = "before_event_id" if order == "desc" else "since_event_id"
+    return bool(ls.list_events(**{**filters, cursor: events[-1]["id"]}, limit=1, order=order))
+
+
 def tool_event_list(
     stream: str = None,
     room: str = None,
@@ -152,29 +165,31 @@ def tool_event_list(
     else:
         resolved_order = str(order).lower().strip()
 
+    filters = {
+        "stream": stream,
+        "room": room,
+        "topic": topic,
+        "type": type,
+        "to_agent": to_agent,
+        "from_agent": writer,
+        "correlation_id": correlation_id,
+        "status": status,
+        "since_event_id": since_event_id,
+        "before_event_id": before_event_id,
+        "since_created_at": since_created_at,
+    }
+
+    def read_page(ls):
+        page = ls.list_events(limit=limit, order=resolved_order, **filters)
+        return page, _more_events(ls, page, limit, resolved_order, **filters)
+
     try:
-        events = _call_logstream(
-            lambda ls: ls.list_events(
-                stream=stream,
-                room=room,
-                topic=topic,
-                type=type,
-                to_agent=to_agent,
-                from_agent=writer,
-                correlation_id=correlation_id,
-                status=status,
-                since_event_id=since_event_id,
-                before_event_id=before_event_id,
-                since_created_at=since_created_at,
-                limit=limit,
-                order=resolved_order,
-            )
-        )
+        events, has_more = _call_logstream(read_page)
     except ValueError as e:
         return {"error": str(e)}
     if preview:
         events = [_preview_event(e) for e in events]
-    result = {"events": events, "count": len(events)}
+    result = {"events": events, "count": len(events), "has_more": has_more}
     if from_agent and not writer:
         result["note"] = _FROM_AGENT_NOTE
     return result
@@ -203,23 +218,26 @@ def tool_event_wait(
     ``writer`` filters by the agent that wrote the event; ``from_agent`` is the
     caller's identity and does not filter (see ``_FROM_AGENT_NOTE``).
     """
+    filters = {
+        "stream": stream,
+        "room": room,
+        "topic": topic,
+        "type": type,
+        "to_agent": to_agent,
+        "from_agent": writer,
+        "correlation_id": correlation_id,
+        "status": status,
+        "since_event_id": since_event_id,
+        "since_created_at": since_created_at,
+    }
+
+    def wait_page(ls):
+        waited = ls.wait_events(timeout_ms=timeout_ms, limit=limit, **filters)
+        waited["has_more"] = _more_events(ls, waited["events"], limit, "asc", **filters)
+        return waited
+
     try:
-        result = _call_logstream(
-            lambda ls: ls.wait_events(
-                timeout_ms=timeout_ms,
-                stream=stream,
-                room=room,
-                topic=topic,
-                type=type,
-                to_agent=to_agent,
-                from_agent=writer,
-                correlation_id=correlation_id,
-                status=status,
-                since_event_id=since_event_id,
-                since_created_at=since_created_at,
-                limit=limit,
-            )
-        )
+        result = _call_logstream(wait_page)
     except ValueError as e:
         return {"error": str(e)}
     result["count"] = len(result["events"])

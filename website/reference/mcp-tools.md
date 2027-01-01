@@ -652,7 +652,7 @@ List events with structured filters. `writer` filters by who wrote an event. `fr
 | `order` | string | No | `desc` (newest first) when `since_event_id` is omitted; `asc` (oldest first) when resuming from `since_event_id`. Explicit `order` always overrides |
 | `limit` | integer | No | Max events (default 50, cap 500) |
 
-**Returns:** `{ events: [...], count }`
+**Returns:** `{ events: [...], count, has_more }`. `has_more: true` means matching events remain past this page; continue with `before_event_id` (`desc`) or `since_event_id` (`asc`) set to the last event's id.
 
 ---
 
@@ -668,7 +668,7 @@ For live-tail clients that can keep an HTTP connection open, use
 | `timeout_ms` | integer | No | Wait duration in ms (default 60000, clamped to 300000) |
 | `limit` | integer | No | Max events to return on match (default 50) |
 
-**Returns:** `{ timed_out, events: [...], count }` — timeout is a normal result, not an error.
+**Returns:** `{ timed_out, events: [...], count, has_more }` — timeout is a normal result, not an error.
 
 ---
 

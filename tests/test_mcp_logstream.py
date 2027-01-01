@@ -377,6 +377,50 @@ class TestDispatch:
         )
         assert [e["id"] for e in explicit_desc["events"]] == [ev3["id"], ev2["id"]]
 
+    def test_event_list_says_when_the_page_is_not_all(self, patched_server):
+        ids = [
+            _result(
+                _call(
+                    patched_server,
+                    "mempalace_event_append",
+                    dict(APPEND_ARGS, body=body),
+                )
+            )["event"]["id"]
+            for body in ("first", "second", "third")
+        ]
+        # An event the filter excludes must not count as a remaining match.
+        _call(
+            patched_server,
+            "mempalace_event_append",
+            dict(APPEND_ARGS, correlation_id="task_other"),
+        )
+
+        def page(**args):
+            args = {"correlation_id": "task_mcp", **args}
+            listed = _result(_call(patched_server, "mempalace_event_list", args))
+            return [e["id"] for e in listed["events"]], listed["has_more"]
+
+        assert page(limit=2) == ([ids[2], ids[1]], True)
+        assert page(limit=2, before_event_id=ids[1]) == ([ids[0]], False)
+        assert page(limit=1, before_event_id=ids[2]) == ([ids[1]], True)
+        assert page(limit=2, order="asc") == ([ids[0], ids[1]], True)
+        assert page(limit=2, since_event_id=ids[0]) == ([ids[1], ids[2]], False)
+        assert page(limit=3) == (ids[::-1], False)
+        assert page() == (ids[::-1], False)
+
+    def test_event_wait_says_when_the_page_is_not_all(self, patched_server):
+        for body in ("first", "second"):
+            _call(patched_server, "mempalace_event_append", dict(APPEND_ARGS, body=body))
+
+        def wait(**args):
+            args = {"correlation_id": "task_mcp", "timeout_ms": 0, **args}
+            waited = _result(_call(patched_server, "mempalace_event_wait", args))
+            return waited["count"], waited["has_more"]
+
+        assert wait(limit=1) == (1, True)
+        assert wait(limit=2) == (2, False)
+        assert wait(correlation_id="task_absent") == (0, False)
+
     def test_artifact_put_get_round_trip(self, patched_server):
         patch = "diff --git a/x b/x\n+1\n"
         put = _result(
