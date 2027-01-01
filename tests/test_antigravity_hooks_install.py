@@ -60,6 +60,7 @@ def _run_install(
     install_dir: Path,
     *args: str,
     cwd: Path | None = None,
+    env: dict[str, str] | None = None,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess:
     """Invoke install.sh with the given install dir and args."""
@@ -75,6 +76,7 @@ def _run_install(
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd else None,
+        env=env,
         timeout=timeout,
     )
 
@@ -198,6 +200,34 @@ def test_install_logs_no_writes_on_idempotent_re_run(tmp_path: Path) -> None:
     assert "wrote:" not in second.stdout, (
         f"second install should be a no-op but wrote files:\n{second.stdout}"
     )
+
+
+def test_re_run_without_cmp_writes_only_changed_files(tmp_path: Path) -> None:
+    """Minimal images ship without diffutils: a missing cmp is not "file differs"."""
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    stub = stub_dir / "cmp"
+    stub.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    install_dir = tmp_path / "mempalace"
+    first = _run_install(install_dir, env=env)
+    assert first.returncode == 0, first.stderr
+    second = _run_install(install_dir, env=env)
+    assert second.returncode == 0, second.stderr
+    assert "wrote:" not in second.stdout, second.stdout
+
+    # A copied file and the rendered template, each edited, are still restored.
+    edited = [install_dir / "README.md", install_dir / "hooks.json"]
+    originals = [path.read_bytes() for path in edited]
+    for path in edited:
+        path.write_bytes(path.read_bytes() + b"\n")
+    third = _run_install(install_dir, env=env)
+    assert third.returncode == 0, third.stderr
+    wrote = [line for line in third.stdout.splitlines() if "wrote:" in line]
+    assert wrote == [f"[install] wrote: {path}" for path in edited]
+    assert [path.read_bytes() for path in edited] == originals
 
 
 # ── Uninstall ─────────────────────────────────────────────────────────
