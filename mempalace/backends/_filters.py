@@ -13,9 +13,13 @@ the decoded metadata of each candidate row. The semantics follow Chroma:
 
 Translating a filter into an engine's own language (SQL, Qdrant, Milvus
 expressions) stays in each backend, which knows what its engine can push down.
+For a filter an engine cannot decide exactly, :func:`candidate_where` gives a
+weaker one it can, so the server still leaves out most rows and the local
+evaluation here decides the rest.
 """
 
-from typing import Any, Optional
+import re
+from typing import Any, Callable, Optional
 
 from .base import UnsupportedFilterError
 
@@ -103,6 +107,67 @@ def matches_where(meta: dict, where: Optional[dict]) -> bool:
         elif actual != expected:
             return False
     return True
+
+
+# A key any engine reads as one field name: Qdrant takes "a.b" as a path.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9_-]+")
+# Integers up to here survive an engine's conversion to a double.
+_MAX_EXACT_NUMBER = 2**53
+
+
+def _equals_any(key: str, values: Any, number_equals: Callable) -> Optional[dict]:
+    """A clause every row whose ``key`` equals one of ``values`` satisfies."""
+    if not isinstance(values, (list, tuple)) or not values or not _PLAIN_KEY.fullmatch(key):
+        return None
+    strings = [value for value in values if isinstance(value, str)]
+    clauses = [{key: {"$in": strings}}] if strings else []
+    for value in values:
+        if isinstance(value, str):
+            continue
+        if not isinstance(value, (int, float)) or not abs(value) <= _MAX_EXACT_NUMBER:
+            return None
+        number = _comparable(value)
+        clauses.append(number_equals(key, number))
+        if number in (0, 1):
+            clauses.append({key: bool(number)})
+    return clauses[0] if len(clauses) == 1 else {"$or": clauses}
+
+
+def candidate_where(where: Optional[dict], number_equals: Callable) -> Optional[dict]:
+    """A weaker form of ``where`` made only of equalities, ``$and`` and ``$or``.
+
+    Every row :func:`matches_where` accepts also satisfies the result, so an
+    engine can use it to leave rows out. It can accept more, so the caller
+    must still run :func:`matches_where` on what comes back. ``None`` means
+    nothing can safely be left out.
+
+    ``$and`` drops a part with no safe form; one such branch makes a whole
+    ``$or`` unrestricted. ``$ne``, ``$nin``, ranges, ``$contains`` and ``None``
+    have no safe form: engines differ from Python on missing keys, lists and
+    mixed types. ``number_equals(key, number)`` is the engine's own clause for
+    numeric equality; booleans are added here, since ``True == 1`` in Python
+    but in no engine.
+    """
+    if not where or not isinstance(where, dict):
+        return None
+    parts = []
+    for key, expected in where.items():
+        if key == "$and":
+            parts.extend(candidate_where(clause, number_equals) for clause in expected or [])
+        elif key == "$or":
+            branches = [candidate_where(clause, number_equals) for clause in expected or []]
+            parts.append({"$or": branches} if branches and None not in branches else None)
+        elif isinstance(expected, dict):
+            for op, operand in expected.items():
+                if op in ("$eq", "$in"):
+                    values = [operand] if op == "$eq" else operand
+                    parts.append(_equals_any(key, values, number_equals))
+        else:
+            parts.append(_equals_any(key, [expected], number_equals))
+    parts = [part for part in parts if part is not None]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else {"$and": parts}
 
 
 def matches_where_document(document: str, where_document: Optional[dict]) -> bool:

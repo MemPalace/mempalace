@@ -25,7 +25,7 @@ from ..secret_env import read_secret_env
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ..version import __version__
-from ._filters import matches_where, matches_where_document, validate_where
+from ._filters import candidate_where, matches_where, matches_where_document, validate_where
 from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -483,7 +483,11 @@ def _qdrant_filter(where: Optional[dict]) -> Optional[dict]:
                 must.append(child)
             continue
         if key == "$or":
-            return None
+            branches = [_qdrant_filter(clause) for clause in expected or []]
+            if not branches or None in branches:
+                return None
+            must.append({"should": branches})
+            continue
         if key.startswith("$"):
             return None
         condition, not_conditions = _condition(key, encode_filter(expected))
@@ -497,6 +501,15 @@ def _qdrant_filter(where: Optional[dict]) -> Optional[dict]:
     if must_not:
         out["must_not"] = must_not
     return out or None
+
+
+def _candidate_where(where: Optional[dict]) -> Optional[dict]:
+    """The part of a locally evaluated ``where`` Qdrant can narrow a read with.
+
+    A number is a closed range: ``match`` takes no float and does not equate
+    a stored ``1.0`` with ``1``.
+    """
+    return candidate_where(where, lambda key, number: {key: {"$gte": number, "$lte": number}})
 
 
 def _combine_filters(*filters: Optional[dict]) -> Optional[dict]:
@@ -657,6 +670,41 @@ class QdrantCollection(BaseCollection):
             if offset is None:
                 return rows
 
+    def _scroll_candidates(
+        self,
+        where: Optional[dict],
+        where_document: Optional[dict] = None,
+        *,
+        extra_filter: Optional[dict] = None,
+        with_vector: bool = False,
+        max_rows: Optional[int] = None,
+    ) -> list[dict]:
+        """Every row that can match, for the caller to re-check locally.
+
+        ``extra_filter`` is a native filter that always applies. ``max_rows``
+        is honoured only when Qdrant alone decides which rows match.
+        """
+        if not _requires_local_filter(where, where_document):
+            return self._scroll_all(
+                qdrant_filter=_combine_filters(_qdrant_filter(where), extra_filter),
+                with_vector=with_vector,
+                max_rows=max_rows,
+            )
+        candidates = _qdrant_filter(_candidate_where(where))
+        if candidates is not None:
+            try:
+                return self._scroll_all(
+                    qdrant_filter=_combine_filters(candidates, extra_filter),
+                    with_vector=with_vector,
+                )
+            except _QdrantHTTPError as exc:
+                # A server in strict mode refuses a filter on a field without
+                # a payload index. The narrowing is optional, so read without it.
+                if exc.status not in (400, 403):
+                    raise
+                logger.debug("Qdrant refused the narrowed filter; scanning", exc_info=True)
+        return self._scroll_all(qdrant_filter=extra_filter, with_vector=with_vector)
+
     def _scroll_paged(
         self,
         *,
@@ -750,16 +798,16 @@ class QdrantCollection(BaseCollection):
     ) -> list[dict]:
         validate_where(where)
         validate_where(where_document)
-        local_filter_required = _requires_local_filter(where, where_document)
-        q_filter = None if local_filter_required else _qdrant_filter(where)
+        id_filter = None
         if ids is not None:
             id_filter = {"must": [{"has_id": [_point_id(doc_id) for doc_id in ids]}]}
-            q_filter = _combine_filters(q_filter, id_filter)
-        # Bounding needs qdrant's filter alone to fully decide membership,
-        # and no id lookup (order-independent, needs every match).
-        bounded_rows = None if (ids is not None or local_filter_required) else max_rows
-        rows = self._scroll_all(
-            qdrant_filter=q_filter, with_vector=with_vector, max_rows=bounded_rows
+        rows = self._scroll_candidates(
+            where,
+            where_document,
+            extra_filter=id_filter,
+            with_vector=with_vector,
+            # An id lookup is order-independent and needs every match.
+            max_rows=None if ids is not None else max_rows,
         )
         id_set = None if ids is None else set(ids)
         return [
@@ -826,8 +874,7 @@ class QdrantCollection(BaseCollection):
         include: Optional[list[str]],
     ) -> QueryResult:
         spec = _IncludeSpec.resolve(include, default_distances=True)
-        q_filter = None if _requires_local_filter(where, where_document) else _qdrant_filter(where)
-        candidate_rows = self._scroll_all(qdrant_filter=q_filter, with_vector=False)
+        candidate_rows = self._scroll_candidates(where, where_document)
         matched_ids = [
             row["id"]
             for row in candidate_rows
@@ -844,10 +891,7 @@ class QdrantCollection(BaseCollection):
             batch_set = set(batch)
             rows.extend(
                 row
-                for row in self._scroll_all(
-                    qdrant_filter=_combine_filters(q_filter, id_filter),
-                    with_vector=True,
-                )
+                for row in self._scroll_all(qdrant_filter=id_filter, with_vector=True)
                 if row["id"] in batch_set
                 and matches_where(row["metadata"], where)
                 and matches_where_document(row["document"], where_document)
@@ -1218,16 +1262,12 @@ class QdrantCollection(BaseCollection):
 
     def lexical_search(self, *, query: str, n_results: int = 10, where: Optional[dict] = None):
         validate_where(where)
-        q_filter = None if _requires_local_filter(where) else _qdrant_filter(where)
         rows = []
         text_filter = _text_any_filter(query)
         text_filter_success = False
         if text_filter:
             try:
-                rows = self._scroll_all(
-                    qdrant_filter=_combine_filters(q_filter, text_filter),
-                    with_vector=False,
-                )
+                rows = self._scroll_candidates(where, extra_filter=text_filter)
                 text_filter_success = True
             except BackendError:
                 logger.debug(
@@ -1235,7 +1275,7 @@ class QdrantCollection(BaseCollection):
                 )
                 rows = []
         if not text_filter_success:
-            rows = self._scroll_all(qdrant_filter=q_filter, with_vector=False)
+            rows = self._scroll_candidates(where)
         rows = [row for row in rows if matches_where(row["metadata"], where)]
         scores = bm25_scores(query, [row["document"] for row in rows])
         hits = [
