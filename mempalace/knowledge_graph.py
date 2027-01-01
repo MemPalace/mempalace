@@ -933,14 +933,27 @@ class KnowledgeGraph:
                 (boundary, sub_id, pred, old_id),
             )
 
-            # Open the successor at the same instant (idempotent if already open).
+            # An open successor may only start in the future. Cover the gap
+            # without moving its scheduled start or duplicating it afterwards.
             existing = conn.execute(
-                "SELECT id FROM triples "
-                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                "SELECT id, valid_from FROM triples "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL "
+                f"ORDER BY {_sql_temporal_start_expr('valid_from')} LIMIT 1",
                 (sub_id, pred, new_id),
             ).fetchone()
+            successor_end = None
             if existing:
-                return existing["id"]
+                successor_end = _temporal_start_key(existing["valid_from"])
+                if successor_end is None or successor_end <= boundary:
+                    return existing["id"]
+                # Retrying the same handover must reuse the bounded interval.
+                previous = conn.execute(
+                    "SELECT id FROM triples WHERE subject=? AND predicate=? AND object=? "
+                    "AND valid_from=? AND valid_to=?",
+                    (sub_id, pred, new_id, boundary, successor_end),
+                ).fetchone()
+                if previous:
+                    return previous["id"]
 
             triple_id = make_triple_id(sub_id, pred, new_id, boundary, utc_now_iso())
             conn.execute(
@@ -955,7 +968,7 @@ class KnowledgeGraph:
                     pred,
                     new_id,
                     boundary,
-                    None,
+                    successor_end,
                     confidence,
                     source_closet,
                     source_file,

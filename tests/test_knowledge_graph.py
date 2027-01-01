@@ -839,6 +839,19 @@ class TestSupersessionBoundary:
         assert self._models(kg, "2026-06-02T11:59:59Z") == ["A"]
         assert self._models(kg, "2026-06-02T12:00:00Z") == ["B"]
 
+    def test_supersede_before_scheduled_successor_leaves_no_gap_or_overlap(self, kg):
+        kg.add_triple("Bot", "uses_model", "A", valid_from="2026-05-01")
+        scheduled = kg.add_triple("Bot", "uses_model", "B", valid_from="2026-07-01")
+        bridge = kg.supersede("Bot", "uses_model", "A", "B", at="2026-06-02")
+
+        assert self._models(kg, "2026-06-01") == ["A"]
+        assert self._models(kg, "2026-06-02") == ["B"]
+        assert self._models(kg, "2026-06-30T23:59:59Z") == ["B"]
+        assert self._models(kg, "2026-07-01") == ["B"]
+        assert bridge != scheduled
+        assert kg.supersede("Bot", "uses_model", "A", "B", at="2026-06-02") == bridge
+        assert self._models(kg, "2026-06-02") == ["B"]
+
     def test_supersede_default_now_closes_old_and_opens_new(self, kg):
         kg.add_triple("Bot", "uses_model", "A", valid_from="2026-05-01")
         kg.supersede("Bot", "uses_model", "A", "B")
