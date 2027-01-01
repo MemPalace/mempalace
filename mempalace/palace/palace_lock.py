@@ -443,16 +443,21 @@ def _hold_lock_file(
 
 
 def _hold_palace_side_lock(stack, palace_path: str, resolved: str) -> None:
-    """Hold the lock beside the palace, or warn once and hold nothing.
+    """Hold the lock beside the palace, or raise OSError if it cannot be used.
 
-    Raises MineAlreadyRunning when another writer holds it. Any other failure
-    (a read-only parent, a palace at a filesystem root) leaves only the lock
-    under ``~/.mempalace/locks``, which is what every writer used before.
+    Raises MineAlreadyRunning when another writer holds it, and OSError when
+    the shared lock cannot be created or opened (a read-only parent, a palace
+    at a filesystem root, or a symlink/hardlink/FIFO at the lock name).
+    Failing closed rather than falling back to the per-HOME lock guarantees
+    that writers with different HOME values never bypass mutual exclusion.
     """
     lock_path = _palace_side_lock_path(palace_path)
+    if lock_path is None:
+        raise OSError(
+            f"cannot establish shared writer lock beside palace {resolved}: "
+            "palace has no parent directory"
+        )
     try:
-        if lock_path is None:
-            raise OSError(f"palace {resolved} has no parent directory")
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         # 0644, not 0600: another user that can write this palace must be
         # able to open the lock to contend for it.
@@ -460,17 +465,16 @@ def _hold_palace_side_lock(stack, palace_path: str, resolved: str) -> None:
     except MineAlreadyRunning:
         raise
     except OSError as exc:
-        from .._once import first_time
-
-        # Once per palace, not on every write.
-        if first_time("palace-lock", "palace-side-unusable", resolved):
-            logger.warning(
-                "Cannot use the writer lock beside palace %s (%s); falling back to "
-                "the lock under ~/.mempalace/locks, which only excludes writers "
-                "that share this HOME",
-                resolved,
-                exc,
-            )
+        if exc.errno is not None:
+            raise OSError(
+                exc.errno,
+                f"cannot establish shared writer lock beside palace {resolved}: "
+                f"{exc.strerror or exc}",
+                exc.filename or lock_path,
+            ) from exc
+        raise OSError(
+            f"cannot establish shared writer lock beside palace {resolved}: {exc}"
+        ) from exc
 
 
 @contextlib.contextmanager
@@ -489,8 +493,9 @@ def mine_palace_lock(palace_path: str):
     1. ``<parent>/.<name>.mempalace.lock``, beside the palace directory.
        Every process that writes the palace contends for it, whatever its
        ``HOME``, so a writer with a different ``HOME`` is refused instead of
-       becoming a second writer. If it cannot be used, a warning is logged
-       and only the second lock is held.
+       becoming a second writer. If it cannot be created or opened, an
+       ``OSError`` is raised rather than falling back to the per-HOME lock,
+       so no writer can enter without cross-HOME protection.
     2. ``~/.mempalace/locks/mine_palace_<key>.lock``, which is all that
        versions before the palace-side lock take. Holding it as well keeps
        old and new versions on one machine excluding each other.
@@ -518,7 +523,6 @@ def mine_palace_lock(palace_path: str):
     long-lived writer-lease is held on another thread of the same process.
     """
     lock_dir = paths.lock_dir()
-    os.makedirs(lock_dir, exist_ok=True)
     resolved = os.path.realpath(os.path.expanduser(palace_path))
     palace_key = paths.palace_key(palace_path, length=16)
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
@@ -532,6 +536,7 @@ def mine_palace_lock(palace_path: str):
     # refusal of the second lock after the first was taken.
     with contextlib.ExitStack() as stack:
         _hold_palace_side_lock(stack, palace_path, resolved)
+        os.makedirs(lock_dir, exist_ok=True)
         _hold_lock_file(stack, lock_path, resolved, 0o600)
         # Mark the hold from inside the try so it always pairs with
         # _mark_released. If it sat before the try, an async exception

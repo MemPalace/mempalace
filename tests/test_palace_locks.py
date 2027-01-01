@@ -472,7 +472,7 @@ def _wait_for(flag: str) -> None:
 
 def _hold_legacy_lock_only(palace_path: str, ready_flag: str, release_flag: str) -> int:
     """Hold the lock the way versions before the palace-side lock do: ``~`` only."""
-    palace_mod._palace_side_lock_path = lambda _palace_path: None
+    palace_mod._hold_palace_side_lock = lambda *_args, **_kwargs: None
     return _hold_lock(palace_path, ready_flag, release_flag)
 
 
@@ -551,31 +551,74 @@ def test_palace_side_lock_sits_beside_the_palace(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
-def test_unwritable_parent_falls_back_to_the_legacy_lock(tmp_path, monkeypatch, caplog):
-    _isolate_home(monkeypatch, tmp_path / "home")
+def test_unwritable_parent_refuses_to_fall_back_to_legacy_lock(tmp_path, monkeypatch):
+    """When neither writer can use the palace-side lock, neither may enter the write section.
+
+    Regression #3358: falling back to ``~/.mempalace/locks`` left two writers
+    with different ``HOME`` values holding separate per-HOME locks and writing
+    the same palace concurrently.
+    """
     parent = tmp_path / "ro"
     palace = parent / "palace"
     palace.mkdir(parents=True)
     parent.chmod(0o555)
     try:
-        with caplog.at_level("WARNING", logger="mempalace.palace"):
-            for _ in range(2):
+        for home_name in ("home-a", "home-b"):
+            home_dir = tmp_path / home_name
+            _isolate_home(monkeypatch, home_dir)
+            with pytest.raises(OSError):
                 with mine_palace_lock(str(palace)):
-                    pass
-        warnings = [r for r in caplog.records if "Cannot use the writer lock" in r.getMessage()]
-        assert len(warnings) == 1, "the fallback should warn once per palace, not per write"
-        assert not (parent / ".palace.mempalace.lock").exists()
-        assert list((tmp_path / "home" / ".mempalace" / "locks").glob("mine_palace_*.lock"))
-        # The fallback still excludes a second writer that shares this HOME.
-        holder, release = _start_holder(_hold_lock, str(palace), tmp_path)
-        try:
-            with pytest.raises(MineAlreadyRunning):
-                with mine_palace_lock(str(palace)):
-                    pytest.fail("the ~ lock must still exclude when the parent is read-only")
-        finally:
-            _stop_holder(holder, release)
+                    pytest.fail("writer must not enter write section without palace-side lock")
+            assert not (parent / ".palace.mempalace.lock").exists()
+            assert not list((home_dir / ".mempalace" / "locks").glob("mine_palace_*.lock"))
     finally:
         parent.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+def test_second_writer_under_another_home_cannot_enter_when_shared_lock_unusable(
+    tmp_path, monkeypatch
+):
+    """Regression #3358: if Writer 1 holds the palace-side lock and Writer 2
+    under another HOME cannot open that shared lock, Writer 2 must fail closed
+    instead of falling back to its own per-HOME lock and entering concurrently.
+    """
+    palace = str(tmp_path / "palace")
+    os.makedirs(palace)
+    _isolate_home(monkeypatch, tmp_path / "home-a")
+    holder, release = _start_holder(_hold_lock, palace, tmp_path)
+    lock_path = palace_mod._palace_side_lock_path(palace)
+    assert lock_path is not None
+    try:
+        # Simulate Writer 2 being unable to open the existing shared lock even
+        # read-only (e.g., restrictive permissions/ACL owned by another user)
+        # while Writer 1 still holds its open flocked descriptor.
+        os.chmod(lock_path, 0o000)
+        home_b = tmp_path / "home-b"
+        _isolate_home(monkeypatch, home_b)
+        with pytest.raises(OSError):
+            with mine_palace_lock(palace):
+                pytest.fail(
+                    "second writer entered the write section while first writer held the palace"
+                )
+        assert not list((home_b / ".mempalace" / "locks").glob("mine_palace_*.lock"))
+    finally:
+        os.chmod(lock_path, 0o644)
+        _stop_holder(holder, release)
+
+
+def test_palace_without_parent_directory_refuses_write(tmp_path, monkeypatch):
+    """A palace with no usable parent directory fails closed instead of falling back."""
+    home_dir = tmp_path / "home"
+    _isolate_home(monkeypatch, home_dir)
+    palace = str(tmp_path / "palace")
+    os.makedirs(palace)
+    monkeypatch.setattr(palace_mod, "_palace_side_lock_path", lambda _path: None)
+    with pytest.raises(OSError, match="parent directory"):
+        with mine_palace_lock(palace):
+            pytest.fail("writer must not enter write section when palace has no parent directory")
+    assert not list((home_dir / ".mempalace" / "locks").glob("mine_palace_*.lock"))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="flock on a read-only descriptor is POSIX")
@@ -611,7 +654,8 @@ def test_palace_side_lock_this_process_cannot_write_still_excludes(tmp_path, mon
 def test_palace_side_lock_never_writes_through_a_link(tmp_path, monkeypatch, link):
     """A link at the lock's name must not let the holder record overwrite its target.
 
-    The lock beside the palace lives in a directory MemPalace does not own.
+    The lock beside the palace lives in a directory MemPalace does not own, and
+    refusing the unsafe path fails closed instead of falling back to per-HOME.
     """
     _isolate_home(monkeypatch, tmp_path / "home")
     palace = tmp_path / "palace"
@@ -623,16 +667,17 @@ def test_palace_side_lock_never_writes_through_a_link(tmp_path, monkeypatch, lin
         os.symlink(victim, lock_path)
     else:
         os.link(victim, lock_path)
-    with mine_palace_lock(str(palace)):
-        pass
+    with pytest.raises(OSError):
+        with mine_palace_lock(str(palace)):
+            pytest.fail("a linked palace-side lock must refuse the write")
     assert victim.read_bytes() == b"keep me"
-    assert list((tmp_path / "home" / ".mempalace" / "locks").glob("mine_palace_*.lock"))
+    assert not list((tmp_path / "home" / ".mempalace" / "locks").glob("mine_palace_*.lock"))
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
-def test_fifo_beside_the_palace_falls_back_instead_of_hanging(tmp_path, monkeypatch):
-    """A read-only FIFO at the lock's name must not block the writer."""
+def test_fifo_beside_the_palace_raises_instead_of_hanging(tmp_path, monkeypatch):
+    """A read-only FIFO at the lock's name must fail closed immediately without hanging."""
     _isolate_home(monkeypatch, tmp_path / "home")
     palace = tmp_path / "palace"
     palace.mkdir()
@@ -654,9 +699,8 @@ def test_fifo_beside_the_palace_falls_back_instead_of_hanging(tmp_path, monkeypa
         _release_fifo(fifo)
         worker.join(timeout=10)
         pytest.fail("a FIFO at the palace-side lock name hung the writer")
-    if errors:
-        raise errors[0]
-    assert list((tmp_path / "home" / ".mempalace" / "locks").glob("mine_palace_*.lock"))
+    assert len(errors) == 1 and isinstance(errors[0], OSError)
+    assert not list((tmp_path / "home" / ".mempalace" / "locks").glob("mine_palace_*.lock"))
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
