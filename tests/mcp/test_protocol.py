@@ -749,6 +749,7 @@ class TestHandleRequest:
             "mempalace_event_append",
             "mempalace_task_create",
             "mempalace_artifact_put",
+            "mempalace_exact_text_put",
             "mempalace_patch_submit",
             "mempalace_reconnect",
         }

@@ -23,6 +23,8 @@ READ_ONLY_REFUSED = {
     "mempalace_diary_write",
     "mempalace_event_ack",
     "mempalace_event_append",
+    "mempalace_exact_text_delete_source",
+    "mempalace_exact_text_put",
     "mempalace_hook_settings",
     "mempalace_kg_add",
     "mempalace_kg_invalidate",

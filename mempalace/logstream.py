@@ -104,6 +104,16 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{stamp}_{secrets.token_hex(6)}"
 
 
+class ExactTextBatchTooLarge(ValueError):
+    """The caller must request fewer exact texts at once."""
+
+
+def _exact_key(value, field: str) -> str:
+    if _sanitize_routing(value, field) != value:
+        raise ValueError(f"{field} must not require normalization")
+    return value
+
+
 def _sanitize_routing(value, field_name: str, required: bool = True) -> Optional[str]:
     """Validate a short routing field (stream, room, agent, correlation_id).
 
@@ -546,6 +556,13 @@ class Logstream:
             );
 
             CREATE INDEX IF NOT EXISTS artifacts_sha256_idx ON artifacts(sha256);
+
+            CREATE TABLE IF NOT EXISTS exact_text (
+                source TEXT NOT NULL,
+                id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY (source, id)
+            );
 
             CREATE TABLE IF NOT EXISTS event_artifacts (
                 event_id TEXT NOT NULL,
@@ -1002,6 +1019,72 @@ class Logstream:
         return {"artifact": artifact, "event": event}
 
     # ── Read operations ───────────────────────────────────────────────────
+
+    def put_exact_text(self, source: str, record_id: str, content: str) -> None:
+        """Commit local exact text under an immutable, source-scoped ID."""
+        source = _exact_key(source, "source")
+        record_id = _exact_key(record_id, "record_id")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > self.max_artifact_bytes:
+            raise ValueError("Invalid exact-text content or size")
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "INSERT INTO exact_text VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (source, record_id, content),
+            )
+            saved = conn.execute(
+                "SELECT content FROM exact_text WHERE source = ? AND id = ?",
+                (source, record_id),
+            ).fetchone()
+            if saved["content"] != content:
+                raise ValueError("Exact-text ID already refers to different content")
+
+    def get_exact_text(self, source: str, record_id: str) -> Optional[str]:
+        """Return verbatim text or None for a missing key."""
+        return self.get_exact_text_many([{"source": source, "record_id": record_id}])[0]
+
+    def get_exact_text_many(self, records: list[dict]) -> list[Optional[str]]:
+        """Read in request order, counting duplicates against the UTF-8 byte budget."""
+        if not isinstance(records, list) or len(records) > MAX_LIST_LIMIT:
+            raise ValueError(f"Expected at most {MAX_LIST_LIMIT} exact-text references")
+        if not records:
+            return []
+        values = []
+        for position, record in enumerate(records):
+            if not isinstance(record, dict):
+                raise ValueError("Invalid exact-text reference")
+            values.extend(
+                (
+                    position,
+                    _exact_key(record.get("source"), "source"),
+                    _exact_key(record.get("record_id"), "record_id"),
+                )
+            )
+        placeholders = ", ".join(["(?, ?, ?)"] * len(records))
+        # Sorting joined content in SQLite would materialize the entire batch.
+        contents: list[Optional[str]] = [None] * len(records)
+        remaining = self.max_artifact_bytes
+        with self._lock:
+            rows = self._conn().execute(
+                f"""WITH requested(position, source, id) AS (VALUES {placeholders})
+                SELECT requested.position, exact_text.content FROM requested
+                JOIN exact_text USING (source, id)""",
+                values,
+            )
+            try:
+                for position, content in rows:
+                    remaining -= len(content.encode("utf-8"))
+                    if remaining < 0:
+                        raise ExactTextBatchTooLarge("Request a smaller exact-text batch")
+                    contents[position] = content
+            finally:
+                rows.close()
+        return contents
+
+    def delete_exact_text_source(self, source: str) -> int:
+        """Delete only this exact source and return the number of records removed."""
+        source = _exact_key(source, "source")
+        with self._lock, self._conn() as conn:
+            return conn.execute("DELETE FROM exact_text WHERE source = ?", (source,)).rowcount
 
     def get_artifact(self, artifact_id: str) -> Optional[dict]:
         """Fetch one artifact by id, exact content included. None if missing."""

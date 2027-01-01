@@ -1110,6 +1110,59 @@ TOOLS = {
         },
         "handler": tool_event_ack,
     },
+    "mempalace_exact_text_put": {
+        "description": "Commit exact local text with no semantic index.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "record_id": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["source", "record_id", "content"],
+        },
+        "handler": tool_exact_text_put,
+    },
+    "mempalace_exact_text_get": {
+        "description": "Fetch exact local text by source and record ID.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"source": {"type": "string"}, "record_id": {"type": "string"}},
+            "required": ["source", "record_id"],
+        },
+        "handler": tool_exact_text_get,
+    },
+    "mempalace_exact_text_get_many": {
+        "description": f"Fetch up to {MAX_LIST_LIMIT} exact texts in order. Missing entries are null. Split requests on exact_text_batch_too_large.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "records": {
+                    "type": "array",
+                    "maxItems": MAX_LIST_LIMIT,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source": {"type": "string"},
+                            "record_id": {"type": "string"},
+                        },
+                        "required": ["source", "record_id"],
+                    },
+                },
+            },
+            "required": ["records"],
+        },
+        "handler": tool_exact_text_get_many,
+    },
+    "mempalace_exact_text_delete_source": {
+        "description": "Delete exact local text records belonging to one source.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"source": {"type": "string"}},
+            "required": ["source"],
+        },
+        "handler": tool_exact_text_delete_source,
+    },
     "mempalace_artifact_put": {
         "description": (
             "Store exact artifact content (unified diff patch, file, log, json, note) for agent"

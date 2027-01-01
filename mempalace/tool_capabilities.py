@@ -80,6 +80,16 @@ TOOL_CAPABILITIES = {
     "mempalace_event_list": ("read", "lock_free integrity_allowed"),
     "mempalace_event_wait": ("read", "lock_free integrity_allowed"),
     "mempalace_event_ack": ("write", "mutating peer_exempt lock_free integrity_allowed"),
+    "mempalace_exact_text_put": (
+        "write",
+        "mutating peer_exempt lock_free integrity_allowed additive",
+    ),
+    "mempalace_exact_text_get": ("read", "lock_free integrity_allowed"),
+    "mempalace_exact_text_get_many": ("read", "lock_free integrity_allowed"),
+    "mempalace_exact_text_delete_source": (
+        "write",
+        "mutating peer_exempt lock_free integrity_allowed",
+    ),
     "mempalace_artifact_put": (
         "write",
         "mutating peer_exempt lock_free integrity_allowed additive",

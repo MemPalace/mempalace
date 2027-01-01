@@ -1115,3 +1115,47 @@ class TestTopicAndOrder:
         assert event_matches_watch(event_ui, topics={"auth", "ui"}) is True
         assert event_matches_watch(event_other, topics={"auth", "ui"}) is False
         assert event_matches_watch(event_none, topics={"auth", "ui"}) is False
+
+
+def test_exact_text_is_immutable_and_deletion_is_source_scoped(logstream):
+    content = "  exact\0 text\n🦆\n"
+    logstream.put_exact_text("session-a", "record", content)
+    logstream.put_exact_text("session-a", "record", content)
+    logstream.put_exact_text("session-b", "record", "other")
+    with pytest.raises(ValueError, match="different content"):
+        logstream.put_exact_text("session-a", "record", "replacement")
+    assert logstream.get_exact_text("session-a", "record") == content
+    assert logstream.delete_exact_text_source("session-a") == 1
+    assert logstream.delete_exact_text_source("session-a") == 0
+    assert logstream.get_exact_text("session-a", "record") is None
+    assert logstream.get_exact_text("session-b", "record") == "other"
+
+
+def test_exact_text_limits_and_reopen(logstream):
+    from mempalace.logstream import MAX_LIST_LIMIT
+
+    ref = {"source": "s", "record_id": "r"}
+    logstream.max_artifact_bytes = 4
+    logstream.put_exact_text(**ref, content="🦆")
+    with pytest.raises(ValueError):
+        logstream.put_exact_text("s", "big", "🦆x")
+    with pytest.raises(ValueError, match="batch"):
+        logstream.get_exact_text_many([ref, ref])
+    with pytest.raises(ValueError):
+        logstream.get_exact_text_many([ref] * (MAX_LIST_LIMIT + 1))
+    logstream.close()
+    with Logstream(logstream.db_path) as reopened:
+        assert reopened.get_exact_text(**ref) == "🦆"
+        assert reopened.get_exact_text_many([ref] * MAX_LIST_LIMIT) == ["🦆"] * MAX_LIST_LIMIT
+
+
+@pytest.mark.parametrize("bad", ["", " s", "s ", "s\x00", "s\ud800", None, 42, "s" * 257])
+def test_exact_text_rejects_invalid_keys(logstream, bad):
+    logstream.put_exact_text("s", "s", "original")
+    with pytest.raises(ValueError):
+        logstream.delete_exact_text_source(bad)
+    with pytest.raises(ValueError):
+        logstream.get_exact_text("s", bad)
+    with pytest.raises(ValueError):
+        logstream.put_exact_text(bad, "other", "text")
+    assert logstream.get_exact_text("s", "s") == "original"
