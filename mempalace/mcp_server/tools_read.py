@@ -489,12 +489,12 @@ def _status_protocol() -> str:
 
     Always starts from the built-in ``PALACE_PROTOCOL`` so the shipped
     "query the palace, never guess" guidance survives every response. When
-    the operator has supplied override text (``MEMPALACE_STATUS_PROTOCOL``
+    the operator has supplied extra text (``MEMPALACE_STATUS_PROTOCOL``
     env or ``status_protocol`` in config.json) that text is appended after a
     blank line rather than replacing the built-in. ``_config.status_protocol``
     is read at call time via ``getattr`` so test stubs that only define
     ``palace_path``/``backend`` fall back cleanly, and an empty/blank
-    override still means "the built-in alone".
+    value still means "the built-in alone".
     """
     value = getattr(_config, "status_protocol", None)
     if isinstance(value, str) and value:

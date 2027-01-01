@@ -2548,12 +2548,13 @@ def test_wal_dir_nests_under_config_dir():
     assert wal._WAL_FILE.parent.name == "wal"
 
 
-class TestStatusProtocolOverride:
+class TestStatusProtocolAppend:
     """#2451 — the protocol text `mempalace_status` returns must be
     operator-configurable (config.json `status_protocol` or the
-    `MEMPALACE_STATUS_PROTOCOL` env), falling back to the built-in
-    `PALACE_PROTOCOL` when unset. These drive the real handler down the
-    fast sqlite path so no on-disk palace is required.
+    `MEMPALACE_STATUS_PROTOCOL` env), appended after the built-in
+    `PALACE_PROTOCOL` when configured, falling back to it alone when
+    unset. These drive the real handler down the fast sqlite path so no
+    on-disk palace is required.
     """
 
     def _force_fast_path(self, monkeypatch):
@@ -2564,14 +2565,14 @@ class TestStatusProtocolOverride:
         monkeypatch.setattr(mcp_server, "_sqlite_taxonomy", lambda: (2, {"wing_a": {"room_b": 2}}))
         monkeypatch.setattr(mcp_server, "_selected_backend_name", lambda: "chroma")
 
-    def test_handler_returns_override_protocol_from_config(self, tmp_path, monkeypatch):
-        """A file-config override is APPENDED to the built-in protocol — the
-        built-in text survives and the operator text is added after it."""
+    def test_handler_returns_appended_protocol_from_config(self, tmp_path, monkeypatch):
+        """A file-config value is APPENDED to the built-in protocol — the
+        built-in text survives and the operator-supplied text is added after it."""
         from mempalace import mcp_server
         from mempalace.config import MempalaceConfig
 
         (tmp_path / "config.json").write_text(
-            json.dumps({"status_protocol": "E2E OVERRIDE TEXT"}), encoding="utf-8"
+            json.dumps({"status_protocol": "E2E APPENDED TEXT"}), encoding="utf-8"
         )
         cfg = MempalaceConfig(config_dir=str(tmp_path))
         monkeypatch.setattr(mcp_server, "_config", cfg)
@@ -2580,11 +2581,11 @@ class TestStatusProtocolOverride:
         result = mcp_server.tool_status()
         # Append, not replace: built-in text is always present...
         assert result["protocol"].startswith(mcp_server.PALACE_PROTOCOL)
-        # ...and the operator override text is layered on after it.
-        assert "E2E OVERRIDE TEXT" in result["protocol"]
+        # ...and the operator-supplied text is layered on after it.
+        assert "E2E APPENDED TEXT" in result["protocol"]
 
     def test_handler_returns_default_protocol_when_unset(self, tmp_path, monkeypatch):
-        """Without an override the built-in PALACE_PROTOCOL is preserved —
+        """With nothing configured the built-in PALACE_PROTOCOL is preserved —
         backward compatible with every existing status consumer."""
         from mempalace import mcp_server
         from mempalace.config import MempalaceConfig

@@ -99,7 +99,8 @@ def test_status_protocol_defaults_to_none(tmp_path, monkeypatch):
 
 
 def test_status_protocol_from_file(tmp_path, monkeypatch):
-    """An operator-supplied override in config.json wins over the built-in."""
+    """A `status_protocol` value in config.json is read as-is; the status
+    tool appends it after the built-in protocol text rather than replacing it."""
     monkeypatch.delenv("MEMPALACE_STATUS_PROTOCOL", raising=False)
     _write_config(tmp_path, {"status_protocol": "CUSTOM PROTOCOL TEXT"})
     cfg = MempalaceConfig(config_dir=str(tmp_path))
