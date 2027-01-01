@@ -103,6 +103,19 @@ class TestInitializeDynamicsFields:
         assert "strength" in conn
         assert "last_activated" in conn
 
+    def test_naive_now_is_localized_when_created_at_missing(self, monkeypatch):
+        """A naive ``now`` falls back to local time, not a naive ISO string."""
+        zone = timezone(timedelta(hours=9))
+        monkeypatch.setattr(timeutil, "_LOCAL_TZ", zone)
+        conn = _fresh_connection()
+        del conn["created_at"]
+        later = T0 + timedelta(days=5)
+        naive = later.astimezone(zone).replace(tzinfo=None)
+
+        initialize_dynamics_fields(conn, now=naive)
+
+        assert conn["last_activated"] == later.astimezone(zone).isoformat()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # potentiate — Hebbian strengthening on co-access
@@ -172,6 +185,26 @@ class TestPotentiate:
         potentiate(conn, now=T0 + timedelta(hours=2))
         assert conn["strength"] == pytest.approx(DEFAULT_STRENGTH + POTENTIATION_INCREMENT)
         assert conn["access_count"] == 1
+
+    def test_naive_now_is_read_as_local_time(self, monkeypatch):
+        """A caller passing datetime.now() gets local time, not a TypeError."""
+        zone = timezone(timedelta(hours=9))
+        monkeypatch.setattr(timeutil, "_LOCAL_TZ", zone)
+
+        conn_spaced = _fresh_connection()
+        later_spaced = T0 + timedelta(hours=2)
+        naive_spaced = later_spaced.astimezone(zone).replace(tzinfo=None)
+        potentiate(conn_spaced, now=naive_spaced)
+        assert conn_spaced["stability"] == pytest.approx(DEFAULT_STABILITY + STABILITY_INCREMENT)
+        assert conn_spaced["strength"] == pytest.approx(DEFAULT_STRENGTH + POTENTIATION_INCREMENT)
+        assert timeutil.parse_timestamp(conn_spaced["last_activated"]) == later_spaced
+        assert conn_spaced["last_activated"] == later_spaced.astimezone(zone).isoformat()
+
+        conn_burst = _fresh_connection()
+        later_burst = T0 + timedelta(minutes=10)
+        naive_burst = later_burst.astimezone(zone).replace(tzinfo=None)
+        potentiate(conn_burst, now=naive_burst)
+        assert conn_burst["stability"] == DEFAULT_STABILITY
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -263,6 +296,24 @@ class TestApplyDecay:
         conn["last_activated"] = T0.isoformat()
         result = apply_decay(conn, now=T0 + timedelta(days=1))
         assert result is conn
+
+    def test_naive_now_is_read_as_local_time(self, monkeypatch):
+        """A caller passing datetime.now() gets local time, not a TypeError."""
+        zone = timezone(timedelta(hours=9))
+        monkeypatch.setattr(timeutil, "_LOCAL_TZ", zone)
+        base = {"strength": 1.0, "stability": 5.0, "last_activated": T0.isoformat()}
+        later = T0 + timedelta(days=10)
+        naive = later.astimezone(zone).replace(tzinfo=None)
+
+        conn_naive = dict(base)
+        conn_aware = dict(base)
+        conn_ref = dict(base)
+
+        apply_decay(conn_naive, now=naive)
+        apply_decay(conn_aware, now=later)
+
+        assert conn_naive["strength"] == pytest.approx(conn_aware["strength"])
+        assert conn_naive["strength"] == pytest.approx(effective_strength(conn_ref, now=naive))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

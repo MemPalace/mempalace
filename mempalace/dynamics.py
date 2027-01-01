@@ -93,10 +93,13 @@ def initialize_dynamics_fields(connection: dict, *, now: Optional[datetime] = No
     a no-op when all fields are already present.
 
     The ``now`` parameter is dependency injection for tests; defaults to
-    current UTC time. Same pattern as the rest of this module.
+    current UTC time. A naive datetime is read as local time, matching
+    ``effective_strength``.
     """
     if now is None:
         now = utc_now()
+    elif isinstance(now, datetime):
+        now = localize(now)
     now_iso = now.isoformat() if isinstance(now, datetime) else now
 
     # ``created_at`` exists on every connection per existing schema; use it as
@@ -132,9 +135,14 @@ def potentiate(
 
     Mutates and returns the same dict for chaining. Pure aside from that
     mutation — no I/O.
+
+    A naive ``now`` datetime is read as local time, matching
+    ``effective_strength``.
     """
     if now is None:
         now = utc_now()
+    else:
+        now = localize(now)
 
     # Backfill any missing fields so callers can pass partial records.
     initialize_dynamics_fields(connection, now=now)
@@ -240,10 +248,13 @@ def apply_decay(connection: dict, *, now: Optional[datetime] = None) -> dict:
     Mutates and returns the same dict for chaining. Pure aside from that
     mutation — no I/O.
 
-    ``now`` is dependency injection for tests.
+    ``now`` is dependency injection for tests. A naive datetime is read as
+    local time, matching ``effective_strength``.
     """
     if now is None:
         now = utc_now()
+    else:
+        now = localize(now)
 
     # Backfill missing fields so callers can pass partial records.
     initialize_dynamics_fields(connection, now=now)
