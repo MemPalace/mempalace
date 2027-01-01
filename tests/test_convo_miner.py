@@ -1669,7 +1669,9 @@ def test_hook_mine_exit_watchdog_noop_without_pid_file_env(monkeypatch):
     assert _arm_hook_mine_exit_watchdog() is None
 
 
-def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
+def _run_hook_mine_shutdown_probe(
+    tmp_path, *, watchdog_fault=None, hang_seconds=30, shutdown_budget=5.0
+):
     """Give CLI startup its own budget; time termination from actual shutdown."""
     import subprocess
     import sys
@@ -1701,7 +1703,7 @@ def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
         "def hung_mine_convos(*a, **kw):\n"
         "    res = orig(*a, **kw)\n"
         "    global hanging_thread\n"
-        "    hanging_thread = threading.Thread(target=time.sleep, args=(30,), daemon=False)\n"
+        f"    hanging_thread = threading.Thread(target=time.sleep, args=({hang_seconds!r},), daemon=False)\n"
         "    hanging_thread.start()\n"
         "    return res\n"
         "real_arm = miner._arm_hook_mine_exit_watchdog\n"
@@ -1758,8 +1760,8 @@ def _run_hook_mine_shutdown_probe(tmp_path, *, watchdog_fault=None):
         armed = json.loads(armed_file.read_text())
         assert armed["source"] == str(source_root)
         assert armed["armed"], "CLI did not arm the watchdog"
-        # Keep the original five-second shutdown limit, excluding imports/mine.
-        shutdown_deadline = shutdown_at + 5
+        # Keep the shutdown limit bounded from actual shutdown, excluding imports/mine.
+        shutdown_deadline = shutdown_at + shutdown_budget
         remaining = shutdown_deadline - time.monotonic()
         if remaining <= 0:
             pytest.fail("watchdog completion was not observed within shutdown budget")
@@ -1792,8 +1794,9 @@ def test_hook_mine_exit_watchdog_terminates_hung_non_daemon_thread(tmp_path):
 def test_hook_mine_shutdown_probe_rejects_broken_watchdog(tmp_path, watchdog_fault, message):
     """A missing or cancelled helper must not pass the termination discriminator."""
     expected = pytest.fail.Exception if watchdog_fault == "cancelled" else AssertionError
+    kwargs = {"hang_seconds": 5.0, "shutdown_budget": 1.0} if watchdog_fault == "cancelled" else {}
     with pytest.raises(expected, match=message):
-        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=watchdog_fault)
+        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=watchdog_fault, **kwargs)
 
 
 @pytest.mark.parametrize("observation_delay", ["before_wait", "after_wait"])
@@ -1805,14 +1808,17 @@ def test_hook_mine_shutdown_probe_rejects_late_observation(
     from types import SimpleNamespace
 
     real_popen = subprocess.Popen
+    real_monotonic = time.monotonic
+    clock_offset = 0.0
+    shutdown_budget = 0.8 if observation_delay == "before_wait" else 5.0
 
     def launch(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
         if observation_delay == "before_wait":
-            # Let the actual cancelled-helper child finish its real30s hang.
-            # Model only the Windows expected-zero branch, never Windows APIs.
+            # Let the actual cancelled-helper child finish its real hang past
+            # shutdown_budget. Model only the Windows expected-zero branch.
             try:
-                proc.wait(timeout=60)
+                proc.wait(timeout=30)
             except BaseException:
                 proc.kill()
                 proc.communicate(timeout=5)
@@ -1822,20 +1828,24 @@ def test_hook_mine_shutdown_probe_rejects_late_observation(
             delayed = False
 
             def observe_late(*a, **kw):
-                nonlocal delayed
+                nonlocal delayed, clock_offset
                 result = real_communicate(*a, **kw)
                 if not delayed:
                     delayed = True
-                    time.sleep(5.1)
+                    clock_offset = shutdown_budget + 1.0
                 return result
 
             proc.communicate = observe_late
         return proc
 
     monkeypatch.setattr(subprocess, "Popen", launch)
+    if observation_delay == "after_wait":
+        monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + clock_offset)
     fault = None
+    hang_seconds = 30
     if observation_delay == "before_wait":
         fault = "cancelled"
+        hang_seconds = shutdown_budget + 0.6
         monkeypatch.setitem(
             _run_hook_mine_shutdown_probe.__globals__,
             "os",
@@ -1845,7 +1855,12 @@ def test_hook_mine_shutdown_probe_rejects_late_observation(
         pytest.fail.Exception,
         match="watchdog completion was not observed within shutdown budget",
     ):
-        _run_hook_mine_shutdown_probe(tmp_path, watchdog_fault=fault)
+        _run_hook_mine_shutdown_probe(
+            tmp_path,
+            watchdog_fault=fault,
+            hang_seconds=hang_seconds,
+            shutdown_budget=shutdown_budget,
+        )
 
 
 def test_hook_mine_exit_watchdog_preserves_nonzero_exit_code_on_atexit_hang(tmp_path):

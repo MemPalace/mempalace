@@ -5,33 +5,95 @@ on:
     branches: [main, develop]
   # Every PR, so a PR stacked on another feature branch is tested too.
   pull_request:
+  schedule:
+    # Daily outer-loop sweep of develop across every OS, Python version, and
+    # optional extra so cross-platform drift never sits unnoticed.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
-# A push to a PR branch cancels the run its previous push started: the
-# earlier commit is no longer what would be merged, and the full matrix is
-# about 27 runner-minutes. Pushes to develop and main keep every run, so
-# each merge has its own result.
+# Concurrency policy:
+# - Feature PRs cancel superseded runs on the same PR ref.
+# - Pushes to develop and the open develop -> main release PR share a per-SHA
+#   concurrency group (`Tests-develop-sha-<sha>`), so a merge to develop does
+#   not run the full matrix twice for the same commit, while distinct merges
+#   to develop still keep their own separate runs.
+# - Pushes to main keep every run per commit SHA.
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ${{ github.workflow }}-${{
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'develop')
+      && format('develop-sha-{0}', github.event.pull_request.head.sha)
+      || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+      && format('develop-sha-{0}', github.sha)
+      || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      && format('main-sha-{0}', github.sha)
+      || github.ref
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/develop') }}
 
 jobs:
-  test-linux:
+  plan:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.13"]
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      reason: ${{ steps.select.outputs.reason }}
+      run_python: ${{ steps.select.outputs.run_python }}
+      python_scope: ${{ steps.select.outputs.python_scope }}
+      linux_versions: ${{ steps.select.outputs.linux_versions }}
+      run_windows: ${{ steps.select.outputs.run_windows }}
+      run_macos: ${{ steps.select.outputs.run_macos }}
+      run_rust: ${{ steps.select.outputs.run_rust }}
+      rust_os: ${{ steps.select.outputs.rust_os }}
+      run_milvus: ${{ steps.select.outputs.run_milvus }}
+      impacted_count: ${{ steps.select.outputs.impacted_count }}
+      impacted_tests_json: ${{ steps.select.outputs.impacted_tests_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+          # Depth 2 keeps both parents of a pull_request merge commit local so
+          # git diff against base SHA needs no extra network fetch.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Compute CI execution plan
+        id: select
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE_REF: ${{ github.base_ref || github.ref_name }}
+          CI_HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          CI_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          python3 scripts/ci_select.py \
+            --event "$CI_EVENT" \
+            --base-ref "$CI_BASE_REF" \
+            --head-ref "$CI_HEAD_REF" \
+            --base-sha "$CI_BASE_SHA" \
+            --labels "$CI_LABELS" \
+            --github-output "$GITHUB_OUTPUT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+  test-linux:
+    needs: plan
+    if: needs.plan.outputs.run_python == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ${{ fromJson(needs.plan.outputs.linux_versions) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-      - run: pip install -e ".[dev]"
+      - run: uv sync --locked --extra dev
       # The distro sqlite3 lacks a working .recover (no sqlite_dbpage), so the
       # real-CLI salvage tests skipped. Use the official CLI build, pinned by
       # hash, and make those tests fail instead of skip if it is unusable.
@@ -44,25 +106,73 @@ jobs:
           echo "$RUNNER_TEMP/sqlite-tools" >> "$GITHUB_PATH"
           echo "MEMPALACE_REQUIRE_SQLITE_RECOVER=1" >> "$GITHUB_ENV"
       - run: sqlite3 -version
-      # Gate is [tool.coverage.report] fail_under in pyproject.toml.
-      # Do not pass --cov-fail-under.
+      # Gate is [tool.coverage.report] in pyproject.toml. Do not pass a CLI
+      # coverage threshold flag.
       # -n auto runs one worker per CPU; --dist loadfile keeps a module's tests
       # on one worker, which is what the module-scoped fixtures and the
-      # autouse state resets in tests/conftest.py assume. pytest-cov combines
-      # the workers' coverage before the gate is applied.
-      - run: python -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile --cov=mempalace --cov-report=term-missing --durations=25
+      # autouse state resets in tests/conftest.py assume.
+      # Coverage runs once on the canonical Python 3.13 full run using Python's
+      # sys.monitoring core (COVERAGE_CORE=sysmon) so 3.10/3.11 and impacted PR
+      # runs avoid trace-hook overhead. Temp palaces land on /dev/shm when free
+      # RAM allows, and passing test tmp_paths are pruned immediately.
+      - name: Run pytest
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHON_SCOPE: ${{ needs.plan.outputs.python_scope }}
+          IMPACTED_TESTS_JSON: ${{ needs.plan.outputs.impacted_tests_json }}
+        run: |
+          set -euo pipefail
+          PYTEST_TMP="$RUNNER_TEMP/pytest-tmp"
+          mkdir -p "$PYTEST_TMP"
+          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            PYTEST_TMP="$(mktemp -d /dev/shm/mempalace-pytest.XXXXXX)"
+            trap 'rm -rf "$PYTEST_TMP"' EXIT
+          fi
+          export TMPDIR="$PYTEST_TMP"
+
+          if [ "$PYTHON_SCOPE" = "impacted" ]; then
+            MANIFEST="$RUNNER_TEMP/impacted-tests.txt"
+            python3 -c 'import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("\n".join(json.loads(os.environ["IMPACTED_TESTS_JSON"])), encoding="utf-8")' "$MANIFEST"
+            mapfile -t TARGETS < "$MANIFEST"
+            XDIST_ARGS=()
+            if [ "${#TARGETS[@]}" -gt 1 ]; then
+              XDIST_ARGS=(-n auto --dist loadfile)
+            fi
+            uv run --no-sync python -m pytest "${TARGETS[@]}" -v \
+              --ignore=tests/benchmarks \
+              "${XDIST_ARGS[@]}" \
+              -o tmp_path_retention_policy=failed \
+              --durations=15
+          elif [ "$PYTHON_VERSION" = "3.13" ]; then
+            COVERAGE_CORE=sysmon uv run --no-sync python -m pytest tests/ -v \
+              --ignore=tests/benchmarks \
+              -n auto --dist loadfile \
+              -o tmp_path_retention_policy=failed \
+              --cov=mempalace --cov-report=term-missing \
+              --durations=25
+          else
+            uv run --no-sync python -m pytest tests/ -v \
+              --ignore=tests/benchmarks \
+              -n auto --dist loadfile \
+              -o tmp_path_retention_policy=failed \
+              --durations=25
+          fi
 
   test-windows:
+    needs: plan
+    if: needs.plan.outputs.run_windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
           python-version: "3.13"
-          cache: 'pip'
-      - run: pip install -e ".[dev]"
+      - run: uv sync --locked --extra dev
       # ChromaDB's rust HNSW core intermittently fails compaction or reader
       # initialization on Windows ("Failed to apply logs to the hnsw segment
       # writer" / "Error creating hnsw segment reader: Nothing found on disk")
@@ -76,29 +186,40 @@ jobs:
       # scratch disk, the faster of the two. Every palace a test builds goes
       # under pytest's tmp_path, which follows TEMP.
       - run: >-
-          python -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile
+          uv run --no-sync python -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile
+          -o tmp_path_retention_policy=failed
           --cov=mempalace --cov-report=term-missing --durations=25 --reruns 2
           --reruns-delay 5 --only-rerun
           "Failed to apply logs to the hnsw segment writer|Error creating hnsw segment reader: Nothing found on disk"
         env:
+          COVERAGE_CORE: sysmon
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
 
   test-macos:
+    needs: plan
+    if: needs.plan.outputs.run_macos == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
           python-version: "3.13"
-          cache: 'pip'
-      - run: pip install -e ".[dev]"
-      - run: python -m pytest tests/ -v --ignore=tests/benchmarks -n auto --dist loadfile --cov=mempalace --cov-report=term-missing --durations=25
+      - run: uv sync --locked --extra dev
+      # Coverage is already enforced on Linux 3.13 and Windows; keep macOS
+      # focused on platform behavior without coverage trace overhead.
+      - run: >-
+          uv run --no-sync python -m pytest tests/ -v --ignore=tests/benchmarks
+          -n auto --dist loadfile -o tmp_path_retention_policy=failed --durations=25
 
   test-milvus:
     name: Measure Milvus extra
+    needs: plan
+    if: needs.plan.outputs.run_milvus == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -144,10 +265,12 @@ jobs:
 
   test-rust:
     name: Test Rust Core & CLI
+    needs: plan
+    if: needs.plan.outputs.run_rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJson(needs.plan.outputs.rust_os) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -155,22 +278,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           components: clippy, rustfmt
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
           python-version: "3.12"
       - run: cargo fmt --all --check
       - name: Clippy (warnings fail the job)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --workspace --locked
       - run: cargo test -p mempalace-core -p mempalace-cli --locked
-      - run: pip install -e ".[dev]" "maturin>=1.7,<2"
+      - run: uv sync --locked --extra dev
+      - run: uv pip install "maturin>=1.7,<2"
       - name: Build and install native wheel
-        run: pip install ./crates/mempalace-py
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: uv pip install --no-build-isolation ./crates/mempalace-py
       - name: Verify native adapter (fallback cannot satisfy this job)
         env:
           MEMPALACE_REQUIRE_NATIVE: "1"
         run: >-
-          python -m pytest tests/test_rust_exact_backend.py
+          uv run --no-sync python -m pytest tests/test_rust_exact_backend.py
           tests/test_backend_conformance.py tests/test_sqlite_exact_backend.py -v
-
-

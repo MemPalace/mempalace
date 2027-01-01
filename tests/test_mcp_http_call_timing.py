@@ -101,10 +101,13 @@ class TestWaitIsMeasuredApartFromRun:
         holder = threading.Thread(target=_holder, daemon=True)
         holder.start()
         assert held.wait(5)
+        releaser = threading.Timer(0.05, release.set)
+        releaser.start()
         try:
             with mcp._http_call_timing("mempalace_search", "read", (lock.read_lock(),)):
                 pass
         finally:
+            releaser.cancel()
             release.set()
             holder.join(timeout=5)
 
