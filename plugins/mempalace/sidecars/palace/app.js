@@ -1189,9 +1189,12 @@
 
     container.innerHTML = triples
       .map((t, idx) => {
-        const isCurrent = t.current !== false && !t.valid_to;
+        const isCurrent = t.current !== undefined ? t.current : !t.valid_to;
+        const startsLater = !isCurrent && t.valid_from && Date.parse(t.valid_from) > Date.now();
         const statusBadge = isCurrent
           ? `<span class="badge badge-score">current</span>`
+          : startsLater
+          ? `<span class="badge badge-warn">starts ${escapeHtml(String(t.valid_from).slice(0, 10))}</span>`
           : `<span class="badge badge-warn">ended ${escapeHtml(String(t.valid_to || '').slice(0, 10))}</span>`;
         const validFrom = t.valid_from ? `from ${String(t.valid_from).slice(0, 10)}` : '';
         return `

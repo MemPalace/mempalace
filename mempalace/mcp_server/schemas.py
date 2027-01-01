@@ -104,7 +104,7 @@ TOOLS = {
                 "object": {"type": "string", "description": "Connected entity"},
                 "ended": {
                     "type": "string",
-                    "description": "When it stopped being true (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, default: today)",
+                    "description": "When it stopped being true (YYYY-MM-DDTHH:MM:SSZ, or YYYY-MM-DD for the end of that UTC day; default: now)",
                 },
             },
             "required": ["subject", "predicate", "object"],
