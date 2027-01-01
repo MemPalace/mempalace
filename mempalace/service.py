@@ -85,6 +85,8 @@ def execute_job(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
             return run_mine(payload)
         if kind == "sync":
             return run_sync(payload)
+        if kind == "unmine":
+            return run_unmine(payload)
         if kind == "sweep":
             return run_sweep(payload)
         if kind == "diary_write":
@@ -513,6 +515,48 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     print(f"\n{'=' * 55}\n")
+    return {"success": True, "report": report, "exit_code": 0}
+
+
+@_restores_palace_env
+def run_unmine(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute a source-scoped unmine under the same writer lease as sync."""
+    palace_path = os.path.abspath(
+        os.path.expanduser(payload.get("palace_path") or MempalaceConfig().palace_path)
+    )
+    os.environ["MEMPALACE_PALACE_PATH"] = palace_path
+    _apply_backend(payload.get("backend"))
+
+    from .daemon import LOCK_REFUSAL_ERROR_CLASS
+    from .palace import MineAlreadyRunning
+    from .source_delete import print_unmine_report
+    from .sync import unmine_source
+    from .wal import _wal_log, _wal_result
+
+    try:
+        report = unmine_source(
+            palace_path,
+            payload.get("source_file"),
+            wing=payload.get("wing"),
+            dry_run=payload.get("dry_run", True),
+            fallback_source_file=payload.get("fallback_source_file"),
+            wal_log=_wal_log,
+            wal_result=_wal_result,
+        )
+    except MineAlreadyRunning as exc:
+        return {
+            "success": False,
+            "error": str(exc),
+            "error_class": LOCK_REFUSAL_ERROR_CLASS,
+            "exit_code": 1,
+        }
+    except ValueError as exc:
+        return {"success": False, "error": str(exc), "exit_code": 2}
+    except Exception as exc:
+        return {"success": False, "error": str(exc), "exit_code": 1}
+    print_unmine_report(report)
+    if report["success"] is not True:
+        return {"success": False, "report": report, "error": report["error"], "exit_code": 1}
     return {"success": True, "report": report, "exit_code": 0}
 
 

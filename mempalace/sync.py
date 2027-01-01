@@ -703,6 +703,41 @@ def _purge_emptied_closets(col, closets_col, removable_sources) -> int:
     return len(closet_ids)
 
 
+def unmine_source(
+    palace_path: str,
+    source_file: str,
+    wing: Optional[str] = None,
+    dry_run: bool = True,
+    wal_log: Optional[Callable] = None,
+    *,
+    fallback_source_file: Optional[str] = None,
+    wal_result: Optional[Callable] = None,
+) -> dict:
+    """Use the same exact-source deletion as MCP under the palace writer lock."""
+    from .source_delete import delete_source
+
+    with mine_palace_lock(palace_path):
+        col = get_collection(palace_path, create=False)
+        report = delete_source(
+            palace_path,
+            col,
+            source_file,
+            wing=wing,
+            dry_run=dry_run,
+            fallback_source_file=fallback_source_file,
+            wal_log=wal_log,
+            wal_result=wal_result,
+            wal_operation="unmine_source",
+        )
+        return {
+            **report,
+            "matched_drawers": report["match_count"],
+            "matched_closets": report["closet_match_count"],
+            "removed_drawers": report["deleted"],
+            "removed_closets": report["closets_deleted"],
+        }
+
+
 def sync_palace(
     palace_path: str,
     project_dirs: Optional[list] = None,
@@ -1006,4 +1041,5 @@ __all__ = [
     "MineAlreadyRunning",
     "SyncReport",
     "sync_palace",
+    "unmine_source",
 ]

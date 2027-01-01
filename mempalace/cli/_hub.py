@@ -488,3 +488,44 @@ def _forward_sync_to_hub(args, palace_path: str) -> bool:
         sys.exit(1)
     _print_hub_sync_report(result, bool(getattr(args, "dry_run", True)))
     return True
+
+
+def _forward_unmine_to_hub(palace_path: str, arguments: dict) -> bool:
+    """Use the live hub; never downgrade a scoped deletion to an older tool."""
+    from ..source_delete import print_unmine_report
+
+    hub = HubClient.discover(palace_path, include_self=True)
+    if hub is None or hub.read_only or not hub.healthy():
+        return False
+    try:
+        # Old servers silently filter unknown tool parameters. An old hub
+        # ignoring wing would erase the whole source, so check the schema
+        # before issuing any call, including previews.
+        listed = hub.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        tool = next(
+            (
+                item
+                for item in listed["result"]["tools"]
+                if item["name"] == "mempalace_delete_by_source"
+            ),
+            {},
+        )
+        properties = tool.get("inputSchema", {}).get("properties", {})
+        if not {"wing", "fallback_source_file"} <= set(properties):
+            print(
+                "mempalace: restart the hub with a version supporting scoped unmine",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        params = {key: value for key, value in arguments.items() if value is not None}
+        reply = hub.call_tool("mempalace_delete_by_source", params, timeout=_HUB_SYNC_TIMEOUT_S)
+        result = tool_result(reply)
+    except Exception as exc:
+        # A mutation may have reached the hub; never retry directly.
+        print(f"mempalace: hub unmine failed ({exc}); not retrying directly", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(result, dict) or result.get("success") is not True:
+        print(f"mempalace: hub unmine failed: {result}", file=sys.stderr)
+        sys.exit(1)
+    print_unmine_report(result)
+    return True

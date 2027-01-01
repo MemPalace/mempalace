@@ -212,14 +212,16 @@ Mine a directory into the palace — the MCP equivalent of `mempalace mine`. `mo
 
 ### `mempalace_delete_by_source`
 
-Bulk-delete every drawer mined from one `source_file` (exact match). Use this to clean up benchmark or test data that was accidentally mined into a user wing — for example ShareGPT dumps or `results_mempal_*.jsonl` eval files drowning out real memories in semantic search. Matching is pushed down to the storage backend via a `where` filter, so it is not subject to the SQLite variable limit no matter how many drawers share the source. Returns a dry-run match count and a small sample by default; pass `dry_run=false` to commit. Irreversible. A commit also removes the earlier revisions recorded for drawers from that source.
+Bulk-delete every drawer mined from one `source_file` (exact match). Use this to clean up benchmark or test data that was accidentally mined into a user wing — for example ShareGPT dumps or `results_mempal_*.jsonl` eval files drowning out real memories in semantic search. Matching is pushed down to the storage backend via a `where` filter, so it is not subject to the SQLite variable limit no matter how many drawers share the source. Returns a dry-run match count and a small sample by default; pass `dry_run=false` to commit. Irreversible. A full-source commit removes the matching drawers, closets, AAAK summaries and earlier revisions. A wing-scoped commit removes only the selected wing and its aliases, and keeps re-mine history.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `source_file` | string | **Yes** | Exact `source_file` metadata value to remove (e.g. the full path that was mined) |
+| `wing` | string | No | Limit deletion to this wing and its normal aliases |
+| `fallback_source_file` | string | No | Another exact stored value; used only if the first source has no scoped matches |
 | `dry_run` | boolean | No | Preview the match count without deleting; default `true`. Pass `false` to actually delete |
 
-**Returns (dry run):** `{ success, dry_run, source_file, match_count, sample, hint }`
+**Returns (dry run):** `{ success, dry_run, source_file, wing, match_count, closet_match_count, aaak_match_count, revision_match_count, by_class, sample, affected_wings, hint }`
 **Returns (commit):** `{ success, dry_run, source_file, deleted, closets_deleted, revisions_deleted, revisions_error? }`
 
 ---
