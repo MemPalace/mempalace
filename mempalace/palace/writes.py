@@ -6,6 +6,7 @@ if __name__ != "mempalace.palace":
 # Drawers per upsert: most of the embedding batch speedup without one huge
 # Chroma/SQLite request for a large file.
 DRAWER_UPSERT_BATCH_SIZE = 1000
+READER_YIELD_ROWS = 32
 
 
 class StaleDrawerPurgeFailed(RuntimeError):
@@ -159,6 +160,14 @@ def _stored_vectors(collection, ids: list) -> dict:
 
 def _upsert(collection, rows: list, embeddings=None) -> None:
     if not rows:
+        return
+    # Embedding happens inside upsert. Bound the time a queued Hub read
+    # waits without splitting vector reuse or slowing down standalone mines.
+    if embeddings is None and len(rows) > READER_YIELD_ROWS and mine_serves_readers():
+        for start in range(0, len(rows), READER_YIELD_ROWS):
+            mine_yield_readers_point()
+            _upsert(collection, rows[start : start + READER_YIELD_ROWS])
+        mine_yield_readers_point()
         return
     kwargs = {} if embeddings is None else {"embeddings": embeddings}
     collection.upsert(

@@ -698,3 +698,67 @@ def test_format_emptied_file_sentinel_replaces_drawers_under_the_file_lock(tmp_p
     format_miner._register_file(None, "/src/b.docx", "w", "agent", empty=False)
 
     assert calls == [(["/src/a.docx"], True), (["/src/a.docx"], False)]
+
+
+def test_interrupted_embedding_slice_leaves_file_retryable(tmp_path):
+    from mempalace.palace import READER_YIELD_ROWS, mine_yield_hook
+
+    convo = _Convo(tmp_path)
+    convo.write(range(READER_YIELD_ROWS + 3))
+    calls = 0
+
+    def interrupt():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("interrupted between embedding batches")
+
+    with mine_yield_hook(lambda: False, readers_fn=interrupt), pytest.raises(MineFileErrors):
+        convo.mine()
+    assert len(convo.rows()) == READER_YIELD_ROWS
+    assert _mined_at_current_state(convo) == (False, False)
+    convo.mine()
+    assert len(convo.rows()) == READER_YIELD_ROWS + 3
+    assert _mined_at_current_state(convo) == (True, True)
+
+
+def test_search_cache_reset_between_embedding_slices(tmp_path, monkeypatch):
+    from mempalace import mcp_server as mcp, palace
+    from mempalace.config import MempalaceConfig
+
+    convo = _Convo(tmp_path)
+    count = palace.READER_YIELD_ROWS * 2 + 3
+    convo.write(range(count))
+    monkeypatch.setattr(mcp, "_config", MempalaceConfig(palace_path=convo.palace))
+    reset = False
+
+    def search_retry():
+        nonlocal reset
+        if not reset and get_collection(convo.palace).count() == palace.READER_YIELD_ROWS:
+            mcp._force_chroma_cache_reset()
+            get_collection(convo.palace)
+            reset = True
+            return True
+        return False
+
+    with palace.mine_yield_hook(lambda: False, readers_fn=search_retry):
+        convo.mine()
+    assert reset
+    mcp._force_chroma_cache_reset()
+    assert _mined_at_current_state(convo) == (True, True)
+    assert len(convo.rows()) == count
+    collection = get_collection(convo.palace)
+    stored = collection.get(include=["embeddings"])
+    assert len(stored["embeddings"]) == count + 1
+    assert all(len(vector) for vector in stored["embeddings"])
+    # An approximate top-k query need not visit the entire index. Check
+    # each exchange against its own document filter after reopening.
+    found = set()
+    for i in range(count):
+        result = collection.query(
+            query_texts=[f"question {i}"],
+            where_document={"$contains": f"question {i} "},
+            n_results=1,
+        )
+        found.update(result["ids"][0])
+    assert len(found) == count

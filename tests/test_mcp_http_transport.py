@@ -476,6 +476,68 @@ class TestPalaceReadsDoNotStarveTheHub:
         assert search_at < names.index("m:file2:end"), "the read waited for the whole mine"
         assert names[search_at - 1].endswith(":end"), f"read ran inside a file: {names}"
 
+    def test_single_file_mine_serves_reader_between_embedding_batches(
+        self, http_server, tmp_path, monkeypatch
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from mempalace import convo_miner, palace
+
+        port, _ = http_server
+        source = tmp_path / "chat.txt"
+        size = palace.READER_YIELD_ROWS
+        source.write_text(
+            "\n\n".join(f"> question {i}\n" + "answer " * 60 for i in range(size + 3)),
+            encoding="utf-8",
+        )
+        path = str(tmp_path / "palace")
+        cls = type(palace.get_collection(path))
+        original = cls.upsert
+        first = threading.Event()
+        resume = threading.Event()
+        order = []
+
+        def upsert(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if not first.is_set():
+                first.set()
+                assert resume.wait(10)
+            return result
+
+        def mine(**kwargs):
+            convo_miner.mine_convos(str(source), path, wing="chats")
+            return {"success": True}
+
+        def read(**kwargs):
+            order.append("read")
+            return {"count": palace.get_collection(path).count()}
+
+        def write(**kwargs):
+            order.append("write")
+            return {"count": palace.get_collection(path).count()}
+
+        monkeypatch.setattr(cls, "upsert", upsert)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_mine"], "handler", mine)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_search"], "handler", read)
+        monkeypatch.setitem(mcp.TOOLS["mempalace_add_drawer"], "handler", write)
+        lock = mcp._HTTP_REQUEST_LOCK
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            mining = pool.submit(self._call, port, "mempalace_mine", {"source": str(source)}, 1, 30)
+            try:
+                assert first.wait(10)
+                reading = pool.submit(self._call, port, "mempalace_search", {"query": "q"}, 2)
+                writing = pool.submit(self._call, port, "mempalace_add_drawer", {"text": "x"}, 3)
+                deadline = time.monotonic() + 5
+                while not (lock._waiting_readers and lock._waiting_writers):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+            finally:
+                resume.set()
+            assert reading.result()["count"] == size
+            assert mining.result()["success"]
+            assert writing.result()["count"] == size + 4  # all turns and the registry
+            assert order == ["read", "write"]
+
     def test_reader_progress_inside_cpu_phase_does_not_admit_mutation(
         self, http_server, monkeypatch
     ):

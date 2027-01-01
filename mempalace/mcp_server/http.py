@@ -130,12 +130,13 @@ class _RWLock:
             return True
 
     def yield_to_waiting_readers(self) -> bool:
-        """Serve readers already queued during a CPU-only writer section.
+        """Serve readers already queued at a reader-only handoff.
 
         Unlike yield_write(), no other writer may enter during this handoff:
-        the source mine still owns its mutation transaction. Call only after
-        materializing the relevant backend snapshot, when the current stage
-        does not touch mutable backend handles.
+        the source mine still owns its mutation transaction. Yield only outside backend
+        calls. Between embedding batches, readers can see a partial file and
+        a search retry can reset the Chroma client cache. The mine retains
+        its collection across that reset. Completion is still written last.
         """
         with self._cond:
             if not self._writer or self._writer_ident != threading.get_ident():
