@@ -297,7 +297,7 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     The pre-scan that produces the file-count estimate is reused as the
     mine input so we never walk the corpus twice.
     """
-    from ..miner import mine, scan_project
+    from ..miner import mine, print_credential_files, scan_project
 
     project_dir = args.dir
     auto_mine = bool(getattr(args, "auto_mine", False))
@@ -305,9 +305,11 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     # Single corpus walk: this scan feeds BOTH the "what would be mined"
     # estimate the user sees in the prompt AND the file list mine() will
     # process. We pass the result into mine() via the `files` kwarg so it
-    # doesn't re-walk the tree.
+    # doesn't re-walk the tree. The credential files the scan leaves out are
+    # reported here because mine() cannot know them from a file list.
+    credential_files: list = []
     try:
-        scanned_files = scan_project(project_dir)
+        scanned_files = scan_project(project_dir, credential_files=credential_files)
         file_count = len(scanned_files)
         total_bytes = 0
         for fp in scanned_files:
@@ -328,9 +330,11 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     # Enter on a default-Y prompt with no size cue is a footgun.
     if isinstance(file_count, int):
         if size_str:
-            print(f"  ~{file_count} files (~{size_str}) would be mined into this palace.\n")
+            print(f"  ~{file_count} files (~{size_str}) would be mined into this palace.")
         else:
-            print(f"  ~{file_count} files would be mined into this palace.\n")
+            print(f"  ~{file_count} files would be mined into this palace.")
+        print_credential_files(credential_files, Path(project_dir).expanduser().resolve())
+        print()
 
     if not auto_mine:
         try:

@@ -687,7 +687,8 @@ def test_init_auto_mine_daemon_preserves_prescan(
     ):
         cli._maybe_run_mine_after_init(args, config)
 
-    scan.assert_called_once_with(str(project))
+    scan.assert_called_once()
+    assert scan.call_args.args == (str(project),)
     direct_mine.assert_not_called()
     submit.assert_called_once()
 

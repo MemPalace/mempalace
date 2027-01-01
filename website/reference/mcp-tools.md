@@ -193,7 +193,7 @@ Mine a directory into the palace — the MCP equivalent of `mempalace mine`. `mo
 | `limit` | integer | No | Max files to process (0 = all; default 0) |
 | `dry_run` | boolean | No | Report what would be filed without writing (default false) |
 | `extract` | string | No | Convos extraction strategy: `exchange` (default) or `general`; ignored by other modes |
-| `include_ignored` | array of strings | No | Project-relative paths to scan even if ignored, like CLI `--include-ignored`; `projects` mode only (default `[]`) |
+| `include_ignored` | array of strings | No | Project-relative paths to scan even if ignored, like CLI `--include-ignored`. Also mines a [credential file](/guide/mining#credential-files) when its own path is given; `projects` mode only (default `[]`) |
 | `include_subagents` | boolean | No | Also mine Claude Code subagent transcripts (`subagents/` dirs), like CLI `--include-subagents`; `convos` mode only, ignored by other modes (default false) |
 | `keep_wing` | boolean | No | Use `wing` only for conversation files not filed yet, like CLI `--keep-wing`: files already in another wing are updated there; `convos` mode only (default false) |
 
