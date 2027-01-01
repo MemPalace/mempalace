@@ -138,3 +138,31 @@ warmup because `sqlite_exact` caches its vector matrix after the first scan.
 Adopt a new algorithm only if held-out known-target regressions are explained
 or eliminated. Quality comes first; latency chooses among candidates on the
 quality Pareto frontier.
+
+## Experimental lexical expansion
+
+Add `--algorithms bm25,evidence,evidence_expand --candidate-depth 50` to
+both the pool and run commands above. Use the same cases and cutoffs for
+all three. These profiles run locally on SQLite without an embedding model.
+
+- `bm25` keeps the original lexical ranking.
+- `evidence` keeps the first hit as a seed. It takes up to six of the longest
+  new terms from the first 4,096 characters of that drawer and scores the
+  candidate pool with BM25 against those terms.
+- `evidence_expand` makes one additional lookup for those terms under the
+  original filters. New logical drawers can replace up to half the candidate
+  budget before the same scoring step. A second passage from the same file
+  remains eligible if it has a distinct logical drawer ID.
+
+The scoring budget is the larger of candidate depth and result limit. Sparse
+pools can use fewer passages. Compare `scored_passages` across the two
+experimental profiles to check actual usage across timed runs. A custom
+Python `evidence_scorer(query, cues, documents)` receives private text and
+must return one finite score per document, higher first. Use a trusted local
+scorer. Failed scoring restores the original ranking and increments
+`degraded_runs`. Neither counter includes warmups.
+
+For multi-drawer questions, compare `hit_rate@k` (any positive judgment)
+with `recall_all@k` (every known positive judgment). Both depend on pool
+coverage. This experiment measures retrieval, not answer accuracy. Long
+terms are a heuristic and may be poor cues for short names or CJK text.

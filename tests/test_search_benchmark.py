@@ -611,3 +611,213 @@ def test_windows_acl_verification_rejects_extra_explicit_principal(monkeypatch, 
 
     with pytest.raises(PermissionError, match="owner-only ACL"):
         search_benchmark._restrict_private_path(target, directory=False)
+
+
+class _EvidenceCollection:
+    def __init__(self, seed="launch codename heliotrope"):
+        self.seed = seed
+        self.calls = []
+
+    def lexical_search(self, **kwargs):
+        self.calls.append(kwargs)
+        rows = (
+            [("seed", self.seed), ("noise", "launch")]
+            if kwargs["query"] == "launch"
+            else [
+                ("seed", "duplicate chunk"),
+                ("old", "heliotrope", "2020-01-01"),
+                ("answer", "heliotrope destination Berlin"),
+            ]
+        )
+        result = _LexicalResult()
+        result.hits = []
+        for i, (parent, text, *date) in enumerate(rows):
+            meta = {
+                "parent_drawer_id": parent,
+                "source_file": "shared.json",
+                "filed_at": date[0] if date else "2026-01-02",
+            }
+            hit = _LexicalHit(f"chunk-{len(self.calls)}-{i}", meta, 10 - i)
+            hit.document = text
+            result.hits.append(hit)
+        return result
+
+
+def _evidence_case():
+    return BenchmarkCase(
+        "q",
+        "launch",
+        judgments={"seed": 3, "answer": 3},
+        filters={
+            "wing": "work",
+            "room": "plans",
+            "source_file": "shared.json",
+            "since": "2026-01-01",
+            "before": "2026-01-03",
+        },
+    )
+
+
+def test_evidence_expands_once_with_same_scope_and_distinct_logical_drawers():
+    collection = _EvidenceCollection()
+    source = LocalPalaceSearchSource("unused", collection=collection, current_search=lambda: None)
+    algorithms = build_search_algorithms(
+        source, names=["evidence", "evidence_expand"], candidate_depth=4
+    )
+    report = run_benchmark([_evidence_case()], algorithms, limit=2, ks=[2], warmups=0, repeats=1)
+    assert len(collection.calls) == 3
+    assert all(call["where"] == collection.calls[0]["where"] for call in collection.calls)
+    assert collection.calls[0]["where"]
+    assert sum("heliotrope" in call["query"] for call in collection.calls) == 1
+    control, expanded = (report["algorithms"][a.name] for a in algorithms)
+    assert control["quality"]["recall_all@2"] == 0
+    assert expanded["quality"]["recall_all@2"] == 1
+    assert expanded["rankings"]["q"] == ["seed", "answer"]
+    assert "heliotrope" not in json.dumps(report)
+    assert "shared.json" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("seed", ["launch", "launch x 12", None])
+def test_evidence_no_new_cues_skips_second_lookup(seed):
+    collection = _EvidenceCollection(seed)
+    source = LocalPalaceSearchSource("unused", collection=collection, current_search=lambda: None)
+    (algorithm,) = build_search_algorithms(source, names=["evidence_expand"])
+    assert len(algorithm.search(_evidence_case(), 2)) == 2
+    assert len(collection.calls) == 1
+
+
+def test_evidence_scorer_failure_reports_degradation_without_leaking_text():
+    def offline(query, cues, documents):
+        raise RuntimeError("private scorer input")
+
+    source = LocalPalaceSearchSource(
+        "unused", collection=_EvidenceCollection(), current_search=lambda: None
+    )
+    algorithms = build_search_algorithms(source, names=["evidence_expand"], evidence_scorer=offline)
+    report = run_benchmark([_evidence_case()], algorithms, limit=2, ks=[2], warmups=1, repeats=2)
+    result = report["algorithms"]["evidence_expand"]
+    assert result["rankings"]["q"] == ["seed", "noise"]
+    assert result["degraded_runs"] == 2
+    assert "private scorer input" not in json.dumps(report)
+
+
+def test_evidence_real_sqlite_scope_and_empty_seed(tmp_path):
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    backend = SQLiteExactBackend()
+    try:
+        collection = backend.get_or_create_collection(str(tmp_path), "drawers")
+        meta = dict(wing="work", room="plans", source_file="shared.json", filed_at="2026-01-02")
+        collection.add(
+            ids=["seed", "answer", "wrong-wing", "wrong-room", "wrong-source", "old"],
+            documents=["launch heliotrope", "heliotrope destination Berlin"] + ["heliotrope"] * 4,
+            metadatas=[
+                meta,
+                meta,
+                dict(meta, wing="other"),
+                dict(meta, room="other"),
+                dict(meta, source_file="elsewhere.json"),
+                dict(meta, filed_at="2025-12-31"),
+            ],
+            embeddings=[[1.0, 0.0]] * 6,
+        )
+        source = LocalPalaceSearchSource(
+            str(tmp_path), collection=collection, current_search=lambda: None
+        )
+        control, expanded = build_search_algorithms(source, names=["bm25", "evidence_expand"])
+        assert [h.drawer_id for h in control.search(_evidence_case(), 10)] == ["seed"]
+        assert [h.drawer_id for h in expanded.search(_evidence_case(), 10)] == ["seed", "answer"]
+        assert expanded.search(BenchmarkCase("empty", "unrelated"), 10) == []
+        assert expanded.scored_passages == 0
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("invalid", [[], [float("nan")] * 2, [float("inf")] * 2])
+def test_invalid_evidence_scores_fall_back_to_lexical_order(invalid):
+    source = LocalPalaceSearchSource(
+        "unused", collection=_EvidenceCollection(), current_search=lambda: None
+    )
+    (algorithm,) = build_search_algorithms(
+        source, names=["evidence"], evidence_scorer=lambda query, cues, docs: invalid
+    )
+    assert algorithm.search(_evidence_case(), 2) == source.lexical_ranking(_evidence_case(), 2)
+    assert algorithm.degraded
+
+
+def test_evidence_arms_share_bounded_scoring_budget():
+    calls = []
+
+    def score(query, cues, documents):
+        calls.append((query, cues, documents))
+        return [1.0] * len(documents)
+
+    source = LocalPalaceSearchSource(
+        "unused", collection=_EvidenceCollection(), current_search=lambda: None
+    )
+    algorithms = build_search_algorithms(
+        source, names=["evidence", "evidence_expand"], candidate_depth=2, evidence_scorer=score
+    )
+    for algorithm in algorithms:
+        assert len(algorithm.search(_evidence_case(), 2)) == 2
+    assert len(calls) == 2
+    assert calls[0][:2] == calls[1][:2]
+    assert [len(call[2]) for call in calls] == [2, 2]
+    assert calls[1][2] == ["launch codename heliotrope", "heliotrope destination Berlin"]
+
+
+def test_evidence_cli_read_only_comparison(tmp_path):
+    from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+    backend = SQLiteExactBackend()
+    palace = str(tmp_path / "palace")
+    try:
+        collection = backend.get_or_create_collection(palace, "mempalace_drawers")
+        collection.add(
+            ids=["seed", "answer"],
+            documents=["launch heliotrope", "heliotrope Berlin"],
+            embeddings=[[1.0, 0.0]] * 2,
+        )
+    finally:
+        backend.close()
+
+    dataset = tmp_path / "cases.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {"id": "q", "query": "launch", "judgments": {"seed": 3, "answer": 3}, "tags": ["dev"]}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "report.json"
+    assert (
+        search_benchmark.main(
+            [
+                "run",
+                "--palace",
+                palace,
+                "--collection",
+                "mempalace_drawers",
+                "--backend",
+                "sqlite_exact",
+                "--dataset",
+                str(dataset),
+                "--out",
+                str(output),
+                "--tag",
+                "dev",
+                "--algorithms",
+                "bm25,evidence,evidence_expand",
+                "--repeats",
+                "2",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["valid"]
+    profiles = report["algorithms"]
+    assert profiles["bm25"]["rankings"]["q"] == ["seed"]
+    assert profiles["evidence_expand"]["rankings"]["q"] == ["seed", "answer"]
+    assert profiles["evidence_expand"]["scored_passages"] == 4
+    assert "heliotrope" not in json.dumps(report)
