@@ -929,14 +929,16 @@ def delete_tunnel(tunnel_id: str, config=None):
     """Delete an explicit tunnel by ID. Returns ``{"deleted": <id>}``.
 
     A row with this id goes even if its endpoints are unusable. Every other
-    row stays, including rows the readers ignore.
+    row stays, including rows the readers ignore. An id no row carries
+    returns ``{"error": ...}``, so a mistyped id does not read as deleted.
     """
     config = config or MempalaceConfig()
     with mine_lock(_get_tunnel_file(config)):
         tunnels = _load_tunnels(config, for_write=True)
         remaining = [t for t in tunnels if not (isinstance(t, dict) and t.get("id") == tunnel_id)]
-        if len(remaining) != len(tunnels):
-            _save_tunnels(remaining, config)
+        if len(remaining) == len(tunnels):
+            return {"error": f"Tunnel not found: {tunnel_id}"}
+        _save_tunnels(remaining, config)
     return {"deleted": tunnel_id}
 
 

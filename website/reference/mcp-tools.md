@@ -466,7 +466,7 @@ Delete an explicit tunnel by its ID.
 |-----------|------|----------|-------------|
 | `tunnel_id` | string | **Yes** | Tunnel ID to delete |
 
-**Returns:** `{ success, tunnel_id }`
+**Returns:** `{ deleted }` with the tunnel's ID, or `{ error }` if no tunnel has that ID
 
 ---
 

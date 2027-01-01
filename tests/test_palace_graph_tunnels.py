@@ -138,6 +138,17 @@ class TestExplicitTunnels:
         assert palace_graph.delete_tunnel(tunnel["id"]) == {"deleted": tunnel["id"]}
         assert palace_graph.list_tunnels() == []
 
+    def test_delete_tunnel_reports_an_unknown_id(self, tmp_path, monkeypatch):
+        _use_tmp_tunnel_file(monkeypatch, tmp_path)
+
+        tunnel = palace_graph.create_tunnel("wing_code", "auth", "wing_people", "users")
+
+        assert palace_graph.delete_tunnel("absent") == {"error": "Tunnel not found: absent"}
+        assert [t["id"] for t in palace_graph.list_tunnels()] == [tunnel["id"]]
+
+        palace_graph.delete_tunnel(tunnel["id"])
+        assert "error" in palace_graph.delete_tunnel(tunnel["id"])
+
     def test_follow_tunnels_returns_direction_and_preview(self, tmp_path, monkeypatch):
         _use_tmp_tunnel_file(monkeypatch, tmp_path)
 
