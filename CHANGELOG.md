@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   untouched, and explicit `mempalace tunnels propose --yes` keeps working.
   (#2950)
 
+- **`mempalace init` defaults to the current directory.** The project directory was a required positional argument, so `mempalace init` exited with `the following arguments are required: dir`. Omitting it now uses `.`; `mempalace init <dir>` is unchanged. (#220)
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a
