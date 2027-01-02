@@ -14,7 +14,9 @@ reviewable list instead:
   through ``create_tunnel`` so they dedupe with everything else.
 * **prune** — remove tunnels the audit counts as artifacts: generic tokens,
   endpoints whose wing no longer exists, and duplicate spellings of one
-  link between the same two wings (the strongest survives).
+  link between the same two wings (the strongest survives). Palaces in one
+  folder share ``tunnels.json``, so a tunnel that names a wing of another
+  palace is kept and reported, not removed.
 """
 
 from __future__ import annotations
@@ -374,14 +376,40 @@ def apply_proposal(plan: dict, config: Optional[MempalaceConfig] = None) -> int:
     return created
 
 
-def prune_tunnels(tunnels: list, existing_wings: Iterable[str]) -> tuple[list, dict]:
+def _sibling_claim(missing: set, sibling_wings: dict) -> Optional[str]:
+    """Why another palace may own a tunnel whose ``missing`` wings are not here."""
+    for name, wings in sibling_wings.items():
+        for wing in sorted(missing & (wings or set())):
+            return f"wing {wing!r} is in palace {name!r}"
+    for name, wings in sibling_wings.items():
+        if wings is None:
+            return f"may belong to palace {name!r}, whose wings cannot be listed"
+    return None
+
+
+def prune_tunnels(
+    tunnels: list,
+    existing_wings: Iterable[str],
+    sibling_wings: Optional[dict[str, Optional[set[str]]]] = None,
+) -> tuple[list, dict]:
     """``(kept, report)`` — drop generic, dangling and duplicate-spelling tunnels.
 
     Wings compare through ``normalize_wing_name`` on both sides, the same
     way ``follow_tunnels`` resolves them, so a tunnel that still resolves
     is never counted as dangling.
+
+    ``sibling_wings`` maps the name of each other palace that shares this
+    tunnel file to its wings, or to ``None`` when they cannot be listed.
+    Records do not say which palace wrote them, so a tunnel with a wing that
+    is missing here is removed only when no sibling has that wing. The others
+    stay, as ``(tunnel, reason)`` pairs in ``report["kept_shared"]``.
     """
     wings = {_norm_wing(str(w)) for w in existing_wings}
+    siblings = {
+        name: None if names is None else {_norm_wing(str(w)) for w in names}
+        for name, names in (sibling_wings or {}).items()
+    }
+    kept_shared: list = []
     generic = dangling = duplicates = 0
     kept: list = []
     seen = connection_index(tunnels, seed=False)
@@ -390,6 +418,12 @@ def prune_tunnels(tunnels: list, existing_wings: Iterable[str]) -> tuple[list, d
         key=lambda t: -int(t.get("access_count") or 0),
     ):
         source, target = t.get("source") or {}, t.get("target") or {}
+        missing = {_norm_wing(str(end.get("wing") or "")) for end in (source, target)} - wings
+        claim = _sibling_claim(missing, siblings) if missing else None
+        if claim:
+            kept.append(t)
+            kept_shared.append((t, claim))
+            continue
         bad = False
         for end in (source, target):
             room = str(end.get("room") or "")
@@ -417,5 +451,6 @@ def prune_tunnels(tunnels: list, existing_wings: Iterable[str]) -> tuple[list, d
         "dangling": dangling,
         "duplicates": duplicates,
         "removed": len(tunnels) - len(kept),
+        "kept_shared": kept_shared,
     }
     return kept, report
