@@ -39,6 +39,8 @@ from pathlib import Path
 
 import pytest
 
+from mempalace import paths
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "hooks" / "cursor"
 SAVE_HOOK = HOOKS_DIR / "mempal_save_hook_cursor.sh"
@@ -158,6 +160,13 @@ def _state_dir(home: Path) -> Path:
     return home / ".mempalace" / "hook_state"
 
 
+def _write_auto_save_false(config_dir: Path, encoding: str = "utf-8") -> None:
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.json").write_text(
+        json.dumps({"hooks": {"auto_save": False}}), encoding=encoding
+    )
+
+
 def _log_text(home: Path) -> str:
     log = _state_dir(home) / "cursor_hook.log"
     return log.read_text() if log.exists() else ""
@@ -262,6 +271,124 @@ class TestKillSwitches:
         assert json.loads(out) == {}, (
             f"config.json hooks.auto_save=false must short-circuit; got {out!r}"
         )
+
+    @pytest.mark.parametrize(
+        "env, config_dir",
+        [
+            ({}, ".config/mempalace"),
+            ({"XDG_CONFIG_HOME": "{home}/xdg"}, "xdg/mempalace"),
+            ({"XDG_CONFIG_HOME": "~/xdg"}, "xdg/mempalace"),
+            ({"XDG_CONFIG_HOME": "relative"}, ".config/mempalace"),
+            ({"MEMPALACE_CONFIG_DIR": "~/own"}, "own"),
+        ],
+    )
+    def test_auto_save_false_is_read_from_the_active_config(self, env, config_dir, tmp_path):
+        """The wake hook always answers with context unless it is switched off."""
+        env = {k: v.format(home=tmp_path) for k, v in env.items()}
+        out, _ = _run_hook(WAKE_HOOK, _session_start_payload(), tmp_path, extra_env=env)
+        assert "additional_context" in out, "control: the hook must be on without a config"
+        _write_auto_save_false(tmp_path / config_dir)
+        out, _ = _run_hook(WAKE_HOOK, _session_start_payload(), tmp_path, extra_env=env)
+        assert json.loads(out) == {}
+
+    def test_xdg_setting_survives_a_palace_in_the_legacy_location(self, tmp_path):
+        """A first write to ``~/.mempalace/palace`` must not switch the hooks back on (#3227)."""
+        _write_auto_save_false(tmp_path / ".config" / "mempalace")
+        palace = tmp_path / ".mempalace" / "palace"
+        palace.mkdir(parents=True)
+        (palace / "chroma.sqlite3").write_bytes(b"")
+        out, _ = _run_hook(WAKE_HOOK, _session_start_payload(), tmp_path)
+        assert json.loads(out) == {}
+
+    def test_config_saved_with_a_byte_order_mark_is_honoured(self, tmp_path):
+        """``mempalace.config`` accepts the mark Windows editors add, so the hooks do too."""
+        _write_auto_save_false(tmp_path / ".mempalace", encoding="utf-8-sig")
+        out, _ = _run_hook(WAKE_HOOK, _session_start_payload(), tmp_path)
+        assert json.loads(out) == {}
+
+    @pytest.mark.parametrize("override", ["", "  ", "~/own"])
+    @pytest.mark.parametrize("xdg", ["", "~/xdg", "relative"])
+    @pytest.mark.parametrize("marker", [None, "config.json", "people_map.json"])
+    def test_config_path_matches_python(self, override, xdg, marker, tmp_path, monkeypatch):
+        """The shell lookup names the file ``mempalace.paths.config_dir`` leads to."""
+        if marker:
+            (tmp_path / ".mempalace").mkdir()
+            (tmp_path / ".mempalace" / marker).write_text("{}")
+        env = {"MEMPALACE_CONFIG_DIR": override, "XDG_CONFIG_HOME": xdg}
+        for name, value in {**env, "HOME": str(tmp_path)}.items():
+            monkeypatch.setenv(name, value)
+        out = _run_common_snippet("mempal_config_file", tmp_path, extra_env=env)
+        assert out == str(paths.config_dir() / "config.json")
+
+
+# ── interpreter resolution ──────────────────────────────────────────
+
+
+class TestPythonResolution:
+    """On Windows the only ``python3`` is often the Microsoft Store placeholder."""
+
+    @staticmethod
+    def _interpreter(directory: Path, name: str, body: str) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    def _store_placeholder(self, tmp_path: Path, name: str = "python3") -> Path:
+        ran = shlex.quote(str(tmp_path / "placeholder-ran"))
+        return self._interpreter(
+            tmp_path / "Microsoft" / "WindowsApps", name, f": > {ran}\nexit 49"
+        )
+
+    def _resolve(self, tmp_path: Path, *dirs: Path) -> str:
+        search = shlex.quote(os.pathsep.join(str(d) for d in dirs))
+        return _run_common_snippet(
+            f"PATH={search}; mempal_resolve_python", tmp_path, extra_env={"MEMPAL_PYTHON": ""}
+        )
+
+    def test_save_hook_counts_a_turn_behind_the_store_placeholder(self, tmp_path):
+        stub = self._store_placeholder(tmp_path)
+        real = self._interpreter(
+            tmp_path / "bin", "python", f'exec {shlex.quote(sys.executable)} "$@"'
+        )
+        _run_hook(
+            SAVE_HOOK,
+            _stop_payload(),
+            tmp_path,
+            extra_env={"MEMPAL_PYTHON": ""},
+            path_prefix=[stub.parent, real.parent],
+        )
+        assert (_state_dir(tmp_path) / "cursor_conv-1.count").read_text() == "1"
+
+    @pytest.mark.parametrize("name", ["python3", "python", "py"])
+    def test_real_interpreter_wins_over_the_store_placeholder(self, name, tmp_path):
+        stub = self._store_placeholder(tmp_path)
+        self._store_placeholder(tmp_path, "python")
+        real = self._interpreter(tmp_path / "bin", name, "exit 0")
+        assert self._resolve(tmp_path, stub.parent, real.parent) == str(real)
+        # Starting the placeholder costs more than starting Python itself.
+        assert not (tmp_path / "placeholder-ran").exists()
+
+    def test_interpreter_that_does_not_run_is_passed_over(self, tmp_path):
+        stub = self._store_placeholder(tmp_path)
+        self._interpreter(tmp_path / "bin", "python", "exit 1")
+        launcher = self._interpreter(tmp_path / "bin", "py", "exit 0")
+        assert self._resolve(tmp_path, stub.parent, launcher.parent) == str(launcher)
+
+    def test_python_installed_from_the_store_is_still_used(self, tmp_path):
+        """Store Python lives in the same folder; with no other Python it is the one to use."""
+        store = self._store_placeholder(tmp_path)
+        assert self._resolve(tmp_path, store.parent) == str(store)
+
+    def test_python3_on_path_is_taken_without_starting_it(self, tmp_path):
+        ran = tmp_path / "ran"
+        python3 = self._interpreter(tmp_path / "bin", "python3", f": > {shlex.quote(str(ran))}")
+        assert self._resolve(tmp_path, python3.parent) == str(python3)
+        assert not ran.exists()
+
+    def test_nothing_on_path_falls_back_to_the_bare_name(self, tmp_path):
+        assert self._resolve(tmp_path, tmp_path / "empty") == "python3"
 
 
 # ── malformed stdin ─────────────────────────────────────────────────

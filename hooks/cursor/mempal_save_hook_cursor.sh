@@ -70,7 +70,7 @@
 #
 #   MEMPAL_DISABLE_HOOK=1          — Cursor-prompt addition
 #   MEMPALACE_HOOKS_AUTO_SAVE=false — matches the Claude Code hooks
-#   ~/.mempalace/config.json "hooks.auto_save": false
+#   "hooks": {"auto_save": false} in config.json
 #
 # Any one of these short-circuits the hook to `{}` and exits 0.
 

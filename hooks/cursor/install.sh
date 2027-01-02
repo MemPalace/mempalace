@@ -122,14 +122,15 @@ case "$INSTALL_DIR" in
     *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
 esac
 
-# Resolve the Python interpreter the same way the hooks themselves do
-# so a user with a non-default Python is consistent across install +
-# runtime.
-if [ -n "${MEMPAL_PYTHON:-}" ] && [ -x "$MEMPAL_PYTHON" ]; then
-    PYTHON_BIN="$MEMPAL_PYTHON"
-else
-    PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
-fi
+# Resolve the Python interpreter with the hooks' own resolver so a user
+# with a non-default Python is consistent across install + runtime.
+# common.sh creates its state directory when sourced; pointing it at one
+# that exists keeps --dry-run from writing anything.
+PYTHON_BIN="$(
+    MEMPAL_STATE_DIR="$SOURCE_DIR"
+    . "$SOURCE_DIR/lib/common.sh"
+    command -v "$MEMPAL_PYTHON_BIN" || true
+)"
 if [ -z "$PYTHON_BIN" ]; then
     printf 'install.sh: python3 not found on PATH; cannot proceed.\n' >&2
     printf 'Set $MEMPAL_PYTHON to an interpreter path or install python3.\n' >&2
