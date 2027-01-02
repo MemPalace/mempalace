@@ -491,7 +491,6 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
-
 def _wing_exists(col, wing: str) -> bool:
     """Return True when the palace already stores at least one drawer in wing."""
     try:
@@ -580,7 +579,12 @@ def tool_add_drawer(
     try:
         existing = col.get(ids=idempotency_probe_ids, include=[])
         if _get_result_ids(existing):
-            outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
+            outcome = {
+                "success": True,
+                "reason": "already_exists",
+                "drawer_id": drawer_id,
+                "created_wing": False,
+            }
             _wal_result("add_drawer", outcome)
             return outcome
     except Exception as e:
