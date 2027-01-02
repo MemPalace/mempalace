@@ -162,7 +162,39 @@ mempalace --palace ~/other-palace export ./out
 
 | Option | Description |
 |--------|-------------|
-| `<output_dir>` | **Required.** Directory to write the markdown tree into |
+| `<output_dir>` | Directory to write the markdown tree into |
+
+### Sharing chosen wings
+
+With `--wing`, or with `MEMPALACE_EXPORT_WINGS` set and no `<output_dir>`, the
+command writes only those wings as JSONL: one line per drawer with its id,
+verbatim content and metadata. Lines are sorted by drawer id, so the file can
+live in Git and a new drawer shows up as one added line.
+
+```bash
+mempalace export --wing my_app --output shared/my_app.jsonl
+MEMPALACE_EXPORT_WINGS=my_app,docs mempalace export --output shared/team.jsonl
+mempalace export --wing my_app | age -r <recipient> > my_app.jsonl.age
+```
+
+| Option | Description |
+|--------|-------------|
+| `--wing` | Wing to export, by its exact stored name. Repeat for more. Replaces `MEMPALACE_EXPORT_WINGS` |
+| `--output` | File to write. Without it the JSONL goes to stdout and the summary to stderr |
+
+Without a named wing the command refuses to run. Two optional files in the
+config directory (`~/.mempalace` by default) control what may leave, one rule
+per line, with `#` for comments:
+
+- `export_blocklist`: wings that are never exported, in any spelling, even when
+  `--wing` names them.
+- `redact_patterns`: regular expressions. Every match in a drawer's id, content
+  or metadata is replaced with `[REDACTED]`.
+
+Home directory user names, email addresses, private keys, passwords in URLs, and
+common API key and token formats are always redacted. Pattern matching can't
+recognize every secret, so read an export before you share it. If either file
+exists but can't be read, or a pattern is invalid, nothing is exported.
 
 ## `mempalace repair`
 

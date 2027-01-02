@@ -346,6 +346,7 @@ python -m mempalace.mcp_server --palace /custom/palace
 | `MEMPALACE_HYBRID_VECTOR_WEIGHT` | Override `hybrid_rank_vector_weight` (default `0.6`; used only by `weighted_linear`) |
 | `MEMPALACE_HYBRID_BM25_WEIGHT` | Override `hybrid_rank_bm25_weight` (default `0.4`; used only by `weighted_linear`) |
 | `MEMPALACE_ENTITY_TUNNELS` | Override `entity_tunnels` (`0`/`false` stops the miner deriving new entity tunnels; default on) |
+| `MEMPALACE_EXPORT_WINGS` | Comma-separated wings `mempalace export` shares as JSONL when no `--wing` is given. See [`mempalace export`](/reference/cli#sharing-chosen-wings) |
 | `MEMPALACE_BACKEND` | Select the storage backend (default `chroma`) — see [Storage backends](#storage-backends) for each backend's connection variables |
 | `MEMPALACE_MCP_WRITER_WAIT_SECONDS` | Seconds a writable HTTP server waits at startup for another process to release the palace writer lease before exiting with status `2` (default `120`; `0` refuses immediately). See [Remote server](/guide/remote-server#operating-notes) |
 | `MEMPALACE_MCP_IDLE_HOURS` | Hours with no MCP request before the server exits by itself (default `8`; `0` disables). See [Remote server](/guide/remote-server#operating-notes) |
