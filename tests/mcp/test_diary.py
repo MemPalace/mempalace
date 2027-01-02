@@ -441,3 +441,44 @@ class TestDiaryTools:
 
 
 # ── Cache Invalidation (inode/mtime) ──────────────────────────────────
+
+
+def test_rooms_apply_from_all_keeps_the_diary_readable(monkeypatch, config, palace_path, kg):
+    """``rooms apply --from all`` must not file diary entries into topic rooms:
+    ``tool_diary_read`` finds them by their room, so the diary came back empty."""
+    from argparse import Namespace
+
+    import mempalace.cli as cli
+    from mempalace.config import MempalaceConfig
+    from mempalace.mcp_server import tool_add_drawer, tool_diary_read, tool_diary_write
+    from mempalace.rooms import RoomSet, RoomSpec, save_room_set
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    _client, _col = _get_collection(palace_path, create=True)
+    del _client, _col
+
+    for entry in ("Fixed the login bug.", "Cut the release. " * 200):
+        assert tool_diary_write("ada", entry, wing="proj")["success"] is True
+    assert tool_add_drawer("proj", "decisions", "We release every Tuesday.")["success"] is True
+    before = tool_diary_read("ada", last_n=100)
+    assert before["total"] > 2, "the long entry must be stored in chunks"
+
+    save_room_set(
+        MempalaceConfig(palace_path=palace_path),
+        RoomSet(wing="proj", rooms=[RoomSpec("releases", "Release work")]),
+    )
+    cli.cmd_rooms(
+        Namespace(
+            rooms_action="apply",
+            palace=palace_path,
+            wing="proj",
+            threshold=0.0,
+            from_rooms="all",
+            yes=True,
+        )
+    )
+
+    assert tool_diary_read("ada", last_n=100) == before
+    _client, col = _get_collection(palace_path)
+    del _client
+    assert len(col.get(where={"room": "releases"})["ids"]) == 1  # the decision did move

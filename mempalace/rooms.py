@@ -52,6 +52,7 @@ DEFAULT_THRESHOLD = 0.30
 # drawers sitting in these by default: a drawer someone filed into
 # ``decisions`` or ``diary`` was placed on purpose and stays put.
 GENERIC_ROOMS = frozenset({"general", "technical", "architecture", "planning", "problems"})
+DIARY_ROOM = "diary"
 _PAGE_SIZE = 2000
 _UPDATE_BATCH = 500
 _SAMPLE_CHARS = 700
@@ -485,6 +486,15 @@ class EmbeddingRoomDecider:
 # ── plan + apply ─────────────────────────────────────────────────────────────
 
 
+def _is_agent_diary(meta: dict) -> bool:
+    """Whether ``mempalace_diary_read`` finds this row, which it does by room and agent.
+
+    A drawer filed into a room named ``diary`` any other way has no ``agent``
+    and is found by search like the rest, so it may move.
+    """
+    return meta.get("room") == DIARY_ROOM and bool(meta.get("agent"))
+
+
 @dataclass
 class RoomPlan:
     wing: str
@@ -502,6 +512,8 @@ class RoomPlan:
     per_room: dict[str, int]
     examples: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
     # per new room: (drawer_id, confidence) of the first few moves, for eyeballing
+    diary_kept: int = 0  # agent diary drawers left alone (also counted in ``kept``)
+    diary_moved: int = 0  # agent diary drawers in ``changes``: ``diary`` was named in the scope
 
     def example_excerpts(self, col, per_room: int = 3, chars: int = 160) -> dict[str, list[str]]:
         """Fetch short excerpts for :attr:`examples` so a dry run can be judged."""
@@ -526,6 +538,8 @@ class RoomPlan:
             "below_threshold": self.below_threshold,
             "no_embedding": self.no_embedding,
             "per_room": self.per_room,
+            "diary_kept": self.diary_kept,
+            "diary_moved": self.diary_moved,
         }
 
 
@@ -541,17 +555,20 @@ def plan_rooms(
 
     Only drawers whose current room is in ``from_rooms`` are candidates to
     move; the rest are counted under their current room as ``kept``. Pass
-    ``from_rooms=None`` to reclassify every drawer in the wing.
+    ``from_rooms=None`` to reclassify every drawer in the wing except agent
+    diary entries: ``mempalace_diary_read`` finds those by their room, so a
+    moved entry is gone from the diary. They move only when ``from_rooms``
+    names ``diary``.
     """
     changes: list[tuple[str, str, str]] = []
     source_moves: dict[tuple[str, str], Counter] = {}
     per_room: dict[str, int] = {}
     examples: dict[str, list[tuple[str, float]]] = {}
-    total = kept = below = missing = 0
+    total = kept = below = missing = diary_kept = diary_moved = 0
     batch: list[dict] = []
 
     def flush():
-        nonlocal total, kept, below, missing
+        nonlocal total, kept, below, missing, diary_kept, diary_moved
         if not batch:
             return
 
@@ -564,8 +581,11 @@ def plan_rooms(
             total += 1
             old = str(row["metadata"].get("room") or "")
             source = str(row["metadata"].get("source_file") or "")
-            if from_rooms is not None and old not in from_rooms:
+            in_diary = _is_agent_diary(row["metadata"])
+            movable = not in_diary if from_rooms is None else old in from_rooms
+            if not movable:
                 kept += 1
+                diary_kept += in_diary
                 per_room[old] = per_room.get(old, 0) + 1
                 stayed(source, old)
                 continue
@@ -585,6 +605,7 @@ def plan_rooms(
                 stayed(source, old)
             else:
                 changes.append((row["id"], old, room))
+                diary_moved += in_diary
                 if source:
                     source_moves.setdefault((source, old), Counter())[room] += 1
                 bucket = examples.setdefault(room, [])
@@ -609,6 +630,8 @@ def plan_rooms(
         missing,
         dict(sorted(per_room.items())),
         examples,
+        diary_kept,
+        diary_moved,
     )
 
 

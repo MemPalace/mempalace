@@ -300,6 +300,47 @@ def test_plan_rooms_moves_kept_threshold_and_missing():
     assert col.updates == []  # planning writes nothing
 
 
+def _rows_with_diary():
+    diary = {"wing": "w", "room": "diary", "agent": "ada", "type": "diary_entry"}
+    return _rows() + [
+        {"id": "d1", "meta": dict(diary), "doc": "cut the release", "emb": [1.0, 0.0]},
+        {"id": "d2", "meta": dict(diary), "doc": "fix the bug", "emb": [0.0, 1.0]},
+        {
+            # Filed by hand into a room of that name: no agent, so not in any diary.
+            "id": "h1",
+            "meta": {"wing": "w", "room": "diary"},
+            "doc": "release checklist",
+            "emb": [1.0, 0.0],
+        },
+    ]
+
+
+def test_plan_rooms_over_every_room_leaves_agent_diary_entries():
+    col = FakeCollection(_rows_with_diary())
+    decider = EmbeddingRoomDecider(_room_set(), FakeEmbed())
+    plan = plan_rooms(col, "w", decider, threshold=0.75, from_rooms=None)
+    assert sorted(plan.changes) == [
+        ("h1", "diary", "releases"),
+        ("r1", "technical", "releases"),
+        ("r3", "technical", "bug-fixes"),
+    ]
+    assert plan.per_room["diary"] == 2
+    assert (plan.total, plan.kept) == (8, 3)
+    assert (plan.diary_kept, plan.diary_moved) == (2, 0)
+
+
+def test_plan_rooms_moves_agent_diary_entries_only_when_diary_is_named():
+    col = FakeCollection(_rows_with_diary())
+    decider = EmbeddingRoomDecider(_room_set(), FakeEmbed())
+    plan = plan_rooms(col, "w", decider, threshold=0.75, from_rooms=frozenset({"diary"}))
+    assert sorted(plan.changes) == [
+        ("d1", "diary", "releases"),
+        ("d2", "diary", "bug-fixes"),
+        ("h1", "diary", "releases"),
+    ]
+    assert (plan.diary_kept, plan.diary_moved) == (0, 2)
+
+
 def test_plan_examples_and_excerpts():
     col = FakeCollection(_rows())
     plan = plan_rooms(
@@ -385,6 +426,41 @@ def test_cmd_rooms_apply_dry_run_then_yes(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Moved 2 drawers" in out
     assert col.rows["r1"]["meta"]["room"] == "releases"
+
+
+@pytest.mark.parametrize("yes", [False, True])
+@pytest.mark.parametrize(
+    "scope, said, unsaid",
+    [
+        ("all", "Left 2 agent diary drawers in room 'diary'", "WARNING"),
+        ("diary", "WARNING: 2 of the drawers to move are agent diary entries", "Left "),
+        (None, "general", "agent diary"),
+    ],
+)
+def test_cmd_rooms_apply_reports_the_diary(tmp_path, monkeypatch, capsys, scope, said, unsaid, yes):
+    import contextlib
+
+    import mempalace.cli as cli
+
+    save_room_set(MempalaceConfig(palace_path=str(tmp_path)), _room_set())
+    col = FakeCollection(_rows_with_diary())
+    monkeypatch.setattr("mempalace.palace.get_collection", lambda *a, **k: col)
+    monkeypatch.setattr("mempalace.palace.get_closets_collection", lambda *a, **k: None)
+    monkeypatch.setattr("mempalace.embedding.get_embedding_function", lambda: FakeEmbed())
+    monkeypatch.setattr("mempalace.palace.mine_palace_lock", lambda p: contextlib.nullcontext())
+    cli.cmd_rooms(
+        Namespace(
+            rooms_action="apply",
+            palace=str(tmp_path),
+            wing="w",
+            threshold=0.75,
+            from_rooms=scope,
+            yes=yes,
+        )
+    )
+    out = capsys.readouterr().out
+    assert said in out
+    assert unsaid not in out
 
 
 def test_cmd_rooms_apply_without_room_set_exits_1(tmp_path, capsys):
