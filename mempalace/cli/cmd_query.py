@@ -180,10 +180,35 @@ def cmd_hallways(args):
 
 
 def cmd_export(args):
-    from ..exporter import export_palace
+    config = MempalaceConfig()
+    palace_path = os.path.expanduser(args.palace) if args.palace else config.palace_path
+    wings = getattr(args, "wing", None) or []
+    output = getattr(args, "output", None)
+    if args.output_dir is not None:
+        if wings or output:
+            print(
+                "  <output_dir> writes the whole palace as markdown. For a JSONL export of "
+                "chosen wings, use --wing with --output instead.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        from ..exporter import export_palace
 
-    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
-    export_palace(palace_path, os.path.expanduser(args.output_dir))
+        export_palace(palace_path, os.path.expanduser(args.output_dir))
+        return
+
+    from ..wing_export import WingExportError, export_wings
+
+    try:
+        export_wings(
+            palace_path,
+            wings or config.export_wings,
+            output=os.path.expanduser(output) if output else None,
+            config_dir=config.config_dir,
+        )
+    except WingExportError as exc:
+        print(f"  Export refused: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_status(args):
