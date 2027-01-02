@@ -33,7 +33,7 @@ mempalace init .                     # initialize from the current directory
 |---------|------------------------------------------------------------------------------|
 | `<dir>` | **Required.** Project directory to scan. Pass `.` for the current directory. |
 | `--yes` | Auto-accept all detected entities                                            |
-| `--embedding-model` | Record the embedding model in `config.json`: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
+| `--embedding-model` | Record the embedding model in `config.json`, which applies to every palace: `embeddinggemma` (multilingual, ~300 MB download), `minilm` (English-only, ~30 MB), `embeddinggemma2` or `openai-compat` |
 
 What it does:
 
@@ -41,6 +41,7 @@ What it does:
 2. Detects rooms from `<dir>`'s folder structure
 3. Saves detected entities to `<dir>/entities.json`
 4. Ensures the global `~/.mempalace/` config directory exists
+5. If no embedding model was chosen and neither this palace nor your usual one has a store yet, says that the default model is English-only
 
 Running `mempalace init` with no argument will exit with
 `error: the following arguments are required: dir`.

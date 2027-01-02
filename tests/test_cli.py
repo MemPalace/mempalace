@@ -549,6 +549,90 @@ def test_cmd_init_does_not_freeze_the_environment_palace(tmp_path, monkeypatch):
     assert saved == {}
 
 
+@pytest.fixture
+def no_model_in_env(monkeypatch):
+    monkeypatch.delenv("MEMPALACE_EMBEDDING_MODEL", raising=False)
+
+
+def test_cmd_init_says_the_default_model_is_english_only(
+    tmp_path, monkeypatch, capsys, no_model_in_env
+):
+    saved = _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "palace"))
+    out = capsys.readouterr().out
+    assert out.count("--embedding-model embeddinggemma") == 1
+    assert "English" in out
+    assert "answer n below" in out
+    assert "applies to\n  every palace" in out
+    # The notice informs; it does not choose for the user.
+    assert "embedding_model" not in saved
+
+
+@pytest.mark.parametrize("model", ["embeddinggemma", "minilm"])
+def test_cmd_init_language_notice_is_silent_once_a_model_was_chosen(
+    tmp_path, monkeypatch, capsys, no_model_in_env, model
+):
+    palace = str(tmp_path / "palace")
+    _run_init_into(tmp_path, monkeypatch, palace=palace, embedding_model=model)
+    _run_init_into(tmp_path, monkeypatch, palace=palace)
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+def test_cmd_init_language_notice_respects_a_model_from_the_environment(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "minilm")
+    _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "palace"))
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("artifact", ["chroma.sqlite3", "sqlite_exact.sqlite3"])
+def test_cmd_init_language_notice_is_silent_for_a_palace_with_a_store(
+    tmp_path, monkeypatch, capsys, no_model_in_env, artifact
+):
+    """After the first mine the model can only change by re-embedding."""
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    conn = sqlite3.connect(palace / artifact)
+    conn.execute("CREATE TABLE t (x)")
+    conn.commit()
+    conn.close()
+    _run_init_into(tmp_path, monkeypatch, palace=str(palace))
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("where", ["default", "recorded", "environment"])
+def test_cmd_init_language_notice_is_silent_when_another_palace_has_a_store(
+    tmp_path, monkeypatch, capsys, no_model_in_env, where
+):
+    """config.json holds one model for every palace, so advising a change for an
+    empty ``--palace`` would make the palace already in use unreadable."""
+    config_dir = tmp_path / ".mempalace"
+    used = config_dir / "palace" if where == "default" else tmp_path / "used"
+    used.mkdir(parents=True)
+    with closing(sqlite3.connect(used / "chroma.sqlite3")) as conn:
+        conn.execute("CREATE TABLE t (x)")
+        conn.commit()
+    if where == "recorded":
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(
+            json.dumps({"palace_path": str(used)}), encoding="utf-8"
+        )
+    env = {"MEMPALACE_PALACE": str(used)} if where == "environment" else {}
+    # The short alias: _run_init_into clears MEMPALACE_PALACE_PATH itself.
+    with patch.dict("os.environ", env):
+        _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "empty"))
+    assert "--embedding-model" not in capsys.readouterr().out
+
+
+def test_cmd_init_language_notice_with_auto_mine_mentions_no_question(
+    tmp_path, monkeypatch, capsys, no_model_in_env
+):
+    _run_init_into(tmp_path, monkeypatch, palace=str(tmp_path / "palace"), auto_mine=True)
+    out = capsys.readouterr().out
+    assert "--embedding-model embeddinggemma" in out
+    assert "answer n" not in out
+
+
 def test_cmd_init_keeps_an_aaak_entities_json(tmp_path, monkeypatch, capsys):
     """``entities.json`` is also the AAAK entity-code file ``compress`` reads;
     init must not overwrite the user's codes with its detection record."""

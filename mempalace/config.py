@@ -756,6 +756,16 @@ class MempalaceConfig:
         """
         if self._palace_path_override is not None:
             return self._palace_path_override
+        env_palace = self._env_palace_path()
+        if env_palace:
+            return env_palace
+        return os.path.expanduser(
+            self._file_config.get("palace_path", str(self._config_dir / "palace"))
+        )
+
+    @staticmethod
+    def _env_palace_path():
+        """The palace the environment names, or ``None``."""
         # Precedence: MEMPALACE_PALACE_PATH (documented, primary) >
         # MEMPALACE_PALACE (short alias) > MEMPAL_PALACE_PATH (legacy).
         env_val = (
@@ -763,14 +773,24 @@ class MempalaceConfig:
             or os.environ.get("MEMPALACE_PALACE")
             or os.environ.get("MEMPAL_PALACE_PATH")
         )
-        if env_val:
-            # Normalize: expand ~ and collapse .. to match the CLI --palace
-            # code path (mcp_server.py:62) and prevent surprise redirection
-            # when the env var contains unresolved components.
-            return os.path.abspath(os.path.expanduser(env_val))
-        return os.path.expanduser(
-            self._file_config.get("palace_path", str(self._config_dir / "palace"))
-        )
+        if not env_val:
+            return None
+        # Normalize: expand ~ and collapse .. to match the CLI --palace
+        # code path (mcp_server.py:62) and prevent surprise redirection
+        # when the env var contains unresolved components.
+        return os.path.abspath(os.path.expanduser(env_val))
+
+    def known_palace_paths(self) -> list:
+        """The palaces named by the environment, by config.json and by default.
+
+        ``palace_path`` is only the first of these. The settings in config.json
+        apply to all of them, and to palaces only ever opened with ``--palace``,
+        which nothing records.
+        """
+        default = str(self._config_dir / "palace")
+        recorded = os.path.expanduser(str(self._file_config.get("palace_path") or default))
+        env_palace = self._env_palace_path()
+        return ([env_palace] if env_palace else []) + [recorded, default]
 
     @property
     def tunnel_file(self):
@@ -1230,6 +1250,13 @@ class MempalaceConfig:
             return env_val.strip().lower()
         value = self._file_config.get("embedding_model", "minilm")
         return None if value is None else str(value).strip().lower()
+
+    @property
+    def embedding_model_chosen(self) -> bool:
+        """Whether the environment or config.json names a model, even the default one."""
+        return bool(os.environ.get("MEMPALACE_EMBEDDING_MODEL")) or (
+            "embedding_model" in self._file_config
+        )
 
     @property
     def embedding_threads(self) -> int:
