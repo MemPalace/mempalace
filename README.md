@@ -350,9 +350,9 @@ and the full tool list:
 
 ## Agents
 
-Each specialist agent gets its own wing and diary in the palace.
-Discoverable at runtime via `mempalace_list_agents` — no bloat in your
-system prompt:
+Each specialist agent gets its own wing and diary in the palace, written
+and read under the agent's name with `mempalace_diary_write` and
+`mempalace_diary_read` — no bloat in your system prompt:
 [mempalaceofficial.com/concepts/agents](https://mempalaceofficial.com/concepts/agents.html).
 
 ## Auto-save hooks

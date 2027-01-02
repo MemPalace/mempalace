@@ -339,6 +339,11 @@ class TestReadmeToolsExistInCode:
             f"{MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)}."
         )
 
+    def test_readme_prose_names_only_real_tools(self):
+        named = set(re.findall(r"`(mempalace_\w+)`", _readme()))
+        assert named, "README.md no longer names an MCP tool in backticks"
+        assert named <= set(_tools_dict_keys())
+
 
 # ---------------------------------------------------------------------------
 # 3. No tool in TOOLS dict is missing from README's tool table
