@@ -1,5 +1,7 @@
 """Smoke tests for i18n dictionaries + Dialect integration."""
 
+import pytest
+
 from mempalace.dialect import Dialect
 from mempalace.i18n import available_languages, load_lang, t
 
@@ -210,3 +212,85 @@ def test_get_stopwords_every_locale_has_nonempty_set():
         sw = get_stopwords(lang)
         assert isinstance(sw, set)
         assert len(sw) > 0, f"{lang}: regex.stop_words missing or empty"
+
+
+def test_russian_stop_words_cover_common_function_words():
+    """The most frequent Russian words must not count as search terms."""
+    from mempalace.i18n import get_stopwords
+
+    common = "не на что как для мы по он она они из от до или но же бы был была где еще ещё"
+    assert set(common.split()) - get_stopwords("ru") == set()
+
+
+def test_belarusian_stop_words_cover_personal_pronouns():
+    from mempalace.i18n import get_stopwords
+
+    assert {"мы", "ты", "вы", "ён", "яно", "яны"} - get_stopwords("be") == set()
+
+
+def test_stop_words_keep_words_that_carry_meaning():
+    """Words that also name a person or a thing stay searchable."""
+    from mempalace.i18n import get_stopwords
+
+    # том: volume (a Docker one, say) or Tom; тем: "of the topics";
+    # the rest are on common stop-word lists but are ordinary content words.
+    assert get_stopwords("ru") & set("том тем человек жизнь сегодня никогда".split()) == set()
+    # "Яна" is "she" but also a first name.
+    assert "яна" not in get_stopwords("be")
+
+
+def test_russian_query_ranks_by_its_content_words():
+    """A short drawer of function words must not outrank the one with the answer."""
+    from mempalace.i18n import get_stopwords
+    from mempalace.lexical import bm25_scores
+
+    docs = [
+        "Настройка резервного копирования: архив базы пишется ночью на второй диск, "
+        "проверка восстановления раз в месяц, отчёт приходит на почту.",
+        "Мы не знаем, как он для нас это по дороге купил и что она сказала.",
+        "Обед в пятницу перенесли на два часа.",
+    ]
+    query = "как мы делаем для базы резервного хранения архив и что по нему не так"
+    scores = bm25_scores(query, docs, stop_words=frozenset(get_stopwords("ru")))
+    assert scores[0] > 0
+    assert scores[1:] == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("apostrophe", ["'", "\u2019", "\u02bc"])
+def test_belarusian_names_keep_their_apostrophe(apostrophe):
+    from mempalace.entity_detector import extract_candidates, score_entity
+
+    name = f"Мар{apostrophe}яна"
+    text = (
+        f"{name} Лук{apostrophe}янава сказала, што ўсё гатова. {name} Лук{apostrophe}янава.\n" * 3
+    )
+
+    found = extract_candidates(text, languages=("be",))
+    assert name in found
+    assert f"{name} Лук{apostrophe}янава" in found
+    assert not {"Мар", "Лук"} & set(found)
+
+    verbs = f"{name} сказала, што ўсё гатова.\n" * 3
+    scores = score_entity(name, verbs, verbs.splitlines(), languages=("be",))
+    assert scores["person_score"] > 0
+
+
+@pytest.mark.parametrize("quote", ["'", "\u2019"])
+def test_belarusian_names_leave_out_surrounding_quotes(quote):
+    from mempalace.entity_detector import extract_candidates
+
+    text = f"Праект {quote}Марыя{quote} гатовы. " * 3
+    found = extract_candidates(text, languages=("be",))
+    assert "Марыя" in found
+    assert not any(quote in name for name in found)
+
+
+@pytest.mark.parametrize("apostrophe", ["'", "\u2019", "\u02bc"])
+def test_belarusian_topic_and_action_patterns_keep_apostrophes(apostrophe):
+    import re
+
+    regex = load_lang("be")["regex"]
+    name = f"Мар{apostrophe}яна"
+    assert re.findall(regex["topic_pattern"], f"Гэта {name}.")[-1] == name
+    action = f"стварыла аб{apostrophe}ект"
+    assert re.search(regex["action_pattern"], f"{name} {action}.").group() == action
