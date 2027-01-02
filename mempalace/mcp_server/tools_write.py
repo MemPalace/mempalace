@@ -491,6 +491,16 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _wing_exists(col, wing: str) -> bool:
+    """Return True when the palace already stores at least one drawer in wing."""
+    try:
+        found = col.get(where={"wing": wing}, limit=1, include=[])
+        return bool(_get_result_ids(found))
+    except Exception:
+        logger.warning("Could not check whether wing %s already exists", wing, exc_info=True)
+        return True
+
+
 def tool_add_drawer(
     wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
 ):
@@ -521,6 +531,7 @@ def tool_add_drawer(
         return _collection_error_or_no_palace()
 
     drawer_id = make_drawer_id_from_content(wing, room, content)
+    wing_existed = _wing_exists(col, wing)
 
     _wal_log(
         "add_drawer",
@@ -568,7 +579,12 @@ def tool_add_drawer(
     try:
         existing = col.get(ids=idempotency_probe_ids, include=[])
         if _get_result_ids(existing):
-            outcome = {"success": True, "reason": "already_exists", "drawer_id": drawer_id}
+            outcome = {
+                "success": True,
+                "reason": "already_exists",
+                "drawer_id": drawer_id,
+                "created_wing": False,
+            }
             _wal_result("add_drawer", outcome)
             return outcome
     except Exception as e:
@@ -598,6 +614,7 @@ def tool_add_drawer(
                 "wing": wing,
                 "room": room,
                 "chunks": 1,
+                "created_wing": not wing_existed,
             }
             _wal_result("add_drawer", outcome)
             return outcome
@@ -636,6 +653,7 @@ def tool_add_drawer(
             "room": room,
             "chunks": len(chunk_ids),
             "chunk_ids": chunk_ids,
+            "created_wing": not wing_existed,
         }
         _wal_result("add_drawer", outcome)
         return outcome

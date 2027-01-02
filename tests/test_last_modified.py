@@ -165,14 +165,18 @@ def test_add_drawer_stores_matching_creation_and_modification_time(
 ):
     collection = MagicMock()
 
-    collection.get.side_effect = [
-        {
-            "ids": [],
-        },
-        {
-            "ids": ["stored-drawer"],
-        },
-    ]
+    upserted = []
+    collection.upsert.side_effect = lambda **kwargs: upserted.append(kwargs)
+
+    def fake_get(*args, **kwargs):
+        # The wing lookup asks by metadata filter; the ID lookups ask by ids.
+        if "where" in kwargs:
+            return {"ids": []}
+        if "ids" in kwargs and upserted:
+            return {"ids": ["stored-drawer"]}
+        return {"ids": []}
+
+    collection.get.side_effect = fake_get
 
     monkeypatch.setattr(
         mcp_server,
@@ -200,6 +204,7 @@ def test_add_drawer_stores_matching_creation_and_modification_time(
 
     assert result["success"] is True
 
+    collection.upsert.assert_called_once()
     metadata = collection.upsert.call_args.kwargs["metadatas"][0]
 
     assert metadata["filed_at"]
