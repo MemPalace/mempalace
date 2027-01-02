@@ -874,8 +874,23 @@ def main():
         default=None,
         help="Storage backend to use for status (default: config/env/detected/chroma)",
     )
-    p_export = sub.add_parser("export", help="Export the palace as a folder of markdown files")
-    p_export.add_argument("output_dir", help="Directory to write the markdown tree into")
+    p_export = sub.add_parser(
+        "export",
+        help="Export the palace as markdown files, or chosen wings as shareable JSONL",
+    )
+    p_export.add_argument(
+        "output_dir",
+        nargs="?",
+        default=None,
+        help="Directory to write the whole palace into as a markdown tree",
+    )
+    p_export.add_argument(
+        "--wing",
+        action="append",
+        help="Export this wing as redacted JSONL; repeat for more "
+        "(default: the wings in MEMPALACE_EXPORT_WINGS)",
+    )
+    p_export.add_argument("--output", help="JSONL file to write (default: stdout)")
     p_update = sub.add_parser("update", help="Opt-in release checks and upgrade planning")
     update_sub = p_update.add_subparsers(dest="update_action")
     p_update_configure = update_sub.add_parser("configure", help="Configure periodic checks")

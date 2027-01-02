@@ -1148,6 +1148,16 @@ class MempalaceConfig:
         return normalized
 
     @property
+    def export_wings(self) -> list:
+        """Wings ``mempalace export`` shares when no ``--wing`` is given.
+
+        Comma-separated in ``MEMPALACE_EXPORT_WINGS``. Empty by default: sharing
+        a wing is always a choice.
+        """
+        env_val = os.environ.get("MEMPALACE_EXPORT_WINGS", "")
+        return [wing.strip() for wing in env_val.split(",") if wing.strip()]
+
+    @property
     def mine_allowed_roots(self):
         """Directories a hub other machines can reach may mine, from ``config.json``.
 

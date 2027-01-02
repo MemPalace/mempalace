@@ -25,6 +25,7 @@ Commands:
     mempalace wake-up --wing my_app       Wake-up for a specific project
     mempalace status                      Show what's been filed
     mempalace export <dir>                Export the palace as markdown files
+    mempalace export --wing my_app        Export one wing as redacted JSONL to share
     mempalace audit                       Score how well organized the palace is
 
 Examples:

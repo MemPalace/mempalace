@@ -15,6 +15,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   new cross-wing `kind="entity"` tunnels. Existing tunnels are left
   untouched, and explicit `mempalace tunnels propose --yes` keeps working.
   (#2950)
+- `mempalace export --wing <name> [--output file.jsonl]` writes chosen wings as
+  JSONL for sharing, one drawer per line in a stable order. It exports nothing
+  unless a wing is named (or listed in `MEMPALACE_EXPORT_WINGS`), never exports
+  a wing in `~/.mempalace/export_blocklist`, and redacts home directory user
+  names, email addresses, keys and tokens, plus your own regular expressions in
+  `~/.mempalace/redact_patterns`. `mempalace export <dir>` is unchanged. (#189)
 
 ## [3.13.0] — 2026-12-19
 

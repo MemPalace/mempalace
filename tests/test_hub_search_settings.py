@@ -70,6 +70,8 @@ _NOT_SEARCH_SETTINGS = {
     "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS",
     "MEMPALACE_TOPIC_TUNNEL_MIN_COUNT",
     "MEMPALACE_MAX_BACKUPS",
+    # Which wings an export shares.
+    "MEMPALACE_EXPORT_WINGS",
     # The post-mine integrity check reads; it never changes what is stored.
     "MEMPALACE_POST_MINE_INTEGRITY_CHECK",
     "MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS",
