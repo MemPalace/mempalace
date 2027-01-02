@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `mempalace_diary_read` entries now include `entry_id`, so an entry can be
+  passed to `mempalace_get_drawer`, `update_drawer` or `delete_drawer`.
+  Chunks of one long entry share its logical id.
+
 ### Added
 
 - Entity tunnels can now be switched off: set `entity_tunnels: false` in

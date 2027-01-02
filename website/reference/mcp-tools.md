@@ -532,7 +532,7 @@ Read recent diary entries.
 | `agent_name` | string | **Yes** | Your name |
 | `last_n` | integer | No | Number of recent entries (default: 10) |
 
-**Returns:** `{ agent, entries: [{ date, timestamp, topic, content }], total, showing }`
+**Returns:** `{ agent, entries: [{ entry_id, date, timestamp, topic, content }], total, showing }`. A chunked entry is listed per chunk; each carries the same `entry_id`, which `mempalace_get_drawer` resolves to the whole entry.
 
 ---
 
