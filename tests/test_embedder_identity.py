@@ -636,7 +636,7 @@ def test_a_failed_probe_keeps_the_recorded_dimension_of_the_same_model(tmp_path)
     }
 
 
-def test_a_failed_probe_for_a_new_model_records_unknown_and_warns(tmp_path, caplog):
+def test_an_unknown_dimension_for_another_model_is_recorded_with_a_warning(tmp_path, caplog):
     from mempalace.backends import _sidecar
 
     path = tmp_path / "mempalace_embedder.json"
@@ -649,7 +649,22 @@ def test_a_failed_probe_for_a_new_model_records_unknown_and_warns(tmp_path, capl
         "model_name": "embeddinggemma",
         "dimension": 0,
     }
-    assert "unknown dimension" in caplog.text
+    assert "'embeddinggemma', whose dimension is unknown" in caplog.text
+
+
+def test_a_new_palace_does_not_report_a_failed_probe(
+    tmp_path, monkeypatch, caplog, clear_identity_cache
+):
+    """Opening a new collection records the model name without running a probe."""
+    from mempalace.palace import get_collection
+
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "minilm")
+    palace = tmp_path / "palace"
+    with caplog.at_level("WARNING", logger="mempalace"):
+        get_collection(str(palace), create=True)
+    recorded = json.loads((palace / "mempalace_embedder.json").read_text())
+    assert recorded["mempalace_drawers"]["dimension"] == 0
+    assert "dimension" not in caplog.text
 
 
 def test_a_probed_dimension_replaces_the_recorded_one(tmp_path):

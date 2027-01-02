@@ -354,11 +354,15 @@ _state_dir_initialized = False
 
 
 def _log(message: str):
-    """Append to hook state log file."""
-    if not _palace_root_exists():
-        return  # User removed the palace; do not recreate by logging
+    """Append a line to the hook state log file. Never raises.
+
+    The file is UTF-8 whatever the locale is. Text UTF-8 cannot encode (lone
+    surrogates from an undecodable file name) is written as an escape.
+    """
     global _state_dir_initialized
     try:
+        if not _palace_root_exists():
+            return  # User removed the palace; do not recreate by logging
         if not _state_dir_initialized:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             try:
@@ -369,14 +373,14 @@ def _log(message: str):
         log_path = STATE_DIR / "hook.log"
         is_new = not log_path.exists()
         timestamp = datetime.now().strftime("%H:%M:%S")
-        with open(log_path, "a") as f:
+        with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(f"[{timestamp}] {message}\n")
         if is_new:
             try:
                 log_path.chmod(0o600)
             except (OSError, NotImplementedError):
                 pass
-    except OSError:
+    except Exception:  # a log line must never break a hook or a mine
         pass
 
 

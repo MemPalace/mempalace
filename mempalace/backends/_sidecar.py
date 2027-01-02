@@ -65,9 +65,10 @@ def write_embedder_sidecar(path: Optional[str], collection_name: Optional[str], 
     passing silently. Only write paths record an identity, so read-only opens
     are unaffected.
 
-    A dimension of 0 means the probe failed. It never overwrites a known
-    dimension for the same model; for a new model it is recorded as unknown
-    with a warning.
+    A dimension of 0 means it is unknown: it was not probed, or the probe
+    failed (which :func:`~mempalace.embedding.probe_dimension` reports). It
+    never overwrites a known dimension for the same model; replacing another
+    model's record with an unknown dimension logs a warning.
     """
     if not path or not collection_name or not identity or not getattr(identity, "model_name", ""):
         return
@@ -98,7 +99,7 @@ def write_embedder_sidecar(path: Optional[str], collection_name: Optional[str], 
 
 
 def _dimension_to_record(previous, model_name: str, dimension: int) -> int:
-    """Keep a known dimension when this write only failed to probe it."""
+    """Keep a known dimension when this write does not know it."""
     if dimension:
         return dimension
     if isinstance(previous, dict) and previous.get("model_name") == model_name:
@@ -106,10 +107,10 @@ def _dimension_to_record(previous, model_name: str, dimension: int) -> int:
             return int(previous.get("dimension") or 0)
         except (TypeError, ValueError):
             return 0
-    logger.warning(
-        "Recording embedder %r with an unknown dimension: its dimension probe failed.",
-        model_name,
-    )
+    if previous is not None:
+        logger.warning(
+            "Replacing the recorded embedder with %r, whose dimension is unknown.", model_name
+        )
     return 0
 
 
