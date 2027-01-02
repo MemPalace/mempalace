@@ -541,6 +541,52 @@ def _warn_unusable_config_once(config_file: Path, problem: str) -> None:
     )
 
 
+def _report_palace_in_current_folder(config_file: Path, configured: str, palace_path: str) -> None:
+    """Say on stderr when a relative ``palace_path`` used to open another palace.
+
+    Earlier releases resolved the value against the current folder. A palace
+    created that way is not opened any more, so name it, once per process,
+    unless ``palace_path`` already holds a palace of its own.
+    """
+    try:
+        previous = os.path.abspath(os.path.expanduser(configured))
+    except OSError:  # the current folder is gone
+        return
+    if not first_time("config", "relative_palace_path", palace_path, previous):
+        return
+    if not os.path.isdir(previous) or paths.same_path(previous, palace_path):
+        return
+    from .backends.registry import detect_backends_for_path, get_backend_class
+
+    backends = detect_backends_for_path(previous)
+    if not backends or detect_backends_for_path(palace_path):
+        return
+    # The value as written: Windows shells pass a doubled backslash on as two.
+    # Only those right before the closing quote are doubled, so as not to escape it.
+    trailing = configured[len(configured.rstrip("\\")) :]
+    command = f'mempalace --palace "{configured}{trailing}"'
+    if any("server_mode" in get_backend_class(name).capabilities for name in backends):
+        # Server backends record a hash of the path as written in their marker,
+        # and refuse the same folder under its full path.
+        remedy = (
+            f"The old palace still opens with {command}, run from this folder. Its "
+            f"{'/'.join(backends)} marker was written for the relative path, so setting "
+            "palace_path to the full path does not open it."
+        )
+    else:
+        remedy = (
+            'To keep using the old palace, set "palace_path": '
+            f"{json.dumps(previous, ensure_ascii=False)}; from this folder it also still opens "
+            f"with {command}."
+        )
+    print(
+        f"  ! palace_path in {config_file} no longer points to the palace at {previous}: it is "
+        f"relative, and now means {palace_path} from every folder instead of depending on the "
+        f"current one. {remedy}",
+        file=sys.stderr,
+    )
+
+
 class MempalaceConfig:
     """Configuration manager for MemPalace.
 
@@ -753,6 +799,8 @@ class MempalaceConfig:
 
         Defaults to a "palace" sub-directory inside the active config
         directory, so the palace follows the config wherever XDG places it.
+        A relative path in ``config.json`` starts at the folder of that file;
+        one in the environment or the constructor starts at the current folder.
         """
         if self._palace_path_override is not None:
             return self._palace_path_override
@@ -768,9 +816,17 @@ class MempalaceConfig:
             # code path (mcp_server.py:62) and prevent surprise redirection
             # when the env var contains unresolved components.
             return os.path.abspath(os.path.expanduser(env_val))
-        return os.path.expanduser(
-            self._file_config.get("palace_path", str(self._config_dir / "palace"))
-        )
+        configured = self._file_config.get("palace_path")
+        if not configured:
+            return os.path.expanduser(str(self._config_dir / "palace"))
+        path = os.path.expanduser(configured)
+        # ``/palace`` has no drive on Windows, and ``isabs`` stopped calling it
+        # absolute there in Python 3.13. It never depended on the folder.
+        if os.path.isabs(path) or path.startswith(("/", os.sep)):
+            return path
+        path = os.path.abspath(os.path.join(self._config_dir, path))
+        _report_palace_in_current_folder(self._config_file, configured, path)
+        return path
 
     @property
     def tunnel_file(self):
