@@ -4,6 +4,7 @@ MemPalace hooks act as an "Auto-Save" feature. They help your AI keep a permanen
 
 ### 1. What are these hooks?
 * **Save Hook** (`mempal_save_hook.sh`): Saves new facts and decisions every 15 messages.
+* **SessionEnd Hook** (`mempal_session_end_hook.sh`): Saves once more when you exit, so sessions shorter than 15 messages are kept too.
 * **PreCompact Hook** (`mempal_precompact_hook.sh`): Saves your context right before the AI's memory window fills up.
 
 ### 2. Setup for Claude Code
@@ -19,6 +20,15 @@ Add this to `~/.claude/settings.local.json` (global) or `.claude/settings.local.
           "type": "command",
           "command": "/absolute/path/to/hooks/mempal_save_hook.sh",
           "timeout": 30
+        }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{
+          "type": "command",
+          "command": "/absolute/path/to/hooks/mempal_session_end_hook.sh",
+          "timeout": 10
         }]
       }
     ],
@@ -38,18 +48,18 @@ Add this to `~/.claude/settings.local.json` (global) or `.claude/settings.local.
 Make the hooks executable:
 ```bash
 chmod +x /absolute/path/to/hooks/mempal_save_hook.sh
+chmod +x /absolute/path/to/hooks/mempal_session_end_hook.sh
 chmod +x /absolute/path/to/hooks/mempal_precompact_hook.sh
+chmod +x /absolute/path/to/hooks/mempal_hook_run.sh
 ```
 
 **Note:** Replace `/absolute/path/to/hooks/` with the actual path where you cloned the MemPalace repository (e.g., `~/projects/mempalace/hooks/`).
 
-### 3. What changed (v3.1.0+)
+### 3. What the hooks do
 
-Both hooks now have **two-layer capture**:
+The hooks mine the JSONL transcript directly into the palace, including tool output (Bash results, search findings, build errors). By default they do this without interrupting the AI.
 
-1. **Auto-mine**: Before blocking the AI, the hook runs the normalizer on the JSONL transcript and upserts chunks directly into the palace. This captures raw tool output (Bash results, search findings, build errors) that the AI would otherwise summarize away.
-
-2. **Updated reason messages**: The block reason now explicitly tells the AI to save tool output verbatim — not just topics and decisions.
+If you also want the AI to file memories itself, set `hooks.silent_save` to `false` in `~/.mempalace/config.json`: the Save Hook then blocks every 15 messages and asks it to. The other two hooks never block.
 
 ### 4. Backfill past conversations (one-time)
 
@@ -61,6 +71,6 @@ mempalace mine ~/.claude/projects/ --mode convos
 
 ### 5. Configuration
 
-- **`SAVE_INTERVAL=15`** — How many human messages between saves
-- **`MEMPALACE_PYTHON`** — Python interpreter with mempalace + chromadb. Auto-detects: env var → repo venv → system python3
-- **`MEMPAL_DIR`** — Optional directory for auto-ingest via `mempalace mine`
+- **Save interval** — 15 human messages. There is no setting for it; it is `SAVE_INTERVAL` in `mempalace/hooks_cli.py`, and editing the `.sh` scripts does not change it.
+- **`MEMPAL_PYTHON`** — Interpreter with mempalace installed. Resolution: `MEMPAL_PYTHON`, then `mempalace` on `PATH`, then `python3`, then `python`
+- **`MEMPAL_DIR`** — Optional project directory the hooks also mine with `mempalace mine --mode projects`

@@ -83,6 +83,8 @@ Make sure the hook scripts are executable:
 chmod +x hooks/*.sh
 ```
 
+This setup wires no session-end hook, so a session that is never compressed is not saved automatically.
+
 ## 5. Usage
 
 Once connected, Gemini CLI will automatically:

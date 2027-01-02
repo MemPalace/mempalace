@@ -101,7 +101,9 @@ Check if content already exists in the palace before filing.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `content` | string | **Yes** | Content to check |
-| `threshold` | number | No | Similarity threshold 0–1 (default: 0.85–0.87) |
+| `threshold` | number | No | Similarity threshold 0–1 (default: 0.9) |
+
+The five nearest drawers are compared, and those with `similarity >= threshold` are returned as matches. `similarity` is `1 - cosine distance`, floored at 0, so `1.0` means an identical embedding. (A legacy Chroma palace built with `l2` or `ip` distance maps its distances to the same 0–1 range with a different formula.) A higher threshold reports fewer duplicates.
 
 **Returns:** `{ is_duplicate, matches: [{ id, wing, room, similarity, content }] }`
 

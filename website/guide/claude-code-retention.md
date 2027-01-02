@@ -24,7 +24,7 @@ From a local clone of this repository:
 
 ```bash
 pip install mempalace
-chmod +x hooks/mempal_save_hook.sh hooks/mempal_precompact_hook.sh
+chmod +x hooks/mempal_save_hook.sh hooks/mempal_session_end_hook.sh hooks/mempal_precompact_hook.sh hooks/mempal_hook_run.sh
 ```
 
 Add the hooks to `.claude/settings.local.json`:
@@ -40,6 +40,13 @@ Add the hooks to `.claude/settings.local.json`:
         "timeout": 30
       }]
     }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "/absolute/path/to/mempalace/hooks/mempal_session_end_hook.sh",
+        "timeout": 10
+      }]
+    }],
     "PreCompact": [{
       "hooks": [{
         "type": "command",
@@ -50,6 +57,9 @@ Add the hooks to `.claude/settings.local.json`:
   }
 }
 ```
+
+Keep all three. `Stop` saves every 15 messages, so without `SessionEnd` a shorter
+session that is never compacted is not saved.
 
 Restart Claude Code after editing the settings file. Claude Code loads hooks at
 session start.
