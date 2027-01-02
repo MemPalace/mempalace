@@ -1,10 +1,10 @@
 """
-sync.py — Gitignore-aware drawer prune.
+sync.py — Ignore-aware drawer prune.
 
-Removes drawers whose source files are now gitignored, deleted, or moved
-out of the project. Reuses the same GitignoreMatcher infrastructure that
-the miner uses on the way in, so the same rules that block ingest also
-drive the corresponding cleanup.
+Removes drawers whose source files are now gitignored, matched by the
+project's ``exclude_patterns``, deleted, or moved out of the project. Reuses
+the same GitignoreMatcher infrastructure that the miner uses on the way in,
+so the same rules that block ingest also drive the corresponding cleanup.
 
 Usage:
     from mempalace.sync import sync_palace
@@ -15,11 +15,13 @@ import logging
 import os
 import stat as stat_module
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
-from typing import Callable, Final, Literal, Optional, TypedDict
+from typing import Callable, Final, Literal, NamedTuple, Optional, TypedDict
 
+from .config import normalize_wing_name, wing_aliases
 from .metadata_types import is_bookkeeping
-from .miner import is_gitignored, load_gitignore_matcher
+from .miner import GitignoreMatcher, _project_wing, is_gitignored, load_gitignore_matcher
 from .palace import (
     MineAlreadyRunning,
     drawers_removed,
@@ -27,7 +29,8 @@ from .palace import (
     get_collection,
     mine_palace_lock,
 )
-from .retention import is_preserved
+from .project_config import PROJECT_CONFIG_FILENAMES, find_project_config
+from .retention import is_preserved, owns
 from .source_identity import directory_identity
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,7 @@ class SyncReport(TypedDict):
     scanned: int
     kept: int
     gitignored: int
+    excluded: int
     missing: int
     unresolved: int
     no_source: int
@@ -47,8 +51,10 @@ class SyncReport(TypedDict):
     removed_closets: int
     dry_run: bool
     by_source: dict[str, int]
+    reason_by_source: dict[str, str]
     unresolved_by_source: dict[str, int]
     preserved_by_source: dict[str, int]
+    notes: list[str]
 
 
 def _resolve_project_root(source_file: Path, project_roots: list) -> Optional[Path]:
@@ -66,9 +72,10 @@ def _resolve_project_root(source_file: Path, project_roots: list) -> Optional[Pa
     return None
 
 
-def _matcher_under_current_identity(directory: Path, matcher_cache: dict):
+def _matcher_under_current_identity(directory: Path, matcher_cache: dict, load=None):
     """One directory's ``.gitignore`` matcher, cached under the identity the
-    directory answered with as well as under its path.
+    directory answered with as well as under its path. ``load`` reads another
+    of the directory's rule files instead, into a ``matcher_cache`` of its own.
 
     A directory's rules are read once per identity it answers with and
     reused. Keyed by path alone, a rule read while a volume answered at that
@@ -87,7 +94,7 @@ def _matcher_under_current_identity(directory: Path, matcher_cache: dict):
     by_path = matcher_cache.setdefault(identity, {})
     if directory in by_path:
         return by_path[directory]
-    matcher = load_gitignore_matcher(directory, by_path)
+    matcher = (load or load_gitignore_matcher)(directory, by_path)
     if directory_identity(directory) != identity:
         # The directory changed while its rule was read: the entry names
         # neither directory. The source's own reading decides this one.
@@ -117,6 +124,106 @@ def _ancestor_matchers(source_file: Path, root: Path, matcher_cache: dict) -> li
         if matcher is not None:
             matchers.append(matcher)
     return matchers
+
+
+class _ProjectExcludes(NamedTuple):
+    """What one directory's project config says about mining it."""
+
+    path: Path
+    wing: str = ""
+    matcher: Optional[GitignoreMatcher] = None
+    problem: Optional[str] = None
+
+
+def _load_project_excludes(directory: Path, cache: dict) -> Optional[_ProjectExcludes]:
+    """Read and cache one directory's project config, or ``None`` without one.
+
+    A config the mine would stop on, or whose ``exclude_patterns`` is not a
+    list of strings, is a ``problem`` and not a rule: nothing is removed on
+    the strength of a file that could not be understood. An unquoted number
+    or date is the text the mine makes of it.
+    """
+    import yaml
+
+    path = directory / PROJECT_CONFIG_FILENAMES[0]
+    try:
+        found = find_project_config(directory)
+        if found is None:
+            cache[directory] = None
+            return None
+        path = found
+        with open(path, encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise ValueError("it is not a mapping of settings")
+        patterns = config.get("exclude_patterns") or []
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if not isinstance(patterns, list):
+            raise ValueError("exclude_patterns is not a list of strings")
+        for number, entry in enumerate(patterns, start=1):
+            if isinstance(entry, bool) or not isinstance(entry, (str, int, float, date)):
+                raise ValueError(
+                    f"entry {number} of exclude_patterns is a {type(entry).__name__}, not a string"
+                )
+        wing = config.get("wing")
+        if wing is None:
+            # The name the mine falls back to, without its "Invalid wing" line.
+            wing = normalize_wing_name(directory.name) or "project"
+        cache[directory] = _ProjectExcludes(
+            path,
+            wing=_project_wing(wing, directory),
+            matcher=GitignoreMatcher.from_patterns(directory, patterns),
+        )
+    except Exception as exc:  # noqa: BLE001 - any unreadable config keeps the drawers
+        reason = " ".join(str(exc).split()) or type(exc).__name__
+        cache[directory] = _ProjectExcludes(path, problem=reason)
+    return cache[directory]
+
+
+def _excluded_by_project(
+    source_file: str, wing: Optional[str], cache: dict
+) -> tuple[bool, Optional[_ProjectExcludes], list]:
+    """Whether the project a drawer was mined from now excludes its source.
+
+    Returns the verdict, the config whose patterns match the source (also
+    when the verdict is to keep it), and every config that could not be used.
+
+    The mine reads ``exclude_patterns`` from the folder it is given, and a
+    drawer does not record which folder that was. What it records is the
+    wing, so a config counts for a drawer only when it names that wing. A
+    repository commonly excludes ``packages/foo/`` because ``foo`` is mined
+    on its own; its pattern must not remove what that mine filed. When
+    several configs above the file name the wing, all of them have to exclude
+    the source, and one that cannot be read keeps it.
+
+    Every folder above the file is asked, not only those up to the pass's
+    root. A root is the nearest ``.git`` or ``.gitignore``, or a folder named
+    by hand, and the mined folder can be above it.
+
+    Patterns are matched against the file alone, not first against its
+    directories: the two differ only for a file named by a ``!`` pattern
+    under an excluded directory, and one the user wrote down is kept.
+    """
+    try:
+        src = Path(source_file).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False, None, []
+    configs = [
+        config
+        for d in src.parents
+        if (config := _matcher_under_current_identity(d, cache, load=_load_project_excludes))
+    ]
+    unusable = [config for config in configs if config.problem]
+    if unusable:
+        return False, None, unusable
+    matching = [c for c in configs if c.matcher and c.matcher.matches(src, is_dir=False)]
+    if not matching:
+        return False, None, []
+    owners = [c for c in configs if wing and wing in wing_aliases(c.wing, known=(wing,))]
+    return bool(owners) and all(c in matching for c in owners), matching[0], []
 
 
 def _is_registry_row(meta: dict, drawer_id: str) -> bool:
@@ -397,6 +504,56 @@ def _classify_under_identity(
         return bucket, None
     after = directory_identity(directory)
     return bucket, (after if after == before else None)
+
+
+class _ProjectExclusions:
+    """The ``exclude_patterns`` side of one pass: verdicts, and what to say.
+
+    Asked per drawer, because the verdict turns on the drawer's wing and
+    producer, and answered once per source and wing.
+    """
+
+    def __init__(self):
+        self._configs: dict = {}
+        self._verdicts: dict = {}
+        self._unusable: dict = {}
+        self._matched_but_kept: dict = {}
+
+    def bucket(self, meta: dict) -> str:
+        """``kept``, ``excluded`` or ``unresolved`` for a drawer kept so far."""
+        source_file, wing = meta.get("source_file"), meta.get("wing")
+        # Only the project mine reads exclude_patterns.
+        if not source_file or not owns("project", meta):
+            return "kept"
+        if (source_file, wing) not in self._verdicts:
+            # Identity on both sides, as in ``_classify_under_identity``.
+            directory = os.path.dirname(source_file)
+            before = directory_identity(directory)
+            verdict = _excluded_by_project(source_file, wing, self._configs)
+            after = directory_identity(directory)
+            identity = after if after == before else None
+            self._verdicts[source_file, wing] = (*verdict, identity)
+        excluded, matched, unusable, identity = self._verdicts[source_file, wing]
+        self._unusable.update((config.path, config.problem) for config in unusable)
+        if excluded:
+            answers = _mined_directory_still_answers(meta.get("source_dir_ino"), identity)
+            return "excluded" if answers else "unresolved"
+        if matched:
+            self._matched_but_kept.setdefault((matched, wing), []).append(source_file)
+        return "kept"
+
+    def notes(self) -> list:
+        """One line per unusable config, and per wing kept despite a match."""
+        return [
+            f"exclude_patterns in {path} were not applied: {problem}"
+            for path, problem in self._unusable.items()
+        ] + [
+            f"{len(sources)} drawer(s) in wing {wing!r} match exclude_patterns in "
+            f"{config.path} (wing {config.wing!r}) and were kept: they may belong to "
+            f"another project. First: {sources[0]}. mempalace_delete_by_source removes "
+            "a file's drawers."
+            for (config, wing), sources in self._matched_but_kept.items()
+        ]
 
 
 def _iter_drawer_metadata(col, wing: Optional[str]):
@@ -711,12 +868,12 @@ def sync_palace(
     batch_size: int = _BATCH,
     wal_log: Optional[Callable] = None,
 ) -> SyncReport:
-    """Prune drawers whose source files are gitignored, missing, or moved.
+    """Prune drawers whose source files are gitignored, excluded, missing, or moved.
 
     Returns a SyncReport with bucket counts. Dry-run by default; pass
     dry_run=False to actually delete drawers and matching closets.
 
-    Only ``gitignored`` and ``missing`` are removed, and only drawers that
+    Only ``gitignored``, ``excluded`` and ``missing`` are removed, and only drawers that
     index a file. A conversation, sweep, diary or manual drawer is memory the
     palace is the only copy of (:mod:`mempalace.retention`): when its source
     is ignored or gone it is counted as ``preserved`` and kept. A source file this
@@ -776,6 +933,14 @@ def sync_palace(
     directory the rule is read in a directory that is not above the one
     compared, and a volume over it is not seen.
 
+    ``excluded`` is a source the project's own ``exclude_patterns`` now leave
+    out of the mine. It covers only what the project miner filed, since no
+    other producer reads that setting, and only drawers in the wing the
+    config names (see ``_excluded_by_project``). The identity is compared as
+    for ``gitignored``. A config that cannot be used, and drawers that match
+    a pattern but were kept, are named in ``notes``. Files brought in with
+    ``--include-ignored`` look like any other here, for both kinds of rule.
+
     ``wing`` scopes the corroboration as well as the scan, since only that
     wing's drawers are read. A wing-scoped run therefore keeps what a run
     over the whole palace would prune, and every candidate the wider run
@@ -805,6 +970,7 @@ def sync_palace(
         "scanned": 0,
         "kept": 0,
         "gitignored": 0,
+        "excluded": 0,
         "missing": 0,
         "unresolved": 0,
         "no_source": 0,
@@ -812,6 +978,7 @@ def sync_palace(
         "preserved": 0,
     }
     by_source: dict = defaultdict(int)
+    reason_by_source: dict = {}
     preserved_by_source: dict = defaultdict(int)
     unresolved_by_source: dict = defaultdict(int)
     removable_ids: list = []
@@ -830,6 +997,8 @@ def sync_palace(
         # under, holds because mine_palace_lock blocks concurrent writers and
         # the loop is synchronous.
         classification_cache: dict = {}
+
+        exclusions = _ProjectExclusions()
 
         # Candidate witnesses per directory, and the drawers whose source
         # file is not at its path. The second list waits for the first to be
@@ -889,17 +1058,20 @@ def sync_palace(
             if bucket == "gitignored" and is_preserved(meta):
                 bucket = "preserved"
                 preserved_by_source[source_file] += 1
+            if bucket == "kept" and not registry_row:
+                bucket = exclusions.bucket(meta)
 
             counts[bucket] += 1
             if bucket == "unresolved":
                 # Reachable only through a source_file that is a non-empty
                 # absolute path, like the removal below.
                 unresolved_by_source[source_file] += 1
-            if bucket == "gitignored":
+            if bucket in ("gitignored", "excluded"):
                 removable_ids.append(drawer_id)
                 if source_file:
                     removable_sources.add(source_file)
                     by_source[source_file] += 1
+                    reason_by_source[source_file] = bucket
 
         # The directory keys are the metadata strings as written, while the
         # classification above works on the resolved path, so two spellings
@@ -970,6 +1142,7 @@ def sync_palace(
                 removable_ids.append(drawer_id)
                 removable_sources.add(source_file)
                 by_source[source_file] += 1
+                reason_by_source[source_file] = "missing"
             else:
                 unresolved_by_source[source_file] += 1
 
@@ -979,8 +1152,10 @@ def sync_palace(
             "removed_closets": 0,
             "dry_run": dry_run,
             "by_source": dict(by_source),
+            "reason_by_source": reason_by_source,
             "unresolved_by_source": dict(unresolved_by_source),
             "preserved_by_source": dict(preserved_by_source),
+            "notes": exclusions.notes(),
         }
 
         if dry_run or not removable_ids:
