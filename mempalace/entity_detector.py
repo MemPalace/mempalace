@@ -275,28 +275,6 @@ PROSE_EXTENSIONS = {
     ".bib",
 }
 
-READABLE_EXTENSIONS = {
-    ".txt",
-    ".md",
-    ".py",
-    ".js",
-    ".ts",
-    ".json",
-    ".yaml",
-    ".yml",
-    ".csv",
-    ".rst",
-    ".toml",
-    ".sh",
-    ".rb",
-    ".go",
-    ".rs",
-    # Mirrors miner.READABLE_EXTENSIONS: Business Central AL and
-    # PowerShell, so an AL-only repo still has files to sample.
-    ".al",
-    ".ps1",
-}
-
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -939,10 +917,13 @@ def scan_for_detection(project_dir: str, max_files: int = 10) -> list:
     """
     Collect prose file paths for entity detection.
     Prose only (.txt, .md, .rst, .csv) — code files produce too many false positives.
-    Falls back to all readable files if no prose found. MemPalace's own
-    project files are never sampled, so a re-run of ``mempalace init`` does
-    not read back the rooms and entities the first run wrote.
+    With fewer than 3 prose files, the other file types the miner reads are
+    added. MemPalace's own project files are never sampled, so a re-run of
+    ``mempalace init`` does not read back the rooms and entities the first
+    run wrote.
     """
+    from .miner import READABLE_EXTENSIONS  # the miner imports this module
+
     project_path = Path(project_dir).expanduser().resolve()
     prose_files = []
     all_files = []
