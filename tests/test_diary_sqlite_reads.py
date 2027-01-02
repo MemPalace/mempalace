@@ -160,7 +160,13 @@ def test_diary_sqlite_ties_missing_timestamps_and_document_preserve_legacy(
         "First tied entry",
         "Second tied entry",
     ]
-    assert actual["entries"][-1] == {"date": "", "timestamp": "", "topic": "", "content": None}
+    assert actual["entries"][-1] == {
+        "entry_id": actual["entries"][-1]["entry_id"],
+        "date": "",
+        "timestamp": "",
+        "topic": "",
+        "content": None,
+    }
 
 
 def test_diary_sqlite_custom_collection_does_not_include_default_collection(
@@ -225,6 +231,7 @@ def test_diary_sqlite_reads_fresh_writes_updates_and_deletes_without_sdk_reads(
         "agent": "testagent",
         "entries": [
             {
+                "entry_id": written["entry_id"],
                 "date": local_day.isoformat(),
                 "timestamp": written["timestamp"],
                 "topic": "fresh",
@@ -324,3 +331,21 @@ def test_diary_sqlite_unavailable_schema_keeps_legacy_paging(diary_palace, monke
     )
     assert legacy_collection.get.call_count == 2
     assert [call.kwargs["offset"] for call in legacy_collection.get.call_args_list] == [0, 2]
+
+
+@pytest.mark.parametrize("read", ["sqlite", "collection"])
+@pytest.mark.parametrize("text", ["short entry", "0123456789" * 25])
+def test_diary_read_entry_id_round_trips_to_the_whole_entry(
+    diary_palace, monkeypatch, config, read, text
+):
+    server, collection = diary_palace
+    monkeypatch.setitem(config._file_config, "chunk_size", 80)
+    written = server.tool_diary_write("TestAgent", text, topic="ids")
+
+    if read == "sqlite":
+        result = _fast_read(monkeypatch, server, collection, agent_name="testagent")
+    else:
+        result = _legacy_read(monkeypatch, server, agent_name="testagent")
+
+    assert {entry.get("entry_id") for entry in result["entries"]} == {written["entry_id"]}
+    assert server.tool_get_drawer(written["entry_id"])["content"] == text

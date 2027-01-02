@@ -215,10 +215,11 @@ def _sqlite_diary_read(agent_name: str, last_n: int, wing: str):
             return None
         total, rows = result
         entries = []
-        for _drawer_id, doc, meta in rows:
+        for drawer_id, doc, meta in rows:
             meta = _safe_meta(meta)
             entries.append(
                 {
+                    "entry_id": _logical_parent_id(meta) or drawer_id,
                     "date": meta.get("date", ""),
                     "timestamp": meta.get("filed_at", ""),
                     "topic": meta.get("topic", ""),
@@ -296,6 +297,7 @@ def tool_diary_read(agent_name: str, last_n: int = 10, wing: str = ""):
                 meta = _safe_meta(metadatas[index] if index < len(metadatas) else None)
                 entries.append(
                     {
+                        "entry_id": _logical_parent_id(meta) or batch_ids[index],
                         "date": meta.get("date", ""),
                         "timestamp": meta.get("filed_at", ""),
                         "topic": meta.get("topic", ""),
