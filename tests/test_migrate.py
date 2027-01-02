@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+# Imported before any test patches ``ChromaBackend``: ``mempalace.repair`` binds the
+# class by name, so a first import under the patch would keep the mock for good.
+import mempalace.repair  # noqa: F401
 from mempalace.migrate import (
     _restore_stale_palace,
     collection_write_roundtrip_works,
